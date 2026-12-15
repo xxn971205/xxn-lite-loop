@@ -347,7 +347,11 @@ class TestReceiptResumeD4A(unittest.TestCase):
         # 1) Terminal receipt landed on platform, write-log OSError -> rc=3 -> verbatim retry pure backfill (0 new comments)
         ref1, b1, wd1 = self._setup_session(title="TerminalUnlogged", stages=[("3.1", "交付")], with_initial_design=True)
         rf1 = wd1 / "receipt.md"
-        rf1.write_text("---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n", encoding="utf-8")
+        rf1.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: ok\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
         argv1 = ["receipt", "--brief", b1["fq_key"], "--file", str(rf1)]
 
         orig_append = JsonlWriteLogStore.append
@@ -393,7 +397,11 @@ class TestReceiptResumeD4A(unittest.TestCase):
         # 1b) If stop lands while terminal receipt is still unlogged, I4 forbids pure backfill -> rc=4 + loop void
         ref1b, b1b, wd1b = self._setup_session(title="TerminalUnloggedThenStop", stages=[("3.1", "交付")], with_initial_design=True)
         rf1b = wd1b / "receipt.md"
-        rf1b.write_text("---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n", encoding="utf-8")
+        rf1b.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: ok\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
         argv1b = ["receipt", "--brief", b1b["fq_key"], "--file", str(rf1b)]
         with mock.patch.object(JsonlWriteLogStore, "append", _fail_terminal):
             rc_f1b, _, err_f1b = self._run_cli(argv1b, cwd=wd1b)
@@ -773,7 +781,11 @@ class TestReceiptResumeD4A(unittest.TestCase):
     def test_residual_receipt_intents_upgrade_protection_never_silently_ignored(self) -> None:
         ref, binfo, wd = self._setup_session(title="ResidualGuard", stages=[("3.1", "交付")], with_initial_design=True)
         rf = wd / "receipt.md"
-        rf.write_text("---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n", encoding="utf-8")
+        rf.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: ok\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
 
         intents_dir = self.home / "receipt-intents"
         intents_dir.mkdir(parents=True, exist_ok=True)
@@ -811,7 +823,11 @@ class TestReceiptResumeD4A(unittest.TestCase):
     def test_shlex_quoted_recovery_and_windows_style_home_and_stage_c_warning(self) -> None:
         ref, binfo, wd = self._setup_session(title="RecoveryQuote", stages=[("3.1", "交付")], with_initial_design=True)
         rf = wd / "receipt with space.md"
-        rf.write_text("---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n", encoding="utf-8")
+        rf.write_text(
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: ok\n"
+            "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
+            encoding="utf-8",
+        )
         self.forge.reload()
         self.forge.inject_fault("add_comment", error="network", sent=False, match_issue=ref, match_key="receipt:3.1#1")
         rc3, out3, _ = self._run_cli(["receipt", "--brief", binfo["fq_key"], "--file", str(rf), "--refs", "plan:v1"], cwd=wd)

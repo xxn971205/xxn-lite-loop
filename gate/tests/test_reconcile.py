@@ -101,7 +101,8 @@ def _run_md(state: str = "on") -> str:
     return f"---\nstate: {state}\n---\n\nrun={state}\n"
 
 
-def _receipt_done_md() -> str:
+def _receipt_done_md(*, reviews: list[dict[str, Any]] | None = None) -> str:
+    rev_line = f"reviews: {json.dumps(reviews, ensure_ascii=False)}\n" if reviews is not None else ""
     return (
         "---\n"
         "status: 完成\n"
@@ -109,6 +110,7 @@ def _receipt_done_md() -> str:
         '  - id: "C1"\n'
         "    ok: true\n"
         '    evidence: "单元测试全绿"\n'
+        f"{rev_line}"
         "---\n\n"
         "已完成交付\n"
     )
@@ -326,7 +328,20 @@ class ReconcileFixture(unittest.TestCase):
         )
         # Submit receipt 3.1#1
         rc, _, err = self._run_cli(
-            ["receipt", "--brief", b31["fq_key"], "--file", str(self._write_md("r31", _receipt_done_md()))],
+            [
+                "receipt",
+                "--brief",
+                b31["fq_key"],
+                "--file",
+                str(
+                    self._write_md(
+                        "r31",
+                        _receipt_done_md(
+                            reviews=[{"round": 1, "pass": True, "blocking": 0, "summary": "非作者独立实证验收通过"}]
+                        ),
+                    )
+                ),
+            ],
             cwd=b31_dir,
         )
         self.assertEqual(rc, 0, err)

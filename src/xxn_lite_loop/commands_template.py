@@ -256,6 +256,7 @@ def cmd_template(args: argparse.Namespace) -> int:
                         meta["unit"] = inferred_unit
                 except ValidationError:
                     pass
+                meta["note"] = "离线无台账单文件静态预检；远端路线 review_limit 与迟到判定以在线 loop receipt 校验为准"
                 errors.extend(
                     validate_receipt_markdown(
                         text,

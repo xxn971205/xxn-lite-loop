@@ -678,7 +678,7 @@ class World:
                     self.stats["宿主/交回后保持运行"] += 1
                 else:
                     self.flag("R5-H5", step, f"{brief} 交回后宿主自动退出")
-            if brief in stopping or expect == "late":
+            if brief in stopping or expect == "late" or any(r.get("kind") == command and r.get("late") is True for r in written):
                 self.late_deliveries.add(brief)
                 self.stats[f"证实/停止动作先于交回/{brief.split(':brief:', 1)[1]}"] += 1
                 if body_changed or [r["kind"] for r in written] != [command] or len(comments) != 1:
@@ -984,7 +984,7 @@ class Position:
             argv = (command, "--brief", f"{self.ref}:{key}", *extra)
         return Event(name, argv, fields, self.workdir(key), forge, issue=self.ref)
 
-    def receipt(self, key, status="完成", *, result="通过", fix="all", confirm=None, missing=False, problems=(), reviews=(), design=None, design_file=False):
+    def receipt(self, key, status="完成", *, result="通过", fix="all", confirm=None, missing=False, problems=(), reviews=None, design=None, design_file=False):
         brief = self.get(key)
         unit = brief["stage"]
         checks = [{"id": c["id"] if isinstance(c, dict) else f"C{i}",
@@ -1006,8 +1006,17 @@ class Position:
             name += "/部分修好" if fix == "partial" else "/全修好"
         if problems:
             fields["problems"] = list(problems)
-        if reviews:
-            fields["reviews"] = list(reviews)
+        is_completing = status == "完成" or (status == "待确认" and confirm == "完成")
+        if reviews is None:
+            eff_reviews = (
+                [{"round": 1, "pass": True, "blocking": 0, "summary": "默认独立实证验收通过"}]
+                if (unit.startswith("3.") and is_completing)
+                else []
+            )
+        else:
+            eff_reviews = list(reviews)
+        if eff_reviews:
+            fields["reviews"] = eff_reviews
         if design is not None:
             fields["design"] = {"body": design, "origin": "模拟会话更新"}
         extra = ("--design-file", str(self.world.path / "design.md")) if design_file else ()
@@ -1015,7 +1024,7 @@ class Position:
         pr = ("pr", key.removeprefix("brief:")) if delivery and not missing else ()
         event = self.session(key, name + ("/无PR" if missing else ""), "receipt", fields, *extra, forge=pr)
         kinds = (["design"] if design is not None or design_file else [])
-        kinds.extend(["review"] * len(reviews) + ["problem"] * len(problems))
+        kinds.extend(["review"] * len(eff_reviews) + ["problem"] * len(problems))
         return replace(event, expect="split:" + ",".join([*kinds, "receipt"])) if kinds else event
 
     def answer(self, ask, value, **fields):

@@ -63,6 +63,21 @@ _LOOP_READONLY_CMDS = {
     "design-check", "design-convert", "design-split", "template",
     "--help", "-h", "help",
 }
+_LOOP_PUBLIC_HELP_SUBCMDS = frozenset({
+    "ask-downgrade", "brief", "claim", "close", "config", "design",
+    "design-check", "design-convert", "design-split", "doctor", "follow",
+    "guard", "help", "init", "merge", "new", "next", "patrol", "pr",
+    "reask", "receipt", "reconcile", "record", "retro", "ruling",
+    "status", "stop", "sync", "template", "void", "where",
+})
+_LOOP_PUBLIC_HELP_SUBACTIONS: dict[str, frozenset[str]] = {
+    "pr": frozenset({"create"}),
+    "follow": frozenset({"cursor", "check-reply", "poll", "send", "fetch-media"}),
+    "retro": frozenset({"metrics", "validate", "redact", "apply"}),
+    "config": frozenset({"show", "check", "plan-defaults", "template"}),
+    "template": frozenset({"design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro"}),
+    "record": frozenset({"intake", "plan", "run", "confirm", "ask", "bell", "follow", "problem", "patrol"}),
+}
 _LOOP_GLOBAL_VALUE_FLAGS = frozenset(
     {"--store", "--config", "--forge", "--host-sessions", "--host-terminate-cmd"}
 )
@@ -338,6 +353,17 @@ def _has_design_write_flag(cmd_tokens: Sequence[str]) -> bool:
     return any(_has_flag_token(cmd_tokens, flag) for flag in _DESIGN_WRITE_FLAGS)
 
 
+def _is_pure_loop_help_or_version_invocation(subcmd: str, rest: Sequence[str]) -> bool:
+    if subcmd == "--version":
+        return len(rest) == 0
+    if len(rest) == 1 and rest[0] in {"-h", "--help"}:
+        return subcmd in _LOOP_PUBLIC_HELP_SUBCMDS
+    if len(rest) == 2 and rest[1] in {"-h", "--help"}:
+        allowed_sub = _LOOP_PUBLIC_HELP_SUBACTIONS.get(subcmd)
+        return allowed_sub is not None and rest[0] in allowed_sub
+    return False
+
+
 def _evaluate_loop_follow_cli(rest: Sequence[str], role: str | None) -> tuple[bool, str, str]:
     subarg = rest[0] if rest else ""
     if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):
@@ -386,6 +412,9 @@ def _evaluate_loop_cli(
     subcmd = tokens[j]
     rest = list(tokens[j + 1 :])
     subarg = rest[0] if rest else ""
+
+    if _is_pure_loop_help_or_version_invocation(subcmd, rest):
+        return True, "放行", ""
 
     if subcmd == "follow":
         return _evaluate_loop_follow_cli(rest, role)

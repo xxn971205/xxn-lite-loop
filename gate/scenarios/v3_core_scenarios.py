@@ -877,7 +877,7 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
 
     # 1) POST response dropped after persist -> immediate read-back converges in single call + R5-H1 freeze
     iss1, b1 = _open_b3_stage31(h, "V3-B3-1-故障1即时回读")
-    rcpt1_file = h.write_md("b3_f1_rcpt", _receipt_with_reviews_md(reviews=0))
+    rcpt1_file = h.write_md("b3_f1_rcpt", _receipt_with_reviews_md(reviews=1))
     h.forge.reload()
     h.forge.inject_fault(
         "add_comment",
@@ -1028,7 +1028,10 @@ def scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop(h: Harness) -> None
 
     # 4) Terminal receipt landed unlogged (write-log read-only OSError) -> rc=3 -> verbatim retry pure backfill (0 new comments)
     iss3_retry, b3_retry = _open_b3_stage31(h, "V3-B3-1-终结回执已落盘未入账纯补账", with_stage4=False)
-    rcpt3_retry_file = h.write_md("b3_lu_retry_rcpt", _receipt_with_reviews_md(reviews=0))
+    rcpt3_retry_file = h.write_md(
+        "b3_lu_retry_rcpt",
+        "---\nstatus: 卡住\nreason: 争议\nchecks:\n  - {id: C1, ok: false, evidence: 终结回执纯补账验证}\n---\n卡住交回\n",
+    )
     os.chmod(wl_path, 0o444)
     try:
         p3_lu = h.cli(

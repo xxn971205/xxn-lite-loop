@@ -350,7 +350,12 @@ def scenario_r2_a14_a22_cross_repo(h: Harness) -> None:
     m = re.search(r"`(loop receipt [^`]+)`", b_main["brief"])
     assert m is not None and f"{iss_main}:brief:3.1#1" in m.group(1), b_main["brief"]
     tokens = shlex.split(m.group(1))[1:]
-    rf = h.write_md("receipt", _receipt_done_md())
+    rf = h.write_md(
+        "receipt",
+        _receipt_done_md(
+            reviews=[{"round": 1, "pass": True, "blocking": 0, "summary": "非作者独立实证验收通过"}]
+        ),
+    )
     tokens[tokens.index("回执.md")] = str(rf)
     h.cli(*tokens, cwd_role=sec_wd)
 

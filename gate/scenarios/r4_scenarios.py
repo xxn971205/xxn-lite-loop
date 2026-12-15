@@ -1748,8 +1748,8 @@ def scenario_r4_task1_windows_paths_and_encoding(h: Harness) -> None:
             cfg,
             iss_win,
             "receipt",
-            {"status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}], "fixes": {"P1": "修好"}, "refs": ["brief:3.修-B1#1"]},
-            "修复完成",
+            {"status": "卡住", "reason": "争议", "checks": [{"id": "C1", "ok": False, "evidence": "ok"}], "fixes": {"P1": "没修好"}, "refs": ["brief:3.修-B1#1"]},
+            "修复受阻",
             cwd=cwd_fix_lower3,
         )
         assert r_rec["record"]["stage"] == "3.修-B1", f"应归一为简报规范大小写 3.修-B1: {r_rec['record']}"
