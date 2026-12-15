@@ -72,6 +72,10 @@ _LEADING_REFS_SEGMENT_RE = re.compile(
     r"(?:\s*[,，、]\s*`[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+#[0-9\uFF10-\uFF19]+`)*)"
     r"(?:\s*\|\s*|\s+)?"
 )
+_LEADING_PIPE_REFS_RE = re.compile(
+    r"^(?:`?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+#[0-9\uFF10-\uFF19]+`?"
+    r"(?:\s*[,，、]\s*`?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+#[0-9\uFF10-\uFF19]+`?)*)\s*\|\s*"
+)
 _PAREN_ONLY_REFS_RE = re.compile(
     r"[（(]\s*(?:`?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+#[0-9\uFF10-\uFF19]+`?"
     r"(?:\s*[,，、]\s*`?[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+#[0-9\uFF10-\uFF19]+`?)*)\s*[）)]"
@@ -90,6 +94,7 @@ class ParsedNote:
     note_id: str
     raw_lines: tuple[str, ...]
     clean_body: str
+    raw_body: str
     continuation_lines: tuple[str, ...]
     date: str | None
     issue_refs: tuple[str, ...]
@@ -279,6 +284,21 @@ def _strip_issue_ref_segments(text: str) -> str:
     return _EDGE_PUNCT_RE.sub("", joined).strip()
 
 
+def _extract_raw_body(raw_remainder: str) -> str:
+    s = raw_remainder.strip()
+    m = _LEADING_PIPE_REFS_RE.match(s) or _LEADING_REFS_SEGMENT_RE.match(s)
+    cur = s[m.end() :].strip() if m else s
+    spans = _find_inline_code_spans(cur)
+    return _PAREN_ONLY_REFS_RE.sub(
+        lambda pm: (
+            pm.group(0)
+            if any(cs < pm.end() and pm.start() < ce and not (pm.start() < cs and ce < pm.end()) for cs, ce in spans)
+            else ""
+        ),
+        cur,
+    ).strip()
+
+
 def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
     m_bullet = _BULLET_LINE_RE.match(lines[0])
     assert m_bullet is not None
@@ -323,10 +343,12 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
 
     date_val: str | None = None
     remainder = semantic_first
+    raw_remainder = semantic_first
     m_bdate = _BRACKET_DATE_PREFIX_RE.match(remainder)
     if m_bdate:
         date_val = m_bdate.group(1).strip()
         remainder = remainder[m_bdate.end() :].strip()
+        raw_remainder = remainder
     else:
         m_bold = _BOLD_PREFIX_RE.match(remainder)
         if m_bold:
@@ -344,6 +366,7 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
                     )
                 else:
                     remainder = bold_rest or bold_tail
+                raw_remainder = remainder
             else:
                 remainder = (
                     f"{bold_inner}{bold_tail}"
@@ -355,10 +378,12 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
             if m_pdate:
                 date_val = m_pdate.group(1).strip()
                 remainder = remainder[m_pdate.end() :].strip()
+                raw_remainder = remainder
 
     clean_body = _strip_issue_ref_segments(remainder)
     if not clean_body:
         clean_body = re.sub(r"\s+", " ", semantic_first).strip()
+    raw_body = _extract_raw_body(raw_remainder)
 
     stage_match = _STAGE_HINT_RE.search(clean_body)
     stage_hint = stage_match.group(1).strip() if stage_match else None
@@ -374,6 +399,7 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
         note_id=note_id,
         raw_lines=lines,
         clean_body=clean_body,
+        raw_body=raw_body,
         continuation_lines=cont_lines,
         date=date_val,
         issue_refs=issue_refs,
@@ -519,7 +545,9 @@ def _try_render_merged_note(
     group: list[ParsedNote], *, best_date: str | None, merged_refs: list[str]
 ) -> tuple[str, ...] | None:
     refs_prefix = ", ".join(f"`{r}`" for r in merged_refs)
-    body = group[0].clean_body
+    body = group[0].raw_body
+    if not body:
+        return None
     preserve_open_checkbox = any(n.had_open_checkbox for n in group)
 
     parts: list[str] = []
@@ -547,6 +575,7 @@ def _try_render_merged_note(
     if (
         reparsed.disposition != "open"
         or reparsed.note_id != group[0].note_id
+        or reparsed.raw_body != group[0].raw_body
         or not expected_refs.issubset(actual_refs)
     ):
         return None

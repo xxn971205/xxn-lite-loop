@@ -398,14 +398,14 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             notes_path.write_text(
                 (
                     "- [x] `team/api#9` | 触发写盘的已闭环项\n"
-                    "- [2026-12-09] `team/api#1` | 重复续行去重保真\n"
+                    "- [2026-12-09] `team/api#1` | 日志原文 `a  b` 与 `x||y` 及 `(team/api#1)`\n"
                     "  重复子行\n"
                     "  重复子行\n"
-                    "- [2026-12-10] `team/api#2` | 重复续行去重保真\n"
+                    "- [2026-12-10] `team/api#2` | 日志原文 `a  b` 与 `x||y` 及 `(team/api#1)`\n"
                     "  重复子行\n"
                     "  重复子行\n"
-                    "- | [2026-12-08] 无法安全合并保留原位\n"
-                    "- | [2026-12-08] 无法安全合并保留原位\n"
+                    "- **无法安全合并**  保留原位（`team/api#11`）\n"
+                    "- **无法安全合并**  保留原位（`team/api#22`）\n"
                 ),
                 encoding="utf-8",
             )
@@ -426,10 +426,13 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
 
             disk = notes_path.read_text(encoding="utf-8")
             self.assertIn(
-                "- [2026-12-10] `team/api#1`, `team/api#2` | 重复续行去重保真\n  重复子行\n  重复子行\n",
+                "- [2026-12-10] `team/api#1`, `team/api#2` | 日志原文 `a  b` 与 `x||y` 及 `(team/api#1)`\n"
+                "  重复子行\n"
+                "  重复子行\n",
                 disk,
             )
-            self.assertEqual(disk.count("- | [2026-12-08] 无法安全合并保留原位\n"), 2)
+            self.assertIn("- **无法安全合并**  保留原位（`team/api#11`）\n", disk)
+            self.assertIn("- **无法安全合并**  保留原位（`team/api#22`）\n", disk)
 
             for ref in ("team/api#1", "team/api#2"):
                 rc_r, out_r, err_r = _run_loop_inproc(
@@ -442,6 +445,17 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
                 self.assertEqual(dr["open_count"], 1, f"lost merged note on --issue {ref}")
                 self.assertEqual(dr["open_notes"][0]["issue_refs"], ["team/api#1", "team/api#2"])
 
+            for ref in ("team/api#11", "team/api#22"):
+                rc_r, out_r, err_r = _run_loop_inproc(
+                    ["retro", "notes", "--issue", ref, "--json"],
+                    cwd=outside,
+                    env=env,
+                )
+                self.assertEqual(rc_r, 0, err_r)
+                dr = json.loads(out_r)
+                self.assertEqual(dr["open_count"], 1, f"lost fallback note on --issue {ref}")
+                self.assertEqual(dr["open_notes"][0]["merged_count"], 1)
+
             rc_a2, out_a2, err_a2 = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
             self.assertEqual(rc_a2, 0, err_a2)
             res_a2 = json.loads(out_a2)
@@ -450,41 +464,6 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertEqual(res_a2["deduplicated_count"], 0)
             self.assertEqual(res_a2["open_count"], 3)
             self.assertEqual(notes_path.read_text(encoding="utf-8"), disk)
-
-            notes_path.write_text(
-                (
-                    "- [x] `team/api#9` | 清理触发项\n"
-                    "- [2026-12-09] `team/api#11` | 模拟重解析失配回退\n"
-                    "- [2026-12-10] `team/api#22` | 模拟重解析失配回退\n"
-                ),
-                encoding="utf-8",
-            )
-            with mock.patch("xxn_lite_loop.retro_notes._try_render_merged_note", return_value=None):
-                rc_fp, out_fp, err_fp = _run_loop_inproc(["retro", "notes", "--json"], cwd=outside, env=env)
-                self.assertEqual(rc_fp, 0, err_fp)
-                dfp = json.loads(out_fp)
-                self.assertEqual(dfp["deduplicated_count"], 0)
-                self.assertEqual(dfp["open_count"], 2)
-                self.assertEqual([n["issue_refs"] for n in dfp["open_notes"]], [["team/api#11"], ["team/api#22"]])
-
-                rc_fa, out_fa, err_fa = _run_loop_inproc(["retro", "notes", "--apply", "--json"], cwd=outside, env=env)
-                self.assertEqual(rc_fa, 0, err_fa)
-                dfa = json.loads(out_fa)
-                self.assertTrue(dfa["written"])
-                self.assertEqual(dfa["deduplicated_count"], 0)
-                self.assertEqual(dfa["open_count"], 2)
-
-            disk_fb = notes_path.read_text(encoding="utf-8")
-            self.assertIn("`team/api#11` | 模拟重解析失配回退", disk_fb)
-            self.assertIn("`team/api#22` | 模拟重解析失配回退", disk_fb)
-            for ref in ("team/api#11", "team/api#22"):
-                rc_r, out_r, err_r = _run_loop_inproc(
-                    ["retro", "notes", "--issue", ref, "--json"],
-                    cwd=outside,
-                    env=env,
-                )
-                self.assertEqual(rc_r, 0, err_r)
-                self.assertEqual(json.loads(out_r)["open_count"], 1)
 
     def test_r2_tracked_backtick_refs_placeholders_and_inline_code_escapes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
