@@ -543,8 +543,11 @@ def _target_attempt(state,target):
 def _review_hits_limit(review, limit):
     if isinstance(limit, bool) or limit is None:
         return False
+    raw_round = review.get("round", 0)
+    if type(raw_round) is not int:
+        return False
     try:
-        round_no, limit_no = int(review.get("round", 0)), int(limit)
+        limit_no = int(limit)
     except (ValueError, TypeError):
         return False
     if limit_no <= 0:
@@ -558,7 +561,7 @@ def _review_hits_limit(review, limit):
         except (ValueError, TypeError):
             blocking = 1
     passed = review.get("pass") is True and blocking == 0
-    return round_no > limit_no or (round_no == limit_no and not passed)
+    return raw_round > limit_no or (raw_round == limit_no and not passed)
 
 def _review_locked(state,unit,attempt,until=None):
     session=state.session_for(unit,attempt)
@@ -3502,18 +3505,8 @@ def _check_landed_terminal_delivery(state, rec, records, result, step):
             _fail("I4", step, "迟到交回不得写入附带的设计、评审或问题")
         if _reported_body_changed(result):
             _fail("I4", step, "迟到交回不得修改需求正文")
-    if kind != "receipt":
         return
-    if session.late_delivery:
-        companions = [
-            r for r in state.records
-            if r.get("kind") in {"design", "review", "problem"}
-            and r.get("by") in {"阶段", "修复"}
-            and _unit_attempt(r) == (unit, attempt)
-            and r["_id"] < rec.get("_id", float("inf"))
-        ]
-        if companions:
-            _fail("I4", step, "迟到回执不得写入附带的设计、评审或问题")
+    if kind != "receipt":
         return
     checks = rec.get("checks")
     wanted = session.brief.get("done_when", []) or []
@@ -3528,19 +3521,14 @@ def _check_landed_terminal_delivery(state, rec, records, result, step):
         _fail("I5", step, "回执必须引用随本次交回拆出的唯一设计记录")
     reviews = [r for r in state.records_of("review", rec.get("_id")) if _unit_attempt(r) == (unit, attempt)]
     for index, review in enumerate(reviews, 1):
-        passed, blocking = review.get("pass"), review.get("blocking")
-        explicitly_failed = any(
-            term in str(review.get("summary") or review.get("result") or "")
-            for term in ("未过", "未通过")
-        )
+        round_no, passed, blocking = review.get("round"), review.get("pass"), review.get("blocking")
         if (
-            review.get("round") != index
+            type(round_no) is not int
+            or round_no != index
             or not isinstance(passed, bool)
-            or not isinstance(blocking, int)
-            or isinstance(blocking, bool)
+            or type(blocking) is not int
             or blocking < 0
             or (passed and blocking != 0)
-            or (not passed and blocking < 1 and not explicitly_failed)
         ):
             _fail("I3", step, f"{unit}#{attempt} 的评审轮次或结论无效")
     locked = _review_locked(state, unit, attempt, rec.get("_id"))
@@ -5136,7 +5124,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                     if not (re.fullmatch(r"3\.\d+",unit) or unit.startswith("3.修-")):
                         _fail("I5",step,"只有交付或修复回执可写 review")
                     review_index+=1
-                    if rec.get("round")!=review_index:
+                    if type(rec.get("round")) is not int or rec.get("round")!=review_index:
                         _fail("I3",step,f"{unit}#{attempt} 评审轮次顺序非法: 期望 {review_index}，实际 {rec.get('round')}")
                 elif kind=="problem":
                     if unit!="4":

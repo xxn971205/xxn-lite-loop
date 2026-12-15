@@ -7642,6 +7642,7 @@ class TE6TerminalReceiptAndReviewLockContract(unittest.TestCase):
         cases = (
             ("blocking_round2", [(1, True, 0, {}), (2, False, 1, {})]),
             ("explicit_fail_zero_blocking", [(1, False, 0, {"summary": "明确未通过"})]),
+            ("production_fail_zero_blocking_no_summary", [(1, False, 0, {})]),
         )
         for label, revs_spec in cases:
             for unit in ("3.1", "3.修-B1"):
@@ -7748,14 +7749,26 @@ class TE6TerminalReceiptAndReviewLockContract(unittest.TestCase):
                         self.assertEqual(checker._policy(_Issue(f.ref, f.issue, OWNER), ru)[0], {"超出授权"})
 
         for unit in ("3.1", "3.修-B1"):
+            for r1_blocking in (1, 0):
+                for rc in (0, 3, 4):
+                    with self.subTest(kind="within_limit2_pass_allowed", unit=unit, r1_blocking=r1_blocking, rc=rc):
+                        f = self._seed_unit(unit, limit=2)
+                        prior = list(checker._write_log_entries(f.home))
+                        p1 = self._add_review(f, unit, 1, passed=False, blocking=r1_blocking)
+                        p2 = self._add_review(f, unit, 2, passed=True, blocking=0)
+                        pr = self._add_receipt(f, unit)
+                        self._audit_write(f, unit, rc, [p1, p2, pr], write_log_entries=None if rc == 0 else prior)
+
+        for bad_round in (True, 1.0):
             for rc in (0, 3, 4):
-                with self.subTest(kind="within_limit2_pass_allowed", unit=unit, rc=rc):
-                    f = self._seed_unit(unit, limit=2)
+                with self.subTest(kind="non_int_review_round", bad_round=bad_round, rc=rc):
+                    f = self._seed_unit("3.1", limit=2)
                     prior = list(checker._write_log_entries(f.home))
-                    p1 = self._add_review(f, unit, 1, passed=False, blocking=1)
-                    p2 = self._add_review(f, unit, 2, passed=True, blocking=0)
-                    pr = self._add_receipt(f, unit)
-                    self._audit_write(f, unit, rc, [p1, p2, pr], write_log_entries=None if rc == 0 else prior)
+                    p1 = self._add_review(f, "3.1", bad_round, passed=True, blocking=0)
+                    pr = self._add_receipt(f, "3.1")
+                    self._bad("I3", lambda: self._audit_write(
+                        f, "3.1", rc, [p1, pr], write_log_entries=None if rc == 0 else prior,
+                    ))
 
     def test_te6_5_all_passing_reviews_over_limit_rejected_on_rc0_rc3_rc4(self):
         for tighten_before_receipt in (False, True):
@@ -7798,6 +7811,22 @@ class TE6TerminalReceiptAndReviewLockContract(unittest.TestCase):
                     prior = list(checker._write_log_entries(f.home))
                     rec, cid = self._add_receipt(f, unit, late=True)
                     self._audit_write(f, unit, rc, [(rec, cid)], write_log_entries=None if rc == 0 else prior)
+
+        f_late_detached = self._seed_unit("3.1")
+        f_late_detached.patrol("3.1", finding="失联")
+        detached_rec = {
+            "v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段",
+            "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "late": True,
+            "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            "delivery_pr": {"pr": "PR 1", "head": "sha1"},
+        }
+        check_after_write(
+            f_late_detached.data, f_late_detached.home, OWNER,
+            ["loop", "receipt", "--brief", f"{f_late_detached.ref}:brief:3.1#1"],
+            f_late_detached.directory("3.1"),
+            {"rc": 0, "record": dict(detached_rec, issue=f_late_detached.ref)},
+            "test",
+        )
 
         for unit in ("3.1", "3.修-B1"):
             with self.subTest(kind="historical_fold", unit=unit):
