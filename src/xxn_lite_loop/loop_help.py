@@ -19,6 +19,7 @@ from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
 from .config_schema import LegacyJsonPreferenceError, reject_legacy_json_preferences
 from .doctor import run_doctor
 from .engine import loop_status
+from .engine.render import read_method_markdown
 from .forge import ForgeAuthError, ForgeError, ForgeNetworkError, ForgeRateLimitError, readonly_forge_guard
 from .forge_factory import RemoteRepoInfo, _repo_config_map, _repo_names, build_cli_runtime, parse_git_remote_url
 from .forge_http import SubprocessRunner
@@ -1108,6 +1109,16 @@ def run_help(
 
 def cmd_help(args: argparse.Namespace) -> int:
     """Read-only `loop help` CLI handler."""
+    method_arg = getattr(args, "method", None)
+    if method_arg is not None:
+        try:
+            text = read_method_markdown(method_arg)
+        except (ValidationError, ValueError, OSError, UnicodeDecodeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if text:
+            sys.stdout.write(text if text.endswith("\n") else f"{text}\n")
+        return 0
     try:
         rc, payload = run_help(args)
     except (ForgeNetworkError, ForgeRateLimitError) as exc:

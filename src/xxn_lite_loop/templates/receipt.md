@@ -1,19 +1,20 @@
 ---
 # 状态只能是：完成 / 卡住 / 待确认
 # 注意：公共字段 by 及交付/修复的 delivery_pr（{pr, head}）均由 loop receipt 自动填写，严禁手写；
-# 交付（3.x）与修复（3.修-B<k>）交回前须先推干活分支并执行 loop pr create，且无独立审稿子命令，逐轮审稿结论统一填下方 reviews。
+# 交付（3.x）与修复（3.修-B<k>）推干活分支、执行 loop pr create 并完成本地快检与非作者独立实证后即可交回（不等远端 PR CI，由调度合并时守 CI 门禁）；
+# 无独立审稿子命令，逐轮非作者独立实证验收（及高危按需深审）结论统一填下方 reviews。
 status: 完成
 # 完成判定逐条给真实命令或产物证据；status=完成 时全部 ok 必须为 true，且 evidence 不得留空或占位符
 checks:
   - id: C1
     ok: false
     evidence: "<请填入真实命令输出或产物链接>"
-# 交付小阶段（3.x）与修复批次（3.修-B<k>）随回执一次附带逐轮评审结论（status=完成 时必填）：
+# 交付小阶段（3.x）与修复批次（3.修-B<k>）随回执一次附带逐轮评审/非作者实证结论（非迟到 status=完成 必填）：
 # reviews:
 #   - round: 1
 #     pass: true
 #     blocking: 0
-#     summary: "独立评审零阻塞通过"
+#     summary: "非作者独立实证验收零阻塞通过"
 # 阶段 1/2 随回执附带设计正文（或改用 CLI 参数 --design-file）：
 # design:
 #   origin: "design.md"

@@ -74,10 +74,9 @@ def _unit_task_and_done_when(
             repro_note = f"（复现：{prob.repro}）" if (prob and prob.repro) else ""
             parts.append(f"{pid}{repro_note}")
         list_str = "、".join(parts) if parts else "本批待修问题"
-        # 5.2 工作单元表 (R4-S2): 判定：PR 可合、相关测试期望通过；回执逐个问题写修好没有
         return (
             f"一次修完本批清单里的全部问题，一个 PR：{list_str}",
-            ["PR 可合", "相关测试期望通过"],
+            ["PR 已建且完成本地快检与非作者独立实证", "相关测试期望通过"],
             f"修复 {batch_tag}",
         )
     if unit_id.startswith("裁决:"):

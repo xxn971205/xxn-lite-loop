@@ -183,7 +183,7 @@ def scenario_r2_a7_a20_problem(h: Harness) -> None:
 
 
 def scenario_r2_a8_premerge_confirm(h: Harness) -> None:
-    """R2-A-8-premerge-confirm 修复单元完成判定只到 PR 可合，确认在合并前，确认后调度同 attempt loop merge 并自动折叠已修 # Covers A8, B1b"""
+    """R2-A-8-premerge-confirm 修复单元完成判定止于 PR 已建且完成本地快检与非作者独立实证，确认在合并前，确认后调度同 attempt loop merge 并自动折叠已修 # Covers A8, B1b"""
     iss = h.new_issue("R2-A8-合并前确认与调度合并")
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, confirm={"合并进基线": "开"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -196,7 +196,7 @@ def scenario_r2_a8_premerge_confirm(h: Harness) -> None:
 
     fb = h.execute_action(h.next(iss)["actions"][0])
     assert fb["key"] == "brief:3.修-B1#1", fb
-    assert "PR 可合" in fb["done_when"] and "已合进基线" not in fb["done_when"], fb["done_when"]
+    assert "PR 已建且完成本地快检与非作者独立实证" in fb["done_when"] and "已合进基线" not in fb["done_when"], fb["done_when"]
 
     # Repair session submits ONLY receipt(完成) with fixes (no problem record, no self-merge!)
     h.ensure_pr(iss, "3.修-B1#1")
@@ -1017,7 +1017,7 @@ R2_SCENARIOS = [
     ("R2-A-3-a24-multi", "Astra R2-3: 双需求均拒绝入口卡点，reask 裸 key 被拒、全限定 key 精准写第 2 单", scenario_r2_a3_a24_multi),
     ("R2-A-6-a19-stop-wait", "Astra R2-6: retro=False 带跟进收尾在停妥前保巡检不打已结束，停妥后打已结束", scenario_r2_a6_a19_stop_wait),
     ("R2-A-7-a20-problem", "Astra R2-7: 争议问题裁决超出授权补记问题选项待您裁决，选收尾正常关闭", scenario_r2_a7_a20_problem),
-    ("R2-A-8-premerge-confirm", "Astra R2-8: 修复完成判定只到 PR 可合，确认在合并前，同 attempt 调度合并并折叠已修", scenario_r2_a8_premerge_confirm),
+    ("R2-A-8-premerge-confirm", "Astra R2-8: 修复完成判定止于 PR 已建且完成本地快检与非作者独立实证，确认在合并前，同 attempt 调度合并并折叠已修", scenario_r2_a8_premerge_confirm),
     ("R2-A-9-a11-plan-first", "Astra R2-9: 引用 ask 的路线在 ask 未确认前不生效、台账标未生效，确认后生效", scenario_r2_a9_a11_plan_first),
     ("R2-A-10-a12-follow-2step", "Astra R2-10: A4① 停跟拆两步，仅写完 follow(停) 崩溃后仍先补停跟门铃再关单", scenario_r2_a10_a12_follow_2step),
     ("R2-A-11-a4a-corrupt-and-close", "Astra R2-11: 活跃阶段坏记录/收尾均先停手并保巡检直至停妥", scenario_r2_a11_a4a_corrupt_and_close),

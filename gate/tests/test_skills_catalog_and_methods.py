@@ -81,7 +81,10 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             lines = text.splitlines()
             if fname == "common.md":
                 self.assertLessEqual(len(lines), 35, f"{fname} has {len(lines)} lines")
-                self.assertIn("独立审稿", text)
+                self.assertIn("非作者", text)
+                self.assertIn("独立实证", text)
+                self.assertIn("高危按需深审", text)
+                self.assertIn("独立评审", text)
                 self.assertIn("真跑实证", text)
                 self.assertIn("直行", text)
                 self.assertIn("定型", text)
@@ -89,6 +92,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("methods/partner.md", text)
                 self.assertIn("methods/scheduler.md", text)
                 self.assertIn("methods/patrol.md", text)
+                self.assertIn("loop help --method", text)
             elif fname == "follow.md":
                 # #8 accepted follow method must not regress.
                 self.assertIn("loop follow check-reply", text)
@@ -170,21 +174,30 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     f"{fname} must not reference `loop retro`",
                 )
 
-        # Verify expected 5.9 auxiliary skills are wired across the stage methods.
         expected_refs = {
+            "common.md": {"bro", "ketchup", "xxn-lite-loop-help"},
             "partner.md": {"bro", "ketchup"},
             "intake.md": {"how", "reframe", "why", "blast-radius", "sharpen", "figure-it-out"},
             "planning.md": {"architect", "interrogate", "arena"},
-            "delivery.md": {"tdd", "deslop", "no-comments", "thermo-nuclear-review", "thermos", "interrogate"},
-            "fix.md": {"how", "why", "blast-radius", "thermo-nuclear-review", "thermos"},
+            "delivery.md": {
+                "tdd", "deslop", "no-comments", "thermo-nuclear-review",
+                "thermo-nuclear-code-quality-review", "thermos", "interrogate",
+            },
+            "fix.md": {
+                "how", "why", "blast-radius", "tdd",
+                "thermo-nuclear-review", "thermo-nuclear-code-quality-review", "thermos",
+            },
             "verification.md": {"create-verification-skill"},
             "release.md": {"make-pr-easy-to-review", "blast-radius"},
             "retro.md": {"recall", "reflect"},
             "ruling.md": {"why", "blast-radius"},
         }
+        all_referenced_skills: set[str] = set()
         for fname, must_have in expected_refs.items():
             refs = set(extract_method_skill_refs((METHODS_REPO_DIR / fname).read_text(encoding="utf-8")))
             self.assertTrue(must_have.issubset(refs), f"{fname} missing skill refs: {must_have - refs}")
+            all_referenced_skills.update(refs)
+        self.assertEqual(all_referenced_skills, set(ALL_BUNDLED_SKILLS))
 
     def test_licenses_and_third_party_notices_complete(self) -> None:
         self.assertEqual(len(BUNDLED_MIT_SKILLS), 21)

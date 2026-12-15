@@ -315,7 +315,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         self.assertEqual(b1["claim_command"], f"loop claim --brief {issue_ref}:brief:1#1")
         self.assertIn(f"仓库：org/backend、org/frontend | 认领：`loop claim --brief {issue_ref}:brief:1#1`", b1["brief"].splitlines()[0])
         self.assertNotIn("工作目录：", b1["brief"])
-        self.assertIn(f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 `loop claim --brief {issue_ref}:brief:1#1 --join <根认领 ID>`。", b1["brief"])
+        self.assertIn(f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 `loop claim --brief {issue_ref}:brief:1#1 --join '<根认领ID>'`。", b1["brief"])
         self.assertEqual(validate_brief_text(b1["brief"], session="阶段", unit_id="1"), [])
 
         # Ledger record omits workdir / baseline_branch / claim_command, stores repos
@@ -478,7 +478,8 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         self.assertEqual(bh["brief"], "历史简报正文")
 
     def test_hints_lookup_from_mapped_repo_dirs_without_workdir_fallback(self) -> None:
-        """D1.5: cmd_brief resolves hints.md via discover_mapped_repo_dirs (target repo -> main repo -> None)."""
+        from xxn_lite_loop.commands_session import _resolve_brief_hints_repo_dir
+
         sched = self.home / "roles" / "调度"
         backend_dir = self.root / "repos" / "backend"
         frontend_dir = self.root / "repos" / "frontend"
@@ -488,7 +489,6 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         (frontend_dir / ".xxn-loop" / "hints.md").write_text("FRONTEND_REPO_HINT", encoding="utf-8")
         (self.home / "hints.md").write_text("PERSONAL_LOOP_HINT", encoding="utf-8")
 
-        # Case 1: Both target (org/frontend for 3.1) and main (org/backend) mapped -> target wins
         self.config_data["repo_dirs"] = {
             "org/backend": str(backend_dir),
             "org/frontend": str(frontend_dir),
@@ -499,16 +499,22 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
             intake_repos=["org/backend", "org/frontend"],
             stages=[("3.1", "前端联调", "org/frontend"), ("3.2", "后端实现", "org/backend")],
         )
+        forge = FakeForge(self.store_path)
+        folded1 = fold_issue(forge.get_issue(iss1), OWNER)
+        resolved_1 = _resolve_brief_hints_repo_dir(self.config_data, folded1, "3.1", "org/backend")
+        self.assertIsNotNone(resolved_1)
+        self.assertEqual(resolved_1.resolve(), frontend_dir.resolve())
         nx1 = self._drain_auto_confirms(iss1)
         self.assertEqual(nx1["actions"][0]["type"], "开会话", nx1)
         rc1, out1, err1 = self._run_cli(["brief", "--action", nx1["actions"][0]["key"]], cwd=sched)
         self.assertEqual(rc1, 0, err1)
         body1 = json.loads(out1)["brief"]
-        self.assertIn("FRONTEND_REPO_HINT", body1)
+        self.assertNotIn("FRONTEND_REPO_HINT", body1)
         self.assertNotIn("BACKEND_REPO_HINT", body1)
-        self.assertIn("PERSONAL_LOOP_HINT", body1)
+        self.assertNotIn("PERSONAL_LOOP_HINT", body1)
+        self.assertIn(".xxn-loop/hints.md", body1)
+        self.assertIn("<loop_home>/hints.md", body1)
 
-        # Case 2: Target repo unmapped, main repo mapped -> fallback to main repo hints.md
         self.config_data["repo_dirs"] = {"org/backend": str(backend_dir)}
         self._write_config()
         iss2 = self._create_issue(
@@ -516,16 +522,20 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
             intake_repos=["org/backend", "org/frontend"],
             stages=[("3.1", "前端联调", "org/frontend"), ("3.2", "后端实现", "org/backend")],
         )
+        forge.reload()
+        folded2 = fold_issue(forge.get_issue(iss2), OWNER)
+        resolved_2 = _resolve_brief_hints_repo_dir(self.config_data, folded2, "3.1", "org/backend")
+        self.assertIsNotNone(resolved_2)
+        self.assertEqual(resolved_2.resolve(), backend_dir.resolve())
         nx2 = self._drain_auto_confirms(iss2)
         self.assertEqual(nx2["actions"][0]["type"], "开会话", nx2)
         rc2, out2, err2 = self._run_cli(["brief", "--action", nx2["actions"][0]["key"]], cwd=sched)
         self.assertEqual(rc2, 0, err2)
         body2 = json.loads(out2)["brief"]
-        self.assertIn("BACKEND_REPO_HINT", body2)
+        self.assertNotIn("BACKEND_REPO_HINT", body2)
         self.assertNotIn("FRONTEND_REPO_HINT", body2)
-        self.assertIn("PERSONAL_LOOP_HINT", body2)
+        self.assertNotIn("PERSONAL_LOOP_HINT", body2)
 
-        # Case 3: No mapped repo_dirs -> personal hints only, NEVER inferred from legacy workdir path!
         self.config_data.pop("repo_dirs", None)
         self._write_config()
         iss3 = self._create_issue(
@@ -533,7 +543,9 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
             intake_repos=["org/backend"],
             stages=[("1", "需求承接")],
         )
-        forge = FakeForge(self.store_path)
+        forge.reload()
+        folded3 = fold_issue(forge.get_issue(iss3), OWNER)
+        self.assertIsNone(_resolve_brief_hints_repo_dir(self.config_data, folded3, "1", "org/backend"))
         legacy_wd_str = default_workdir(forge.get_issue(iss3), "1", 1, repos=["org/backend"]).replace("~/.xxn-loop", str(self.home))
         (Path(legacy_wd_str) / ".xxn-loop").mkdir(parents=True, exist_ok=True)
         (Path(legacy_wd_str) / ".xxn-loop" / "hints.md").write_text("LEGACY_WORKDIR_HINT_SHOULD_NOT_LOAD", encoding="utf-8")
@@ -542,7 +554,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         rc3, out3, err3 = self._run_cli(["brief", "--action", nx3["actions"][0]["key"]], cwd=sched)
         self.assertEqual(rc3, 0, err3)
         body3 = json.loads(out3)["brief"]
-        self.assertIn("PERSONAL_LOOP_HINT", body3)
+        self.assertNotIn("PERSONAL_LOOP_HINT", body3)
         self.assertNotIn("LEGACY_WORKDIR_HINT_SHOULD_NOT_LOAD", body3)
 
     def test_validate_brief_text_new_and_legacy_and_templates_docs(self) -> None:
@@ -555,19 +567,19 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         _, stage_body, _ = render_brief_body(folded, "阶段", "1", 1, [])
         self.assertEqual(validate_brief_text(stage_body, session="阶段", unit_id="1"), [])
         self.assertNotIn("工作目录：", stage_body)
-        self.assertNotIn("--join <根认领 ID>", stage_body)
+        self.assertNotIn("--join", stage_body)
 
         _, ruling_body, _ = render_brief_body(folded, "裁决", "裁决:receipt:1#1", 1, ["receipt:1#1"])
         self.assertEqual(validate_brief_text(ruling_body, session="裁决", unit_id="裁决:receipt:1#1"), [])
         self.assertIn("仓库：org/backend | 认领：`loop claim --brief ", ruling_body.splitlines()[0])
         self.assertNotIn("工作目录：", ruling_body)
-        self.assertNotIn("--join <根认领 ID>", ruling_body)
+        self.assertNotIn("--join", ruling_body)
 
         _, follow_body, _ = render_brief_body(folded, "跟进", "跟进", 1, [])
         self.assertEqual(validate_brief_text(follow_body, session="跟进", unit_id="跟进"), [])
         self.assertIn("仓库：org/backend | 认领：`loop claim --brief ", follow_body.splitlines()[0])
         self.assertNotIn("工作目录：", follow_body)
-        self.assertNotIn("--join <根认领 ID>", follow_body)
+        self.assertNotIn("--join", follow_body)
 
         # Multi-repo briefs MUST include --join guidance across all 3 templates (stage, ruling, follow)
         multi_ref = self._create_issue(
@@ -588,7 +600,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
             self.assertIn("仓库：org/backend、org/frontend", b_m["brief"].splitlines()[0])
             expected_join = (
                 f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 "
-                f"`loop claim --brief {b_m['fq_key']} --join <根认领 ID>`。"
+                f"`loop claim --brief {b_m['fq_key']} --join '<根认领ID>'`。"
             )
             self.assertIn(expected_join, b_m["brief"], f"{session} missing --join hint")
             self.assertEqual(validate_brief_text(b_m["brief"], session=session, unit_id=unit), [])
@@ -610,15 +622,18 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         self.assertNotIn("loop claim --brief ", legacy_body)
         self.assertEqual(validate_brief_text(legacy_body, session="阶段", unit_id="1"), [])
 
-        # D1.7 templates & methods sync + Contract 18
         tpl = load_template("brief")["content"]
         self.assertIn("仓库：{参与仓列表} | 认领：`loop claim --brief {主仓#号}:brief:{单元}#{次数}`", tpl)
         self.assertNotIn("工作目录：", tpl)
         self.assertEqual(check_no_host_call_table(tpl), [])
 
+        _, delivery_body, _ = render_brief_body(folded, "阶段", "3.1", 1, [], branch="loopwork/org+backend-1-3.1-r1")
+        self.assertIn("git push origin HEAD:refs/heads/loopwork/org+backend-1-3.1-r1", delivery_body)
+        _, fix_body, _ = render_brief_body(folded, "修复", "3.修-B1", 1, [], branch="loopwork/org+backend-1-fix-b1-r1")
+        self.assertIn("git push origin HEAD:refs/heads/loopwork/org+backend-1-fix-b1-r1", fix_body)
+
         for fname in ("delivery.md", "fix.md"):
             content = (SRC_DIR / "xxn_lite_loop" / "methods" / fname).read_text(encoding="utf-8")
-            self.assertIn("git push origin HEAD:refs/heads/loopwork/...", content, fname)
             self.assertEqual(check_no_host_call_table(content), [], fname)
 
     def test_gitlab_offline_subgroup_custom_port_brief_and_mr_flows(self) -> None:

@@ -975,6 +975,80 @@ class TestLoopHelpWizard(unittest.TestCase):
         self.assertFalse(hasattr(loop_help_mod, "_load_status_readonly"))
         self.assertTrue(callable(getattr(loop_help_mod, "_load_status_readonly_with_meta", None)))
 
+    def test_help_method_reads_bundled_and_personal_override_without_repo_or_config(self) -> None:
+        from xxn_lite_loop.engine.render import METHOD_NAMES, METHODS_REPO_DIR
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "missing-loop-home"
+            bare_dir = root / "bare-non-git"
+            bare_dir.mkdir()
+            env = {"XXN_LOOP_HOME": str(home), "HOME": str(root), "USERPROFILE": str(root)}
+
+            with mock.patch("xxn_lite_loop.loop_help.run_help", side_effect=AssertionError("run_help must not run")):
+                for name in METHOD_NAMES:
+                    rc, out, err = _run_loop_cli(["help", "--method", name], cwd=bare_dir, env_overrides=env)
+                    self.assertEqual(rc, 0, f"--method {name} failed: {err}")
+                    expected = (METHODS_REPO_DIR / f"{name}.md").read_text(encoding="utf-8")
+                    self.assertEqual(out.strip(), expected.strip())
+            self.assertFalse(home.exists(), "loop help --method must be strictly read-only")
+            self.assertEqual(list(bare_dir.iterdir()), [])
+
+            (home / "methods").mkdir(parents=True)
+            override_text = "# 个人覆盖交付方法论\n\nPERSONAL_DELIVERY_METHOD_OVERRIDE\n"
+            (home / "methods" / "delivery.md").write_text(override_text, encoding="utf-8")
+            rc_ov, out_ov, err_ov = _run_loop_cli(["help", "--method", "delivery"], cwd=bare_dir, env_overrides=env)
+            self.assertEqual(rc_ov, 0, err_ov)
+            self.assertEqual(out_ov, override_text)
+
+            rc_fb, out_fb, err_fb = _run_loop_cli(["help", "--method", "common"], cwd=bare_dir, env_overrides=env)
+            self.assertEqual(rc_fb, 0, err_fb)
+            self.assertIn("Loop 通用方法论", out_fb)
+
+            for bad_name in ("", "unknown", "delivery.md", "../common", "CON", "common/extra"):
+                with self.subTest(bad_name=bad_name):
+                    rc_bad, out_bad, err_bad = _run_loop_cli(
+                        ["help", "--method", bad_name], cwd=bare_dir, env_overrides=env
+                    )
+                    self.assertEqual(rc_bad, 1)
+                    self.assertEqual(out_bad, "")
+                    self.assertIn("ERROR:", err_bad)
+
+            (home / "methods" / "fix.md").write_bytes(b"\xff\xfe\x00invalid-utf8")
+            rc_corrupt, out_corrupt, err_corrupt = _run_loop_cli(
+                ["help", "--method", "fix"], cwd=bare_dir, env_overrides=env
+            )
+            self.assertEqual(rc_corrupt, 1)
+            self.assertEqual(out_corrupt, "")
+            self.assertIn("ERROR:", err_corrupt)
+
+            (home / "methods" / "ruling.md").mkdir()
+            rc_dir, out_dir, err_dir = _run_loop_cli(
+                ["help", "--method", "ruling"], cwd=bare_dir, env_overrides=env
+            )
+            self.assertEqual(rc_dir, 1)
+            self.assertEqual(out_dir, "")
+            self.assertIn("ERROR:", err_dir)
+
+            outside = root / "outside-secret.md"
+            outside.write_text("SECRET\n", encoding="utf-8")
+            sym_path = home / "methods" / "intake.md"
+            try:
+                os.symlink(outside, sym_path)
+            except (OSError, NotImplementedError):
+                pass
+            else:
+                rc_sym, out_sym, err_sym = _run_loop_cli(
+                    ["help", "--method", "intake"], cwd=bare_dir, env_overrides=env
+                )
+                self.assertEqual(rc_sym, 1)
+                self.assertEqual(out_sym, "")
+                self.assertIn("符号链接越界", err_sym)
+
+            for role in _ALL_ROLES:
+                ok, reason, _ = guard._evaluate_loop_cli(["loop", "help", "--method", "delivery"], 1, role)
+                self.assertTrue(ok, f"guard blocked `loop help --method` for role={role!r}: {reason}")
+
 
 if __name__ == "__main__":
     unittest.main()
