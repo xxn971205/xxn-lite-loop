@@ -5292,7 +5292,10 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             return
         _check_issue_write_scope(store,owner,args,context,result,rc,entries,step)
     if not readonly and command=="follow" and _cli_action_and_flags(rest)[0]=="send":
-        _check_follow_send(store,home,owner,args,cwd,result,rc,step,write_log_entries,context=context)
+        _check_follow_send(
+            store, home, owner, args, cwd, result, rc, step,
+            _load_entries() if raw_log_loaded else write_log_entries, context=context,
+        )
         return
     if not readonly and rc in {3, 4}:
         entries = _load_entries()

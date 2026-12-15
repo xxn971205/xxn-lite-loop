@@ -3195,6 +3195,23 @@ class R5Contract(unittest.TestCase):
                 with mock.patch.object(checker,"_darwin_f_getpath",return_value=None):
                     self.assertEqual(checker._darwin_disk_case(str(alias)),str(base))
 
+    def test_check_after_write_follow_send_reads_write_log_once(self):
+        f=Fixture(self); f.add("follow","follow:开始:1",action="开始"); f.brief("跟进")
+        wd=f.directory("跟进")
+        real_read=checker._read_write_log
+        calls=0
+        def counted_read(*a,**kw):
+            nonlocal calls
+            calls+=1
+            return real_read(*a,**kw)
+        with mock.patch.object(checker,"_read_write_log",side_effect=counted_read):
+            check_after_write(
+                f.data,f.home,OWNER,
+                ["loop","follow","send","--issue",f.ref,"--text","进度"],
+                wd,{"rc":0},"test",
+            )
+        self.assertEqual(calls,1)
+
 
 class R5PatchContract(unittest.TestCase):
     def fixture(self): return Fixture(self)
