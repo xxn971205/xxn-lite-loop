@@ -129,6 +129,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     ):
                         self.assertIn(anchor, text, f"methods/scheduler.md missing required clause: {anchor}")
                 elif fname == "partner.md":
+                    self.assertLessEqual(len(lines), 29, f"{fname} has {len(lines)} lines (must be <= 29)")
                     for anchor in (
                         "先只读预览",
                         "轻触探",
@@ -151,6 +152,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                         "R1–R4",
                         "bro",
                         "ketchup",
+                        "retro-notes.md",
                     ):
                         self.assertIn(anchor, text, f"methods/partner.md missing required clause: {anchor}")
                 elif fname == "intake.md":
@@ -166,6 +168,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 )
             if fname == "retro.md":
                 self.assertIn("loop retro metrics", text)
+                self.assertIn("loop retro notes", text)
                 self.assertIn("loop retro validate", text)
                 self.assertIn("loop retro redact", text)
             else:
@@ -522,6 +525,8 @@ class TestNegativeViolationDetection(unittest.TestCase):
             "idle=true",
             "patrol_should_stop=true",
             "retro-notes.md",
+            "loop retro notes",
+            "loop patrol --help",
             "13 份默认方法论",
             "methods/partner.md",
             "methods/scheduler.md",

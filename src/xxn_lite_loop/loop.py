@@ -103,7 +103,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  - design -> `loop design --issue <仓#号> --file <设计.md>`\n"
             "  - receipt（含 review 逐轮审稿结论 reviews，delivery_pr 自动读取平台 PR）-> `loop receipt --brief <简报key> --file <回执.md>`\n"
             "  - ruling -> `loop ruling --brief <简报key> --file <裁决.md>`\n"
-            "  - retro -> `loop retro <metrics|validate|redact|apply>`（模板见 `loop template retro`）\n"
+            "  - retro -> `loop retro <metrics|validate|redact|apply|notes>`（模板见 `loop template retro`）\n"
             "  - stopped -> `loop stop --action <动作key>`\n"
             "  - brief / claim / merge / void / close -> 对应同名子命令"
         ),
@@ -209,6 +209,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--issue")
     p_stop.add_argument("--json", action="store_true", help="Output structured JSON")
 
+    from .patrol_probe import format_patrol_prescreen_contract_text
+
     p_pat = _add_sub(
         sub,
         "patrol",
@@ -219,7 +221,8 @@ def build_parser() -> argparse.ArgumentParser:
             "  loop --host-sessions /path/to/host-sessions.json patrol [--dry-run] [--issue <仓#号>]\n\n"
             "中性会话快照 JSON 示例（updated_at 须带时区且在 max_age_seconds 有效期内；state 仅取 running 或 exited）：\n"
             '  {"v": 1, "trusted": true, "updated_at": "2026-12-01T10:15:00+08:00", "max_age_seconds": 300, '
-            '"sessions": {"owner/repo#1:brief:3.1#1": {"state": "running", "last_activity_at": "2026-12-01T10:15:00+08:00"}}}'
+            '"sessions": {"owner/repo#1:brief:3.1#1": {"state": "running", "last_activity_at": "2026-12-01T10:15:00+08:00"}}}\n\n'
+            + format_patrol_prescreen_contract_text()
         ),
     )
     p_pat.add_argument("--issue")
@@ -566,6 +569,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_rapp.add_argument("--out-dir", dest="out_dir")
     p_rapp.add_argument("--dry-run", dest="dry_run", action="store_true")
     p_rapp.add_argument("--json", action="store_true")
+
+    p_rnot = _add_sub(
+        ret_sub,
+        "notes",
+        description="盘点、闭环清理并去重重整本机复盘笔记（默认只读预览；--apply 仅允许搭档会话或主检出/Loop 外终端落盘）",
+    )
+    p_rnot.add_argument("--file", default=None, help="显式指定复盘笔记路径（默认 <loop_home>/state/retro-notes.md）")
+    p_rnot.add_argument("--issue", action="append", default=[], help="按全限定需求号只读过滤（与 --apply 互斥）")
+    p_rnot.add_argument("--resolve-id", dest="resolve_id", action="append", default=[], help="将指定笔记 ID 标为已处理并整条移除（可重复）")
+    p_rnot.add_argument("--track-id", dest="track_id", action="append", default=[], help="将指定笔记以 <id>=<ref> 标为已转单并整条移除（可重复）")
+    p_rnot.add_argument("--wontfix-id", dest="wontfix_id", action="append", default=[], help="将指定笔记 ID 标为不处理并整条移除（可重复）")
+    p_rnot.add_argument("--apply", action="store_true", help="加锁原子写回闭环清理与去重重整结果（无变更时幂等跳过）")
+    p_rnot.add_argument("--json", action="store_true", help="输出结构化 JSON")
 
     return p
 
