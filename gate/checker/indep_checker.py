@@ -7,12 +7,20 @@ import os
 import posixpath
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from collections import Counter
 from datetime import datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
+
+if sys.platform == "darwin":
+    import fcntl
+    _DARWIN_F_GETPATH = getattr(fcntl, "F_GETPATH", 50)
+else:
+    fcntl = None
+    _DARWIN_F_GETPATH = 50
 
 __all__ = ["CheckerViolation", "check_after_next", "check_after_write", "check_final_state"]
 
@@ -2445,7 +2453,49 @@ def _reserved_path_chars(path):
     if re.match(r"^[A-Za-z]:/", path): path = path[2:]
     return bool(re.search(r'[:*?"<>|]', path))
 
+def _darwin_f_getpath(path):
+    if fcntl is None or not isinstance(path, str) or not path.startswith("/") or os.path.islink(path):
+        return None
+    cloexec = getattr(os, "O_CLOEXEC", 0)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    rd_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | cloexec | nofollow
+    try:
+        fd = os.open(path, rd_flags)
+    except OSError:
+        o_search = getattr(os, "O_SEARCH", 0)
+        if not o_search:
+            return None
+        try:
+            fd = os.open(path, o_search | cloexec | nofollow)
+        except OSError:
+            return None
+    try:
+        st = os.fstat(fd)
+        raw = fcntl.fcntl(fd, _DARWIN_F_GETPATH, bytes(1024))
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    got = os.fsdecode(raw.split(b"\x00", 1)[0])
+    if not got.startswith("/"):
+        return None
+    path_parts = PurePosixPath(path).parts
+    got_parts = PurePosixPath(got).parts
+    if len(got_parts) != len(path_parts):
+        return None
+    if [p.casefold() for p in got_parts] != [p.casefold() for p in path_parts]:
+        return None
+    if not stat.S_ISDIR(st.st_mode) and st.st_nlink > 1:
+        return None
+    return got
+
 def _darwin_disk_case(path):
+    fast = _darwin_f_getpath(path)
+    if fast is not None:
+        return fast
     parts=PurePosixPath(path).parts
     if not parts: return path
     current=parts[0]
@@ -5204,8 +5254,23 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         pre = _pre_claim_context(cwd,result,step)
         if pre.get("kind") in {"claimed_worktree", "unclaimed_linked_worktree"}:
             _fail("I5", step, f"{pre['kind']} 不能执行 retro redact --out")
+    raw_log_loaded = False
+    raw_log_cache = None
+
+    def _load_raw_log():
+        nonlocal raw_log_loaded, raw_log_cache
+        if write_log_entries is not None:
+            return write_log_entries
+        if not raw_log_loaded:
+            raw_log_cache = _read_write_log(home, step)
+            raw_log_loaded = True
+        return raw_log_cache
+
+    def _load_entries():
+        return _load_raw_log() or []
+
     if not readonly and (command == "claim" or rc in {0, 3, 4}):
-        entries = _write_log_entries(home,step) if write_log_entries is None else write_log_entries
+        entries = _load_entries()
         pre = _pre_claim_context(cwd,result,step)
         if command == "claim":
             if not isinstance(result,dict):
@@ -5221,7 +5286,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             return
         context = _check_claim_context(store,owner,args,context,pre,entries,step)
     if not readonly and isinstance(result,dict):
-        entries=_read_write_log(home,step) if write_log_entries is None else write_log_entries
+        entries = _load_raw_log()
         if command=="sync" and "--adopt-log" in _cli_action_and_flags(rest)[1]:
             _check_adopt_log(store,owner,args,context,result,rc,entries or (),step)
             return
@@ -5230,14 +5295,13 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         _check_follow_send(store,home,owner,args,cwd,result,rc,step,write_log_entries,context=context)
         return
     if not readonly and rc in {3, 4}:
+        entries = _load_entries()
         _check_interrupted_write(store,home,owner,args,cwd,result,step,config=config,
-                                 write_log_entries=write_log_entries,context=context)
+                                 write_log_entries=entries,context=context)
         if mainline_merge:
-            entries = _write_log_entries(home, step) if write_log_entries is None else write_log_entries
             _check_mainline_merge(store,owner,rest,result,context,cfg,step,entries)
             return
         if command == "close":
-            entries = _write_log_entries(home, step) if write_log_entries is None else write_log_entries
             _check_write_transitions(store,owner,args,_result_records(result),result,step,write_log_entries=entries,
                                      require_mainline_evidence=require_mainline_evidence)
             _check_close_write(store,owner,args,step,write_log_entries=entries,
@@ -5247,7 +5311,6 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         if issue_merged or repo_merged:
             if command!="merge":
                 _fail("I2",step,f"命令 {command} (rc={rc}) 不得在平台上合并 PR")
-            entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
             _check_merge_result(store,owner,args,result,step,write_log_entries=entries,
                                 require_claimed_merged=False,require_unit_done=False)
         return
@@ -5261,9 +5324,9 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             _fail("I2",step,"只读或失败命令不得在平台上合并 PR")
         if not readonly:
             _check_reconciliation(store,home,owner,args,result,_result_records(result),step,
-                                  write_log_entries=write_log_entries)
+                                  write_log_entries=_load_entries() if raw_log_loaded else write_log_entries)
         return
-    entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
+    entries = _load_entries()
     if command=="stop" and isinstance(result,dict):
         payload=result
         if isinstance(result.get("stdout"),str):

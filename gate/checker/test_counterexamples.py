@@ -3181,6 +3181,20 @@ class R5Contract(unittest.TestCase):
             check_after_write(f.data,different,OWNER,["loop","record","run","--issue",f.ref],cwd,
                               {"rc":0,"record":dict(rec,issue=f.ref)},"test")
 
+    @unittest.skipUnless(sys.platform=="darwin","requires macOS")
+    def test_P4_darwin_disk_case_fallback_for_missing_and_hardlink(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root=Path(temp); real_root=Path(os.path.realpath(root))
+            base=real_root/"Alpha"; base.mkdir()
+            first=base/"One.txt"; first.write_text("x",encoding="utf-8")
+            second=base/"Two.txt"; os.link(first,second)
+            self.assertEqual(checker._darwin_disk_case(str(second)),str(second))
+            alias=real_root/"alpha"
+            if alias.exists() and os.path.samestat(os.stat(base),os.stat(alias)):
+                self.assertEqual(checker._darwin_disk_case(str(alias/"missing_leaf")),str(base/"missing_leaf"))
+                with mock.patch.object(checker,"_darwin_f_getpath",return_value=None):
+                    self.assertEqual(checker._darwin_disk_case(str(alias)),str(base))
+
 
 class R5PatchContract(unittest.TestCase):
     def fixture(self): return Fixture(self)
