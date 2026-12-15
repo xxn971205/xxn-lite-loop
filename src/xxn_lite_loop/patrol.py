@@ -898,27 +898,52 @@ def cmd_patrol(
                     )
                     in_transient_grace = False
                     if tgrace_val > 0.0:
-                        changed_ts = sess.get("state_changed_at") or sess.get("exited_at") or sess.get("last_activity_at")
-                        grace_ref_now = _parse_iso_dt(snap_updated_at) or datetime.now(timezone.utc)
-                        t_elapsed = _elapsed_seconds_since(changed_ts, now_dt=grace_ref_now)
-                        if -60.0 <= t_elapsed < tgrace_val:
-                            in_transient_grace = True
-                            has_transient_grace_session = True
-                            remaining_sec = round(max(0.0, tgrace_val - max(0.0, t_elapsed)), 1)
-                            session_diagnostics.append(
-                                {
-                                    "issue": folded.ref,
-                                    "target": bkey,
-                                    "transient_grace_active": True,
-                                    "transient_grace_seconds": tgrace_val,
-                                    "remaining_seconds": remaining_sec,
-                                    "state_changed_at": changed_ts,
-                                    "reason": (
-                                        f"会话 {fq_brief} 处于瞬态宽限窗口内（剩余 {remaining_sec}s / 总 {tgrace_val:.0f}s），"
-                                        "暂缓判定失联并保持巡检活跃"
-                                    ),
-                                }
-                            )
+                        changed_field: str | None = None
+                        changed_ts: Any = None
+                        for cand_field in ("state_changed_at", "exited_at", "last_activity_at"):
+                            cand_val = sess.get(cand_field)
+                            if cand_val is not None and (not isinstance(cand_val, str) or cand_val.strip()):
+                                changed_field = cand_field
+                                changed_ts = cand_val
+                                break
+                        if changed_ts is not None:
+                            changed_dt = _parse_iso_dt(changed_ts)
+                            if changed_dt is None:
+                                has_transient_grace_session = True
+                                session_diagnostics.append(
+                                    {
+                                        "issue": folded.ref,
+                                        "target": bkey,
+                                        "host_snapshot_untrusted": True,
+                                        "transient_grace_untrusted": True,
+                                        "field": changed_field,
+                                        "reason": sanitize_local_machine_paths(
+                                            f"宿主会话快照项 {fq_brief} 的宽限参考时间 {changed_field} 无法安全解析"
+                                            "（格式非法或 UTC 转换溢出），按不可信降级暂缓失联判定"
+                                        ),
+                                    }
+                                )
+                                continue
+                            grace_ref_now = _parse_iso_dt(snap_updated_at) or datetime.now(timezone.utc)
+                            t_elapsed = (grace_ref_now - changed_dt).total_seconds()
+                            if -60.0 <= t_elapsed < tgrace_val:
+                                in_transient_grace = True
+                                has_transient_grace_session = True
+                                remaining_sec = round(max(0.0, tgrace_val - max(0.0, t_elapsed)), 1)
+                                session_diagnostics.append(
+                                    {
+                                        "issue": folded.ref,
+                                        "target": bkey,
+                                        "transient_grace_active": True,
+                                        "transient_grace_seconds": tgrace_val,
+                                        "remaining_seconds": remaining_sec,
+                                        "state_changed_at": changed_ts,
+                                        "reason": (
+                                            f"会话 {fq_brief} 处于瞬态宽限窗口内（剩余 {remaining_sec}s / 总 {tgrace_val:.0f}s），"
+                                            "暂缓判定失联并保持巡检活跃"
+                                        ),
+                                    }
+                                )
                     if not in_transient_grace and "失联" not in existing_findings:
                         exit_reason = sess.get("exit_reason") or "exited"
                         _emit_session_finding(
@@ -1098,10 +1123,17 @@ def cmd_patrol(
     if dry_run:
         out_patrol["would_record"] = would_record
         raw_hs_arg = getattr(args, "host_sessions", None)
+        captured_snap, _, _, _ = _get_dry_run_snapshot()
+        eff_captured = (
+            captured_snap
+            if captured_snap is not None
+            else HostSessionSnapshot(trusted=False, sessions={}, error="宿主会话快照不可用")
+        )
         out_patrol["patrol_capability"] = summarize_patrol_capability(
             probe_zero_token_patrol_capability(
                 host_sessions=raw_hs_arg if isinstance(raw_hs_arg, str) else None,
                 config=config,
+                captured_snapshot=eff_captured,
             )
         )
     if takeover_pending_issues:

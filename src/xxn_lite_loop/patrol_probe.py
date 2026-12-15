@@ -79,7 +79,10 @@ def _windows_executable_exts(env: Mapping[str, str]) -> frozenset[str]:
 
 
 def _is_windows_executable_file(path: Path, *, env: Mapping[str, str]) -> bool:
-    return path.is_file() and path.suffix.lower() in _windows_executable_exts(env)
+    try:
+        return path.is_file() and path.suffix.lower() in _windows_executable_exts(env)
+    except OSError:
+        return False
 
 
 def _probe_prescreen_command(
@@ -115,26 +118,33 @@ def _probe_prescreen_command(
         }
 
     exe_token = parts[0]
-    has_sep = os.sep in exe_token or (bool(os.altsep) and str(os.altsep) in exe_token) or ("\\" in exe_token)
+    has_sep = (
+        ("/" in exe_token or "\\" in exe_token)
+        if is_win
+        else (os.sep in exe_token or (bool(os.altsep) and str(os.altsep) in exe_token))
+    )
     executable = False
-    if has_sep:
-        cand = Path(os.path.expanduser(exe_token))
-        if is_win:
-            if _is_windows_executable_file(cand, env=env):
-                executable = True
-            elif not cand.suffix:
-                found = shutil.which(str(cand), path=env.get("PATH"))
-                executable = bool(found and _is_windows_executable_file(Path(found), env=env))
-        else:
-            executable = cand.is_file() and os.access(cand, os.X_OK)
-    else:
-        found = shutil.which(exe_token, path=env.get("PATH"))
-        if found:
-            found_path = Path(found)
+    try:
+        if has_sep:
+            cand = Path(os.path.expanduser(exe_token))
             if is_win:
-                executable = _is_windows_executable_file(found_path, env=env)
+                if _is_windows_executable_file(cand, env=env):
+                    executable = True
+                elif not cand.suffix:
+                    found = shutil.which(str(cand), path=env.get("PATH"))
+                    executable = bool(found and _is_windows_executable_file(Path(found), env=env))
             else:
-                executable = found_path.is_file() and os.access(found_path, os.X_OK)
+                executable = cand.is_file() and os.access(cand, os.X_OK)
+        else:
+            found = shutil.which(exe_token, path=env.get("PATH"))
+            if found:
+                found_path = Path(found)
+                if is_win:
+                    executable = _is_windows_executable_file(found_path, env=env)
+                else:
+                    executable = found_path.is_file() and os.access(found_path, os.X_OK)
+    except OSError:
+        executable = False
 
     if executable:
         return {
@@ -174,6 +184,7 @@ def probe_zero_token_patrol_capability(
     loop_home: str | Path | None = None,
     env: Mapping[str, str] | None = None,
     now_fn: Callable[[], datetime] | None = None,
+    captured_snapshot: Any | None = None,
 ) -> dict[str, Any]:
     """Read-only probe returning 3-state mode (`zero_token_ready` / `snapshot_only` / `standard_fallback`)."""
     eff_env = os.environ if env is None else env
@@ -194,17 +205,39 @@ def probe_zero_token_patrol_capability(
         "updated_at": None,
         "error": None,
     }
-    if snap_path is None:
+    if captured_snapshot is not None:
+        raw_err = getattr(captured_snapshot, "error", None)
+        err_text = str(raw_err).strip() if isinstance(raw_err, str) and raw_err.strip() else None
+        raw_updated = getattr(captured_snapshot, "updated_at", None)
+        updated_at = str(raw_updated).strip() if isinstance(raw_updated, str) and raw_updated.strip() else None
+        trusted = bool(getattr(captured_snapshot, "trusted", False))
+        snapshot_info["exists"] = trusted or (
+            err_text is not None and "不存在" not in err_text and "未配置本机宿主会话注册表" not in err_text
+        )
+        snapshot_info["trusted"] = trusted
+        snapshot_info["updated_at"] = updated_at
+        snapshot_info["error"] = None if trusted else err_text
+    elif snap_path is None:
         snapshot_info["error"] = "当前 Loop 根目录路径不可在本地直接探测"
-    elif not snap_path.is_file():
-        snapshot_info["error"] = f"未检测到会话快照文件：{snap_path}"
     else:
-        snapshot_info["exists"] = True
-        store = FileHostSessionStore(snap_path, now_fn=now_fn)
-        snap = store.query_sessions()
-        snapshot_info["trusted"] = bool(snap.trusted)
-        snapshot_info["updated_at"] = snap.updated_at
-        snapshot_info["error"] = snap.error
+        try:
+            snap_is_file = snap_path.is_file()
+        except OSError as exc:
+            snapshot_info["error"] = f"无法访问会话快照文件：{exc}"
+        else:
+            if not snap_is_file:
+                snapshot_info["error"] = f"未检测到会话快照文件：{snap_path}"
+            else:
+                snapshot_info["exists"] = True
+                try:
+                    store = FileHostSessionStore(snap_path, now_fn=now_fn)
+                    snap = store.query_sessions()
+                except OSError as exc:
+                    snapshot_info["error"] = f"无法读取会话快照文件：{exc}"
+                else:
+                    snapshot_info["trusted"] = bool(snap.trusted)
+                    snapshot_info["updated_at"] = snap.updated_at
+                    snapshot_info["error"] = snap.error
 
     if prescreen_info["executable"] and snapshot_info["trusted"]:
         mode: PatrolCapabilityMode = "zero_token_ready"

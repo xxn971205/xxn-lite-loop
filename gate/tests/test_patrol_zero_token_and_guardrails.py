@@ -240,6 +240,25 @@ class TestTE2ZeroTokenPatrolProbe(unittest.TestCase):
                 self.assertTrue(p_cmd["prescreen"]["executable"])
                 self.assertEqual(p_cmd["mode"], "zero_token_ready")
 
+            # On POSIX, a filename containing a literal backslash in PATH is still resolved via PATH lookup.
+            if os.name != "nt":
+                bin_dir = root / "posix-bin"
+                bin_dir.mkdir()
+                bs_cmd = _make_executable_script(bin_dir / r"pre\screen")
+                p_bs = probe_zero_token_patrol_capability(
+                    host_sessions=str(cli_snap),
+                    loop_home=missing_home,
+                    env={
+                        "PATH": str(bin_dir),
+                        "XXN_LOOP_HOME": str(missing_home),
+                        ENV_PATROL_PRESCREEN_CMD: r"'pre\screen' --check",
+                    },
+                    now_fn=lambda: now,
+                )
+                self.assertTrue(bs_cmd.is_file())
+                self.assertTrue(p_bs["prescreen"]["executable"])
+                self.assertEqual(p_bs["mode"], "zero_token_ready")
+
 
 class TestTE3PatrolGuardrails1To3(unittest.TestCase):
     def setUp(self) -> None:
@@ -723,6 +742,160 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
             res_slow = self._run_patrol_with_store(hstore_slow, dry_run=True, issue=self.issue_ref)
         self.assertEqual(res_slow["would_record"], [], f"Slow query must evaluate grace against snapshot sample time: {res_slow}")
         self.assertTrue(any(d.get("transient_grace_active") is True for d in res_slow.get("session_diagnostics") or []))
+
+    def test_dry_run_patrol_capability_reuses_captured_snapshot_without_reread(self) -> None:
+        fq_brief = f"{self.issue_ref}:brief:3.1#1"
+        snap_path = self.root / "flip-real.json"
+        fresh = datetime.now(timezone.utc).isoformat()
+
+        # Case 1: disk is untrusted on first read, then overwritten with trusted snapshot before summary builds.
+        _write_snapshot(
+            snap_path,
+            {"v": 1, "trusted": False, "error": "collector_busy", "sessions": {}},
+        )
+        orig_read = FileHostSessionStore._read_snapshot_from_disk
+        read_calls = 0
+
+        def _read_and_flip_to_trusted(store_self: FileHostSessionStore) -> Any:
+            nonlocal read_calls
+            read_calls += 1
+            snap = orig_read(store_self)
+            if read_calls == 1:
+                _write_snapshot(
+                    snap_path,
+                    {
+                        "v": 1,
+                        "trusted": True,
+                        "updated_at": fresh,
+                        "max_age_seconds": 300,
+                        "sessions": {fq_brief: {"state": "running"}},
+                    },
+                )
+            return snap
+
+        hstore1 = FileHostSessionStore(snap_path)
+        with mock.patch.object(FileHostSessionStore, "_read_snapshot_from_disk", autospec=True, side_effect=_read_and_flip_to_trusted):
+            res1 = self._run_patrol_with_store(hstore1, dry_run=True)
+
+        self.assertEqual(read_calls, 1, "dry-run must read snapshot from disk strictly once")
+        self.assertEqual(res1["would_record"], [])
+        self.assertTrue(any(d.get("host_snapshot_untrusted") is True for d in res1.get("session_diagnostics") or []))
+        self.assertFalse(res1["patrol_capability"]["snapshot_trusted"])
+        self.assertEqual(res1["patrol_capability"]["mode"], "standard_fallback")
+
+        # Case 2: disk is trusted on first read, then overwritten with untrusted snapshot before summary builds.
+        _write_snapshot(
+            snap_path,
+            {
+                "v": 1,
+                "trusted": True,
+                "updated_at": fresh,
+                "max_age_seconds": 300,
+                "sessions": {fq_brief: {"state": "running", "last_activity_at": fresh}},
+            },
+        )
+        read_calls = 0
+
+        def _read_and_flip_to_untrusted(store_self: FileHostSessionStore) -> Any:
+            nonlocal read_calls
+            read_calls += 1
+            snap = orig_read(store_self)
+            if read_calls == 1:
+                _write_snapshot(
+                    snap_path,
+                    {"v": 1, "trusted": False, "error": "expired_after_read", "sessions": {}},
+                )
+            return snap
+
+        hstore2 = FileHostSessionStore(snap_path)
+        with mock.patch.object(FileHostSessionStore, "_read_snapshot_from_disk", autospec=True, side_effect=_read_and_flip_to_untrusted):
+            res2 = self._run_patrol_with_store(hstore2, dry_run=True)
+
+        self.assertEqual(read_calls, 1, "dry-run must read snapshot from disk strictly once")
+        self.assertEqual(res2["would_record"], [])
+        self.assertTrue(res2["patrol_capability"]["snapshot_trusted"])
+        self.assertEqual(res2["patrol_capability"]["mode"], "snapshot_only")
+
+    def test_guardrail3_overflow_fallback_timestamps_degrade_untrusted_while_plain_exited_reports_d1a(self) -> None:
+        issue_plain = self._seed_running_issue()
+        fq_grace = f"{self.issue_ref}:brief:3.1#1"
+        fq_plain = f"{issue_plain}:brief:3.1#1"
+        snap_path = self.root / "overflow-fallback.json"
+        fresh = datetime.now(timezone.utc).isoformat()
+
+        for field_name, bad_ts in (
+            ("exited_at", "9999-12-31T23:59:59-01:00"),
+            ("last_activity_at", "9999-12-31T23:59:59-01:00"),
+            ("exited_at", "0001-01-01T00:00:00+01:00"),
+        ):
+            with self.subTest(field=field_name, ts=bad_ts):
+                _write_snapshot(
+                    snap_path,
+                    {
+                        "v": 1,
+                        "trusted": True,
+                        "updated_at": fresh,
+                        "max_age_seconds": 300,
+                        "sessions": {
+                            fq_grace: {
+                                "state": "exited",
+                                "transient_grace_seconds": 30,
+                                field_name: bad_ts,
+                            },
+                            fq_plain: {
+                                "state": "exited",
+                                "exit_reason": "crashed",
+                            },
+                        },
+                    },
+                )
+                hstore = FileHostSessionStore(snap_path)
+                res = self._run_patrol_with_store(hstore, dry_run=True)
+                self.assertEqual(
+                    [(w["issue"], w["finding"]) for w in res["would_record"]],
+                    [(issue_plain, "失联")],
+                    f"{field_name}={bad_ts} must not emit 失联 while plain exited still emits D1=A: {res}",
+                )
+                self.assertTrue(
+                    any(
+                        d.get("issue") == self.issue_ref
+                        and d.get("host_snapshot_untrusted") is True
+                        for d in (res.get("session_diagnostics") or [])
+                    ),
+                    f"overflow {field_name} must record untrusted diagnostic: {res}",
+                )
+                self.assertFalse(res["patrol_should_stop"])
+
+        # Non-dry-run path must also skip 失联 for overflow fallback timestamp while recording plain exited.
+        _write_snapshot(
+            snap_path,
+            {
+                "v": 1,
+                "trusted": True,
+                "updated_at": fresh,
+                "max_age_seconds": 300,
+                "sessions": {
+                    fq_grace: {
+                        "state": "exited",
+                        "transient_grace_seconds": 30,
+                        "exited_at": "9999-12-31T23:59:59-01:00",
+                    },
+                    fq_plain: {
+                        "state": "exited",
+                        "exit_reason": "crashed",
+                    },
+                },
+            },
+        )
+        res_live = self._run_patrol_with_store(FileHostSessionStore(snap_path), dry_run=False)
+        self.assertEqual([(f["issue"], f["finding"]) for f in res_live["findings"]], [(issue_plain, "失联")])
+        self.assertTrue(
+            any(
+                d.get("issue") == self.issue_ref and d.get("host_snapshot_untrusted") is True
+                for d in (res_live.get("session_diagnostics") or [])
+            ),
+            res_live,
+        )
 
 
 class TestTE4MainlineWaitDenoising(unittest.TestCase):

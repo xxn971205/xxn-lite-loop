@@ -85,7 +85,10 @@ def _parse_iso_dt(raw: Any) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _elapsed_seconds_since(iso_ts: Any, *, now_dt: datetime | None = None) -> float:
