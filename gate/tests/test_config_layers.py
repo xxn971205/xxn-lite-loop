@@ -2305,5 +2305,88 @@ class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
             self.assertEqual(d_cfg_err["hints_summary"]["active_sources"], ["仓库", "个人"])
 
 
+class TestTE1ModelNameValidation(unittest.TestCase):
+    def test_model_name_rejects_newlines_before_strip_and_colon_space_typos(self) -> None:
+        from xxn_lite_loop.config_schema import ModelCandidate, resolve_runtime_model_slot, validate_preferences_mapping
+
+        # Leading/trailing/embedded CR/LF must fail BEFORE strip().
+        bad_raw_names = (
+            "\nfast-model",
+            "fast-model\n",
+            "fast\nmodel",
+            "\rfast-model",
+            "fast\rmodel",
+            "fast\r\nmodel",
+            "model: m1, use: fast",
+            "[model: m1]",
+            "model:\tfast",
+            "model: ",
+            "model:\t",
+        )
+        for bad in bad_raw_names:
+            with self.subTest(slot="single", bad=bad):
+                with self.assertRaises(ValidationError):
+                    validate_preferences_mapping({"models": {"stage": bad}}, scope="personal")
+                self.assertEqual(resolve_runtime_model_slot(bad), (None, None))
+            with self.subTest(slot="pool_str", bad=bad):
+                with self.assertRaises(ValidationError):
+                    validate_preferences_mapping({"models": {"delivery": [bad]}}, scope="personal")
+                self.assertEqual(resolve_runtime_model_slot([bad]), (None, None))
+            with self.subTest(slot="pool_obj", bad=bad):
+                with self.assertRaises(ValidationError):
+                    validate_preferences_mapping(
+                        {"models": {"delivery": [{"model": bad, "use": "通用"}]}}, scope="personal"
+                    )
+                self.assertEqual(resolve_runtime_model_slot([{"model": bad, "use": "通用"}]), (None, None))
+            with self.subTest(slot="pool_dataclass", bad=bad):
+                with self.assertRaises(ValidationError):
+                    validate_preferences_mapping(
+                        {"models": {"delivery": [ModelCandidate(model=bad, use="通用")]}}, scope="personal"
+                    )
+
+        # YAML unbraced typo parsed as string item must be rejected clearly.
+        for bad_yaml in (
+            "models:\n  delivery:\n    - 'model: m1, use: fast'\n",
+            "models:\n  delivery:\n    - '[model: m1]'\n",
+            "models:\n  stage: \"m1\\nm2\"\n",
+            "models:\n  stage: \"\\nm1\"\n",
+            "models:\n  delivery:\n    - '   '\n",
+        ):
+            with self.subTest(bad_yaml=bad_yaml):
+                with self.assertRaises(ValidationError):
+                    parse_preferences_yaml(bad_yaml, scope="personal")
+
+        # Blank single-string slots still normalize to None; valid colon-without-space identifiers pass.
+        ok_parsed = parse_preferences_yaml(
+            "models:\n"
+            "  stage: 'provider:model'\n"
+            "  delivery:\n"
+            "    - 'ollama/llama3:8b'\n"
+            "    - { model: 'org:provider:v2:latest', use: '主力' }\n"
+            "  fix: '   '\n"
+            "  patrol: ''\n",
+            scope="personal",
+        )
+        self.assertEqual(ok_parsed["models"]["stage"], "provider:model")
+        self.assertEqual(ok_parsed["models"]["fix"], None)
+        self.assertEqual(ok_parsed["models"]["patrol"], None)
+        self.assertEqual(
+            [c.to_dict() for c in ok_parsed["models"]["delivery"]],
+            [
+                {"model": "ollama/llama3:8b"},
+                {"model": "org:provider:v2:latest", "use": "主力"},
+            ],
+        )
+        self.assertEqual(resolve_runtime_model_slot("ollama/llama3:8b"), ("ollama/llama3:8b", None))
+        self.assertEqual(resolve_runtime_model_slot("   "), (None, None))
+        self.assertEqual(
+            resolve_runtime_model_slot(["provider:model", {"model": "ollama/llama3:8b", "use": "备选"}]),
+            (
+                "provider:model",
+                [{"model": "provider:model"}, {"model": "ollama/llama3:8b", "use": "备选"}],
+            ),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -34,6 +34,7 @@ from .onboarding import (
     bootstrap_machine_card, classify_repo_registration, derive_entry, detect_ci_files,
     format_next_steps_lines, help_error_next_step, next_steps_for, onboard_repo_card, read_verify_hint,
 )
+from .patrol_probe import probe_zero_token_patrol_capability, summarize_patrol_capability
 from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError, parse_comment_record
 from .skills_catalog import ResolvedSkill, find_retired_skill_overrides, list_available_skills, resolve_skill_path
@@ -855,6 +856,9 @@ def format_help_text(payload: Mapping[str, Any]) -> str:
         f"现状说明：{payload.get('plain_summary', '')}",
         f"环境与配置：环境自检={doc_label} | 配置检查={'通过' if cfg.get('ok') else '异常'} | 需求状态={'已读取' if payload.get('status_available') else '未加载'}",
     ]
+    patrol_cap = payload.get("patrol_capability")
+    if isinstance(patrol_cap, Mapping) and patrol_cap.get("summary"):
+        lines.append(f"巡检能力：{patrol_cap['summary']}")
     if cfg.get("error"):
         lines.append(f"配置异常：{cfg['error']}")
     recs = list(payload.get("recommendations") or [])
@@ -1099,6 +1103,15 @@ def run_help(
         patrol_reason="当前存在活跃会话或待推进需求，请按需唤醒或复用巡检会话" if patrol_needed else "",
         issue_ref=issue_ref or primary_issue,
     )
+    raw_hs_arg = getattr(args, "host_sessions", None)
+    patrol_capability = summarize_patrol_capability(
+        probe_zero_token_patrol_capability(
+            host_sessions=raw_hs_arg if isinstance(raw_hs_arg, str) else None,
+            config=runtime_config if isinstance(runtime_config, Mapping) else trusted_cfg,
+            loop_home=resolved_home,
+            env=eff_env,
+        )
+    )
     return 0, {
         "schema_version": HELP_SCHEMA_VERSION, "readonly": True, "status_available": status_available, "topic": topic,
         "onboarding_state": decision.onboarding_state if decision is not None else None,
@@ -1106,6 +1119,7 @@ def run_help(
         "pending_setup": list(decision.pending_setup) if decision is not None else [],
         "onboarding": onboarding_payload, "next_steps": next_steps,
         "plain_summary": plain_summary, "doctor_summary": doctor_summary, "config_summary": config_summary,
+        "patrol_capability": patrol_capability,
         "observations": observations,
         "recommendations": [rec.to_dict() for rec in recs], "skills": skills_out,
         "update_summary": update_summary.to_dict(), "wakeup": wakeup_payload, "guardrail": HELP_GUARDRAIL,

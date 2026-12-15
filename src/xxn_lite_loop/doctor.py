@@ -25,6 +25,7 @@ from .engine import load_methods_for_unit
 from .forge import now_iso
 from .guard import hook_script_paths
 from .onboarding import machine_next_step_lines
+from .patrol_probe import format_zero_token_patrol_lines, probe_zero_token_patrol_capability
 from .paths import (
     active_loop_home,
     is_windows_style_path,
@@ -161,6 +162,7 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
         f"全局规则隔离：{report.get('rule_isolation') or GENERIC_RULE_ISOLATION_GUIDANCE}",
     ]
     lines.extend(_format_methods_and_hints_lines(report))
+    lines.extend(format_zero_token_patrol_lines(report.get("zero_token_patrol")))
     failed_checks = [c for c in report.get("checks", []) if isinstance(c, dict) and not c.get("ok")]
     if failed_checks:
         lines.extend(["异常项：", *(f"  - {c.get('name')}: {c.get('error', '检查未通过')}" for c in failed_checks)])
@@ -175,6 +177,7 @@ def run_doctor(
     tool_probe: Callable[[str], str | bool | None] | None = None,
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
+    host_sessions: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run strictly read-only environment, CLI tool, config, preference, method, and hook diagnostics."""
     env_map = os.environ if env is None else env
@@ -310,6 +313,24 @@ def run_doctor(
             }
         )
 
+    patrol_probe = probe_zero_token_patrol_capability(
+        host_sessions=host_sessions,
+        config=loaded_cfg,
+        loop_home=resolved_home,
+        env=env_map,
+    )
+    checks.append(
+        {
+            "name": "zero_token_patrol",
+            "ok": True,
+            "mode": patrol_probe["mode"],
+            "prescreen_configured": patrol_probe["prescreen"]["configured"],
+            "prescreen_executable": patrol_probe["prescreen"]["executable"],
+            "snapshot_trusted": patrol_probe["snapshot"]["trusted"],
+            "snapshot_source": patrol_probe["snapshot"]["source"],
+        }
+    )
+
     windows_long_path = {"applicable": os.name == "nt", "enabled": probe_windows_long_paths_enabled(), "helper_ok": helper_ok}
     raw_hooks = hook_script_paths()
     hooks = {
@@ -334,6 +355,7 @@ def run_doctor(
         "methods_overrides": methods_overrides,
         "drift_warnings": list(methods_overrides["drift_warnings"]),
         "hints_summary": hints_summary,
+        "zero_token_patrol": patrol_probe,
         "checks": checks,
     }
     return (0 if env_ok else 1), report
@@ -345,7 +367,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     explicit_flag = bool(getattr(args, "_config_explicit", False))
     config_explicit = explicit_flag or bool(env_cfg)
     cfg_arg = getattr(args, "config", ".loop-config.json") if (explicit_flag or not env_cfg) else env_cfg
-    rc, report = run_doctor(config_path=cfg_arg, config_explicit=config_explicit)
+    raw_hs = getattr(args, "host_sessions", None)
+    rc, report = run_doctor(
+        config_path=cfg_arg,
+        config_explicit=config_explicit,
+        host_sessions=raw_hs if isinstance(raw_hs, str) else None,
+    )
     fmt = "json" if getattr(args, "json_flag", False) else (getattr(args, "format", "json") or "json")
     print(format_doctor_text(report) if fmt == "text" else json.dumps(report, ensure_ascii=False, indent=2))
     return rc

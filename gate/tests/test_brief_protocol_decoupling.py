@@ -645,6 +645,50 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
                 break
         self.assertIsNotNone(merge_action_key, "Expected scheduler to emit merge action")
 
+    def test_te1_stage2_review_limit_outer_ruling_boundary_template_bundle_and_planning_method(self) -> None:
+        ref_unset = self._seed_issue(title="TE1-阶段2无上限", repos=["org/app"], review_limit=None)
+        ref_lim2 = self._seed_issue(title="TE1-阶段2上限2", repos=["org/app"], review_limit=2)
+        forge = FakeForge(self.store_path)
+        folded_unset = fold_issue(forge.get_issue(ref_unset), OWNER)
+        folded_lim2 = fold_issue(forge.get_issue(ref_lim2), OWNER)
+
+        _, body_2_lim2, _ = render_brief_body(folded_lim2, "阶段", "2", 1, [])
+        _, body_2_unset, _ = render_brief_body(folded_unset, "阶段", "2", 1, [])
+        _, body_31_lim2, _ = render_brief_body(
+            folded_lim2, "阶段", "3.1", 1, [], branch="loopwork/org+app-2-3.1-r1"
+        )
+        _, body_fix_lim2, _ = render_brief_body(
+            folded_lim2, "修复", "3.修-B1", 1, [], problems=["P1"], branch="loopwork/org+app-2-fix-b1-r1"
+        )
+
+        self.assertIn("评审轮次上限：当前生效路线为 2 轮", body_2_lim2)
+        self.assertIn("评审轮次上限：当前生效路线未设上限", body_2_unset)
+        for label, body in (
+            ("stage2_lim2", body_2_lim2),
+            ("stage2_unset", body_2_unset),
+            ("stage31_lim2", body_31_lim2),
+            ("fix_lim2", body_fix_lim2),
+        ):
+            self.assertIn("严禁继续私开下一轮复审或用内部子代理代替正式裁决", body, label)
+            self.assertIn("`status: 卡住`", body, label)
+            self.assertIn("由调度拉起独立裁决会话", body, label)
+            self.assertEqual(check_no_host_or_model_binding(body, label=label), [])
+            _assert_brief_commands_shell_and_checker_safe(self, body)
+
+        brief_tpl = (SRC_DIR / "xxn_lite_loop" / "templates" / "brief.md").read_text(encoding="utf-8")
+        self.assertIn("`loop help --method <阶段名> --bundle`", brief_tpl)
+        self.assertIn("`loop help --method common`", brief_tpl)
+        self.assertEqual(check_no_host_or_model_binding(brief_tpl, label="templates/brief.md"), [])
+
+        planning_md = (METHODS_REPO_DIR / "planning.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(planning_md.splitlines()), 30)
+        self.assertIn("review_limit", planning_md)
+        self.assertIn("按需单次", planning_md)
+        self.assertIn("status: 卡住", planning_md)
+        self.assertEqual(set(extract_method_skill_refs(planning_md)), {"architect", "interrogate", "arena"})
+        self.assertEqual(check_no_host_or_model_binding(planning_md, label="methods/planning.md"), [])
+        self.assertIsNone(re.search(r"\bloop\s+(?:help|retro)\b", planning_md, re.IGNORECASE))
+
 
 if __name__ == "__main__":
     unittest.main()
