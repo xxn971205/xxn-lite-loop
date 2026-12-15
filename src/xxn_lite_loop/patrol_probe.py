@@ -20,7 +20,6 @@ from .host_sessions import (
     _split_command_string,
     resolve_host_sessions_path,
 )
-from .paths import active_loop_home, is_windows_style_path
 
 __all__ = [
     "ENV_PATROL_PRESCREEN_CMD",
@@ -69,6 +68,20 @@ _MODE_PLAIN_SUMMARY: dict[PatrolCapabilityMode, str] = {
 }
 
 
+def _is_windows_platform() -> bool:
+    return os.name == "nt"
+
+
+def _windows_executable_exts(env: Mapping[str, str]) -> frozenset[str]:
+    raw_exts = env.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    exts = {item.strip().lower() for item in raw_exts.split(";") if item.strip()}
+    return frozenset(ext if ext.startswith(".") else f".{ext}" for ext in exts)
+
+
+def _is_windows_executable_file(path: Path, *, env: Mapping[str, str]) -> bool:
+    return path.is_file() and path.suffix.lower() in _windows_executable_exts(env)
+
+
 def _probe_prescreen_command(
     raw_cmd: str | None,
     *,
@@ -78,64 +91,63 @@ def _probe_prescreen_command(
     text = (raw_cmd or "").strip()
     if not text:
         return {
+            "env_var": ENV_PATROL_PRESCREEN_CMD,
             "configured": False,
             "executable": False,
-            "command": None,
-            "resolved_path": None,
             "error": None,
         }
+    is_win = _is_windows_platform()
     try:
-        parts = _split_command_string(text)
-    except ValueError as exc:
+        parts = _split_command_string(text, is_windows=is_win)
+    except ValueError:
         return {
+            "env_var": ENV_PATROL_PRESCREEN_CMD,
             "configured": True,
             "executable": False,
-            "command": text,
-            "resolved_path": None,
-            "error": f"预筛命令解析失败：{exc}",
+            "error": f"环境变量 {ENV_PATROL_PRESCREEN_CMD} 命令语法无效（引号未闭合或格式非法）",
         }
     if not parts:
         return {
+            "env_var": ENV_PATROL_PRESCREEN_CMD,
             "configured": False,
             "executable": False,
-            "command": None,
-            "resolved_path": None,
             "error": None,
         }
 
     exe_token = parts[0]
-    has_sep = os.sep in exe_token or (bool(os.altsep) and str(os.altsep) in exe_token)
-    resolved: str | None = None
+    has_sep = os.sep in exe_token or (bool(os.altsep) and str(os.altsep) in exe_token) or ("\\" in exe_token)
+    executable = False
     if has_sep:
         cand = Path(os.path.expanduser(exe_token))
-        if cand.is_file():
-            if os.name == "nt":
-                resolved = str(cand)
-            elif os.access(cand, os.X_OK):
-                resolved = str(cand)
-        elif os.name == "nt":
-            found = shutil.which(str(cand), path=env.get("PATH"))
-            if found and Path(found).is_file():
-                resolved = found
+        if is_win:
+            if _is_windows_executable_file(cand, env=env):
+                executable = True
+            elif not cand.suffix:
+                found = shutil.which(str(cand), path=env.get("PATH"))
+                executable = bool(found and _is_windows_executable_file(Path(found), env=env))
+        else:
+            executable = cand.is_file() and os.access(cand, os.X_OK)
     else:
         found = shutil.which(exe_token, path=env.get("PATH"))
-        if found and Path(found).is_file():
-            resolved = found
+        if found:
+            found_path = Path(found)
+            if is_win:
+                executable = _is_windows_executable_file(found_path, env=env)
+            else:
+                executable = found_path.is_file() and os.access(found_path, os.X_OK)
 
-    if resolved:
+    if executable:
         return {
+            "env_var": ENV_PATROL_PRESCREEN_CMD,
             "configured": True,
             "executable": True,
-            "command": text,
-            "resolved_path": resolved,
             "error": None,
         }
     return {
+        "env_var": ENV_PATROL_PRESCREEN_CMD,
         "configured": True,
         "executable": False,
-        "command": text,
-        "resolved_path": None,
-        "error": f"预筛命令不可执行或未找到：{exe_token}",
+        "error": f"环境变量 {ENV_PATROL_PRESCREEN_CMD} 指向的预筛命令不可执行或未找到",
     }
 
 
@@ -166,25 +178,12 @@ def probe_zero_token_patrol_capability(
     """Read-only probe returning 3-state mode (`zero_token_ready` / `snapshot_only` / `standard_fallback`)."""
     eff_env = os.environ if env is None else env
 
-    home_dir: Path | None = None
-    if loop_home is not None:
-        raw_home = str(loop_home)
-        if raw_home and not (os.name != "nt" and is_windows_style_path(raw_home)):
-            home_dir = Path(raw_home)
-    else:
-        try:
-            raw_home = active_loop_home(env=eff_env)
-        except ValueError:
-            raw_home = ""
-        if raw_home and not (os.name != "nt" and is_windows_style_path(raw_home)):
-            home_dir = Path(raw_home)
-
     prescreen_info = _probe_prescreen_command(eff_env.get(ENV_PATROL_PRESCREEN_CMD), env=eff_env)
     snap_path, snap_source = resolve_host_sessions_path(
         cli_path=host_sessions,
         config=config,
         env=eff_env,
-        home_dir=home_dir,
+        home_dir=loop_home,
     )
 
     snapshot_info: dict[str, Any] = {

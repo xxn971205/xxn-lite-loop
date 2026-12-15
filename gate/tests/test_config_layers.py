@@ -2320,6 +2320,8 @@ class TestTE1ModelNameValidation(unittest.TestCase):
             "model: m1, use: fast",
             "[model: m1]",
             "model:\tfast",
+            "model: ",
+            "model:\t",
         )
         for bad in bad_raw_names:
             with self.subTest(slot="single", bad=bad):

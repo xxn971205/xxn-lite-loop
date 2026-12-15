@@ -493,21 +493,21 @@ def _validate_model_name(
     field_path: str,
     allow_blank_as_none: bool = False,
 ) -> str | None:
-    """Single-source validator for model identifiers (checks CR/LF before strip and typo `: ` / `:\\t`)."""
+    """Single-source validator for model identifiers (checks CR/LF and `: ` / `:\\t` before strip)."""
     if not isinstance(raw_name, str):
         raise ValidationError(f"{field_path}={raw_name!r} 非法：必须为非空字符串")
     if "\n" in raw_name or "\r" in raw_name:
         raise ValidationError(f"{field_path}={raw_name!r} 非法：模型名不能包含换行符")
+    if ": " in raw_name or ":\t" in raw_name:
+        raise ValidationError(
+            f"{field_path}={raw_name!r} 非法：模型名包含疑似键值分隔符（': ' 或 ':\\t'），"
+            "对象写法请补齐花括号 {model: ..., use: ...} 或改用多行块级映射"
+        )
     cleaned = raw_name.strip()
     if not cleaned:
         if allow_blank_as_none:
             return None
         raise ValidationError(f"{field_path}={raw_name!r} 非法：模型名不能为空或纯空白")
-    if ": " in cleaned or ":\t" in cleaned:
-        raise ValidationError(
-            f"{field_path}={raw_name!r} 非法：模型名包含疑似键值分隔符（': ' 或 ':\\t'），"
-            "对象写法请补齐花括号 {model: ..., use: ...} 或改用多行块级映射"
-        )
     return cleaned
 
 

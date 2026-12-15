@@ -216,6 +216,30 @@ class TestTE2ZeroTokenPatrolProbe(unittest.TestCase):
                     tok = base64.b64decode(tok_b64).decode("ascii")
                     self.assertNotIn(tok, low, f"{label} leaked daemon name {tok!r}")
 
+            # Windows PATHEXT guard: plain .txt file must never be treated as executable prescreen command.
+            plain_txt = root / "readme.txt"
+            plain_txt.write_text("not executable\n", encoding="utf-8")
+            cmd_bat = root / "prescreen.cmd"
+            cmd_bat.write_text("@echo off\r\nexit /b 10\r\n", encoding="utf-8")
+            with mock.patch("xxn_lite_loop.patrol_probe._is_windows_platform", return_value=True):
+                p_txt = probe_zero_token_patrol_capability(
+                    host_sessions=str(cli_snap),
+                    loop_home=missing_home,
+                    env={**clean_env, "PATHEXT": ".EXE;.CMD", ENV_PATROL_PRESCREEN_CMD: str(plain_txt)},
+                    now_fn=lambda: now,
+                )
+                self.assertFalse(p_txt["prescreen"]["executable"])
+                self.assertEqual(p_txt["mode"], "snapshot_only")
+
+                p_cmd = probe_zero_token_patrol_capability(
+                    host_sessions=str(cli_snap),
+                    loop_home=missing_home,
+                    env={**clean_env, "PATHEXT": ".EXE;.CMD", ENV_PATROL_PRESCREEN_CMD: str(cmd_bat)},
+                    now_fn=lambda: now,
+                )
+                self.assertTrue(p_cmd["prescreen"]["executable"])
+                self.assertEqual(p_cmd["mode"], "zero_token_ready")
+
 
 class TestTE3PatrolGuardrails1To3(unittest.TestCase):
     def setUp(self) -> None:
@@ -385,6 +409,27 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
                 {
                     "v": 1, "trusted": True, "updated_at": fresh, "max_age_seconds": 300,
                     "sessions": {fq_brief: {"state": "exited", "state_changed_at": "2026-12-15 10:00:00"}},
+                },
+            ),
+            (
+                "overflow_transient_grace_seconds",
+                {
+                    "v": 1, "trusted": True, "updated_at": fresh, "max_age_seconds": 300,
+                    "sessions": {fq_brief: {"state": "exited", "transient_grace_seconds": 10**310}},
+                },
+            ),
+            (
+                "overflow_state_changed_at_utc",
+                {
+                    "v": 1, "trusted": True, "updated_at": fresh, "max_age_seconds": 300,
+                    "sessions": {fq_brief: {"state": "exited", "state_changed_at": "9999-12-31T23:59:59-01:00"}},
+                },
+            ),
+            (
+                "overflow_max_age_seconds",
+                {
+                    "v": 1, "trusted": True, "updated_at": fresh, "max_age_seconds": 10**310,
+                    "sessions": {fq_brief: {"state": "exited"}},
                 },
             ),
         ]
@@ -600,6 +645,84 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
         res_plain = self._run_patrol_with_store(hstore, dry_run=False)
         self.assertEqual(len(res_plain["findings"]), 1)
         self.assertEqual(res_plain["findings"][0]["finding"], "失联")
+
+    def test_single_snapshot_per_dry_run_no_reconcile_recheck_and_slow_query_grace(self) -> None:
+        from xxn_lite_loop.forge import HostSessionSnapshot
+
+        # Add a second issue to verify multi-issue dry-run queries host store strictly once.
+        issue2 = self._seed_running_issue()
+        fq1 = f"{self.issue_ref}:brief:3.1#1"
+        fq2 = f"{issue2}:brief:3.1#1"
+
+        class _FlippingStore:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def refresh(self) -> None:
+                return None
+
+            def query_sessions(self) -> HostSessionSnapshot:
+                self.calls += 1
+                if self.calls == 1:
+                    return HostSessionSnapshot(trusted=False, sessions={}, error="first_untrusted")
+                return HostSessionSnapshot(
+                    trusted=True,
+                    sessions={
+                        fq1: {"state": "running"},
+                        f"{self.issue_ref}:brief:2#1": {"state": "running"},
+                        fq2: {"state": "running"},
+                    },
+                    updated_at=datetime.now(timezone.utc).isoformat(),
+                )
+
+        flip = _FlippingStore()
+        out_buf = io.StringIO()
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(self.patrol_dir)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(out_buf):
+                rc = cmd_patrol(
+                    _patrol_args(dry_run=True),
+                    self.forge,
+                    self.config,
+                    write_log=self.wl,
+                    host_store=flip,
+                )
+        finally:
+            os.chdir(prev_cwd)
+        self.assertEqual(rc, 0)
+        res = json.loads(out_buf.getvalue())
+        self.assertEqual(flip.calls, 1, "dry-run must capture host snapshot strictly once")
+        self.assertEqual(res["would_record"], [], "must not mix untrusted diagnostic with reconcile mismatch")
+        self.assertTrue(any(d.get("host_snapshot_untrusted") for d in res.get("session_diagnostics") or []))
+
+        # Slow query (75s after patrol start): session exited 1s before snapshot sample with 30s grace.
+        t_start = datetime(2026, 12, 15, 12, 0, 0, tzinfo=timezone.utc)
+        t_sample = t_start + timedelta(seconds=75)
+        t_exit = t_sample - timedelta(seconds=1)
+        snap_path = self.root / "slow_grace.json"
+        _write_snapshot(
+            snap_path,
+            {
+                "v": 1,
+                "trusted": True,
+                "updated_at": t_sample.isoformat(),
+                "max_age_seconds": 300,
+                "sessions": {
+                    fq1: {
+                        "state": "exited",
+                        "transient_grace_seconds": 30,
+                        "state_changed_at": t_exit.isoformat(),
+                    }
+                },
+            },
+        )
+        hstore_slow = FileHostSessionStore(snap_path, now_fn=lambda: t_sample)
+        with mock.patch("xxn_lite_loop.patrol.datetime") as mock_dt:
+            mock_dt.now.return_value = t_start
+            res_slow = self._run_patrol_with_store(hstore_slow, dry_run=True, issue=self.issue_ref)
+        self.assertEqual(res_slow["would_record"], [], f"Slow query must evaluate grace against snapshot sample time: {res_slow}")
+        self.assertTrue(any(d.get("transient_grace_active") is True for d in res_slow.get("session_diagnostics") or []))
 
 
 class TestTE4MainlineWaitDenoising(unittest.TestCase):
@@ -860,6 +983,30 @@ class TestTE4MainlineWaitDenoising(unittest.TestCase):
         self.assertTrue(
             any(r.get("type") == "bell_reminder" and r.get("ask") == "ask:入口:3.1:p1:r1" for r in rems_ord),
             rems_ord,
+        )
+
+        # 4d) Remote mainline PR lookup error in mainline_status MUST NOT be silenced even when targets/evidence match.
+        iss_pr_err, f_pr_err, now_pr_err = self._build_mainline_issue(mode="confirmed_wait", age_minutes=45)
+        iss_pr_err["mainline_status"] = {
+            "verified": False,
+            "repos": {REPO: {"verified": False, "error": f"GitHub 查询主干 PR 失败（{REPO} loop/org+app-1-main->main）：timeout"}},
+            "errors": [f"GitHub 查询主干 PR 失败（{REPO} loop/org+app-1-main->main）：timeout"],
+        }
+        rems_pr_err, _, _ = self._run_reminders(iss_pr_err, fold_issue(iss_pr_err, OWNER), now_pr_err)
+        self.assertTrue(
+            any(r.get("type") == "bell_reminder" and r.get("to") == "搭档" for r in rems_pr_err),
+            f"PR lookup failure must not be silenced: {rems_pr_err}",
+        )
+
+        # 4e) Paused unanswered ask:合并主分支 whose targets drifted from live mainline_targets MUST NOT be silenced.
+        iss_drift, _, now_drift = self._build_mainline_issue(mode="ask_wait", age_minutes=60)
+        new_head = "b" * 40
+        iss_drift["mainline_targets"] = {REPO: {"base_branch": "main", "head": new_head}}
+        iss_drift["mainline_evidence"][REPO]["baseline_tip"] = new_head
+        rems_drift, _, _ = self._run_reminders(iss_drift, fold_issue(iss_drift, OWNER), now_drift)
+        self.assertTrue(
+            any(r.get("type") == "bell_reminder" and r.get("ask") == "ask:合并主分支:mainline:p1:r1" for r in rems_drift),
+            f"Drifted mainline ask must not be silenced: {rems_drift}",
         )
 
 

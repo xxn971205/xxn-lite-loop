@@ -25,7 +25,7 @@ from .engine import (
     is_merge_unit,
     running_session_stop_reason,
 )
-from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
+from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
 from .patrol_probe import probe_zero_token_patrol_capability, summarize_patrol_capability
 from .patrol_runtime import (
     PatrolRuntimeStore,
@@ -181,16 +181,35 @@ def _takeover_pending_reason(issue_ref: str) -> str:
     )
 
 
-def _query_host_snapshot_for_patrol(hstore: Any) -> tuple[dict[str, Any] | None, str | None]:
-    """Query `hstore.query_sessions()` once, returning `(trusted_sessions_or_None, error_or_None)`."""
+class _FrozenHostSessionStore:
+    """Read-only wrapper pinning `reconcile_issue_with_state` to the single snapshot captured in this refresh."""
+
+    def __init__(self, snap: HostSessionSnapshot) -> None:
+        self._snap = snap
+
+    def query_sessions(self) -> HostSessionSnapshot:
+        return HostSessionSnapshot(
+            trusted=self._snap.trusted,
+            sessions={k: dict(v) for k, v in self._snap.sessions.items()},
+            error=self._snap.error,
+            updated_at=self._snap.updated_at,
+        )
+
+
+def _capture_host_snapshot_for_patrol(
+    hstore: Any,
+) -> tuple[HostSessionSnapshot | None, dict[str, Any] | None, str | None, str | None]:
+    """Query `hstore.query_sessions()` once, returning `(raw_snap, trusted_sessions, error, updated_at)`."""
     if hstore is None or not hasattr(hstore, "query_sessions"):
-        return None, None
+        return None, None, None, None
     snap = hstore.query_sessions()
+    raw_updated = getattr(snap, "updated_at", None)
+    updated_at = str(raw_updated).strip() if isinstance(raw_updated, str) and raw_updated.strip() else None
     if getattr(snap, "trusted", False):
-        return snap.sessions, None
+        return snap, snap.sessions, None, updated_at
     raw_err = getattr(snap, "error", None)
     err_text = str(raw_err).strip() if isinstance(raw_err, str) and raw_err.strip() else None
-    return None, err_text
+    return snap, None, err_text, updated_at
 
 
 def _run_step2_record_finding(
@@ -428,6 +447,7 @@ def cmd_patrol(
     latest_host_sessions: dict[str, Any] | None = None
     host_sessions_queried = False
     recorded_untrusted_diags: set[tuple[str, str]] = set()
+    dry_run_captured: tuple[HostSessionSnapshot | None, dict[str, Any] | None, str | None, str | None] | None = None
 
     def _record_untrusted_snapshot_diag(issue_ref: str, snap_err: str | None) -> None:
         if not snap_err:
@@ -445,12 +465,25 @@ def cmd_patrol(
             }
         )
 
+    def _get_dry_run_snapshot() -> tuple[HostSessionSnapshot | None, dict[str, Any] | None, str | None, str | None]:
+        nonlocal dry_run_captured, latest_host_sessions, host_sessions_queried
+        if dry_run_captured is None:
+            if hstore is not forge and hasattr(hstore, "refresh"):
+                hstore.refresh()
+            dry_run_captured = _capture_host_snapshot_for_patrol(hstore)
+            latest_host_sessions = dry_run_captured[1]
+            host_sessions_queried = True
+        return dry_run_captured
+
     deep_scan_refs: list[str] = list(target_refs)
     if not explicit_issue and target_refs:
         initial_wl_entries = wl_store.load_all_entries()
-        initial_host_sessions, _ = _query_host_snapshot_for_patrol(hstore)
-        latest_host_sessions = initial_host_sessions
-        host_sessions_queried = True
+        if dry_run:
+            _, initial_host_sessions, _, _ = _get_dry_run_snapshot()
+        else:
+            _, initial_host_sessions, _, _ = _capture_host_snapshot_for_patrol(hstore)
+            latest_host_sessions = initial_host_sessions
+            host_sessions_queried = True
         deep_scan_refs = []
         for ref_str in target_refs:
             meta = screened_by_ref.get(ref_str)
@@ -549,8 +582,14 @@ def cmd_patrol(
     def _scan_single_issue(issue_ref: str) -> None:
         nonlocal latest_host_sessions, host_sessions_queried, has_running_cached_session, has_transient_grace_session
         forge.refresh()
-        if hstore is not forge and hasattr(hstore, "refresh"):
-            hstore.refresh()
+        if dry_run:
+            raw_snap, host_sessions, snap_error, snap_updated_at = _get_dry_run_snapshot()
+        else:
+            if hstore is not forge and hasattr(hstore, "refresh"):
+                hstore.refresh()
+            raw_snap, host_sessions, snap_error, snap_updated_at = _capture_host_snapshot_for_patrol(hstore)
+            latest_host_sessions = host_sessions
+            host_sessions_queried = True
 
         iss = forge.get_issue(issue_ref)
         if not _issue_owned_by_loop(iss, owner):
@@ -558,11 +597,9 @@ def cmd_patrol(
         wl_entries = wl_store.load_all_entries()
         dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
         untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
-        host_sessions, snap_error = _query_host_snapshot_for_patrol(hstore)
-        latest_host_sessions = host_sessions
-        host_sessions_queried = True
         if host_sessions is None:
             _record_untrusted_snapshot_diag(issue_ref, snap_error)
+        reconcile_hstore = _FrozenHostSessionStore(raw_snap) if raw_snap is not None else hstore
 
         rt_issue = rt_all["issues"].get(canonicalize_issue_ref(issue_ref)) or {}
         if is_issue_takeover_pending(iss, owner, wl_entries):
@@ -575,9 +612,9 @@ def cmd_patrol(
                 forge=forge,
                 config=config,
                 host_sessions=host_sessions,
-                host_store=hstore,
+                host_store=reconcile_hstore,
                 check_body=True,
-                check_host=True,
+                check_host=(host_sessions is not None),
                 check_baseline=False,
                 write_log_entries=wl_entries,
                 verified_dup_cids=dup_cids,
@@ -641,9 +678,9 @@ def cmd_patrol(
             forge=forge,
             config=config,
             host_sessions=host_sessions,
-            host_store=hstore,
+            host_store=reconcile_hstore,
             check_body=True,
-            check_host=True,
+            check_host=(host_sessions is not None),
             check_baseline=(None if needs_pr_or_baseline else False),
             write_log_entries=wl_entries,
             verified_dup_cids=dup_cids,
@@ -862,7 +899,8 @@ def cmd_patrol(
                     in_transient_grace = False
                     if tgrace_val > 0.0:
                         changed_ts = sess.get("state_changed_at") or sess.get("exited_at") or sess.get("last_activity_at")
-                        t_elapsed = _elapsed_seconds_since(changed_ts, now_dt=now_dt)
+                        grace_ref_now = _parse_iso_dt(snap_updated_at) or datetime.now(timezone.utc)
+                        t_elapsed = _elapsed_seconds_since(changed_ts, now_dt=grace_ref_now)
                         if -60.0 <= t_elapsed < tgrace_val:
                             in_transient_grace = True
                             has_transient_grace_session = True
@@ -881,7 +919,6 @@ def cmd_patrol(
                                     ),
                                 }
                             )
-                    # D1=A: Exited/stopped/crashed sessions without active transient grace report 失联 IMMEDIATELY.
                     if not in_transient_grace and "失联" not in existing_findings:
                         exit_reason = sess.get("exit_reason") or "exited"
                         _emit_session_finding(
@@ -972,8 +1009,7 @@ def cmd_patrol(
 
     if dry_run:
         if not host_sessions_queried and not deep_scan_refs:
-            latest_host_sessions, _ = _query_host_snapshot_for_patrol(hstore)
-            host_sessions_queried = True
+            _get_dry_run_snapshot()
         for issue_ref in deep_scan_refs:
             _scan_single_issue(issue_ref)
     else:
@@ -1001,7 +1037,7 @@ def cmd_patrol(
                 lock_cm.__exit__(None, None, None)
 
     if not host_sessions_queried:
-        latest_host_sessions, _ = _query_host_snapshot_for_patrol(hstore)
+        _, latest_host_sessions, _, _ = _capture_host_snapshot_for_patrol(hstore)
         host_sessions_queried = True
 
     reminders, new_mgmt_bells = _collect_management_context_reminders(

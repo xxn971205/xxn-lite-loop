@@ -21,6 +21,7 @@ from .engine import (
     is_mainline_confirm_valid,
     is_retro_on,
     loop_next,
+    mainline_targets_drifted,
 )
 from .engine.state import _extract_comment_human_body, resolve_brief_repos
 from .forge import ForgeError
@@ -571,6 +572,11 @@ def _local_key_for_ref(issue_ref: str, fq_or_local_ref: str) -> str:
     return fq_or_local_ref[len(prefix) :] if fq_or_local_ref.startswith(prefix) else fq_or_local_ref
 
 
+def _is_benign_unlanded_mainline_error(err: Any) -> bool:
+    text = str(err or "").strip()
+    return (not text) or ("尚未核实基线" in text and "已真实合入默认分支" in text)
+
+
 def _is_healthy_mainline_wait_issue(folded: FoldedIssue) -> bool:
     """Return True iff the issue is anomaly-free and has valid hydrated mainline targets & matching evidence."""
     if folded.corrupted or folded.reconcile_patrols or _unresolved_reconcile_bell(folded) is not None:
@@ -587,12 +593,23 @@ def _is_healthy_mainline_wait_issue(folded: FoldedIssue) -> bool:
     evidence = folded.issue.get("mainline_evidence")
     if not is_valid_mainline_targets(targets) or not isinstance(evidence, Mapping) or not evidence:
         return False
+    ms = folded.issue.get("mainline_status")
+    if isinstance(ms, Mapping):
+        for err in ms.get("errors") or ():
+            if not _is_benign_unlanded_mainline_error(err):
+                return False
+        ms_repos = ms.get("repos")
+        if isinstance(ms_repos, Mapping):
+            for repo in repos:
+                r_st = ms_repos.get(repo)
+                if isinstance(r_st, Mapping) and not _is_benign_unlanded_mainline_error(r_st.get("error")):
+                    return False
     for repo in repos:
         spec = targets.get(repo)
         ev = evidence.get(repo)
         if not isinstance(spec, Mapping) or not isinstance(ev, Mapping):
             return False
-        if ev.get("baseline_deleted") is True or ev.get("baseline_covers_required") is False:
+        if ev.get("baseline_deleted") is True or ev.get("baseline_covers_required") is not True:
             return False
         live_default = str(ev.get("default_branch") or "").strip()
         live_tip = str(ev.get("baseline_tip") or "").strip()
@@ -736,13 +753,17 @@ def _collect_time_based_reminders_and_handoff(
                     )
                     new_reminded_waits[u_rkey] = now_str
             elif elapsed >= bell_sec:
-                if (
+                ask_is_quiet_mainline = (
                     quiet_mainline_wait_eligible
                     and ask_key.startswith("ask:合并主分支:")
+                    and not mainline_targets_drifted(folded, ask)
+                    and (
+                        ask.get("targets") is None
+                        or ask.get("targets") == folded.issue.get("mainline_targets")
+                    )
                     and _is_healthy_mainline(iref, folded)
-                ):
-                    pass
-                else:
+                )
+                if not ask_is_quiet_mainline:
                     ask_bell_key = f"ask-bell:{iref}:{fq_key}"
                     if ask_bell_key not in prev_bells:
                         reminders.append(

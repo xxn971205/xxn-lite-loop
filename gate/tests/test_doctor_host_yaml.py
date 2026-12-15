@@ -362,6 +362,50 @@ class TestReadonlyDoctor(unittest.TestCase):
         self.assertEqual(text.splitlines()[-1], "下一步：loop help")
         self.assertEqual(check_no_host_call_table(text), [])
 
+    def test_doctor_relative_loop_home_win_style_zero_writes_and_prescreen_cmd_no_echo(self) -> None:
+        from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
+
+        # Relative XXN_LOOP_HOME must still return a structured failure report instead of crashing.
+        rc_rel, rep_rel = run_doctor(
+            config_path=self.outside / ".loop-config.json",
+            tool_probe=_all_tools_ok,
+            cwd=str(self.outside),
+            env={"PATH": os.environ.get("PATH", ""), "XXN_LOOP_HOME": "relative/loop-home"},
+        )
+        self.assertEqual(rc_rel, 1)
+        self.assertFalse(rep_rel["ok"])
+        self.assertEqual(rep_rel["zero_token_patrol"]["mode"], "standard_fallback")
+        self.assertTrue(any(c["name"] == "loop_home" and not c["ok"] for c in rep_rel["checks"]))
+
+        # Proprietary token in XXN_LOOP_PATROL_PRESCREEN_CMD must never echo into doctor JSON output.
+        proprietary_tok = base64.b64decode("dDNfdGhyZWFkX2xhdW5jaA==").decode("ascii")
+        rc_hyg, rep_hyg = run_doctor(
+            config_path=self.outside / ".loop-config.json",
+            tool_probe=_all_tools_ok,
+            cwd=str(self.outside),
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "XXN_LOOP_HOME": str(self.loop_home),
+                "XXN_LOOP_PATROL_PRESCREEN_CMD": f"{proprietary_tok} --mode local",
+            },
+        )
+        self.assertEqual(rc_hyg, 0)
+        dumped = json.dumps(rep_hyg, ensure_ascii=False)
+        self.assertNotIn(proprietary_tok, dumped)
+        self.assertEqual(check_no_host_or_model_binding(dumped, label="doctor_json"), [])
+        self.assertFalse(self.loop_home.exists())
+
+        # On POSIX with Windows-style loop_home, doctor must not fall back to tempdir or touch disk.
+        if os.name != "nt":
+            rc_win, rep_win = run_doctor(
+                config_path=self.outside / ".loop-config.json",
+                tool_probe=_all_tools_ok,
+                cwd=str(self.outside),
+                env={"PATH": os.environ.get("PATH", ""), "XXN_LOOP_HOME": r"C:\Users\demo\.xxn-loop"},
+            )
+            self.assertEqual(rc_win, 0)
+            self.assertEqual(rep_win["zero_token_patrol"]["snapshot"]["path"], None)
+
 
 if __name__ == "__main__":
     unittest.main()

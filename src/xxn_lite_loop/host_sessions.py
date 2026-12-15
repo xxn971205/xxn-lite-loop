@@ -26,7 +26,6 @@ from typing import Any, Literal
 from .forge import HostSessionSnapshot, HostSessionStore, UnavailableHostSessionStore
 from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
-from .write_log import resolve_loop_storage_dir
 
 __all__ = [
     "DEFAULT_HOST_SESSIONS_FILENAME",
@@ -60,7 +59,10 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return None
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _split_windows_command_line(text: str) -> list[str]:
@@ -245,7 +247,17 @@ class FileHostSessionStore:
                 error="H6 宿主会话快照缺少有效的带时区 updated_at 时间戳",
             )
         raw_max_age = data.get("max_age_seconds", DEFAULT_MAX_AGE_SECONDS)
-        if isinstance(raw_max_age, bool) or not isinstance(raw_max_age, (int, float)) or raw_max_age <= 0:
+        if isinstance(raw_max_age, bool) or not isinstance(raw_max_age, (int, float)):
+            return HostSessionSnapshot(
+                trusted=False,
+                sessions={},
+                error=f"H6 宿主会话快照 max_age_seconds 非法：{raw_max_age!r}",
+            )
+        try:
+            max_age_f = float(raw_max_age)
+        except OverflowError:
+            max_age_f = float("inf")
+        if not math.isfinite(max_age_f) or max_age_f <= 0:
             return HostSessionSnapshot(
                 trusted=False,
                 sessions={},
@@ -255,11 +267,11 @@ class FileHostSessionStore:
         if now.tzinfo is None:
             now = now.replace(tzinfo=timezone.utc)
         age = (now.astimezone(timezone.utc) - updated_at).total_seconds()
-        if age > float(raw_max_age):
+        if age > max_age_f:
             return HostSessionSnapshot(
                 trusted=False,
                 sessions={},
-                error=f"H6 宿主会话快照已过期（age={age:.1f}s > max_age_seconds={float(raw_max_age):.1f}s）",
+                error=f"H6 宿主会话快照已过期（age={age:.1f}s > max_age_seconds={max_age_f:.1f}s）",
             )
         if age < -MAX_FUTURE_SKEW_SECONDS:
             return HostSessionSnapshot(
@@ -366,12 +378,17 @@ class FileHostSessionStore:
                     )
             if "transient_grace_seconds" in v and v["transient_grace_seconds"] is not None:
                 tgrace = v["transient_grace_seconds"]
-                if (
-                    isinstance(tgrace, bool)
-                    or not isinstance(tgrace, (int, float))
-                    or not math.isfinite(float(tgrace))
-                    or float(tgrace) < 0
-                ):
+                if isinstance(tgrace, bool) or not isinstance(tgrace, (int, float)):
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照项 {k!r} 的 transient_grace_seconds 非法（需非负有限数字，收到 {tgrace!r}）",
+                    )
+                try:
+                    tgrace_f = float(tgrace)
+                except OverflowError:
+                    tgrace_f = float("inf")
+                if not math.isfinite(tgrace_f) or tgrace_f < 0:
                     return HostSessionSnapshot(
                         trusted=False,
                         sessions={},
@@ -483,19 +500,16 @@ def resolve_host_sessions_path(
         return Path(cfg_path), "config"
 
     if home_dir is None:
-        if env is None or env is os.environ:
-            resolved_home: Path | None = resolve_loop_storage_dir()
-        else:
-            try:
-                raw_home = active_loop_home(env=eff_env)
-            except ValueError:
-                return None, "default"
-            if os.name != "nt" and is_windows_style_path(raw_home):
-                return None, "default"
-            resolved_home = Path(raw_home)
+        try:
+            raw_home = active_loop_home(env=eff_env)
+        except ValueError:
+            return None, "default"
+        if not raw_home or (os.name != "nt" and is_windows_style_path(raw_home)):
+            return None, "default"
+        resolved_home = Path(raw_home)
     else:
         raw_home = str(home_dir)
-        if os.name != "nt" and is_windows_style_path(raw_home):
+        if not raw_home or (os.name != "nt" and is_windows_style_path(raw_home)):
             return None, "default"
         resolved_home = Path(raw_home)
 
