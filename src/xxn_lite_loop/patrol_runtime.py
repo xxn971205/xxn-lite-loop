@@ -14,16 +14,19 @@ from .body_hash import issue_body_sha256
 from .engine import (
     FoldedIssue,
     _is_retro_ended,
+    _unresolved_reconcile_bell,
     all_running_briefs,
     all_unstopped_briefs,
     fold_issue,
+    is_mainline_confirm_valid,
     is_retro_on,
     loop_next,
+    mainline_targets_drifted,
 )
-from .engine.state import _extract_comment_human_body
+from .engine.state import _extract_comment_human_body, resolve_brief_repos
 from .forge import ForgeError
 from .pr_hydration import hydrate_issue_prs
-from .schema import parse_comment_record
+from .schema import is_valid_mainline_targets, parse_comment_record
 from .patrol_store import (
     PATROL_RUNTIME_FILENAME,
     PatrolRuntimeStore,
@@ -82,7 +85,10 @@ def _parse_iso_dt(raw: Any) -> datetime | None:
         return None
     if dt.tzinfo is None:
         return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
 
 
 def _elapsed_seconds_since(iso_ts: Any, *, now_dt: datetime | None = None) -> float:
@@ -564,6 +570,59 @@ def _action_waiting_since(folded: FoldedIssue, act: Mapping[str, Any]) -> str | 
     return None
 
 
+def _local_key_for_ref(issue_ref: str, fq_or_local_ref: str) -> str:
+    prefix = f"{issue_ref}:"
+    return fq_or_local_ref[len(prefix) :] if fq_or_local_ref.startswith(prefix) else fq_or_local_ref
+
+
+def _is_benign_unlanded_mainline_error(err: Any) -> bool:
+    text = str(err or "").strip()
+    return (not text) or ("尚未核实基线" in text and "已真实合入默认分支" in text)
+
+
+def _is_healthy_mainline_wait_issue(folded: FoldedIssue) -> bool:
+    """Return True iff the issue is anomaly-free and has valid hydrated mainline targets & matching evidence."""
+    if folded.corrupted or folded.reconcile_patrols or _unresolved_reconcile_bell(folded) is not None:
+        return False
+    if folded.pending_problems():
+        return False
+    repos = resolve_brief_repos(folded)
+    if not repos:
+        fallback_repo = str(folded.issue.get("repo") or "").strip()
+        repos = [fallback_repo] if fallback_repo else []
+    if not repos:
+        return False
+    targets = folded.issue.get("mainline_targets")
+    evidence = folded.issue.get("mainline_evidence")
+    if not is_valid_mainline_targets(targets) or not isinstance(evidence, Mapping) or not evidence:
+        return False
+    ms = folded.issue.get("mainline_status")
+    if isinstance(ms, Mapping):
+        for err in ms.get("errors") or ():
+            if not _is_benign_unlanded_mainline_error(err):
+                return False
+        ms_repos = ms.get("repos")
+        if isinstance(ms_repos, Mapping):
+            for repo in repos:
+                r_st = ms_repos.get(repo)
+                if isinstance(r_st, Mapping) and not _is_benign_unlanded_mainline_error(r_st.get("error")):
+                    return False
+    for repo in repos:
+        spec = targets.get(repo)
+        ev = evidence.get(repo)
+        if not isinstance(spec, Mapping) or not isinstance(ev, Mapping):
+            return False
+        if ev.get("baseline_deleted") is True or ev.get("baseline_covers_required") is not True:
+            return False
+        live_default = str(ev.get("default_branch") or "").strip()
+        live_tip = str(ev.get("baseline_tip") or "").strip()
+        if live_default != str(spec.get("base_branch") or "").strip():
+            return False
+        if live_tip != str(spec.get("head") or "").strip():
+            return False
+    return True
+
+
 def _collect_time_based_reminders_and_handoff(
     *,
     hydrated_issues: list[dict[str, Any]],
@@ -594,7 +653,21 @@ def _collect_time_based_reminders_and_handoff(
     new_reminded_waits: dict[str, str] = {}
     now_str = now_dt.isoformat()
 
-    for act in next_out.get("actions") or []:
+    actions_list = list(next_out.get("actions") or [])
+    has_any_running_brief = any(all_running_briefs(f) for f in folded_by_ref.values())
+    quiet_mainline_wait_eligible = (
+        (not has_active_findings_or_suspects)
+        and (not actions_list)
+        and (not has_any_running_brief)
+    )
+    healthy_mainline_cache: dict[str, bool] = {}
+
+    def _is_healthy_mainline(iref: str, folded: FoldedIssue) -> bool:
+        if iref not in healthy_mainline_cache:
+            healthy_mainline_cache[iref] = _is_healthy_mainline_wait_issue(folded)
+        return healthy_mainline_cache[iref]
+
+    for act in actions_list:
         iref = str(act.get("issue") or "")
         folded = folded_by_ref.get(iref)
         if folded is None:
@@ -626,6 +699,11 @@ def _collect_time_based_reminders_and_handoff(
         if str(w.get("on") or "") != "搭档":
             continue
         wref = str(w.get("ref") or "")
+        local_wref = _local_key_for_ref(iref, wref)
+        if quiet_mainline_wait_eligible and local_wref.startswith("confirm:ask:合并主分支:"):
+            conf_rec = folded.by_key.get(local_wref)
+            if is_mainline_confirm_valid(folded, conf_rec) and _is_healthy_mainline(iref, folded):
+                continue
         since_ts = _record_timestamp_for_ref(folded, wref)
         elapsed = _elapsed_seconds_since(since_ts, now_dt=now_dt)
         if elapsed < bell_sec:
@@ -678,21 +756,32 @@ def _collect_time_based_reminders_and_handoff(
                     )
                     new_reminded_waits[u_rkey] = now_str
             elif elapsed >= bell_sec:
-                ask_bell_key = f"ask-bell:{iref}:{fq_key}"
-                if ask_bell_key not in prev_bells:
-                    reminders.append(
-                        {
-                            "type": "bell_reminder",
-                            "to": "搭档",
-                            "issue": iref,
-                            "fq_key": fq_key,
-                            "ref": fq_key,
-                            "ask": ask_key,
-                            "elapsed_minutes": round(elapsed / 60.0, 1),
-                            "message": f"待您确认 {fq_key} 已落账 {round(elapsed / 60.0, 1)} 分钟无人答复，补敲搭档提醒转告",
-                        }
+                ask_is_quiet_mainline = (
+                    quiet_mainline_wait_eligible
+                    and ask_key.startswith("ask:合并主分支:")
+                    and not mainline_targets_drifted(folded, ask)
+                    and (
+                        ask.get("targets") is None
+                        or ask.get("targets") == folded.issue.get("mainline_targets")
                     )
-                    new_reminded_bells[ask_bell_key] = now_str
+                    and _is_healthy_mainline(iref, folded)
+                )
+                if not ask_is_quiet_mainline:
+                    ask_bell_key = f"ask-bell:{iref}:{fq_key}"
+                    if ask_bell_key not in prev_bells:
+                        reminders.append(
+                            {
+                                "type": "bell_reminder",
+                                "to": "搭档",
+                                "issue": iref,
+                                "fq_key": fq_key,
+                                "ref": fq_key,
+                                "ask": ask_key,
+                                "elapsed_minutes": round(elapsed / 60.0, 1),
+                                "message": f"待您确认 {fq_key} 已落账 {round(elapsed / 60.0, 1)} 分钟无人答复，补敲搭档提醒转告",
+                            }
+                        )
+                        new_reminded_bells[ask_bell_key] = now_str
 
             eff_last_reminded = new_reminded_waits.get(u_rkey) or prev_waits.get(u_rkey)
             anchor_dt = _parse_iso_dt(eff_last_reminded) or asked_dt or now_dt

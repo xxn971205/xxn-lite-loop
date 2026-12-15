@@ -1153,6 +1153,72 @@ class TestLoopHelpWizard(unittest.TestCase):
                 )
                 self.assertTrue(ok, f"guard blocked `loop help --method --bundle` for role={role!r}: {reason}")
 
+    def test_te2_help_patrol_capability_three_states_and_clean_plain_text(self) -> None:
+        from datetime import datetime, timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            work = root / "non-git-dir"
+            work.mkdir()
+            snap_file = root / "sessions.json"
+
+            # 1) standard_fallback (no snapshot, no prescreen)
+            env_base = {"XXN_LOOP_HOME": str(home), "XXN_LOOP_PATROL_PRESCREEN_CMD": "", "XXN_LOOP_HOST_SESSIONS": ""}
+            rc_j1, out_j1, err_j1 = _run_loop_cli(["help", "--json"], cwd=work, env_overrides=env_base)
+            rc_t1, out_t1, err_t1 = _run_loop_cli(["help"], cwd=work, env_overrides=env_base)
+            self.assertEqual(rc_j1, 0, err_j1)
+            self.assertEqual(rc_t1, 0, err_t1)
+            p1 = json.loads(out_j1)
+            self.assertEqual(p1["patrol_capability"]["mode"], "standard_fallback")
+            self.assertFalse(p1["patrol_capability"]["snapshot_trusted"])
+            self.assertNotIn("0-token", p1["plain_summary"].lower())
+            self.assertIn("巡检能力：", out_t1)
+            self.assertNotIn("H6", out_t1)
+            _assert_no_internal_leaks_or_host_bindings(self, p1, root)
+            self.assertIsNone(_INTERNAL_CODE_LEAK_RE.search(out_t1))
+            self.assertEqual(check_no_host_or_model_binding(_scrub_dynamic_skill_roots(out_t1, default_skill_roots())), [])
+            self.assertFalse(home.exists())
+
+            # 2) snapshot_only (trusted CLI snapshot, no prescreen)
+            snap_file.write_text(
+                json.dumps(
+                    {
+                        "v": 1,
+                        "trusted": True,
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                        "max_age_seconds": 300,
+                        "sessions": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_j2, out_j2, err_j2 = _run_loop_cli(
+                ["--host-sessions", str(snap_file), "help", "--json"], cwd=work, env_overrides=env_base
+            )
+            self.assertEqual(rc_j2, 0, err_j2)
+            p2 = json.loads(out_j2)
+            self.assertEqual(p2["patrol_capability"]["mode"], "snapshot_only")
+            self.assertEqual(p2["patrol_capability"]["snapshot_source"], "cli")
+            self.assertTrue(p2["patrol_capability"]["snapshot_trusted"])
+
+            # 3) zero_token_ready (trusted snapshot + executable prescreen command)
+            env_ready = {**env_base, "XXN_LOOP_PATROL_PRESCREEN_CMD": f'"{sys.executable}"'}
+            rc_j3, out_j3, err_j3 = _run_loop_cli(
+                ["--host-sessions", str(snap_file), "help", "--json"], cwd=work, env_overrides=env_ready
+            )
+            rc_t3, out_t3, err_t3 = _run_loop_cli(
+                ["--host-sessions", str(snap_file), "help"], cwd=work, env_overrides=env_ready
+            )
+            self.assertEqual(rc_j3, 0, err_j3)
+            self.assertEqual(rc_t3, 0, err_t3)
+            p3 = json.loads(out_j3)
+            self.assertEqual(p3["patrol_capability"]["mode"], "zero_token_ready")
+            self.assertTrue(p3["patrol_capability"]["prescreen_executable"])
+            self.assertIn("巡检能力：已就绪", out_t3)
+            self.assertNotIn("H6", out_t3)
+            _assert_no_internal_leaks_or_host_bindings(self, p3, root)
+
 
 if __name__ == "__main__":
     unittest.main()

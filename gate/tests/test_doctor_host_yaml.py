@@ -312,6 +312,194 @@ class TestReadonlyDoctor(unittest.TestCase):
         self.assertTrue(payload["readonly"])
         self.assertNotIn("host_yaml_path", payload)
         self.assertNotIn("capabilities", payload)
+        self.assertIn("zero_token_patrol", payload)
+        zt_chk = next(c for c in payload["checks"] if c["name"] == "zero_token_patrol")
+        self.assertTrue(zt_chk["ok"])
+        self.assertEqual(zt_chk["mode"], "standard_fallback")
+
+    def test_doctor_zero_token_patrol_passes_cli_host_sessions_and_never_fails_ok(self) -> None:
+        from datetime import datetime, timezone
+
+        snap_path = self.root / "custom-sessions.json"
+        snap_path.write_text(
+            json.dumps(
+                {
+                    "v": 1,
+                    "trusted": True,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "max_age_seconds": 300,
+                    "sessions": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "XXN_LOOP_HOME": str(self.loop_home),
+            "XXN_LOOP_PATROL_PRESCREEN_CMD": str(self.root / "nonexistent-prescreen-bin"),
+        }
+        out_json = io.StringIO()
+        out_txt = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            doctor_mod, "_default_tool_probe", side_effect=lambda name: True
+        ):
+            with redirect_stdout(out_json):
+                rc_j = loop_mod.main(["--host-sessions", str(snap_path), "doctor", "--json"])
+            with redirect_stdout(out_txt):
+                rc_t = loop_mod.main(["--host-sessions", str(snap_path), "doctor", "--format", "text"])
+        self.assertEqual(rc_j, 0)
+        self.assertEqual(rc_t, 0)
+        payload = json.loads(out_json.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["zero_token_patrol"]["mode"], "snapshot_only")
+        self.assertEqual(payload["zero_token_patrol"]["snapshot"]["source"], "cli")
+        self.assertTrue(payload["zero_token_patrol"]["snapshot"]["trusted"])
+        self.assertFalse(payload["zero_token_patrol"]["prescreen"]["executable"])
+        zt_chk = next(c for c in payload["checks"] if c["name"] == "zero_token_patrol")
+        self.assertTrue(zt_chk["ok"])
+        text = out_txt.getvalue()
+        self.assertIn("0-Token 巡检探测：mode=snapshot_only", text)
+        self.assertEqual(text.splitlines()[-1], "下一步：loop help")
+        self.assertEqual(check_no_host_call_table(text), [])
+
+    def test_doctor_relative_loop_home_win_style_zero_writes_and_prescreen_cmd_no_echo(self) -> None:
+        from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
+
+        # Relative XXN_LOOP_HOME must still return a structured failure report instead of crashing.
+        rc_rel, rep_rel = run_doctor(
+            config_path=self.outside / ".loop-config.json",
+            tool_probe=_all_tools_ok,
+            cwd=str(self.outside),
+            env={"PATH": os.environ.get("PATH", ""), "XXN_LOOP_HOME": "relative/loop-home"},
+        )
+        self.assertEqual(rc_rel, 1)
+        self.assertFalse(rep_rel["ok"])
+        self.assertEqual(rep_rel["zero_token_patrol"]["mode"], "standard_fallback")
+        self.assertTrue(any(c["name"] == "loop_home" and not c["ok"] for c in rep_rel["checks"]))
+
+        # Proprietary token in XXN_LOOP_PATROL_PRESCREEN_CMD must never echo into doctor JSON output.
+        proprietary_tok = base64.b64decode("dDNfdGhyZWFkX2xhdW5jaA==").decode("ascii")
+        rc_hyg, rep_hyg = run_doctor(
+            config_path=self.outside / ".loop-config.json",
+            tool_probe=_all_tools_ok,
+            cwd=str(self.outside),
+            env={
+                "PATH": os.environ.get("PATH", ""),
+                "XXN_LOOP_HOME": str(self.loop_home),
+                "XXN_LOOP_PATROL_PRESCREEN_CMD": f"{proprietary_tok} --mode local",
+            },
+        )
+        self.assertEqual(rc_hyg, 0)
+        dumped = json.dumps(rep_hyg, ensure_ascii=False)
+        self.assertNotIn(proprietary_tok, dumped)
+        self.assertEqual(check_no_host_or_model_binding(dumped, label="doctor_json"), [])
+        self.assertFalse(self.loop_home.exists())
+
+        # On POSIX with Windows-style loop_home, doctor must not fall back to tempdir or touch disk.
+        if os.name != "nt":
+            rc_win, rep_win = run_doctor(
+                config_path=self.outside / ".loop-config.json",
+                tool_probe=_all_tools_ok,
+                cwd=str(self.outside),
+                env={"PATH": os.environ.get("PATH", ""), "XXN_LOOP_HOME": r"C:\Users\demo\.xxn-loop"},
+            )
+            self.assertEqual(rc_win, 0)
+            self.assertEqual(rep_win["zero_token_patrol"]["snapshot"]["path"], None)
+
+    def test_doctor_degrades_gracefully_on_unreadable_patrol_probe_paths(self) -> None:
+        from contextlib import nullcontext
+        from datetime import datetime, timezone
+        import stat
+
+        valid_snap = self.root / "valid-sessions.json"
+        valid_snap.write_text(
+            json.dumps(
+                {
+                    "v": 1,
+                    "trusted": True,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "max_age_seconds": 300,
+                    "sessions": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            valid_script = self.root / "valid-prescreen.cmd"
+            valid_script.write_text("@echo off\r\nexit /b 10\r\n", encoding="utf-8")
+        else:
+            valid_script = self.root / "valid-prescreen.sh"
+            valid_script.write_text("#!/bin/sh\nexit 10\n", encoding="utf-8")
+            valid_script.chmod(valid_script.stat().st_mode | stat.S_IXUSR)
+
+        locked_dir = self.root / "locked-dir"
+        locked_dir.mkdir()
+        locked_prescreen = locked_dir / "prescreen.sh"
+        locked_snap = locked_dir / "host-sessions.json"
+        locked_prescreen.write_text("#!/bin/sh\nexit 10\n", encoding="utf-8")
+        locked_snap.write_text("{}", encoding="utf-8")
+
+        can_chmod_lock = os.name != "nt" and (not hasattr(os, "geteuid") or os.geteuid() != 0)
+        try:
+            if can_chmod_lock:
+                locked_dir.chmod(0o000)
+
+            orig_is_file = Path.is_file
+
+            def _is_file_with_locked_error(p: Path) -> bool:
+                if p in {locked_prescreen, locked_snap}:
+                    raise PermissionError(f"permission denied: {p}")
+                return orig_is_file(p)
+
+            patch_ctx = (
+                nullcontext()
+                if can_chmod_lock
+                else mock.patch.object(Path, "is_file", autospec=True, side_effect=_is_file_with_locked_error)
+            )
+            with patch_ctx:
+                # Case 1: unreadable prescreen path + valid snapshot -> rc=0, ok=True, snapshot_only.
+                env1 = {
+                    "PATH": os.environ.get("PATH", ""),
+                    "XXN_LOOP_HOME": str(self.loop_home),
+                    "XXN_LOOP_PATROL_PRESCREEN_CMD": str(locked_prescreen),
+                }
+                out1 = io.StringIO()
+                err1 = io.StringIO()
+                with mock.patch.dict(os.environ, env1, clear=True), mock.patch.object(
+                    doctor_mod, "_default_tool_probe", side_effect=lambda _n: True
+                ), redirect_stdout(out1), redirect_stderr(err1):
+                    rc1 = loop_mod.main(["--host-sessions", str(valid_snap), "doctor", "--json"])
+                self.assertEqual(rc1, 0, err1.getvalue())
+                p1 = json.loads(out1.getvalue())
+                self.assertTrue(p1["ok"])
+                self.assertEqual(p1["zero_token_patrol"]["mode"], "snapshot_only")
+                self.assertTrue(p1["zero_token_patrol"]["prescreen"]["configured"])
+                self.assertFalse(p1["zero_token_patrol"]["prescreen"]["executable"])
+                self.assertTrue(p1["zero_token_patrol"]["snapshot"]["trusted"])
+
+                # Case 2: unreadable snapshot path + valid prescreen -> rc=0, ok=True, standard_fallback.
+                env2 = {
+                    "PATH": os.environ.get("PATH", ""),
+                    "XXN_LOOP_HOME": str(self.loop_home),
+                    "XXN_LOOP_PATROL_PRESCREEN_CMD": str(valid_script),
+                }
+                out2 = io.StringIO()
+                err2 = io.StringIO()
+                with mock.patch.dict(os.environ, env2, clear=True), mock.patch.object(
+                    doctor_mod, "_default_tool_probe", side_effect=lambda _n: True
+                ), redirect_stdout(out2), redirect_stderr(err2):
+                    rc2 = loop_mod.main(["--host-sessions", str(locked_snap), "doctor", "--json"])
+                self.assertEqual(rc2, 0, err2.getvalue())
+                p2 = json.loads(out2.getvalue())
+                self.assertTrue(p2["ok"])
+                self.assertEqual(p2["zero_token_patrol"]["mode"], "standard_fallback")
+                self.assertTrue(p2["zero_token_patrol"]["prescreen"]["executable"])
+                self.assertFalse(p2["zero_token_patrol"]["snapshot"]["exists"])
+                self.assertFalse(p2["zero_token_patrol"]["snapshot"]["trusted"])
+                self.assertTrue(p2["zero_token_patrol"]["snapshot"]["error"])
+        finally:
+            if can_chmod_lock:
+                locked_dir.chmod(0o700)
 
 
 if __name__ == "__main__":

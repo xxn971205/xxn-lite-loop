@@ -1,21 +1,23 @@
 # 巡检方法论（默认）
 
-## 1. 分层能力探测（严禁绑定单一宿主）
+## 1. 分层能力探测与快照质量护栏（严禁绑定单一宿主）
 
 1. **有脚本跑脚本**：优先运行本机已配置的只读探测脚本，汇总当前活跃会话为标准快照；巡检优先遵循本机 `<loop_home>/methods/patrol.md` 与 `common.md` 个人覆盖，缺失回退随包默认。
 2. **有数据源读数据源**：无现成脚本时，读取运行环境提供的只读会话状态数据源生成标准快照。
 3. **有会话读会话**：借助当前宿主只读会话查询能力整理真实在跑会话，生成标准快照。
    - 以上三层统一把真实快照喂给 `loop --host-sessions <快照文件> patrol`（全局选项 `--host-sessions` 须写在子命令之前，也可用 `XXN_LOOP_HOST_SESSIONS`）；绝不编造或猜测未核实的会话状态。
+   - 采集简报键须扫描多行首消息全文（严禁只扫首行截断）；若快照扫描范围不完整或未复核，必须标注 `probe_meta`（`incomplete=true` 或 `verified=false`）交脚本 fail-closed 拒收，绝不充当可信快照。
+   - 若会话前台暂歇但仍有活跃后台任务，如实填写 `background_active` 或 `active_background_tasks`；刚切换退出的会话可提供 `transient_grace_seconds` 与 `state_changed_at` 避免瞬态误判。
    - 中性快照 JSON 示例（`updated_at` 须带时区且未超 `max_age_seconds`，state 仅取 `"running"` 或 `"exited"`）：`{"v":1,"trusted":true,"updated_at":"2026-12-01T10:15:00+08:00","max_age_seconds":300,"sessions":{"owner/repo#1:brief:3.1#1":{"state":"running","last_activity_at":"2026-12-01T10:15:00+08:00"}}}`。
 4. **零数据源兜底**：无任何可用数据源时严禁伪造快照，直接运行 `loop patrol`，由脚本按台账超期阈值输出 `unverified_session_stale` 提醒，绝不记无持证 `失联`。
 
 ## 2. 周期节制与 0-token 预筛优先
 
-- 若运行环境支持 0-token 定时触发或外部轻预筛，优先用于唤醒前筛查，无变化不耗模型轮次。
+- 若运行环境支持 0-token 定时触发或外部轻预筛（`XXN_LOOP_PATROL_PRESCREEN_CMD`：0 唤醒、10 静默跳过、其他 fail-safe 降级），优先用于唤醒前筛查，无变化不耗模型轮次。
 - 无 0-token 预筛时，严格按 `patrol.interval_minutes`（默认 15 分钟，合法范围 5–120 分钟）周期运行，严禁短间隔高频自刷；代码交付/修复会话不等远端 PR CI 即异步交回，巡检只关注失联、超期、偏离与对账。
 
-## 3. 预演、执行、通知与退场底线
+## 3. 预检二次核实、静默降噪与退场底线
 
-- 明确区分只读预演 `loop patrol --dry-run`（绝不写缓存与台账）与正式执行 `loop patrol`（可复用已结束与待接管指纹缓存并落盘发现）。
-- 仅当存在真实发现、待处理提醒或退场移交 `partner_handoff_user_waits` 时才通知搭档或调度；无异常保持静默不打扰。
+- 明确区分只读预演 `loop patrol --dry-run`（绝不写缓存与台账）与正式执行 `loop patrol`（可复用已结束与待接管指纹缓存并落盘发现）；发现待落账 `失联` 须先预检再逐条二次核实真实会话与台账，确认后再落账。
+- 仅当存在真实发现、待处理提醒或退场移交 `partner_handoff_user_waits` 时才通知搭档或调度；无异常或仅剩健康主干等待态时保持静默，不循环空唤。
 - 仅当全仓扫描返回 `patrol_should_stop=true`（单需求过滤不得退场）且复查一次确认仍无活跃会话与待办时，移交剩余 `partner_handoff_user_waits` 并自行退场。
