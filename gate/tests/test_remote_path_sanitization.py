@@ -315,7 +315,6 @@ class TestSourceEliminations(unittest.TestCase):
             self.assertTrue(Path(loaded["common_path"]).is_file())
             self.assertTrue(Path(loaded["stage_path"]).is_file())
 
-            # Brief rendering emits ONLY logical/relative asset labels, zero local paths
             forge = FakeForge(root / "store.json")
             iss = forge.create_issue("team/app", "测试需求", VALID_DESIGN_MD, "alice", ["loop"])
             folded = fold_issue(iss, "alice")
@@ -330,10 +329,14 @@ class TestSourceEliminations(unittest.TestCase):
                 repo_dir=repo_dir,
             )
             self.assertEqual(find_local_machine_path_leaks(body), [], f"Brief leaked local path:\n{body}")
-            self.assertIn("资产：<loop_home>/methods/common.md", body)
-            self.assertIn("资产：methods/delivery.md", body)
-            self.assertIn("资产：.xxn-loop/hints.md", body)
-            self.assertIn("资产：<loop_home>/hints.md", body)
+            self.assertIn("`loop help --method common`", body)
+            self.assertIn("`loop help --method delivery`", body)
+            self.assertIn("<loop_home>/methods/", body)
+            self.assertIn(".xxn-loop/hints.md", body)
+            self.assertIn("<loop_home>/hints.md", body)
+            self.assertNotIn("个人通用方法论正文", body)
+            self.assertNotIn("个人提示词正文", body)
+            self.assertNotIn("仓库提示词正文", body)
 
     def test_cmd_design_and_receipt_omit_origin_writes_logical_origin(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -985,9 +988,10 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     self.assertIn("本机绝对/临时路径泄漏", str(ctx_err.exception))
                     self.assertEqual(spy.write_calls, [])
 
-                # cmd_brief with leaking personal hints.md -> 0 ensure_baseline_branch & 0 add_comment
                 loop_home = Path(env["XXN_LOOP_HOME"])
                 (loop_home / "hints.md").write_text("个人提示：查看 /Users/alice/private.md", encoding="utf-8")
+                (loop_home / "methods").mkdir(parents=True, exist_ok=True)
+                (loop_home / "methods" / "delivery.md").write_text("个人方法：/Users/alice/secret-method.md", encoding="utf-8")
                 record_entry(
                     forge, cfg, ref, "plan",
                     {
@@ -1013,7 +1017,7 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     management_command=("run", None),
                 )
                 spy.write_calls.clear()
-                args_brief = argparse.Namespace(
+                args_brief_clean = argparse.Namespace(
                     issue=ref,
                     action=None,
                     key=None,
@@ -1027,8 +1031,32 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     repos=None,
                     json=True,
                 )
+                out_clean = io.StringIO()
+                with _chdir(roles["调度"]), redirect_stdout(out_clean):
+                    rc_clean = cmd_brief(args_brief_clean, spy, cfg, write_log=wl)
+                self.assertEqual(rc_clean, 0)
+                brief_payload = json.loads(out_clean.getvalue())
+                self.assertNotIn("/Users/alice/private.md", brief_payload["brief"])
+                self.assertNotIn("/Users/alice/secret-method.md", brief_payload["brief"])
+                self.assertEqual(find_local_machine_path_leaks(brief_payload["brief"]), [])
+
+                spy.write_calls.clear()
+                args_brief_leak = argparse.Namespace(
+                    issue=ref,
+                    action=None,
+                    key=None,
+                    stage="3.1",
+                    attempt=2,
+                    session="阶段",
+                    title="核心实现 /Users/alice/private.md",
+                    refs="plan:v1",
+                    workdir=None,
+                    branch=None,
+                    repos=None,
+                    json=True,
+                )
                 with _chdir(roles["调度"]), self.assertRaises(ValidationError) as ctx_err:
-                    cmd_brief(args_brief, spy, cfg, write_log=wl)
+                    cmd_brief(args_brief_leak, spy, cfg, write_log=wl)
                 self.assertIn("本机绝对/临时路径泄漏", str(ctx_err.exception))
                 self.assertEqual(spy.write_calls, [])
 

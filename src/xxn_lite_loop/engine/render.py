@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ..design_validate import compute_design_hashes, extract_test_expectations
+from ..design_validate import ValidationError, compute_design_hashes, extract_test_expectations
 from ..follow import resolve_follow_brief_metadata
 from ..forge import format_fq_key
-from ..messages import COMPACTION_REREAD_CLAUSE, load_hints
+from ..messages import COMPACTION_REREAD_CLAUSE
 from ..paths import (
     active_loop_home,
     is_delivery_substage,
@@ -102,6 +103,11 @@ def render_ledger_body(folded: FoldedIssue) -> str:
 
 
 METHODS_REPO_DIR = Path(__file__).resolve().parent.parent / "methods"
+METHOD_NAMES: tuple[str, ...] = (
+    "common", "partner", "scheduler", "patrol",
+    "intake", "planning", "delivery", "fix",
+    "verification", "release", "retro", "ruling", "follow",
+)
 
 
 def _stage_method_filename(session: str, unit_id: str) -> str:
@@ -126,6 +132,67 @@ def _stage_method_filename(session: str, unit_id: str) -> str:
     return "delivery.md"
 
 
+def _resolve_user_methods_dir(
+    loop_home: str | Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    try:
+        home_str = str(loop_home) if loop_home is not None else active_loop_home(env=env)
+        if home_str and not (os.name != "nt" and is_windows_style_path(home_str)):
+            return Path(home_str) / "methods"
+    except ValueError:
+        return None
+    return None
+
+
+def resolve_method_file(
+    name: str,
+    *,
+    loop_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[Path, str, str]:
+    """Resolve one built-in method Markdown file (personal `<loop_home>/methods/` override > bundled default)."""
+    if not isinstance(name, str) or name not in METHOD_NAMES:
+        raise ValidationError(
+            f"非法方法论名称：{name!r}（仅支持去掉 .md 后缀的 13 份内置名称：{', '.join(METHOD_NAMES)}）"
+        )
+    filename = f"{name}.md"
+    user_methods_dir = _resolve_user_methods_dir(loop_home=loop_home, env=env)
+    if user_methods_dir is not None:
+        user_file = user_methods_dir / filename
+        if user_file.is_symlink() or user_file.exists():
+            resolved_dir = user_methods_dir.resolve()
+            resolved_file = user_file.resolve()
+            if not resolved_file.is_relative_to(resolved_dir):
+                raise ValidationError(f"个人方法论符号链接越界：{user_file}")
+            if not user_file.is_file():
+                raise OSError(f"个人方法论路径不可读取（非普通文件或悬空链接）：{user_file}")
+            return resolved_file, "个人", user_file.read_text(encoding="utf-8")
+
+    repo_file = METHODS_REPO_DIR / filename
+    if repo_file.is_symlink() or repo_file.exists():
+        resolved_repo_dir = METHODS_REPO_DIR.resolve()
+        resolved_repo = repo_file.resolve()
+        if not resolved_repo.is_relative_to(resolved_repo_dir):
+            raise ValidationError(f"随包方法论符号链接越界：{repo_file}")
+        if not repo_file.is_file():
+            raise FileNotFoundError(f"随包方法论路径不可读取：{repo_file}")
+        return resolved_repo, "默认", repo_file.read_text(encoding="utf-8")
+    raise FileNotFoundError(f"未找到默认方法论文件：{repo_file}")
+
+
+def read_method_markdown(
+    name: str,
+    *,
+    loop_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Read one method Markdown text strictly read-only for `loop help --method <name>`."""
+    _, _, text = resolve_method_file(name, loop_home=loop_home, env=env)
+    return text
+
+
 def load_methods_for_unit(
     session: str,
     unit_id: str,
@@ -133,23 +200,14 @@ def load_methods_for_unit(
 ) -> dict[str, Any]:
     """Load common.md and <stage-or-session>.md.
     If <loop_home>/methods/<name> exists, it replaces the repo default whole-file."""
-    user_methods_dir: Path | None = None
-    try:
-        home_str = loop_home if loop_home is not None else active_loop_home()
-        if home_str and not (os.name != "nt" and is_windows_style_path(home_str)):
-            user_methods_dir = Path(home_str) / "methods"
-    except ValueError:
-        user_methods_dir = None
 
     def _load_one(filename: str) -> tuple[str, str, str]:
-        if user_methods_dir is not None:
-            user_file = user_methods_dir / filename
-            if user_file.is_file():
-                return str(user_file), "个人", user_file.read_text(encoding="utf-8").strip()
-        repo_file = METHODS_REPO_DIR / filename
-        if repo_file.is_file():
-            return str(repo_file), "默认", repo_file.read_text(encoding="utf-8").strip()
-        return str(repo_file), "缺失", ""
+        name = filename.removesuffix(".md")
+        try:
+            path, source, text = resolve_method_file(name, loop_home=loop_home)
+            return str(path), source, text.strip()
+        except FileNotFoundError:
+            return str(METHODS_REPO_DIR / filename), "缺失", ""
 
     stage_fname = _stage_method_filename(session, unit_id)
     common_path, common_source, common_text = _load_one("common.md")
@@ -180,20 +238,6 @@ def _format_design_info(folded: FoldedIssue) -> str:
     return f"v{folded.design['version']} (hash={full_h}, design_hash={d_h}, te_hash={t_h})"
 
 
-def _logical_method_asset_ref(filename: str, source: str) -> str:
-    if source == "个人":
-        return f"<loop_home>/methods/{filename}"
-    return f"methods/{filename}"
-
-
-def _logical_hint_asset_ref(source: str) -> str:
-    if source == "仓库":
-        return ".xxn-loop/hints.md"
-    if source == "个人":
-        return "<loop_home>/hints.md"
-    return "hints.md"
-
-
 def _render_methods_block(
     session: str,
     unit_id: str,
@@ -201,10 +245,9 @@ def _render_methods_block(
     loop_home: str | None = None,
     repo_dir: str | Path | None = None,
 ) -> str:
-    m = load_methods_for_unit(session, unit_id, loop_home=loop_home)
-    hints = load_hints(repo_dir=repo_dir, loop_home=loop_home)
-    common_ref = _logical_method_asset_ref(m["common_file"], m["common_source"])
-    stage_ref = _logical_method_asset_ref(m["stage_file"], m["stage_source"])
+    del loop_home, repo_dir
+    stage_fname = _stage_method_filename(session, unit_id)
+    stage_name = stage_fname.removesuffix(".md")
     lines = [
         f"档位：{tier}（三档：直行 / 定型 / 实证）",
         "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
@@ -212,20 +255,76 @@ def _render_methods_block(
         "个人 `common.md` 优先于个人 `<阶段>.md`（除非个人 `<阶段>.md` 写明「本阶段例外：」）；"
         "个人 `<阶段>.md` 优先于默认 `common.md`。",
         "冲突声明：全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准。",
-        f"--- 方法论：{m['common_file']}（来源：{m['common_source']}，资产：{common_ref}） ---",
-        m["common_text"] or "（空）",
-        f"--- 方法论：{m['stage_file']}（来源：{m['stage_source']}，资产：{stage_ref}） ---",
-        m["stage_text"] or "（空）",
+        f"方法论按需读取（个人覆盖优先、缺失回退随包默认；正文不内联进共享简报）："
+        f"`loop help --method common`（`common.md`）、`loop help --method {stage_name}`（`{stage_fname}`）。",
+        "提示词边界（`hints.md`）：仅作提醒，冲突时让位于 Loop 规范与工程规范；"
+        "正文不内联进共享简报，按需在本机读取仓库 `.xxn-loop/hints.md` 或个人 `<loop_home>/hints.md`。",
     ]
-    if hints:
-        lines.append("提示词说明：以下 hints.md 仅作提醒，若与 Loop 规范或工程规范冲突一律让位于前两者。")
-        for h_item in hints:
-            hint_ref = _logical_hint_asset_ref(h_item["source"])
-            lines.append(f"--- 提示词：hints.md（来源：{h_item['source']}，资产：{hint_ref}） ---")
-            lines.append(h_item["content"])
-    else:
-        lines.append("提示词（hints.md）：无（零个人配置默认运行）。")
     return "\n".join(lines)
+
+
+def _format_review_limit_clause(plan: Mapping[str, Any] | None) -> str:
+    raw = plan.get("review_limit") if isinstance(plan, Mapping) else None
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        return (
+            f"评审轮次上限：当前生效路线为 {raw} 轮（第 {raw} 轮通过且 blocking=0 仍可交 `status: 完成`；"
+            f"第 {raw} 轮未通过或出现第 {raw + 1} 轮即永久锁定本 attempt，仅可交 `status: 卡住` 并附全量连续评审，且裁决仅允许 `超出授权`）。"
+        )
+    return "评审轮次上限：当前生效路线未设上限（非迟到完成回执仍须附非空、轮次连续且最新一轮 `pass: true, blocking: 0` 的 `reviews`）。"
+
+
+def _format_unit_protocol_clauses(
+    session: str,
+    unit_id: str,
+    *,
+    issue_ref: str,
+    fq_brief_key: str,
+    plan: Mapping[str, Any] | None,
+    push_branch: str | None = None,
+) -> str:
+    if session == "裁决":
+        return "裁决硬契约：禁止手写公共字段 `by`；子代理不写 Git、不对外说话；不改业务代码或路线。"
+    if session == "跟进":
+        return (
+            "五不红线：只读、不写代码、不改环境数据、不改计划、不私自承诺；子代理不写 Git、不回群。"
+            f"受控发群与看图：对外回复仅经 `loop follow send --issue {issue_ref} --group '<群名>' --file 回复稿.md --scenario '<场景>'`"
+            "（按实际场景选 `normal` / `need-confirm` / `defect-triage` / `tech-sync`，禁直调外部发群命令），"
+            f"看图仅经 `loop follow fetch-media --issue {issue_ref} --message-id '<消息ID>' --file-key '<文件键>'`，"
+            f"拉取前查 `loop follow cursor --issue {issue_ref} --json`；禁止手写公共字段 `by`。"
+        )
+    if is_merge_unit(unit_id):
+        target_branch = push_branch or "loopwork/..."
+        if is_fix_batch_unit(unit_id):
+            receipt_clause = (
+                "回执硬契约：`delivery_pr` 由交回命令自动读取平台 PR 填充，严禁手写 `delivery_pr` 或公共字段 `by`；"
+                "无独立审稿子命令，逐轮评审/非作者实证结论须写入 `reviews` 列表，"
+                "且 `fixes` 逐题标明 `修好`/`没修好`（全未修好交 `status: 卡住`）随回执原子落盘。"
+            )
+        else:
+            receipt_clause = (
+                "回执硬契约：`delivery_pr` 由交回命令自动读取平台 PR 填充，严禁手写 `delivery_pr` 或公共字段 `by`；"
+                "无独立审稿子命令，逐轮评审/非作者实证结论须写入 `reviews` 列表随回执原子落盘。"
+            )
+        return (
+            f"代码交付协议：在独立 linked worktree 先认领并从需求基线提交起步，推送干活分支统一用 `git push origin HEAD:refs/heads/{target_branch}`"
+            "（禁直推默认分支或 `loop/*` 基线，禁私自合并 PR），"
+            f"再用 `loop pr create --brief {fq_brief_key} --title '<标题>'` 创建或幂等复用指向需求基线 `loop/*` 的 PR（禁直调裸平台建 PR 命令）。"
+            "推送、建/复用 PR 且完成本地快检与非作者独立实证后即交回，勿在交付/修复会话内同步等待远端 PR CI（远端 required CI 门禁由调度合并入口校验）；"
+            "由调度确认并合并交回时的提交，算同一次 attempt。"
+            f"{receipt_clause}"
+            f"{_format_review_limit_clause(plan)}"
+        )
+
+    base = "回执硬契约：严禁手写公共字段 `by`；本单元为非代码轻量会话，严禁修改业务代码或推送提交。"
+    if unit_id in {"1", "2"}:
+        return base + "设计正文须随回执 `design` 字段或 `--design-file` 一并原子交回，禁止直接调用 `loop design`。"
+    if unit_id == "4":
+        return base + "发现的问题与复测更新须随回执 `problems` 列表一并原子交回（禁止直接调用 `loop problem`）；有效问题台账仍有待修/有争议/改设计项时严禁交 `result: 通过`。"
+    if unit_id == "5":
+        return base + "本单元仅整理主干合并五要素材料与上线/回滚清单并经回执交回，严禁私自合入默认分支或执行生产发布。"
+    if unit_id == "6":
+        return base + "本单元仅采集指标与归因建议并经回执交回，严禁私改业务代码、历史台账或执行 `loop retro apply`。"
+    return base
 
 
 def render_brief_body(
@@ -253,10 +352,10 @@ def render_brief_body(
     brief_key = f"brief:{unit_id}#{attempt}"
     fq_brief_key = format_fq_key(issue_ref, brief_key)
     workspace_mode = "worktree" if is_merge_unit(unit_id) else "light"
-    mode_hint = "" if workspace_mode == "worktree" else "（轻量认领，禁自造多余 worktree 或干活分支）"
+    mode_hint = "" if workspace_mode == "worktree" else "（轻量认领，禁自造多余 worktree）"
     claim_part = f"仓库：{repos_str} | 认领：`loop claim --brief {fq_brief_key}`{mode_hint}"
     multi_repo_extra = (
-        f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 `loop claim --brief {fq_brief_key} --join <根认领 ID>`。"
+        f"多仓需求：目标仓认领后，其余参与仓在各自 worktree 执行 `loop claim --brief {fq_brief_key} --join '<根认领ID>'`。"
         if len(brief_repos) > 1
         else ""
     )
@@ -274,15 +373,23 @@ def render_brief_body(
         allowed_str = "、".join(sorted(policy["allowed_outcomes"]))
         opts_str = " / ".join(policy["ask_options"])
         design_part = f"；设计版本 {design_info}" if folded.design else ""
+        ruling_protocol = _format_unit_protocol_clauses(
+            session, unit_id, issue_ref=issue_ref, fq_brief_key=fq_brief_key, plan=folded.plan
+        )
         body = "\n".join(
             [
                 f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part} | 身份：裁决会话 | 第 {attempt} 次 | 档位：{tier}",
                 f"2. 要裁的事：refs={refs}{design_part}",
-                f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。{release_notice}{multi_repo_extra}",
+                (
+                    f"3. 授权范围：本次可交结论：{allowed_str}（越权结论脚本会拒收，5.2 I3）；"
+                    f"超出授权时可在裁决文件写 recommendation（须在脚本固定选项 {opts_str} 内），待您裁决统一由调度代记，裁决会话禁止调用 `loop ask`。"
+                    f"{ruling_protocol}{release_notice}{multi_repo_extra}"
+                ),
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：可先运行 `loop template ruling --validate --brief {fq_brief_key} --file 裁决.md` 离线校验，"
-                    f"整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --file 裁决.md`；"
+                    f"整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --claim '<认领ID>' --file 裁决.md`"
+                    "（将 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`）；"
                     f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '裁决已记')}`。"
                     f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"
                     f"{COMPACTION_REREAD_CLAUSE}"
@@ -297,6 +404,9 @@ def render_brief_body(
         group_part = f" | 群：{f_group}" if f_group else ""
         cursor_part = f" | 当前游标：{f_cursor}" if f_cursor else " | 当前游标：无（首次拉取）"
         interval_part = f" | 拉取间隔：{f_interval}分钟"
+        follow_protocol = _format_unit_protocol_clauses(
+            session, unit_id, issue_ref=issue_ref, fq_brief_key=fq_brief_key, plan=folded.plan
+        )
         body = "\n".join(
             [
                 f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}{group_part}{cursor_part}{interval_part}",
@@ -304,7 +414,9 @@ def render_brief_body(
                 f"3. 依据：refs={refs}{design_part}",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
-                    f"5. 交回：在未记 stopped 前，有摘要或新承诺时记 `loop record follow --issue {issue_ref}`，新承诺敲搭档。"
+                    f"5. 交回：{follow_protocol}"
+                    f"在未记 stopped 前，有摘要或新承诺时记 `loop record follow --issue {issue_ref} --claim '<认领ID>' --file 跟进.md`"
+                    "（将 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`），新承诺敲搭档。"
                     f"停跟或收尾时由调度直接结束会话并清理拉取定时，简报已记 stopped 后不再接收任何记录。{multi_repo_extra}"
                     f"{COMPACTION_REREAD_CLAUSE}"
                 ),
@@ -403,7 +515,7 @@ def render_brief_body(
     commitments = [f for f in folded.follows if f.get("action") == "新承诺"]
     if commitments:
         ref_notes.append(f"群新承诺：{len(commitments)} 条")
-    if branch:
+    if branch and is_merge_unit(unit_id):
         ref_notes.append(f"干活分支：{branch}")
     if is_merge_unit(unit_id):
         ref_notes.append(f"需求基线分支：{_expected_issue_base_branch(folded.issue)}")
@@ -432,20 +544,43 @@ def render_brief_body(
     ref_detail = ("；" + "；".join(ref_notes)) if ref_notes else ""
 
     push_branch = branch or "loopwork/..."
-    boundary_extra = (
-        f"交付小阶段和修复会话先用 `git push origin HEAD:refs/heads/{push_branch}` 推送干活分支，再用 `loop pr create --brief {fq_brief_key} --title <标题>` 创建或复用指向需求基线 `loop/*` 的 PR（禁止直调裸平台建 PR 命令）。PR 可合（CI 过、评审无阻塞）后交回，由调度确认并合并交回时的提交，算同一次 attempt。"
-        if is_merge_unit(unit_id)
-        else ""
+    unit_protocol = _format_unit_protocol_clauses(
+        session,
+        unit_id,
+        issue_ref=issue_ref,
+        fq_brief_key=fq_brief_key,
+        plan=folded.plan,
+        push_branch=push_branch,
     )
-    bundle_hint = ""
+    bundle_hint_suffix = ""
     if unit_id in {"1", "2"}:
-        bundle_hint = "（设计正文通过回执 `design` 字段或 `--design-file` 一并交上，禁止直接调用 `loop design`）"
+        bundle_hint_suffix = "；设计正文通过回执 `design` 字段或 `--design-file` 一并交上，禁止直接调用 `loop design`"
     elif is_merge_unit(unit_id):
-        bundle_hint = "（逐轮评审结论通过回执 `reviews` 列表一并交上，禁止单独调用 `loop record review`）"
+        bundle_hint_suffix = "；逐轮评审/实证结论通过回执 `reviews` 列表一并交上，禁止单独调用 `loop record review`"
     elif unit_id == "4":
-        bundle_hint = "（发现的问题与复测更新通过回执 `problems` 列表一并交上，禁止直接调用 `loop problem`）"
+        bundle_hint_suffix = "；发现的问题与复测更新通过回执 `problems` 列表一并交上，禁止直接调用 `loop problem`"
 
-    head_branch_str = f" | 分支：{branch}" if branch else ""
+    if is_merge_unit(unit_id):
+        boundary_prefix = (
+            "6. 边界：平台写操作（需求单、评论、标签、建 PR/MR、合并与关单）只走 loop 脚本，"
+            "常规本地开发提交与推至 `loopwork/...` 干活分支除外；工作会话全周期只允许提交一次 `loop receipt`，"
+            "禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。"
+        )
+        receipt_cmd = f"loop receipt --brief {fq_brief_key} --file 回执.md"
+        claim_note = (
+            "worktree 单元认领后自动绑定；亦可显式传 `--claim '<认领ID>'`，"
+            "其中 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`"
+        )
+    else:
+        boundary_prefix = (
+            "6. 边界：平台写操作（需求单、评论、标签、合并与关单）只走 loop 脚本；"
+            "工作会话全周期只允许提交一次 `loop receipt`，禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；"
+            "改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。"
+        )
+        receipt_cmd = f"loop receipt --brief {fq_brief_key} --claim '<认领ID>' --file 回执.md"
+        claim_note = "将 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`"
+
+    head_branch_str = f" | 分支：{branch}" if (branch and is_merge_unit(unit_id)) else ""
     body = "\n".join(
         [
             f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part}{head_branch_str} | 身份：{session}会话 | 第 {attempt} 次 | 档位：{tier}",
@@ -453,10 +588,11 @@ def render_brief_body(
             f"3. 完成判定：\n{dw_lines}",
             f"4. 依据：设计版本 {design_info}；关联记录 refs={refs}{ref_detail}",
             f"5. 做法与方法论：\n{methods_block}",
-            f"6. 边界：平台写操作（需求单、评论、标签、建 PR/MR、合并与关单）只走 loop 脚本，常规本地开发提交与推至 `loopwork/...` 干活分支除外；工作会话全周期只允许提交一次 `loop receipt`，禁止直接调用 `loop design`/`loop problem`/`loop ask`/`loop record`；改需求、计划、验收要经搭档；子代理不写 Git、不对外说话。{boundary_extra}{multi_repo_extra}",
+            f"{boundary_prefix}{unit_protocol}{multi_repo_extra}",
             (
                 f"7. 交回：写回执文件后先运行 `loop template receipt --validate --brief {fq_brief_key} --file 回执.md` 离线校验，"
-                f"再只运行一次 `loop receipt --brief {fq_brief_key} --file 回执.md`{bundle_hint}；"
+                f"再只运行一次 `{receipt_cmd}`"
+                f"（{claim_note}{bundle_hint_suffix}）；"
                 f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '回执已记')}`。"
                 f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"
                 f"{COMPACTION_REREAD_CLAUSE}"

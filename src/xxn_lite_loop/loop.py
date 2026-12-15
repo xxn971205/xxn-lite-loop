@@ -521,6 +521,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_hlp.add_argument("--question")
     p_hlp.add_argument("--skill")
     p_hlp.add_argument("--skills", action="store_true")
+    p_hlp.add_argument(
+        "--method",
+        help="只读输出指定内置方法论 Markdown（支持 13 份去 .md 名称，优先 <loop_home>/methods/，缺失回退随包默认）",
+    )
     p_hlp.add_argument("--repo-dir", dest="repo_dir")
     p_hlp.add_argument("--json", action="store_true")
 

@@ -367,6 +367,7 @@ class TestP1MainChainDocsAndExternalProtocols(unittest.TestCase):
 
         # Full main-chain write commands & key fields in SKILL.md (packaged as assets/SKILL.md).
         for token in (
+            "loop help --method",
             "loop new",
             "loop record plan",
             "loop design",
@@ -386,10 +387,11 @@ class TestP1MainChainDocsAndExternalProtocols(unittest.TestCase):
         ):
             self.assertIn(token, skill_text, f"SKILL.md missing main-chain token {token!r}")
 
-        # Delivery method & receipt template clarify `delivery_pr` auto-population & `reviews` inside receipt.
-        for label, text in (("methods/delivery.md", delivery_text), ("templates/receipt.md", receipt_tpl)):
-            self.assertIn("delivery_pr", text, f"{label} missing delivery_pr guidance")
-            self.assertIn("reviews", text, f"{label} missing reviews guidance")
+        self.assertIn("delivery_pr", receipt_tpl, "templates/receipt.md missing delivery_pr guidance")
+        self.assertIn("reviews", receipt_tpl, "templates/receipt.md missing reviews guidance")
+        self.assertNotIn("PR 可合", delivery_text)
+        self.assertIn("勿在交付会话内同步等待远端 PR CI", delivery_text)
+        self.assertIn("--method", _subcommand_help("help"))
 
         self.assertIn("loop brief --action", scheduler_text)
         self.assertIn("loop merge --action", scheduler_text)
