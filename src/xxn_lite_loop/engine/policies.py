@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from typing import Any
 
 from ..forge import HostSessionSnapshot, format_fq_key
+from ..record_validate import evaluate_reviews_against_limit
 from ..schema import (
     MAINLINE_ASK_KEY_RE,
+    ValidationError,
     expected_done_when_ids,
     is_fix_batch_unit,
     is_valid_mainline_targets,
@@ -46,22 +50,6 @@ def design_reconfirm_needed(folded: FoldedIssue) -> list[str]:
     if folded.confirmed_te_hash is not None and cur_t != folded.confirmed_te_hash:
         needed.append("测试期望")
     return needed
-
-
-def evaluate_reviews_against_limit(
-    reviews: list[dict[str, Any]],
-    limit: int | None,
-) -> tuple[bool, str | None]:
-    """R5-R3: Check a list of review dicts against review_limit `limit`.
-    Returns (limit_exceeded, trigger_key)."""
-    if limit is None or not reviews:
-        return False, None
-    for rev in reviews:
-        rnd = int(rev.get("round", 0))
-        passed = bool(rev.get("pass", False)) and int(rev.get("blocking", 0)) == 0
-        if (rnd == limit and not passed) or rnd > limit:
-            return True, rev.get("key")
-    return False, None
 
 
 def is_attempt_invalidated_by_design(
@@ -504,6 +492,66 @@ def latest_valid_mainline_confirm(folded: FoldedIssue) -> tuple[dict[str, Any], 
         return ask_rec, conf
     # Never skip a newer unanswered or rejected round to reuse an older approval.
     return None
+
+
+_MAINLINE_LIVE_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def validate_live_mainline_targets_match(
+    issue: Mapping[str, Any],
+    ask_targets: Mapping[str, Any],
+    *,
+    require_evidence: bool,
+    target_repo: str | None = None,
+    reask_hint: str | None = None,
+) -> None:
+    """Fail-closed verification that every authorized repo's live baseline snapshot matches `ask_targets`.
+
+    Never short-circuits on `mainline_status.verified=True`: live evidence must be present,
+    non-deleted, and match both `base_branch` and 40-hex `head` for every repo in `ask_targets`.
+    """
+    if not is_valid_mainline_targets(ask_targets):
+        raise ValidationError("主干合并提问缺少有效的 targets 快照，拒绝放行")
+
+    ev_map = issue.get("mainline_evidence")
+    has_ev_map = isinstance(ev_map, Mapping) and (require_evidence or len(ev_map) > 0)
+    if has_ev_map:
+        assert isinstance(ev_map, Mapping)
+        ordered_repos: list[str] = []
+        if target_repo is not None and target_repo in ask_targets:
+            ordered_repos.append(target_repo)
+        for auth_repo in ask_targets:
+            if auth_repo not in ordered_repos:
+                ordered_repos.append(auth_repo)
+        for auth_repo in ordered_repos:
+            auth_spec = ask_targets[auth_repo]
+            a_ev = ev_map.get(auth_repo)
+            if not isinstance(a_ev, Mapping):
+                raise ValidationError(f"缺少仓库 {auth_repo} 的实时主干核验快照，拒绝放行")
+            if a_ev.get("baseline_deleted") is True:
+                raise ValidationError(f"仓库 {auth_repo} 基线分支已不存在且未核实落盘，拒绝放行")
+            live_default = str(a_ev.get("default_branch") or "")
+            live_tip = str(a_ev.get("baseline_tip") or "")
+            expected_base = str(auth_spec["base_branch"])
+            expected_head = str(auth_spec["head"])
+            if (
+                not _MAINLINE_LIVE_SHA40_RE.fullmatch(live_tip)
+                or live_default != expected_base
+                or live_tip != expected_head
+            ):
+                suffix = f"，{reask_hint}" if reask_hint else "，请重新确认最新主干快照"
+                raise ValidationError(
+                    f"仓库 {auth_repo} 实时基线快照已漂移（实时 {live_default}@{live_tip!r} != 授权 {expected_base}@{expected_head!r}）{suffix}"
+                )
+        return
+
+    if require_evidence:
+        raise ValidationError("缺少实时主干核验快照（mainline_evidence），拒绝放行")
+
+    live_targets = issue.get("mainline_targets")
+    if not is_valid_mainline_targets(live_targets) or live_targets != ask_targets:
+        suffix = f"，{reask_hint}" if reask_hint else "，请重新确认最新主干快照"
+        raise ValidationError(f"实时主干基线快照缺失或已漂移，与授权 targets 不一致{suffix}")
 
 
 def mainline_targets_drifted(folded: FoldedIssue, ask_rec: dict[str, Any] | None) -> bool:

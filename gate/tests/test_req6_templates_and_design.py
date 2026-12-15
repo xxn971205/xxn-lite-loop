@@ -683,6 +683,26 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
         # Non-delivery unit (stage 2) with real evidence does not require reviews
         self.assertEqual(messages.validate_receipt_markdown(missing_reviews, unit_id="2"), [])
 
+        # TE-4 offline priority & review_limit parity:
+        # 1) Explicit passing latest_review satisfies missing reviews
+        pass_rev = {"round": 1, "pass": True, "blocking": 0}
+        self.assertEqual(messages.validate_receipt_markdown(missing_reviews, unit_id="3.1", latest_review=pass_rev), [])
+        # 2) Newly attached failing reviews override passed latest_review
+        failing_reviews = (
+            "---\nstatus: 完成\nchecks:\n  - {id: C1, ok: true, evidence: 'pytest 10 passed'}\n"
+            "reviews:\n  - {round: 1, pass: false, blocking: 1, summary: '存在阻塞缺陷'}\n---\n正文\n"
+        )
+        self.assertNotEqual(messages.validate_receipt_markdown(failing_reviews, unit_id="3.1", latest_review=pass_rev), [])
+        # 3) review_limit=1 rejects 2 passing reviews when passed explicitly
+        two_pass_reviews = (
+            "---\nstatus: 完成\nchecks:\n  - {id: C1, ok: true, evidence: 'pytest 10 passed'}\n"
+            "reviews:\n"
+            "  - {round: 1, pass: true, blocking: 0, summary: 'r1'}\n"
+            "  - {round: 2, pass: true, blocking: 0, summary: 'r2'}\n---\n正文\n"
+        )
+        self.assertNotEqual(messages.validate_receipt_markdown(two_pass_reviews, unit_id="3.1", review_limit=1), [])
+        self.assertEqual(messages.validate_receipt_markdown(two_pass_reviews, unit_id="3.1", review_limit=2), [])
+
     def test_r1_note1_borderless_gfm_pipe_tables_supported(self) -> None:
         borderless = """# 无行首竖线 GFM 表格示例
 

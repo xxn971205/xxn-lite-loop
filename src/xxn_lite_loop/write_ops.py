@@ -31,6 +31,7 @@ from .engine import (
     review_limit_exceeded,
     ruling_policy_for_unit,
 )
+from .engine.policies import validate_live_mainline_targets_match
 from .engine.state import resolve_brief_repos
 from .follow import find_voided_follow_commitment_dedup
 from .forge import (
@@ -68,6 +69,7 @@ from .schema import (
     MERGE_ASK_KEY_RE,
     TIER_ORDER,
     ValidationError,
+    is_valid_mainline_targets,
     parse_markdown_frontmatter,
     render_record_comment,
     validate_confirm_against_ask,
@@ -389,6 +391,79 @@ def _append_write_log(
 # ---------------------------------------------------------------------------
 # Core Record Entrypoint (with PR 2A Sec R3-B1 Dedup-Before-Lock & 3-Stage Commit)
 # ---------------------------------------------------------------------------
+
+def _verify_confirm_replay_or_raise(
+    existing_rec: Mapping[str, Any],
+    candidate_rec: Mapping[str, Any],
+    *,
+    has_problems: bool = False,
+) -> None:
+    """Enforce controlled idempotent replay whenever either side sets `delegate_merge=true`."""
+    existing_dm = existing_rec.get("delegate_merge")
+    cand_dm = candidate_rec.get("delegate_merge")
+    if existing_dm is not True and cand_dm is not True:
+        return
+    if has_problems:
+        raise ValidationError("受控主干确认（delegate_merge=true）禁止附带 problems 冒充幂等重放")
+    if "delegate_merge" in candidate_rec and not isinstance(cand_dm, bool):
+        raise ValidationError("confirm.delegate_merge 必须为布尔值")
+    if bool(existing_dm is True) != bool(cand_dm is True):
+        raise ValidationError(
+            f"同 key 确认记录 {existing_rec.get('key')!r} 的 delegate_merge 冲突"
+            f"（已落账 {bool(existing_dm is True)!r} != 本次 {bool(cand_dm is True)!r}），拒绝幂等放行"
+        )
+    if existing_rec.get("decision") != candidate_rec.get("decision"):
+        raise ValidationError(
+            f"同 key 受控确认记录 {existing_rec.get('key')!r} 的 decision 冲突"
+            f"（已落账 {existing_rec.get('decision')!r} != 本次 {candidate_rec.get('decision')!r}），拒绝幂等放行"
+        )
+    if existing_rec.get("choice") != candidate_rec.get("choice"):
+        raise ValidationError(
+            f"同 key 受控确认记录 {existing_rec.get('key')!r} 的 choice 冲突"
+            f"（已落账 {existing_rec.get('choice')!r} != 本次 {candidate_rec.get('choice')!r}），拒绝幂等放行"
+        )
+    if existing_rec.get("targets") != candidate_rec.get("targets"):
+        raise ValidationError(
+            f"同 key 受控确认记录 {existing_rec.get('key')!r} 的 targets 快照冲突，拒绝幂等放行"
+        )
+    if candidate_rec.get("decision") != "同意" or candidate_rec.get("choice") is not None:
+        raise ValidationError("受控主干确认（delegate_merge=true）必须为 decision='同意' 且不得填写 choice")
+    if not is_valid_mainline_targets(candidate_rec.get("targets")):
+        raise ValidationError(
+            f"同 key 受控确认记录 {existing_rec.get('key')!r} 缺少有效 targets 快照，拒绝幂等放行"
+        )
+
+
+def _validate_new_delegated_mainline_confirm(
+    issue: Mapping[str, Any],
+    folded: Any,
+    rec: dict[str, Any],
+    *,
+    forge: Any,
+) -> None:
+    """Validate a brand-new `confirm.delegate_merge=true` against hydrated latest ask & live snapshots."""
+    target_ask = None
+    for rkey in rec.get("refs") or []:
+        if rkey in folded.asks:
+            target_ask = folded.asks[rkey]
+            break
+    validate_confirm_against_ask(rec, target_ask)
+    latest_ml_ask = latest_valid_mainline_ask(folded)
+    if latest_ml_ask is None or target_ask is None or target_ask.get("key") != latest_ml_ask.get("key"):
+        raise ValidationError(
+            "confirm.delegate_merge=true 必须针对当前有效路线下最新一轮有效主干合并提问（ask:合并主分支:...）"
+        )
+    ask_targets = target_ask.get("targets")
+    if not is_valid_mainline_targets(ask_targets) or rec.get("targets") != ask_targets:
+        raise ValidationError(
+            f"confirm.targets 必须与所答主干提问 {target_ask['key']} 的有效 ask.targets 逐仓完全相等"
+        )
+    validate_live_mainline_targets_match(
+        issue,
+        ask_targets,
+        require_evidence=not getattr(forge, "self_hydrated_prs", False),
+    )
+
 
 def record_entry(
     forge: Any,
@@ -730,18 +805,33 @@ def record_entry(
 
     # Contextual validation (I3 & 5.1/5.3)
     if kind == "confirm":
-        target_ask = None
-        for rkey in rec.get("refs") or []:
-            if rkey in owner_folded.asks:
-                target_ask = owner_folded.asks[rkey]
-                break
-        validate_confirm_against_ask(rec, target_ask)
-        if rec.get("delegate_merge") is True:
-            latest_ml_ask = latest_valid_mainline_ask(owner_folded)
-            if latest_ml_ask is None or target_ask is None or target_ask.get("key") != latest_ml_ask.get("key"):
-                raise ValidationError(
-                    "confirm.delegate_merge=true 必须针对当前有效路线下最新一轮有效主干合并提问（ask:合并主分支:...）"
+        existing_pre_confirm = owner_folded.by_key.get(rec["key"])
+        if existing_pre_confirm is not None:
+            target_ask = None
+            for rkey in rec.get("refs") or []:
+                if rkey in owner_folded.asks:
+                    target_ask = owner_folded.asks[rkey]
+                    break
+            validate_confirm_against_ask(rec, target_ask)
+            _verify_confirm_replay_or_raise(existing_pre_confirm, rec)
+        elif rec.get("delegate_merge") is True:
+            if pre_folded is None:
+                issue, owner_folded = hydrate_and_fold_issue(
+                    forge,
+                    issue,
+                    owner,
+                    write_log=wl_store,
+                    write_log_entries=wl_entries_pre,
+                    force_mainline_check=True,
                 )
+            _validate_new_delegated_mainline_confirm(issue, owner_folded, rec, forge=forge)
+        else:
+            target_ask = None
+            for rkey in rec.get("refs") or []:
+                if rkey in owner_folded.asks:
+                    target_ask = owner_folded.asks[rkey]
+                    break
+            validate_confirm_against_ask(rec, target_ask)
 
     elif kind == "receipt":
         brief_rec = verified_brief_rec
@@ -879,6 +969,8 @@ def record_entry(
         else:
             require_issue_has_intake(issue_ref, fresh_folded, action_label=f"写入 {kind}")
         if rec["key"] in fresh_folded.by_key:
+            if kind == "confirm":
+                _verify_confirm_replay_or_raise(fresh_folded.by_key[rec["key"]], rec)
             existing_url = fresh_folded.comment_url_by_key[rec["key"]]
             return {
                 "url": existing_url,
@@ -888,6 +980,16 @@ def record_entry(
                 "record": fresh_folded.by_key[rec["key"]],
                 "comment_id": fresh_folded.comment_id_by_key.get(rec["key"]),
             }
+        if kind == "confirm" and rec.get("delegate_merge") is True:
+            fresh_issue, fresh_folded = hydrate_and_fold_issue(
+                forge,
+                fresh_issue,
+                owner,
+                write_log=wl_store,
+                write_log_entries=fresh_entries,
+                force_mainline_check=True,
+            )
+            _validate_new_delegated_mainline_confirm(fresh_issue, fresh_folded, rec, forge=forge)
         fresh_voided = find_voided_follow_commitment_dedup(fresh_issue, owner, fresh_folded.voided_comment_ids, rec)
         if fresh_voided is not None:
             return fresh_voided

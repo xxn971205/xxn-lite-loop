@@ -428,5 +428,83 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
         self.assertEqual((data["rc1"], data["rc2"], data["heavy"]), (0, 0, []))
 
 
+    def test_te5_pure_help_and_version_allowlist_and_anti_bypass_matrix(self) -> None:
+        """TE-5: Allow pure read-only `--version` / `-h` / `--help` across all roles & unrecognized role,
+        without mutating `_LOOP_READONLY_CMDS` and without letting write-arg / `--` / unknown / forbidden bypass."""
+        self.assertNotIn("--version", guard_mod._LOOP_READONLY_CMDS)
+
+        all_roles: tuple[str | None, ...] = ("阶段", "修复", "调度", "搭档", "巡检", "跟进", "裁决", None)
+        parser = loop_mod.build_parser()
+        sub_act = next(a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
+        public_top = sorted(set(sub_act.choices.keys()) - {"problem", "ask"})
+
+        # 1. `loop --version` & every valid public top-level subcommand `-h`/`--help` allowed for every role & None
+        for role in all_roles:
+            ok_v, reason_v, _ = evaluate_guard_command("loop --version", role=role, shell="posix")
+            self.assertTrue(ok_v, f"loop --version must be allowed for role={role!r}: {reason_v}")
+            ok_vg, reason_vg, _ = evaluate_guard_command("loop --forge fake --version", role=role, shell="posix")
+            self.assertTrue(ok_vg, f"loop --forge fake --version must be allowed for role={role!r}: {reason_vg}")
+            for cmd in public_top:
+                for flag in ("-h", "--help"):
+                    ok_h, reason_h, _ = evaluate_guard_command(f"loop {cmd} {flag}", role=role, shell="posix")
+                    self.assertTrue(ok_h, f"loop {cmd} {flag} must be allowed for role={role!r}: {reason_h}")
+
+        # 2. Explicit second-level subactions allowlist (`-h` / `--help`)
+        second_level_cmds = [
+            "pr create",
+            "config show", "config check", "config plan-defaults", "config template",
+            "record intake", "record plan", "record run", "record confirm", "record ask",
+            "record bell", "record follow", "record problem", "record patrol",
+            "follow cursor", "follow check-reply", "follow poll", "follow send", "follow fetch-media",
+            "retro metrics", "retro validate", "retro redact", "retro apply",
+            "template design", "template brief", "template receipt", "template ruling",
+            "template bell", "template plan", "template confirm", "template retro",
+        ]
+        for role in all_roles:
+            for sub in second_level_cmds:
+                for flag in ("-h", "--help"):
+                    ok_s, reason_s, _ = evaluate_guard_command(f"loop {sub} {flag}", role=role, shell="posix")
+                    self.assertTrue(ok_s, f"loop {sub} {flag} must be allowed for role={role!r}: {reason_s}")
+
+        # 3. Anti-bypass negative cases: extra business/write flags, `--` passthrough, unknown, forbidden
+        for role in all_roles:
+            # Forbidden subcommands must NEVER hit help exception
+            for forb in ("loop problem --help", "loop problem -h", "loop ask --help", "loop ask -h"):
+                ok_f, _, _ = evaluate_guard_command(forb, role=role, shell="posix")
+                self.assertFalse(ok_f, f"{forb!r} must be blocked for role={role!r}")
+
+            # Unknown subcommand or `--` passthrough or extra arg after `--version` must not hit help exception
+            for bad_universal in (
+                "loop unknown --help",
+                "loop record -- --help",
+                "loop --version --extra",
+                "loop pr unknown --help",
+                "loop record unknown --help",
+            ):
+                ok_u, _, _ = evaluate_guard_command(bad_universal, role=role, shell="posix")
+                self.assertFalse(ok_u, f"{bad_universal!r} must be blocked for role={role!r}")
+
+            # Commands carrying business/write args plus `--help` must fall back to original role matrix
+            ok_ra, _, _ = evaluate_guard_command("loop record ask --body --help", role=role, shell="posix")
+            self.assertEqual(ok_ra, role == "调度", f"record ask --body --help unexpected for role={role!r}")
+
+            ok_ma, _, _ = evaluate_guard_command("loop merge --action merge:o/r#1:3.1#1 --help", role=role, shell="posix")
+            self.assertEqual(ok_ma, role == "调度", f"merge --action ... --help unexpected for role={role!r}")
+
+            ok_fs, _, _ = evaluate_guard_command("loop follow send --issue o/r#1 --help", role=role, shell="posix")
+            self.assertEqual(ok_fs, role in {"跟进", "搭档"}, f"follow send ... --help unexpected for role={role!r}")
+
+            ok_ret, _, _ = evaluate_guard_command("loop retro apply --file r.json --help", role=role, shell="posix")
+            self.assertEqual(ok_ret, role == "搭档", f"retro apply ... --help unexpected for role={role!r}")
+
+            # End-to-end CLI check under stage dir (non-authorized role for record/merge)
+        rc_ok, out_ok, _ = self._invoke(["guard", "--shell", "posix", "--", "loop record confirm --help"], cwd=self.stage_dir)
+        self.assertEqual(rc_ok, 0, out_ok)
+        self.assertTrue(json.loads(out_ok)["allowed"])
+        rc_blk, out_blk, _ = self._invoke(["guard", "--shell", "posix", "--", "loop record ask --body --help"], cwd=self.stage_dir)
+        self.assertEqual(rc_blk, 2, out_blk)
+        self.assertFalse(json.loads(out_blk)["allowed"])
+
+
 if __name__ == "__main__":
     unittest.main()

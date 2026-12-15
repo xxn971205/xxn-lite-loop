@@ -55,6 +55,7 @@ from .write_ops import (
     _resolve_write_log,
     _try_nonfatal_sync,
     _try_nonfatal_sync_detail,
+    _verify_confirm_replay_or_raise,
     create_demand_issue_with_intake,
     fold_issue_for_command,
     hydrate_and_fold_issue,
@@ -216,6 +217,18 @@ def cmd_record(
                     print("\t已失效")
                 return 0
             if st == "已存在":
+                if args.kind == "confirm" and isinstance(act, dict) and isinstance(act.get("record"), dict):
+                    existing_act_rec = act["record"]
+                    if existing_act_rec.get("delegate_merge") is True or meta.get("delegate_merge") is True:
+                        if caller_role != "搭档":
+                            raise ValidationError(
+                                f"受控主干确认（delegate_merge=true）仅允许搭档执行，当前目录角色为 {caller_role!r}（I5）"
+                            )
+                        _verify_confirm_replay_or_raise(
+                            existing_act_rec,
+                            meta,
+                            has_problems=("problems" in meta),
+                        )
                 if as_json:
                     print(json.dumps({"url": act["url"], "status": "已存在", "action": args.action}, ensure_ascii=False))
                 else:
@@ -380,6 +393,11 @@ def cmd_record(
                         target_confirm_key = f"confirm:{rk}"
                         break
             if target_confirm_key and target_confirm_key in owner_folded.by_key:
+                _verify_confirm_replay_or_raise(
+                    owner_folded.by_key[target_confirm_key],
+                    meta,
+                    has_problems=True,
+                )
                 wl_store.verify_writable()
                 existing_url = owner_folded.comment_url_by_key[target_confirm_key]
                 if as_json:

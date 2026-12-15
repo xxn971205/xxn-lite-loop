@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .design_validate import ValidationError
@@ -649,6 +650,22 @@ def validate_confirm_against_ask(record: dict[str, Any], target_ask: dict[str, A
             )
 
 
+def evaluate_reviews_against_limit(
+    reviews: Sequence[Mapping[str, Any]],
+    limit: int | None,
+) -> tuple[bool, str | None]:
+    """R5-R3: Check a sequence of review dicts against review_limit `limit`.
+    Returns (limit_exceeded, trigger_key)."""
+    if limit is None or not reviews:
+        return False, None
+    for rev in reviews:
+        rnd = int(rev.get("round", 0))
+        passed = bool(rev.get("pass", False)) and int(rev.get("blocking", 0)) == 0
+        if (rnd == limit and not passed) or rnd > limit:
+            return True, rev.get("key")
+    return False, None
+
+
 def validate_receipt_against_context(
     record: dict[str, Any],
     brief: dict[str, Any] | None,
@@ -656,6 +673,7 @@ def validate_receipt_against_context(
     *,
     latest_review: dict[str, Any] | None = None,
     review_limit_hit: bool = False,
+    require_delivery_review: bool = True,
 ) -> None:
     """5.1 & 5.3 contextual checks on receipt:
     - checks 必须覆盖简报里的全部完成判定，缺一条就拒绝。
@@ -691,6 +709,17 @@ def validate_receipt_against_context(
             f"本次 attempt 评审已达或超过上限，拒收 status={record.get('status')!r} 回执，仅允许提交 status='卡住'（R5-R3/P-6）"
         )
     if is_completing:
+        stage_id = str(record.get("stage") or "")
+        if (
+            require_delivery_review
+            and not record.get("late")
+            and (is_delivery_substage(stage_id) or is_fix_batch_unit(stage_id))
+            and latest_review is None
+        ):
+            raise ValidationError(
+                f"交付小阶段/修复批次（{stage_id}）提交完成回执时必须附带非空 reviews 评审结论"
+                "（常规改动可记录非作者独立实证验收结论）或已有评审记录"
+            )
         if latest_review is not None:
             if int(latest_review.get("blocking", 0)) > 0 or not latest_review.get("pass"):
                 raise ValidationError(

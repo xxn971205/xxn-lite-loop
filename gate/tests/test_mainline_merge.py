@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import io
 import json
 import os
@@ -858,6 +859,375 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
             self.assertIn(t_payload["pr"], t_payload.get("recovery_cmd") or "")
             forge.reload()
             self.assertEqual(len(forge.data["repos"][REPO].get("extra_prs") or []), 1)
+
+
+class _ColdPlatformForge:
+    """Simulated real GitHub/GitLab forge (`self_hydrated_prs=False`) stripping pre-hydrated fields on `get_issue`."""
+
+    self_hydrated_prs = False
+
+    def __init__(
+        self,
+        inner: FakeForge,
+        *,
+        on_refresh: Any | None = None,
+        inspect_override: Any | None = None,
+    ) -> None:
+        self._inner = inner
+        self._on_refresh = on_refresh
+        self._inspect_override = inspect_override
+        self.refresh_calls = 0
+        self.mainline_inspect_calls = 0
+
+    def refresh(self) -> None:
+        self.refresh_calls += 1
+        self._inner.refresh()
+        if self._on_refresh is not None:
+            self._on_refresh(self)
+
+    def get_issue(self, issue_ref: str) -> dict[str, Any]:
+        iss = copy.deepcopy(self._inner.get_issue(issue_ref))
+        iss["prs"] = {}
+        iss["merged_prs"] = {}
+        iss.pop("mainline_status", None)
+        iss.pop("mainline_targets", None)
+        iss.pop("mainline_evidence", None)
+        return iss
+
+    def inspect_mainline_landing(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.mainline_inspect_calls += 1
+        if self._inspect_override is not None:
+            return self._inspect_override(self._inner, *args, **kwargs)
+        return self._inner.inspect_mainline_landing(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class TestColdHydrationAndControlledReplay(unittest.TestCase):
+    """TE-9 & TE-10: OBS-25 dual-path hydration, all-3-entry controlled idempotency, and fail-closed live snapshot verification."""
+
+    @staticmethod
+    def _run_cold_cli(
+        cold_forge: _ColdPlatformForge,
+        cwd: Path,
+        store_path: Path,
+        config_path: Path,
+        argv: list[str],
+        *,
+        env_home: str,
+    ) -> tuple[int, str, str]:
+        with mock.patch("xxn_lite_loop.store.FakeForge", side_effect=lambda *a, **kw: cold_forge):
+            return _run_cli(cwd, store_path, config_path, argv, env_home=env_home)
+
+    @staticmethod
+    def _write_confirm_file(
+        root: Path,
+        name: str,
+        *,
+        decision: str = "同意",
+        delegate_merge: bool | None = True,
+        targets: dict[str, dict[str, str]] | None = None,
+        problems: list[Any] | None = None,
+        refs: list[str] | None = None,
+    ) -> Path:
+        fm: dict[str, Any] = {"decision": decision}
+        if delegate_merge is not None:
+            fm["delegate_merge"] = delegate_merge
+        if targets is not None:
+            fm["targets"] = targets
+        if problems is not None:
+            fm["problems"] = problems
+        if refs is not None:
+            fm["refs"] = refs
+        p = root / name
+        lines = ["---"]
+        for k, v in fm.items():
+            lines.append(f"{k}: {json.dumps(v, ensure_ascii=False)}")
+        lines.extend(["---", "同意主干合并"])
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return p
+
+    def test_te9_cold_hydration_commit_post_drift_replay_and_all_entry_conflict_rejection(self) -> None:
+        """TE-9: Cold forge confirm succeeds via dual-path hydration; post-drift verbatim replay dedups with 0 hydration;
+        conflicts on targets, problems:[], delegate_merge true->false (normal & --action), and false->true all reject rc=1."""
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=False,
+            )
+            cold = _ColdPlatformForge(forge)
+            wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+            targets_t1 = {REPO: {"base_branch": "main", "head": STAGE_LANDED}}
+            targets_t2 = {REPO: {"base_branch": "main", "head": STAGE_LANDED_2}}
+
+            ok_file = self._write_confirm_file(
+                root, "confirm_ok.md", decision="同意", delegate_merge=True, targets=targets_t1,
+            )
+            rc1, out1, err1 = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(ok_file), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc1, 0, (out1, err1))
+            res1 = json.loads(out1)
+            self.assertEqual(res1["status"], "新记")
+            self.assertGreaterEqual(cold.mainline_inspect_calls, 2, "must hydrate pre-lock and in-lock")
+
+            forge.reload()
+            comments_after_commit = len(forge.get_issue(ref)["comments"])
+            log_entries_after_commit = len(wl.load_all_entries())
+
+            # Simulate post-commit baseline drift AND a newer mainline ask round (r2)
+            forge.data["repos"][REPO]["branch_heads"][baseline] = STAGE_LANDED_2
+            forge.data["repos"][REPO]["baselines"][baseline]["tip"] = STAGE_LANDED_2
+            forge.save()
+            r2_ask = {
+                "v": 1, "kind": "ask", "key": "ask:合并主分支:5#1:p1:r2", "by": "调度",
+                "stage": "5", "attempt": 1, "refs": ["receipt:5#1"], "at": "2026-12-12T10:05:00Z",
+                "topic": "合并主分支", "options": [], "targets": targets_t2,
+            }
+            c_r2 = forge.add_comment(ref, render_record_comment("PR3B-Mainline", r2_ask, "r2"), author=OWNER)
+            wl.append(ref, {"id": c_r2["id"], "body": c_r2["body"], "author": OWNER}, r2_ask)
+            comments_before_replays = len(forge.get_issue(ref)["comments"])
+            log_before_replays = len(wl.load_all_entries())
+
+            # (1) Verbatim replay after drift + newer ask -> idempotent 已存在 with ZERO extra mainline hydration
+            inspect_before_replay = cold.mainline_inspect_calls
+            rc_rep, out_rep, err_rep = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(ok_file), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_rep, 0, (out_rep, err_rep))
+            self.assertEqual(json.loads(out_rep)["status"], "已存在")
+            self.assertEqual(cold.mainline_inspect_calls, inspect_before_replay, "verbatim replay must not hydrate again")
+
+            # (2) Same key with different targets snapshot -> rc=1 rejected
+            diff_targets_file = self._write_confirm_file(
+                root, "confirm_diff_targets.md", decision="同意", delegate_merge=True, targets=targets_t2,
+            )
+            rc_dt, _, err_dt = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(diff_targets_file), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_dt, 1, err_dt)
+
+            # (3) Identical auth fields + extra `problems: []` (tests cmd_record early problems branch) -> rc=1 rejected
+            with_probs_file = self._write_confirm_file(
+                root, "confirm_with_probs.md", decision="同意", delegate_merge=True, targets=targets_t1, problems=[],
+            )
+            rc_pr, _, err_pr = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(with_probs_file), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_pr, 1, err_pr)
+
+            # (4a) Same key flipping delegate_merge true -> false via normal entry -> rc=1 rejected
+            dm_false_file = self._write_confirm_file(
+                root, "confirm_dm_false.md", decision="同意", delegate_merge=False, targets=None,
+            )
+            rc_f1, _, err_f1 = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(dm_false_file), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_f1, 1, err_f1)
+
+            # (4b) Same key flipping delegate_merge true -> false via `--action` early dedup branch -> rc=1 rejected
+            action_key = f"auto-confirm:{ref}:confirm:ask:合并主分支:5#1"
+            rc_f2, _, err_f2 = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--action", action_key, "--file", str(dm_false_file), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_f2, 1, err_f2)
+
+            # Confirm zero remote comments and zero write-log additions during all replays & rejections
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), comments_before_replays)
+            self.assertEqual(len(wl.load_all_entries()), log_before_replays)
+            self.assertGreater(comments_before_replays, comments_after_commit)
+            self.assertGreater(log_before_replays, log_entries_after_commit)
+
+        # (4c) Reverse direction: existing delegate_merge=False, replay with delegate_merge=True (normal & --action) -> rc=1
+        with tempfile.TemporaryDirectory() as td2, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td2}, clear=False):
+            root2 = Path(td2)
+            forge2, store_path2, config_path2, partner_dir2, _, ref2, _, _ = _seed_stage5_ready_issue(
+                root2, with_ask=True, with_confirm=True, delegate_merge=False,
+            )
+            cold2 = _ColdPlatformForge(forge2)
+            targets_t1 = {REPO: {"base_branch": "main", "head": STAGE_LANDED}}
+            dm_true_file = self._write_confirm_file(
+                root2, "confirm_dm_true.md", decision="同意", delegate_merge=True, targets=targets_t1,
+            )
+            comments_before = len(forge2.get_issue(ref2)["comments"])
+
+            rc_rev1, _, err_rev1 = self._run_cold_cli(
+                cold2, partner_dir2, store_path2, config_path2,
+                ["record", "confirm", "--issue", ref2, "--refs", "ask:合并主分支:5#1", "--file", str(dm_true_file), "--json"],
+                env_home=td2,
+            )
+            self.assertEqual(rc_rev1, 1, err_rev1)
+
+            rc_rev2, _, err_rev2 = self._run_cold_cli(
+                cold2, partner_dir2, store_path2, config_path2,
+                ["record", "confirm", "--action", f"auto-confirm:{ref2}:confirm:ask:合并主分支:5#1", "--file", str(dm_true_file), "--json"],
+                env_home=td2,
+            )
+            self.assertEqual(rc_rev2, 1, err_rev2)
+
+            forge2.reload()
+            self.assertEqual(len(forge2.get_issue(ref2)["comments"]), comments_before)
+
+    def test_te10_cold_hydration_fail_closed_on_drift_toctou_deleted_missing_and_verified_drift(self) -> None:
+        """TE-10: All 5 fail-closed conditions reject rc=1 with zero remote comments and zero write-log growth."""
+        targets_t1 = {REPO: {"base_branch": "main", "head": STAGE_LANDED}}
+
+        # Case 1: Pre-lock baseline tip drift
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=False,
+            )
+            forge.data["repos"][REPO]["branch_heads"][baseline] = STAGE_LANDED_2
+            forge.data["repos"][REPO]["baselines"][baseline]["tip"] = STAGE_LANDED_2
+            forge.save()
+            cold = _ColdPlatformForge(forge)
+            wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+            c_before, l_before = len(forge.get_issue(ref)["comments"]), len(wl.load_all_entries())
+            f_md = self._write_confirm_file(root, "c1.md", delegate_merge=True, targets=targets_t1)
+            rc, _, err = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(f_md), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc, 1, err)
+            self.assertIn("漂移", err)
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), c_before)
+            self.assertEqual(len(wl.load_all_entries()), l_before)
+
+        # Case 2: Pre-lock matches, then baseline drifts inside write_session after refresh() (TOCTOU)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=False,
+            )
+
+            def _drift_on_inlock_refresh(cf: _ColdPlatformForge) -> None:
+                # refresh #1 is in cmd_record outer lock; refresh #2 is inside record_entry write_session
+                if cf.refresh_calls == 2:
+                    cf._inner.data["repos"][REPO]["branch_heads"][baseline] = STAGE_LANDED_2
+                    cf._inner.data["repos"][REPO]["baselines"][baseline]["tip"] = STAGE_LANDED_2
+                    cf._inner.save()
+
+            cold = _ColdPlatformForge(forge, on_refresh=_drift_on_inlock_refresh)
+            wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+            c_before, l_before = len(forge.get_issue(ref)["comments"]), len(wl.load_all_entries())
+            f_md = self._write_confirm_file(root, "c2.md", delegate_merge=True, targets=targets_t1)
+            rc, _, err = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(f_md), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc, 1, err)
+            self.assertIn("漂移", err)
+            self.assertGreaterEqual(cold.refresh_calls, 2)
+            self.assertGreaterEqual(cold.mainline_inspect_calls, 2)
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), c_before)
+            self.assertEqual(len(wl.load_all_entries()), l_before)
+
+        # Case 3: Participating repo baseline branch deleted (`baseline_deleted=True`)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=False,
+            )
+            forge.data["repos"][REPO]["branch_heads"].pop(baseline, None)
+            forge.data["repos"][REPO]["baselines"].pop(baseline, None)
+            forge.save()
+            cold = _ColdPlatformForge(forge)
+            wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+            c_before, l_before = len(forge.get_issue(ref)["comments"]), len(wl.load_all_entries())
+            f_md = self._write_confirm_file(root, "c3.md", delegate_merge=True, targets=targets_t1)
+            rc, _, err = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(f_md), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc, 1, err)
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), c_before)
+            self.assertEqual(len(wl.load_all_entries()), l_before)
+
+        # Case 4: Multi-repo where one participating repo lacks live evidence (mainline_targets incomplete)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            repo_b = "org/worker"
+            targets_multi = {
+                REPO: {"base_branch": "main", "head": STAGE_LANDED},
+                repo_b: {"base_branch": "main", "head": STAGE_LANDED_2},
+            }
+            forge, store_path, config_path, partner_dir, _, ref, _, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=False, ask_targets=targets_multi,
+            )
+            # Only REPO is probed (repo_b has no stage/evidence) -> repo_b missing from mainline_evidence
+            cold = _ColdPlatformForge(forge)
+            wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+            c_before, l_before = len(forge.get_issue(ref)["comments"]), len(wl.load_all_entries())
+            f_md = self._write_confirm_file(root, "c4.md", delegate_merge=True, targets=targets_multi)
+            rc, _, err = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(f_md), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc, 1, err)
+            self.assertIn(repo_b, err)
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), c_before)
+            self.assertEqual(len(wl.load_all_entries()), l_before)
+
+        # Case 5: `mainline_status.verified=True` yet live baseline tip SHA drifted -> must NOT short-circuit!
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, with_ask=True, with_confirm=False,
+            )
+            # Mark main already containing STAGE_LANDED so mainline_status.verified=True, while baseline tip drifted!
+            r_obj = forge.data["repos"][REPO]
+            r_obj["branch_heads"]["main"] = MAINLINE_LANDED
+            r_obj["branch_heads"][baseline] = STAGE_LANDED_2
+            r_obj["baselines"][baseline]["tip"] = STAGE_LANDED_2
+            r_obj["ancestry"][MAINLINE_LANDED] = [STAGE_LANDED, ANCHOR]
+            r_obj["ancestry"][STAGE_LANDED_2] = [STAGE_LANDED, ANCHOR]
+            forge.save()
+
+            def _verified_with_drifted_tip(inner: FakeForge, repo: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+                ev = inner.inspect_mainline_landing(repo, *args, **kwargs)
+                ev["verified"] = True
+                ev["baseline_tip"] = STAGE_LANDED_2
+                ev["default_branch"] = "main"
+                ev["baseline_deleted"] = False
+                return ev
+
+            cold = _ColdPlatformForge(forge, inspect_override=_verified_with_drifted_tip)
+            wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+            c_before, l_before = len(forge.get_issue(ref)["comments"]), len(wl.load_all_entries())
+            f_md = self._write_confirm_file(root, "c5.md", delegate_merge=True, targets=targets_t1)
+            rc, _, err = self._run_cold_cli(
+                cold, partner_dir, store_path, config_path,
+                ["record", "confirm", "--issue", ref, "--refs", "ask:合并主分支:5#1", "--file", str(f_md), "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc, 1, err)
+            self.assertIn("漂移", err)
+            forge.reload()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), c_before)
+            self.assertEqual(len(wl.load_all_entries()), l_before)
 
 
 if __name__ == "__main__":
