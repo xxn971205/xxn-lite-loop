@@ -312,6 +312,55 @@ class TestReadonlyDoctor(unittest.TestCase):
         self.assertTrue(payload["readonly"])
         self.assertNotIn("host_yaml_path", payload)
         self.assertNotIn("capabilities", payload)
+        self.assertIn("zero_token_patrol", payload)
+        zt_chk = next(c for c in payload["checks"] if c["name"] == "zero_token_patrol")
+        self.assertTrue(zt_chk["ok"])
+        self.assertEqual(zt_chk["mode"], "standard_fallback")
+
+    def test_doctor_zero_token_patrol_passes_cli_host_sessions_and_never_fails_ok(self) -> None:
+        from datetime import datetime, timezone
+
+        snap_path = self.root / "custom-sessions.json"
+        snap_path.write_text(
+            json.dumps(
+                {
+                    "v": 1,
+                    "trusted": True,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "max_age_seconds": 300,
+                    "sessions": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            "XXN_LOOP_HOME": str(self.loop_home),
+            "XXN_LOOP_PATROL_PRESCREEN_CMD": str(self.root / "nonexistent-prescreen-bin"),
+        }
+        out_json = io.StringIO()
+        out_txt = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(
+            doctor_mod, "_default_tool_probe", side_effect=lambda name: True
+        ):
+            with redirect_stdout(out_json):
+                rc_j = loop_mod.main(["--host-sessions", str(snap_path), "doctor", "--json"])
+            with redirect_stdout(out_txt):
+                rc_t = loop_mod.main(["--host-sessions", str(snap_path), "doctor", "--format", "text"])
+        self.assertEqual(rc_j, 0)
+        self.assertEqual(rc_t, 0)
+        payload = json.loads(out_json.getvalue())
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["zero_token_patrol"]["mode"], "snapshot_only")
+        self.assertEqual(payload["zero_token_patrol"]["snapshot"]["source"], "cli")
+        self.assertTrue(payload["zero_token_patrol"]["snapshot"]["trusted"])
+        self.assertFalse(payload["zero_token_patrol"]["prescreen"]["executable"])
+        zt_chk = next(c for c in payload["checks"] if c["name"] == "zero_token_patrol")
+        self.assertTrue(zt_chk["ok"])
+        text = out_txt.getvalue()
+        self.assertIn("0-Token 巡检探测：mode=snapshot_only", text)
+        self.assertEqual(text.splitlines()[-1], "下一步：loop help")
+        self.assertEqual(check_no_host_call_table(text), [])
 
 
 if __name__ == "__main__":

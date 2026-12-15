@@ -14,6 +14,7 @@ Zero host-specific bindings or invocation tables live in this protocol layer (De
 from __future__ import annotations
 
 import json
+import math
 import os
 import shlex
 import subprocess
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .forge import HostSessionSnapshot, HostSessionStore, UnavailableHostSessionStore
-from .paths import active_loop_home
+from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
 from .write_log import resolve_loop_storage_dir
 
@@ -35,6 +36,7 @@ __all__ = [
     "FileHostSessionStore",
     "is_readonly_h6_only",
     "resolve_host_session_store",
+    "resolve_host_sessions_path",
 ]
 
 DEFAULT_HOST_SESSIONS_FILENAME = "host-sessions.json"
@@ -43,6 +45,7 @@ MAX_FUTURE_SKEW_SECONDS = 60.0
 ENV_HOST_SESSIONS = "XXN_LOOP_HOST_SESSIONS"
 ENV_HOST_TERMINATE_CMD = "XXN_LOOP_HOST_TERMINATE_CMD"
 VALID_HOST_SESSION_STATES = frozenset({"running", "exited"})
+_INCOMPLETE_SCAN_SCOPES = frozenset({"first_line_only", "partial"})
 
 
 def _parse_iso_utc(raw: Any) -> datetime | None:
@@ -265,6 +268,65 @@ class FileHostSessionStore:
                 error=f"H6 宿主会话快照时间戳超前本机时钟过多（skew={-age:.1f}s）",
             )
 
+        raw_probe_meta = data.get("probe_meta")
+        if raw_probe_meta is not None:
+            if not isinstance(raw_probe_meta, dict):
+                return HostSessionSnapshot(
+                    trusted=False,
+                    sessions={},
+                    error="H6 宿主会话快照 probe_meta 字段必须是对象",
+                )
+            if "incomplete" in raw_probe_meta and raw_probe_meta["incomplete"] is not None:
+                raw_incomplete = raw_probe_meta["incomplete"]
+                if not isinstance(raw_incomplete, bool):
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照 probe_meta.incomplete 非法（需布尔值，收到 {raw_incomplete!r}）",
+                    )
+                if raw_incomplete is True:
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error="H6 宿主会话快照标记为残缺（probe_meta.incomplete=true），按 fail-closed 拒收",
+                    )
+            if "verified" in raw_probe_meta and raw_probe_meta["verified"] is not None:
+                raw_verified = raw_probe_meta["verified"]
+                if not isinstance(raw_verified, bool):
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照 probe_meta.verified 非法（需布尔值，收到 {raw_verified!r}）",
+                    )
+                if raw_verified is False:
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error="H6 宿主会话快照未完成复核（probe_meta.verified=false），按 fail-closed 拒收",
+                    )
+            if "scan_scope" in raw_probe_meta and raw_probe_meta["scan_scope"] is not None:
+                raw_scope = raw_probe_meta["scan_scope"]
+                if not isinstance(raw_scope, str) or not raw_scope.strip():
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照 probe_meta.scan_scope 非法：{raw_scope!r}",
+                    )
+                if raw_scope.strip().lower() in _INCOMPLETE_SCAN_SCOPES:
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照扫描范围不完整（probe_meta.scan_scope={raw_scope!r}），按 fail-closed 拒收",
+                    )
+            if "prescreen_mode" in raw_probe_meta and raw_probe_meta["prescreen_mode"] is not None:
+                raw_pm = raw_probe_meta["prescreen_mode"]
+                if not isinstance(raw_pm, str) or not raw_pm.strip():
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照 probe_meta.prescreen_mode 非法：{raw_pm!r}",
+                    )
+
         raw_sessions = data.get("sessions")
         if not isinstance(raw_sessions, dict):
             return HostSessionSnapshot(
@@ -287,7 +349,46 @@ class FileHostSessionStore:
                     sessions={},
                     error=f"H6 宿主会话快照项 {k!r} 缺少合法 state（要求 running 或 exited，收到 {st!r}）",
                 )
-            sessions[k] = dict(v)
+            if "background_active" in v and v["background_active"] is not None:
+                if not isinstance(v["background_active"], bool):
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照项 {k!r} 的 background_active 非法（需布尔值，收到 {v['background_active']!r}）",
+                    )
+            if "active_background_tasks" in v and v["active_background_tasks"] is not None:
+                bg_cnt = v["active_background_tasks"]
+                if isinstance(bg_cnt, bool) or not isinstance(bg_cnt, int) or bg_cnt < 0:
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照项 {k!r} 的 active_background_tasks 非法（需非负整数，收到 {bg_cnt!r}）",
+                    )
+            if "transient_grace_seconds" in v and v["transient_grace_seconds"] is not None:
+                tgrace = v["transient_grace_seconds"]
+                if (
+                    isinstance(tgrace, bool)
+                    or not isinstance(tgrace, (int, float))
+                    or not math.isfinite(float(tgrace))
+                    or float(tgrace) < 0
+                ):
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照项 {k!r} 的 transient_grace_seconds 非法（需非负有限数字，收到 {tgrace!r}）",
+                    )
+            if "state_changed_at" in v and v["state_changed_at"] is not None:
+                if _parse_iso_utc(v["state_changed_at"]) is None:
+                    return HostSessionSnapshot(
+                        trusted=False,
+                        sessions={},
+                        error=f"H6 宿主会话快照项 {k!r} 的 state_changed_at 非法（需带时区 ISO 时间戳，收到 {v['state_changed_at']!r}）",
+                    )
+            entry = dict(v)
+            bg_tasks = entry.get("active_background_tasks")
+            if st == "exited" and (entry.get("background_active") is True or (isinstance(bg_tasks, int) and bg_tasks > 0)):
+                entry["state"] = "running"
+            sessions[k] = entry
         raw_updated_at = str(data.get("updated_at")).strip()
         return HostSessionSnapshot(trusted=True, sessions=sessions, updated_at=raw_updated_at)
 
@@ -363,6 +464,44 @@ def is_readonly_h6_only(host_store: Any) -> bool:
     return isinstance(host_store, FileHostSessionStore) and not host_store.supports_termination
 
 
+def resolve_host_sessions_path(
+    *,
+    cli_path: str | None = None,
+    config: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+    home_dir: str | Path | None = None,
+) -> tuple[Path | None, Literal["cli", "env", "config", "default"]]:
+    """Resolve H6 snapshot path using the single 4-level precedence (CLI > env > config > default)."""
+    eff_env = env if env is not None else os.environ
+    if isinstance(cli_path, str) and cli_path.strip():
+        return Path(cli_path.strip()), "cli"
+    env_path = (eff_env.get(ENV_HOST_SESSIONS) or "").strip()
+    if env_path:
+        return Path(env_path), "env"
+    cfg_path = str(config.get("host_sessions_path") or "").strip() if isinstance(config, Mapping) else ""
+    if cfg_path:
+        return Path(cfg_path), "config"
+
+    if home_dir is None:
+        if env is None or env is os.environ:
+            resolved_home: Path | None = resolve_loop_storage_dir()
+        else:
+            try:
+                raw_home = active_loop_home(env=eff_env)
+            except ValueError:
+                return None, "default"
+            if os.name != "nt" and is_windows_style_path(raw_home):
+                return None, "default"
+            resolved_home = Path(raw_home)
+    else:
+        raw_home = str(home_dir)
+        if os.name != "nt" and is_windows_style_path(raw_home):
+            return None, "default"
+        resolved_home = Path(raw_home)
+
+    return resolved_home / DEFAULT_HOST_SESSIONS_FILENAME, "default"
+
+
 def resolve_host_session_store(
     args: Any,
     config: Mapping[str, Any],
@@ -385,13 +524,11 @@ def resolve_host_session_store(
     """
     eff_env = env if env is not None else os.environ
     cli_path = getattr(args, "host_sessions", None)
-    env_path = (eff_env.get(ENV_HOST_SESSIONS) or "").strip()
-    cfg_path = str(config.get("host_sessions_path") or "").strip()
-
-    explicit_path = (
-        str(cli_path).strip()
-        if isinstance(cli_path, str) and cli_path.strip()
-        else (env_path or cfg_path)
+    snap_path, snap_source = resolve_host_sessions_path(
+        cli_path=cli_path if isinstance(cli_path, str) else None,
+        config=config,
+        env=eff_env,
+        home_dir=home_dir,
     )
 
     cli_term = getattr(args, "host_terminate_cmd", None)
@@ -407,20 +544,11 @@ def resolve_host_session_store(
     else:
         term_cmd = None
 
-    if home_dir is None:
-        resolved_home = (
-            resolve_loop_storage_dir()
-            if (env is None or env is os.environ)
-            else Path(active_loop_home(env=eff_env))
-        )
-    else:
-        resolved_home = Path(home_dir)
-
-    default_path = resolved_home / DEFAULT_HOST_SESSIONS_FILENAME
-    if explicit_path:
-        return FileHostSessionStore(Path(explicit_path), terminate_cmd=term_cmd)
-    if default_path.is_file() or term_cmd is not None:
-        return FileHostSessionStore(default_path, terminate_cmd=term_cmd)
+    if snap_path is not None:
+        if snap_source != "default":
+            return FileHostSessionStore(snap_path, terminate_cmd=term_cmd)
+        if snap_path.is_file() or term_cmd is not None:
+            return FileHostSessionStore(snap_path, terminate_cmd=term_cmd)
 
     return UnavailableHostSessionStore(
         "真实 Forge 模式未配置本机宿主会话注册表（H6 不可验证，按 fail-closed 停机）"
