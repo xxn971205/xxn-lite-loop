@@ -59,7 +59,7 @@ from xxn_lite_loop.pr_hydration import (
     hydrate_issue_prs,
     resolve_expected_base_branch,
 )
-from xxn_lite_loop.schema import ValidationError, parse_comment_record
+from xxn_lite_loop.schema import ValidationError, parse_comment_record, parse_markdown_frontmatter
 from xxn_lite_loop.store import FakeForge
 from xxn_lite_loop.write_log import JsonlWriteLogStore
 
@@ -1044,12 +1044,27 @@ class Harness:
         auto_stop: bool = True,
         expect_ok: bool = True,
         prepare_pr: bool = True,
+        auto_review: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         issue_ref, _, unit_attempt = fq_brief_key.rpartition(":brief:")
         unit_id = unit_attempt.rsplit("#", 1)[0]
         if expect_ok and prepare_pr and is_merge_unit(unit_id):
             self.ensure_pr(issue_ref, unit_attempt)
-        f = self.write_md("receipt", md_content)
+        eff_md = md_content
+        if auto_review and is_merge_unit(unit_id):
+            try:
+                fm_meta, _ = parse_markdown_frontmatter(md_content)
+            except ValidationError:
+                fm_meta = {}
+            is_comp = fm_meta.get("status") == "完成" or (
+                fm_meta.get("status") == "待确认" and fm_meta.get("after_confirm") == "完成"
+            )
+            if is_comp and "reviews" not in fm_meta and md_content.startswith("---\n"):
+                parts = md_content.split("\n---\n", 1)
+                if len(parts) == 2:
+                    default_rev = 'reviews: [{"round": 1, "pass": true, "blocking": 0, "summary": "默认独立实证验收通过"}]'
+                    eff_md = f"{parts[0]}\n{default_rev}\n---\n{parts[1]}"
+        f = self.write_md("receipt", eff_md)
         args = ["receipt", "--brief", fq_brief_key, "--file", str(f)]
         if design_file is not None:
             args += ["--design-file", str(design_file)]
@@ -3046,7 +3061,12 @@ def scenario_a22(h: Harness) -> None:
     m = re.search(r"`(loop receipt [^`]+)`", opened["brief"])
     assert m is not None and f"{iss}:brief:3.1#1" in m.group(1), opened["brief"]
     tokens = shlex.split(m.group(1))[1:]
-    rf = h.write_md("receipt", _receipt_done_md())
+    rf = h.write_md(
+        "receipt",
+        _receipt_done_md(
+            reviews=[{"round": 1, "pass": True, "blocking": 0, "summary": "非作者独立实证验收通过"}]
+        ),
+    )
     tokens[tokens.index("回执.md")] = str(rf)
     h.ensure_pr(iss, "3.1#1")
     h.cli(*tokens, cwd_role=opened["workdir"])

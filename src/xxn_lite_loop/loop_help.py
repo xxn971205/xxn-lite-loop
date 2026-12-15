@@ -16,9 +16,15 @@ from typing import Any, Literal
 
 from .action_recheck import collect_eval_inputs_with_faults
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
-from .config_schema import LegacyJsonPreferenceError, reject_legacy_json_preferences
+from .config_schema import (
+    LegacyJsonPreferenceError,
+    _discover_repo_dir_from_cwd,
+    _norm_path,
+    reject_legacy_json_preferences,
+)
 from .doctor import run_doctor
 from .engine import loop_status
+from .engine.render import read_method_markdown, resolve_method_file
 from .forge import ForgeAuthError, ForgeError, ForgeNetworkError, ForgeRateLimitError, readonly_forge_guard
 from .forge_factory import RemoteRepoInfo, _repo_config_map, _repo_names, build_cli_runtime, parse_git_remote_url
 from .forge_http import SubprocessRunner
@@ -39,7 +45,7 @@ from .write_ops import load_config
 
 __all__ = [
     "HELP_GUARDRAIL", "HELP_SCHEMA_VERSION", "HelpRecommendation", "OriginProbeResult",
-    "cmd_help", "format_help_text", "probe_origin_remote", "run_help",
+    "cmd_help", "format_help_text", "probe_origin_remote", "read_method_bundle_markdown", "run_help",
 ]
 
 HELP_SCHEMA_VERSION = 1
@@ -1106,8 +1112,102 @@ def run_help(
     }
 
 
+def _read_optional_hints_text(path: Path) -> str | None:
+    try:
+        if not path.is_file():
+            return None
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    return text or None
+
+
+def read_method_bundle_markdown(
+    name: str,
+    *,
+    repo_dir: str | Path | None = None,
+    cwd: str | Path | None = None,
+    loop_home: str | Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Assemble pure Markdown bundle: active `common.md` + `<name>.md` (deduped) + optional repo/personal `hints.md`."""
+    eff_env = os.environ if env is None else env
+    eff_cwd = Path(cwd) if cwd is not None else Path.cwd()
+
+    _, target_source, target_text = resolve_method_file(name, loop_home=loop_home, env=eff_env)
+    sections: list[str] = []
+    if name == "common":
+        sections.append(f"> [方法论] `common.md`（来源：{target_source}）\n\n{target_text.strip()}")
+    else:
+        _, common_source, common_text = resolve_method_file("common", loop_home=loop_home, env=eff_env)
+        sections.append(f"> [方法论] `common.md`（来源：{common_source}）\n\n{common_text.strip()}")
+        sections.append(f"> [方法论] `{name}.md`（来源：{target_source}）\n\n{target_text.strip()}")
+
+    home_str: str | None = str(loop_home) if loop_home is not None else None
+    if home_str is None:
+        try:
+            home_str = active_loop_home(env=eff_env)
+        except ValueError:
+            home_str = None
+    local_home = (
+        Path(home_str)
+        if (home_str and not (os.name != "nt" and is_windows_style_path(home_str)))
+        else None
+    )
+
+    resolved_repo_dir: Path | None = None
+    if repo_dir is not None and str(repo_dir).strip():
+        rd = Path(str(repo_dir).strip())
+        cand_repo = rd if rd.is_absolute() else (eff_cwd / rd)
+    else:
+        cand_repo = _discover_repo_dir_from_cwd(eff_cwd, local_home)
+    if cand_repo is not None:
+        if local_home is None or _norm_path(cand_repo / ".xxn-loop") != _norm_path(local_home):
+            resolved_repo_dir = cand_repo
+
+    seen_hint_paths: set[Path] = set()
+    hint_candidates: list[tuple[str, str, Path]] = []
+    if resolved_repo_dir is not None:
+        hint_candidates.append(("仓库", ".xxn-loop/hints.md", resolved_repo_dir / ".xxn-loop" / "hints.md"))
+    if local_home is not None:
+        hint_candidates.append(("个人", "<loop_home>/hints.md", local_home / "hints.md"))
+
+    for source_label, logical_path, hint_path in hint_candidates:
+        norm_hint = _norm_path(hint_path)
+        if norm_hint in seen_hint_paths:
+            continue
+        seen_hint_paths.add(norm_hint)
+        hint_text = _read_optional_hints_text(hint_path)
+        if hint_text:
+            sections.append(
+                f"> [提示词] `{logical_path}`（来源：{source_label}；仅作提醒，与 Loop 规范或工程规范冲突时让位）\n\n{hint_text}"
+            )
+
+    return "\n\n---\n\n".join(sections) + "\n"
+
+
 def cmd_help(args: argparse.Namespace) -> int:
     """Read-only `loop help` CLI handler."""
+    method_arg = getattr(args, "method", None)
+    bundle_flag = bool(getattr(args, "bundle", False))
+    if bundle_flag and method_arg is None:
+        print("ERROR: --bundle 必须与 --method <名称> 配合使用", file=sys.stderr)
+        return 1
+    if method_arg is not None:
+        try:
+            if bundle_flag:
+                text = read_method_bundle_markdown(
+                    method_arg,
+                    repo_dir=getattr(args, "repo_dir", None),
+                )
+            else:
+                text = read_method_markdown(method_arg)
+        except (ValidationError, ValueError, OSError, UnicodeDecodeError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
+        if text:
+            sys.stdout.write(text if text.endswith("\n") else f"{text}\n")
+        return 0
     try:
         rc, payload = run_help(args)
     except (ForgeNetworkError, ForgeRateLimitError) as exc:

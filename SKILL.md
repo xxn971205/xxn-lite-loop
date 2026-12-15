@@ -52,7 +52,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 查看版本、检查更新或查看发布内容 | `loop --version` / `loop-install --check` / `loop-install --changelog` |
 | 同步技能目录或原地升级工具 | `loop-install --dry-run` / `loop-install` / `loop-install --upgrade --dry-run` |
 | 查看需求状态与待执行动作 | `loop status --json` / `loop next --json` |
-| 获取内置方法论与辅助技能路径 | `loop help --skills` / `loop help --skill <名称>` |
+| 获取内置方法论正文与辅助技能路径 | `loop help --method <名称> --bundle` / `loop help --method <名称>` / `loop help --skills` / `loop help --skill <名称>` |
 | 获取本机守门 Hook 脚本路径与协议说明 | `loop guard --print-hook-paths` / `loop guard --help` |
 | 交付/修复会话受控开 PR 或幂等复用 | `loop pr create --brief <简报key> --title <标题>` |
 | 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell\|plan\|confirm\|retro>` / `loop design-check --file <路径>` |
@@ -70,10 +70,10 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
    - 暂停纯 JSON：`{"state": "off", "body": "暂停推进"}`（或 YAML frontmatter `---` 块内写 `state: off`）。
 5. **调度查动作、写简报与停会话（调度）**：`loop next --json` → `loop brief --action <动作key> --json`（交付/修复自动准备 `loop/*` 基线分支）；提问/自动确认/门铃/停跟用 `loop record <ask|confirm|bell|follow> --action <动作key> --json`；停会用 `loop stop --action <动作key> --json`。
 6. **单元认领（单元会话）**：交付/修复在基于远端 `loop/*` 基线创建的独立 Git linked worktree 内执行 `loop claim --brief <简报key> --json`（多仓附加仓加 `--join <根claim_id>`）；非代码单元轻量认领执行 `loop claim --brief <简报key> --mode light --json`；已停简报释放用 `loop claim --release --brief <简报key> --json`。
-7. **交付推送、受控开 PR、审稿与交回执（单元会话）**：
-   - 先推送干活分支 `git push origin HEAD:refs/heads/loopwork/...`，再执行 `loop pr create --brief <简报key> --title <标题> --json`（可加 `--body <正文>` 或 `--body-file <工作目录内文件>`，严禁直调平台建 PR 命令）；
-   - 无独立审稿写子命令：交付（`3.x`）与修复（`3.修-B<k>`）须把逐轮独立审稿结论写入回执 frontmatter 的 `reviews` 列表（每轮必填 `round` 从 1 递增、`pass` 布尔、`blocking` 非负整数、`summary`），随 `loop receipt --brief <简报key> --file <回执.md> --json` 一次原子落盘；
-   - 回执其余核心字段：`status`（`完成`/`卡住`/`待确认`）、`checks`（交完成必填且全部 `ok: true` 覆盖简报 `done_when`）、修复批次必填 `fixes`、阶段 4 必填 `result`（有问题时附 `problems`）；**交付/修复回执记录的 `delivery_pr`（`{pr, head}`）由回执提交命令自动读取平台 PR 填充，严禁在回执文件中手写 `delivery_pr` 或 `by`**（交回前离线校验 `loop template receipt --validate --brief <简报key> --file <回执.md>`）；裁决单元用 `loop ruling --brief <简报key> --file <裁决.md> --json`（必填 `outcome`、`instructions`）。
+7. **交付推送、受控开 PR、非作者独立实证与交回执（单元会话）**：
+   - 先推送干活分支 `git push origin HEAD:refs/heads/loopwork/...`，再执行 `loop pr create --brief <简报key> --title <标题> --json`（可加 `--body <正文>` 或 `--body-file <工作目录内文件>`，严禁直调平台建 PR 命令）；完成本地快检与非作者独立实证验收后即可交回，勿在交付/修复会话内同步等待远端 PR CI（远端 required CI 门禁由调度合进基线时校验）；
+   - 无独立审稿写子命令：交付（`3.x`）与修复（`3.修-B<k>`）须把逐轮非作者独立实证验收（及高危按需深审）结论写入回执 frontmatter 的 `reviews` 列表（每轮必填 `round` 从 1 递增、`pass` 布尔、`blocking` 非负整数、`summary`），随 `loop receipt --brief <简报key> --file <回执.md> --json` 一次原子落盘（worktree 单元认领后自动绑定，亦可显式传 `--claim '<认领ID>'`；非代码轻量认领单元须显式传 `--claim '<认领ID>'`）；
+   - 回执其余核心字段：`status`（`完成`/`卡住`/`待确认`）、`checks`（交完成必填且全部 `ok: true` 覆盖简报 `done_when`）、修复批次必填 `fixes`、阶段 4 必填 `result`（有问题时附 `problems`）；**交付/修复回执记录的 `delivery_pr`（`{pr, head}`）由回执提交命令自动读取平台 PR 填充，严禁在回执文件中手写 `delivery_pr` 或 `by`**（交回前离线校验 `loop template receipt --validate --brief <简报key> --file <回执.md>`）；裁决单元用 `loop ruling --brief <简报key> --claim '<认领ID>' --file <裁决.md> --json`（必填 `outcome`、`instructions`）。
 8. **确认答复与合并（搭档 / 调度）**：
    - 确认答复：`loop record confirm --issue <仓#号> --key <confirm键> --refs <ask本地键> --file <confirm.md> --json`（模板 `loop template confirm`；受控代合主干须写 `decision: 同意`、`delegate_merge: true` 及与提问完全一致的 `targets`）；
    - 阶段 PR 合进 `loop/*` 基线（仅调度）：`loop merge --action <动作key> --merge-method <merge|squash|rebase> --json`；
@@ -116,7 +116,8 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 - **四层规则优先级**：Loop 规范 > 工程规范（仓库根目录 `AGENTS.md`） > 个人方法论（`<loop_home>/methods/`） > Loop 默认方法论（随包 `methods/*.md`）。
 - **冲突让位**：宿主全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准；`hints.md` 仅作提醒，不覆盖规范。
-- **内置 13 份默认方法论**（纯 ASCII 英文文件名，正文中文，在 `<loop_home>/methods/` 放置同名文件即可整份覆盖）：
+- **协议与方法论解耦（简报指针化）**：不可变 Loop 流程硬协议由引擎固定渲染进简报，共享简报不再内联静态方法论与 `hints.md` 正文，改为在开工前运行 `loop help --method <名称> --bundle` 一次加载生效的 `common.md`、`<名称>.md` 及本机存在的仓库/个人 `hints.md`（单文件查询用 `loop help --method <名称>`，个人覆盖优先、缺失回退随包默认；`loop doctor` 与 `loop config check` 只读展示 13 份覆盖清单、默认摘要、漂移提醒与 `hints.md` 边界）。
+- **内置 13 份默认方法论**（纯 ASCII 英文文件名，正文中文，在 `<loop_home>/methods/` 放置同名文件即可整份覆盖，实行「先自证、再非作者独立实证验收、高危按需深审」）：
   - 通用与顶层角色：`common.md`（通用）、`partner.md`（搭档）、`scheduler.md`（调度）、`patrol.md`（巡检）。
   - 阶段与专职单元：`intake.md`（需求承接）、`planning.md`（需求规划）、`delivery.md`（阶段交付）、`fix.md`（修复）、`verification.md`（环境验证）、`release.md`（上线准备）、`retro.md`（采集分析复盘）、`ruling.md`（裁决）、`follow.md`（跟进）。
 

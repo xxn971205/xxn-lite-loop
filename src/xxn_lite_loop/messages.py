@@ -18,6 +18,7 @@ from .design_validate import (
     check_no_host_call_table,
 )
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
+from .record_validate import evaluate_reviews_against_limit
 from .retro_report import parse_retro_report_text, validate_retro_report
 from .schema import (
     is_valid_pid,
@@ -325,6 +326,7 @@ def validate_receipt_markdown(
     pending_problems: list[dict[str, Any]] | None = None,
     latest_review: dict[str, Any] | None = None,
     review_limit_hit: bool = False,
+    review_limit: int | None = None,
     unit_id: str | None = None,
     brief_key: str | None = None,
 ) -> list[str]:
@@ -350,6 +352,7 @@ def validate_receipt_markdown(
 
     core = dict(meta)
     core.pop("unit", None)
+    core.pop("late", None)
     design_obj = core.pop("design", None)
     design_file_fm = core.pop("design_file", None)
     reviews_raw = core.pop("reviews", None)
@@ -363,6 +366,7 @@ def validate_receipt_markdown(
             errors.append("回执 design 字段必须为含非空 body 字符串的对象")
 
     eff_latest_review = latest_review
+    parsed_reviews: list[dict[str, Any]] = []
     if reviews_raw is not None:
         if not (is_delivery_substage(eff_unit) or is_fix_batch_unit(eff_unit)):
             errors.append(f"只有交付小阶段（3.x）和修复批次允许携带 reviews，当前单元为 {eff_unit!r}")
@@ -392,8 +396,23 @@ def validate_receipt_markdown(
                     validate_record(r_rec, str(item.get("summary") or "review"))
                 except ValidationError as exc:
                     errors.append(str(exc))
-            if eff_latest_review is None and reviews_raw and isinstance(reviews_raw[-1], dict):
-                eff_latest_review = reviews_raw[-1]
+                parsed_reviews.append(item)
+            if parsed_reviews:
+                last_rev = parsed_reviews[-1]
+                if isinstance(last_rev.get("blocking"), int) and not isinstance(last_rev.get("blocking"), bool):
+                    eff_latest_review = last_rev
+    eff_review_limit_hit = bool(review_limit_hit)
+    if review_limit is not None and parsed_reviews:
+        valid_limit_reviews = [
+            r for r in parsed_reviews
+            if isinstance(r.get("round"), int)
+            and not isinstance(r.get("round"), bool)
+            and isinstance(r.get("blocking"), int)
+            and not isinstance(r.get("blocking"), bool)
+        ]
+        lim_hit, _ = evaluate_reviews_against_limit(valid_limit_reviews, review_limit)
+        if lim_hit:
+            eff_review_limit_hit = True
 
     eff_probs: dict[str, tuple[Any, Any]] = {}
     for p in pending_problems or []:
@@ -452,12 +471,6 @@ def validate_receipt_markdown(
                     ev = chk.get("evidence")
                     if not isinstance(ev, str) or not ev.strip() or _is_placeholder(ev):
                         errors.append(f"回执 {cid} 的 evidence 不能为空或占位符：{ev!r}")
-        if is_delivery_substage(eff_unit) or is_fix_batch_unit(eff_unit):
-            has_reviews = isinstance(reviews_raw, list) and len(reviews_raw) > 0
-            if eff_latest_review is None and not has_reviews:
-                errors.append(
-                    f"交付小阶段/修复批次（{eff_unit}）提交完成回执时必须附带非空 reviews 评审结论或已有评审记录"
-                )
 
     rcpt_rec: dict[str, Any] = {
         **core,
@@ -477,7 +490,7 @@ def validate_receipt_markdown(
             brief_rec,
             eff_pending,
             latest_review=eff_latest_review,
-            review_limit_hit=review_limit_hit,
+            review_limit_hit=eff_review_limit_hit,
         )
     except ValidationError as exc:
         errors.append(str(exc))

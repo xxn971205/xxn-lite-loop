@@ -133,6 +133,7 @@ def _build_planned_bundle(
     delivery_fields: dict[str, Any] | None = None,
     observe_delivery: bool = False,
     claim_id: str | None = None,
+    require_delivery_review: bool = True,
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
@@ -325,7 +326,14 @@ def _build_planned_bundle(
             for pid, (tr, st) in sorted(eff_probs.items())
             if st != "关闭" and ((tr == "修" and st == "待修") or tr in {"有争议", "改设计"})
         ]
-        validate_receipt_against_context(receipt_rec, brief_rec, overlaid_pending, latest_review=latest_rev, review_limit_hit=rev_lim_hit)
+        validate_receipt_against_context(
+            receipt_rec,
+            brief_rec,
+            overlaid_pending,
+            latest_review=latest_rev,
+            review_limit_hit=rev_lim_hit,
+            require_delivery_review=require_delivery_review,
+        )
 
     comments: list[tuple[dict[str, Any], str]] = []
     if not is_late:

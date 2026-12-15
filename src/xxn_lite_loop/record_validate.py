@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .design_validate import ValidationError
@@ -617,6 +618,8 @@ def validate_confirm_against_ask(record: dict[str, Any], target_ask: dict[str, A
             raise ValidationError("by=偏好 时固定为 decision=同意")
         return
     if target_ask is None:
+        if record.get("delegate_merge") is True:
+            raise ValidationError("confirm.delegate_merge=true 必须指向有效的主干合并提问（ask:合并主分支:...）")
         return
     opts = target_ask.get("options") or []
     if opts:
@@ -625,13 +628,13 @@ def validate_confirm_against_ask(record: dict[str, Any], target_ask: dict[str, A
             raise ValidationError(f"ask({target_ask['key']}) 有 options={opts}，confirm 必须填写 choice")
         if choice not in opts:
             raise ValidationError(f"confirm.choice={choice!r} 不在 ask({target_ask['key']}) 的 options={opts} 中")
-        if record.get("decision"):
+        if record.get("decision") is not None:
             raise ValidationError(f"ask({target_ask['key']}) 有 options，confirm 应填 choice 而非 decision")
     else:
         decision = record.get("decision")
         if decision not in {"同意", "拒绝"}:
             raise ValidationError(f"ask({target_ask['key']}) 没有 options，confirm 必须填写 decision（同意/拒绝）")
-        if record.get("choice"):
+        if record.get("choice") is not None:
             raise ValidationError(f"ask({target_ask['key']}) 没有 options，confirm 应填 decision 而非 choice")
     if record.get("delegate_merge") is True:
         if target_ask is None or not MAINLINE_ASK_KEY_RE.fullmatch(str(target_ask.get("key") or "")):
@@ -649,6 +652,24 @@ def validate_confirm_against_ask(record: dict[str, Any], target_ask: dict[str, A
             )
 
 
+def evaluate_reviews_against_limit(
+    reviews: Sequence[Mapping[str, Any]],
+    limit: int | None,
+) -> tuple[bool, str | None]:
+    """Return `(exceeded, trigger_key)` when a review hits `round > limit` or fails at `round == limit`.
+
+    `trigger_key` is the `key` of the first triggering review in input order, or `None` if absent.
+    """
+    if limit is None or not reviews:
+        return False, None
+    for rev in reviews:
+        rnd = int(rev.get("round", 0))
+        passed = bool(rev.get("pass", False)) and int(rev.get("blocking", 0)) == 0
+        if (rnd == limit and not passed) or rnd > limit:
+            return True, rev.get("key")
+    return False, None
+
+
 def validate_receipt_against_context(
     record: dict[str, Any],
     brief: dict[str, Any] | None,
@@ -656,6 +677,7 @@ def validate_receipt_against_context(
     *,
     latest_review: dict[str, Any] | None = None,
     review_limit_hit: bool = False,
+    require_delivery_review: bool = True,
 ) -> None:
     """5.1 & 5.3 contextual checks on receipt:
     - checks 必须覆盖简报里的全部完成判定，缺一条就拒绝。
@@ -691,6 +713,17 @@ def validate_receipt_against_context(
             f"本次 attempt 评审已达或超过上限，拒收 status={record.get('status')!r} 回执，仅允许提交 status='卡住'（R5-R3/P-6）"
         )
     if is_completing:
+        stage_id = str(record.get("stage") or "")
+        if (
+            require_delivery_review
+            and not record.get("late")
+            and (is_delivery_substage(stage_id) or is_fix_batch_unit(stage_id))
+            and latest_review is None
+        ):
+            raise ValidationError(
+                f"交付小阶段/修复批次（{stage_id}）提交完成回执时必须附带非空 reviews 评审结论"
+                "（常规改动可记录非作者独立实证验收结论）或已有评审记录"
+            )
         if latest_review is not None:
             if int(latest_review.get("blocking", 0)) > 0 or not latest_review.get("pass"):
                 raise ValidationError(

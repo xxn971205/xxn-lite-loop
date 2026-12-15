@@ -21,6 +21,7 @@ from .engine import (
     is_unit_done,
     latest_valid_mainline_confirm,
 )
+from .engine.policies import validate_live_mainline_targets_match
 from .forge import (
     CI_PENDING_REASON,
     ForgeConflictError,
@@ -474,31 +475,13 @@ def cmd_merge_mainline(
         target_base = str(target_spec["base_branch"])
         target_head = str(target_spec["head"])
 
-        ev_map = issue.get("mainline_evidence")
-        repo_ev = ev_map.get(target_repo) if isinstance(ev_map, dict) else None
-        if not isinstance(repo_ev, dict):
-            raise ValidationError(f"缺少仓库 {target_repo} 的实时主干核验快照，拒绝执行主干合并")
-        if repo_ev.get("baseline_deleted") is True:
-            raise ValidationError(f"仓库 {target_repo} 基线分支 {baseline_branch} 已不存在且未核实落盘，拒绝执行主干合并")
-        live_default = str(repo_ev.get("default_branch") or "")
-        live_tip = str(repo_ev.get("baseline_tip") or "")
-        if live_default != target_base or live_tip != target_head:
-            raise ValidationError(
-                f"仓库 {target_repo} 实时基线快照已漂移（实时 {live_default}@{live_tip!r} != 授权 {target_base}@{target_head!r}），"
-                f"请执行 `loop reask --ask {issue_ref}:{ask_rec['key']}` 重新确认最新快照"
-            )
-        # Ensure all authorized repos' live snapshots still match ask.targets
-        for auth_repo, auth_spec in ask_targets.items():
-            a_ev = ev_map.get(auth_repo) if isinstance(ev_map, dict) else None
-            if (
-                not isinstance(a_ev, dict)
-                or a_ev.get("baseline_deleted") is True
-                or str(a_ev.get("default_branch") or "") != auth_spec["base_branch"]
-                or str(a_ev.get("baseline_tip") or "") != auth_spec["head"]
-            ):
-                raise ValidationError(
-                    f"授权快照中的仓库 {auth_repo} 实时基线已漂移，请重新确认最新主干快照后再代合"
-                )
+        validate_live_mainline_targets_match(
+            issue,
+            ask_targets,
+            require_evidence=True,
+            target_repo=target_repo,
+            reask_hint=f"请执行 `loop reask --ask {issue_ref}:{ask_rec['key']}` 重新确认最新快照",
+        )
 
         confirm_cid = folded.comment_id_by_key.get(confirm_rec["key"])
         if not isinstance(confirm_cid, int) or isinstance(confirm_cid, bool) or confirm_cid <= 0:

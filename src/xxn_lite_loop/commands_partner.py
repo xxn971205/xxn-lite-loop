@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from .action_recheck import (
+    _expected_record_key_for_action,
     _recheck_action,
     _resolve_action_or_issue_ref,
     _resolve_fq_record,
@@ -44,6 +45,8 @@ from .schema import (
     is_valid_pid,
     parse_markdown_frontmatter,
     parse_record_file_content,
+    validate_confirm_against_ask,
+    validate_record,
 )
 from .wakeup import build_wakeup_signals
 from .write_log import WriteLogStore
@@ -55,6 +58,7 @@ from .write_ops import (
     _resolve_write_log,
     _try_nonfatal_sync,
     _try_nonfatal_sync_detail,
+    _validate_delegated_mainline_confirm_replay,
     create_demand_issue_with_intake,
     fold_issue_for_command,
     hydrate_and_fold_issue,
@@ -204,7 +208,80 @@ def cmd_record(
         )
 
         as_json = bool(getattr(args, "json", False))
+
+        def _validate_action_existing_confirm(
+            existing_act_rec: dict[str, Any],
+            folded_for_ask: Any,
+        ) -> None:
+            if existing_act_rec.get("kind") != args.kind:
+                raise ValidationError(
+                    f"--action {args.action!r} 对应已落账记录类型为 {existing_act_rec.get('kind')!r}，与命令 kind={args.kind!r} 不匹配"
+                )
+            if args.kind != "confirm":
+                return
+            if existing_act_rec.get("delegate_merge") is not True and meta.get("delegate_merge") is not True:
+                return
+            if caller_role != "搭档":
+                raise ValidationError(
+                    f"受控主干确认（delegate_merge=true）仅允许搭档执行，当前目录角色为 {caller_role!r}（I5）"
+                )
+            cand_meta = dict(meta)
+            has_probs = "problems" in cand_meta
+            if has_probs:
+                raise ValidationError("受控主干确认（delegate_merge=true）禁止附带 problems 冒充幂等重放")
+            if args.key:
+                cand_meta["key"] = args.key
+            if args.stage is not None:
+                cand_meta["stage"] = args.stage
+            if args.attempt is not None:
+                cand_meta["attempt"] = args.attempt
+            if args.refs is not None:
+                cand_meta["refs"] = [r for r in args.refs.split(",") if r]
+            if cand_meta.get("key") is not None and cand_meta["key"] != existing_act_rec.get("key"):
+                raise ValidationError(
+                    f"--key={cand_meta['key']!r} 与 --action 指向的已落账确认记录 {existing_act_rec.get('key')!r} 不一致"
+                )
+            cand_rec: dict[str, Any] = dict(cand_meta)
+            cand_rec["v"] = 1
+            cand_rec["kind"] = "confirm"
+            cand_rec["key"] = str(existing_act_rec["key"])
+            cand_rec["by"] = str(existing_act_rec.get("by") or "用户")
+            cand_rec.setdefault("stage", existing_act_rec.get("stage", ""))
+            if existing_act_rec.get("attempt") is not None:
+                cand_rec.setdefault("attempt", existing_act_rec["attempt"])
+            cand_rec.setdefault("refs", list(existing_act_rec.get("refs") or []))
+            cand_rec.setdefault("at", now_iso())
+            validate_record(cand_rec, body)
+            target_ask = None
+            for rkey in cand_rec.get("refs") or []:
+                if rkey in folded_for_ask.asks:
+                    target_ask = folded_for_ask.asks[rkey]
+                    break
+            validate_confirm_against_ask(cand_rec, target_ask)
+            _validate_delegated_mainline_confirm_replay(existing_act_rec, cand_rec, has_problems=has_probs)
+
         if args.action:
+            exp_action_rec_key = _expected_record_key_for_action(args.action)
+            if exp_action_rec_key is not None:
+                pre_act_folded = fold_issue_for_command(
+                    pre_issue_gate, config["owner"], write_log=wl_store, forge=forge
+                )
+                if exp_action_rec_key in pre_act_folded.by_key:
+                    existing_pre_act = pre_act_folded.by_key[exp_action_rec_key]
+                    if existing_pre_act.get("kind") != args.kind:
+                        raise ValidationError(
+                            f"--action {args.action!r} 对应已落账记录类型为 {existing_pre_act.get('kind')!r}，与命令 kind={args.kind!r} 不匹配"
+                        )
+                    if args.kind == "confirm" and (
+                        existing_pre_act.get("delegate_merge") is True or meta.get("delegate_merge") is True
+                    ):
+                        _validate_action_existing_confirm(existing_pre_act, pre_act_folded)
+                        existing_url = pre_act_folded.comment_url_by_key[exp_action_rec_key]
+                        if as_json:
+                            print(json.dumps({"url": existing_url, "status": "已存在", "action": args.action}, ensure_ascii=False))
+                        else:
+                            print(f"{existing_url}\t已存在")
+                        return 0
             st, resolved_issue, act = _recheck_action(
                 forge, config, args.action, args.issue, host_store=host_store, write_log=wl_store
             )
@@ -216,6 +293,11 @@ def cmd_record(
                     print("\t已失效")
                 return 0
             if st == "已存在":
+                if isinstance(act, dict) and isinstance(act.get("record"), dict):
+                    pre_act_folded_fb = fold_issue_for_command(
+                        pre_issue_gate, config["owner"], write_log=wl_store, forge=forge
+                    )
+                    _validate_action_existing_confirm(act["record"], pre_act_folded_fb)
                 if as_json:
                     print(json.dumps({"url": act["url"], "status": "已存在", "action": args.action}, ensure_ascii=False))
                 else:
@@ -369,7 +451,9 @@ def cmd_record(
         # R5-R9 & P-5: Partner attaching `problems: [...]` on reject confirm -> check parent confirm
         # idempotency FIRST (zero writes on replay!), then atomically validate & split before confirm!
         bundled_problems: list[tuple[dict[str, Any], str]] = []
+        confirm_had_problems = False
         if caller_role == "搭档" and args.kind == "confirm" and "problems" in meta:
+            confirm_had_problems = True
             raw_probs = meta.pop("problems")
             owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
             require_issue_has_intake(issue_ref, owner_folded, action_label="记确认")
@@ -380,6 +464,11 @@ def cmd_record(
                         target_confirm_key = f"confirm:{rk}"
                         break
             if target_confirm_key and target_confirm_key in owner_folded.by_key:
+                _validate_delegated_mainline_confirm_replay(
+                    owner_folded.by_key[target_confirm_key],
+                    meta,
+                    has_problems=True,
+                )
                 wl_store.verify_writable()
                 existing_url = owner_folded.comment_url_by_key[target_confirm_key]
                 if as_json:
@@ -404,6 +493,8 @@ def cmd_record(
                 else:
                     print(f"{existing_url}\t已存在")
                 return 0
+            if meta.get("delegate_merge") is True:
+                raise ValidationError("受控主干确认（delegate_merge=true）禁止附带 problems")
             if raw_probs is not None:
                 if meta.get("decision") != "拒绝":
                     raise ValidationError("confirm.problems 只能附带在拒绝确认（decision='拒绝'）中（R5-R9）")
@@ -533,6 +624,7 @@ def cmd_record(
                 claim_id=eff_claim_id,
                 write_log=wl_store,
                 management_command=record_mgmt_cmd,
+                confirm_had_problems=confirm_had_problems,
             )
         if as_json:
             out_rec: dict[str, Any] = {

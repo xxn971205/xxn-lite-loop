@@ -119,6 +119,12 @@ class TestCliScaffold(unittest.TestCase):
             common_path = Path(checks_by_name["methods"]["common_path"])
             self.assertEqual(common_path.name, "common.md")
             self.assertTrue(common_path.is_file())
+            self.assertEqual(checks_by_name["methods"]["total"], 13)
+            self.assertEqual(checks_by_name["methods"]["override_count"], 0)
+            self.assertEqual(payload["methods_overrides"]["total"], 13)
+            self.assertEqual(payload["drift_warnings"], [])
+            self.assertIn("hints_summary", payload)
+            self.assertEqual(payload["hints_summary"]["active_sources"], [])
             self.assertTrue(checks_by_name["windows_long_path_helper"]["ok"])
 
     def test_where_runs_under_fresh_loop_home(self) -> None:

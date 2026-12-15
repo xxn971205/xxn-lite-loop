@@ -525,6 +525,7 @@ def cmd_receipt(
                 delivery_fields=delivery_fields,
                 observe_delivery=False,
                 claim_id=eff_claim_id,
+                require_delivery_review=False,
             )
 
             expected_sub_keys = set(planned_bf.planned_keys[:-1])

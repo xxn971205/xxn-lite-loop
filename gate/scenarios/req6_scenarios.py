@@ -132,15 +132,15 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     h.submit_receipt(b1["fq_key"], _receipt_done_md(), workdir=b1["workdir"]["org/backend"])
     h.execute_action(h.next(iss)["actions"][0])  # auto-confirm 承接
 
-    # 2) Add personal hints.md -> Stage 2 brief MUST inject it with yield note
     hints_path = h.loop_home / "hints.md"
     hints_path.write_text("# 个人提醒\n- REQ6_PERSONAL_HINT_MARKER: 写完接口顺手补 curl 示例\n", encoding="utf-8")
     b2 = h.execute_action(h.next(iss)["actions"][0])
     assert b2["key"] == "brief:2#1"
     brief2 = b2["brief"]
     assert validate_brief_text(brief2, session="阶段", unit_id="2") == [], brief2
-    assert "REQ6_PERSONAL_HINT_MARKER" in brief2, brief2
-    assert "仅作提醒" in brief2, brief2
+    assert "REQ6_PERSONAL_HINT_MARKER" not in brief2, brief2
+    assert "`loop help --method planning --bundle`" in brief2 and "可选读" not in brief2, brief2
+    assert "hints.md" in brief2 and "仅作提醒" in brief2 and "<loop_home>/hints.md" in brief2, brief2
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"]["org/backend"])
     for a in h.next(iss)["actions"]:
         h.execute_action(a)  # auto-confirm 需求设计 / 测试期望
