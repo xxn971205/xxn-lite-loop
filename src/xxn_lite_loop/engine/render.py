@@ -263,14 +263,26 @@ def _render_methods_block(
     return "\n".join(lines)
 
 
-def _format_review_limit_clause(plan: Mapping[str, Any] | None) -> str:
+_OUTER_RULING_BOUNDARY_CLAUSE = (
+    "外环裁决边界：评审未通过达路线 `review_limit` 上限或遇方案僵局/争议时，"
+    "严禁继续私开下一轮复审或用内部子代理代替正式裁决，必须直接交 `loop receipt`（`status: 卡住`）由调度拉起独立裁决会话。"
+)
+
+
+def _format_review_limit_clause(plan: Mapping[str, Any] | None, *, require_reviews: bool = True) -> str:
     raw = plan.get("review_limit") if isinstance(plan, Mapping) else None
     if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 1:
+        if require_reviews:
+            return (
+                f"评审轮次上限：当前生效路线为 {raw} 轮（第 {raw} 轮通过且 blocking=0 仍可交 `status: 完成`；"
+                f"第 {raw} 轮未通过或出现第 {raw + 1} 轮即永久锁定本 attempt，仅可交 `status: 卡住` 并附全量连续评审，且裁决仅允许 `超出授权`）。"
+            )
         return (
-            f"评审轮次上限：当前生效路线为 {raw} 轮（第 {raw} 轮通过且 blocking=0 仍可交 `status: 完成`；"
-            f"第 {raw} 轮未通过或出现第 {raw + 1} 轮即永久锁定本 attempt，仅可交 `status: 卡住` 并附全量连续评审，且裁决仅允许 `超出授权`）。"
+            f"评审轮次上限：当前生效路线为 {raw} 轮（规划评审与对抗核查最多 {raw} 轮，达上限仍未收敛不得继续私开新轮）。"
         )
-    return "评审轮次上限：当前生效路线未设上限（非迟到完成回执仍须附非空、轮次连续且最新一轮 `pass: true, blocking: 0` 的 `reviews`）。"
+    if require_reviews:
+        return "评审轮次上限：当前生效路线未设上限（非迟到完成回执仍须附非空、轮次连续且最新一轮 `pass: true, blocking: 0` 的 `reviews`）。"
+    return "评审轮次上限：当前生效路线未设上限（规划评审与对抗核查仍须克制，不陷入无休止循环）。"
 
 
 def _format_unit_protocol_clauses(
@@ -312,12 +324,20 @@ def _format_unit_protocol_clauses(
             "推送、建/复用 PR 且完成本地快检与非作者独立实证后即交回，勿在交付/修复会话内同步等待远端 PR CI（远端 required CI 门禁由调度合并入口校验）；"
             "由调度确认并合并交回时的提交，算同一次 attempt。"
             f"{receipt_clause}"
-            f"{_format_review_limit_clause(plan)}"
+            f"{_format_review_limit_clause(plan, require_reviews=True)}"
+            f"{_OUTER_RULING_BOUNDARY_CLAUSE}"
         )
 
     base = "回执硬契约：严禁手写公共字段 `by`；本单元为非代码轻量会话，严禁修改业务代码或推送提交。"
-    if unit_id in {"1", "2"}:
+    if unit_id == "1":
         return base + "设计正文须随回执 `design` 字段或 `--design-file` 一并原子交回，禁止直接调用 `loop design`。"
+    if unit_id == "2":
+        return (
+            base
+            + "设计正文须随回执 `design` 字段或 `--design-file` 一并原子交回，禁止直接调用 `loop design`。"
+            + _format_review_limit_clause(plan, require_reviews=False)
+            + _OUTER_RULING_BOUNDARY_CLAUSE
+        )
     if unit_id == "4":
         return base + "发现的问题与复测更新须随回执 `problems` 列表一并原子交回（禁止直接调用 `loop problem`）；有效问题台账仍有待修/有争议/改设计项时严禁交 `result: 通过`。"
     if unit_id == "5":

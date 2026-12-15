@@ -487,20 +487,42 @@ def _validate_concurrency_map(raw: Any, *, source_label: str) -> dict[str, int |
     return out
 
 
+def _validate_model_name(
+    raw_name: Any,
+    *,
+    field_path: str,
+    allow_blank_as_none: bool = False,
+) -> str | None:
+    """Single-source validator for model identifiers (checks CR/LF before strip and typo `: ` / `:\\t`)."""
+    if not isinstance(raw_name, str):
+        raise ValidationError(f"{field_path}={raw_name!r} 非法：必须为非空字符串")
+    if "\n" in raw_name or "\r" in raw_name:
+        raise ValidationError(f"{field_path}={raw_name!r} 非法：模型名不能包含换行符")
+    cleaned = raw_name.strip()
+    if not cleaned:
+        if allow_blank_as_none:
+            return None
+        raise ValidationError(f"{field_path}={raw_name!r} 非法：模型名不能为空或纯空白")
+    if ": " in cleaned or ":\t" in cleaned:
+        raise ValidationError(
+            f"{field_path}={raw_name!r} 非法：模型名包含疑似键值分隔符（': ' 或 ':\\t'），"
+            "对象写法请补齐花括号 {model: ..., use: ...} 或改用多行块级映射"
+        )
+    return cleaned
+
+
 def _validate_model_candidate(item: Any, *, field_path: str) -> ModelCandidate:
     if isinstance(item, ModelCandidate):
-        if not isinstance(item.model, str) or not item.model.strip():
-            raise ValidationError(f"{field_path} 的 model 必须为非空字符串")
-        model_name = item.model.strip()
+        model_name = _validate_model_name(item.model, field_path=f"{field_path}.model", allow_blank_as_none=False)
+        assert model_name is not None
         if item.use is None:
             return ModelCandidate(model=model_name, use=None)
         if not isinstance(item.use, str) or not item.use.strip():
             raise ValidationError(f"{field_path} 的 use={item.use!r} 非法：非 null 时必须为非空字符串")
         return ModelCandidate(model=model_name, use=item.use.strip())
     if isinstance(item, str):
-        model_name = item.strip()
-        if not model_name:
-            raise ValidationError(f"{field_path}={item!r} 非法：模型名不能为空或纯空白")
+        model_name = _validate_model_name(item, field_path=field_path, allow_blank_as_none=False)
+        assert model_name is not None
         return ModelCandidate(model=model_name, use=None)
     if isinstance(item, Mapping):
         non_str_keys = [k for k in item.keys() if not isinstance(k, str)]
@@ -513,10 +535,10 @@ def _validate_model_candidate(item: Any, *, field_path: str) -> ModelCandidate:
             )
         if "model" not in item:
             raise ValidationError(f"{field_path} 缺少必填字段 model")
-        raw_model = item["model"]
-        if not isinstance(raw_model, str) or not raw_model.strip():
-            raise ValidationError(f"{field_path}.model={raw_model!r} 非法：必须为非空字符串")
-        model_name = raw_model.strip()
+        model_name = _validate_model_name(
+            item["model"], field_path=f"{field_path}.model", allow_blank_as_none=False
+        )
+        assert model_name is not None
         if "use" not in item or item["use"] is None:
             use_val: str | None = None
         else:
@@ -552,7 +574,10 @@ def resolve_runtime_model_slot(raw: Any) -> tuple[str | None, list[dict[str, str
     if raw is None:
         return None, None
     if isinstance(raw, str):
-        cleaned = raw.strip()
+        try:
+            cleaned = _validate_model_name(raw, field_path="models", allow_blank_as_none=True)
+        except ValidationError:
+            return None, None
         return (cleaned, None) if cleaned else (None, None)
     if isinstance(raw, (list, tuple)):
         try:
@@ -583,8 +608,9 @@ def _validate_models_map(raw: Any, *, source_label: str) -> dict[str, ModelSlotV
             out[k] = None
             continue
         if isinstance(v, str):
-            stripped = v.strip()
-            out[k] = stripped or None
+            out[k] = _validate_model_name(
+                v, field_path=f"{source_label} 中的 models.{k}", allow_blank_as_none=True
+            )
             continue
         if isinstance(v, (list, tuple)):
             out[k] = _validate_model_pool(v, field_path=f"{source_label} 中的 models.{k}")
