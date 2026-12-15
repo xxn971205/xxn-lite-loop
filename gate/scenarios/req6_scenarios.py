@@ -139,6 +139,7 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     brief2 = b2["brief"]
     assert validate_brief_text(brief2, session="阶段", unit_id="2") == [], brief2
     assert "REQ6_PERSONAL_HINT_MARKER" not in brief2, brief2
+    assert "`loop help --method planning --bundle`" in brief2 and "可选读" not in brief2, brief2
     assert "hints.md" in brief2 and "仅作提醒" in brief2 and "<loop_home>/hints.md" in brief2, brief2
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"]["org/backend"])
     for a in h.next(iss)["actions"]:

@@ -1049,6 +1049,110 @@ class TestLoopHelpWizard(unittest.TestCase):
                 ok, reason, _ = guard._evaluate_loop_cli(["loop", "help", "--method", "delivery"], 1, role)
                 self.assertTrue(ok, f"guard blocked `loop help --method` for role={role!r}: {reason}")
 
+    def test_te7_help_method_bundle_matrix_and_guard_allow(self) -> None:
+        from xxn_lite_loop.engine.render import METHODS_REPO_DIR
+        from xxn_lite_loop.remote_path_guard import assert_no_remote_local_path_leaks
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "missing-home"
+            bare_dir = root / "bare-no-repo"
+            bare_dir.mkdir()
+            repo_dir = root / "demo-repo"
+            repo_sub = repo_dir / "pkg" / "sub"
+            repo_sub.mkdir(parents=True)
+            env = {"XXN_LOOP_HOME": str(home), "HOME": str(root), "USERPROFILE": str(root)}
+
+            with mock.patch("xxn_lite_loop.loop_help.run_help", side_effect=AssertionError("run_help must not run")):
+                rc_only, out_only, err_only = _run_loop_cli(["help", "--bundle"], cwd=bare_dir, env_overrides=env)
+                self.assertEqual(rc_only, 1)
+                self.assertEqual(out_only, "")
+                self.assertIn("ERROR:", err_only)
+                self.assertIn("--method", err_only)
+
+                rc_bad, out_bad, err_bad = _run_loop_cli(
+                    ["help", "--method", "unknown", "--bundle"], cwd=bare_dir, env_overrides=env
+                )
+                self.assertEqual(rc_bad, 1)
+                self.assertEqual(out_bad, "")
+                self.assertIn("ERROR:", err_bad)
+
+                rc_bare, out_bare, err_bare = _run_loop_cli(
+                    ["help", "--method", "delivery", "--bundle"], cwd=bare_dir, env_overrides=env
+                )
+                self.assertEqual(rc_bare, 0, err_bare)
+                self.assertFalse(home.exists(), "--bundle must not create loop_home")
+                self.assertEqual(list(bare_dir.iterdir()), [])
+                self.assertIn("`common.md`（来源：默认）", out_bare)
+                self.assertIn("`delivery.md`（来源：默认）", out_bare)
+                self.assertNotIn("[提示词]", out_bare)
+                self.assertIn((METHODS_REPO_DIR / "common.md").read_text(encoding="utf-8").strip()[:40], out_bare)
+                self.assertIn((METHODS_REPO_DIR / "delivery.md").read_text(encoding="utf-8").strip()[:40], out_bare)
+                assert_no_remote_local_path_leaks(out_bare, context="bundle-bare")
+                self.assertEqual(check_no_host_or_model_binding(out_bare, label="bundle-bare"), [])
+
+                rc_com, out_com, err_com = _run_loop_cli(
+                    ["help", "--method", "common", "--bundle"], cwd=bare_dir, env_overrides=env
+                )
+                self.assertEqual(rc_com, 0, err_com)
+                self.assertEqual(out_com.count("`common.md`（来源："), 1, out_com)
+
+                (home / "methods").mkdir(parents=True)
+                (home / "methods" / "common.md").write_text("# 个人通用\nPERSONAL_COMMON_BUNDLE_7\n", encoding="utf-8")
+                (home / "hints.md").write_text("# 个人提示\nPERSONAL_HINT_BUNDLE_7\n", encoding="utf-8")
+                (repo_dir / ".xxn-loop").mkdir(parents=True)
+                (repo_dir / ".xxn-loop" / "hints.md").write_text("# 仓库提示\nREPO_HINT_BUNDLE_7\n", encoding="utf-8")
+
+                rc_full, out_full, err_full = _run_loop_cli(
+                    ["help", "--method", "delivery", "--bundle", "--repo-dir", str(repo_dir)],
+                    cwd=bare_dir,
+                    env_overrides=env,
+                )
+                self.assertEqual(rc_full, 0, err_full)
+                self.assertIn("`common.md`（来源：个人）", out_full)
+                self.assertIn("`delivery.md`（来源：默认）", out_full)
+                self.assertIn("`.xxn-loop/hints.md`（来源：仓库", out_full)
+                self.assertIn("`<loop_home>/hints.md`（来源：个人", out_full)
+                idx_common = out_full.index("PERSONAL_COMMON_BUNDLE_7")
+                idx_delivery = out_full.index("`delivery.md`（来源：默认）")
+                idx_repo_hint = out_full.index("REPO_HINT_BUNDLE_7")
+                idx_pers_hint = out_full.index("PERSONAL_HINT_BUNDLE_7")
+                self.assertLess(idx_common, idx_delivery)
+                self.assertLess(idx_delivery, idx_repo_hint)
+                self.assertLess(idx_repo_hint, idx_pers_hint)
+                self.assertNotIn(str(root), out_full)
+                assert_no_remote_local_path_leaks(out_full, context="bundle-full")
+
+                rc_sub, out_sub, err_sub = _run_loop_cli(
+                    ["help", "--method", "delivery", "--bundle"], cwd=repo_sub, env_overrides=env
+                )
+                self.assertEqual(rc_sub, 0, err_sub)
+                self.assertIn("REPO_HINT_BUNDLE_7", out_sub)
+                self.assertIn("PERSONAL_HINT_BUNDLE_7", out_sub)
+
+                rc_com_h, out_com_h, err_com_h = _run_loop_cli(
+                    ["help", "--method", "common", "--bundle"], cwd=repo_dir, env_overrides=env
+                )
+                self.assertEqual(rc_com_h, 0, err_com_h)
+                self.assertEqual(out_com_h.count("PERSONAL_COMMON_BUNDLE_7"), 1)
+                self.assertIn("REPO_HINT_BUNDLE_7", out_com_h)
+                self.assertIn("PERSONAL_HINT_BUNDLE_7", out_com_h)
+
+                (home / "hints.md").write_bytes(b"\xff\xfe\x00corrupt-hints")
+                rc_corrupt_h, out_corrupt_h, err_corrupt_h = _run_loop_cli(
+                    ["help", "--method", "delivery", "--bundle"], cwd=repo_dir, env_overrides=env
+                )
+                self.assertEqual(rc_corrupt_h, 0, err_corrupt_h)
+                self.assertIn("PERSONAL_COMMON_BUNDLE_7", out_corrupt_h)
+                self.assertIn("REPO_HINT_BUNDLE_7", out_corrupt_h)
+                self.assertNotIn("`<loop_home>/hints.md`", out_corrupt_h)
+
+            for role in (*_ALL_ROLES, None):
+                ok, reason, _ = guard._evaluate_loop_cli(
+                    ["loop", "help", "--method", "delivery", "--bundle"], 1, role
+                )
+                self.assertTrue(ok, f"guard blocked `loop help --method --bundle` for role={role!r}: {reason}")
+
 
 if __name__ == "__main__":
     unittest.main()

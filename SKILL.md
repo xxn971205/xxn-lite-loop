@@ -52,7 +52,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 查看版本、检查更新或查看发布内容 | `loop --version` / `loop-install --check` / `loop-install --changelog` |
 | 同步技能目录或原地升级工具 | `loop-install --dry-run` / `loop-install` / `loop-install --upgrade --dry-run` |
 | 查看需求状态与待执行动作 | `loop status --json` / `loop next --json` |
-| 获取内置方法论正文与辅助技能路径 | `loop help --method <名称>` / `loop help --skills` / `loop help --skill <名称>` |
+| 获取内置方法论正文与辅助技能路径 | `loop help --method <名称> --bundle` / `loop help --method <名称>` / `loop help --skills` / `loop help --skill <名称>` |
 | 获取本机守门 Hook 脚本路径与协议说明 | `loop guard --print-hook-paths` / `loop guard --help` |
 | 交付/修复会话受控开 PR 或幂等复用 | `loop pr create --brief <简报key> --title <标题>` |
 | 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell\|plan\|confirm\|retro>` / `loop design-check --file <路径>` |
@@ -116,7 +116,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 - **四层规则优先级**：Loop 规范 > 工程规范（仓库根目录 `AGENTS.md`） > 个人方法论（`<loop_home>/methods/`） > Loop 默认方法论（随包 `methods/*.md`）。
 - **冲突让位**：宿主全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准；`hints.md` 仅作提醒，不覆盖规范。
-- **协议与方法论解耦（简报指针化）**：不可变 Loop 流程硬协议由引擎固定渲染进简报，共享简报不再内联静态方法论与 `hints.md` 正文，仅提供路径中立的本地按需读取指引（运行 `loop help --method <名称>` 按个人覆盖优先、缺失回退随包默认读取）。
+- **协议与方法论解耦（简报指针化）**：不可变 Loop 流程硬协议由引擎固定渲染进简报，共享简报不再内联静态方法论与 `hints.md` 正文，改为在开工前运行 `loop help --method <名称> --bundle` 一次加载生效的 `common.md`、`<名称>.md` 及本机存在的仓库/个人 `hints.md`（单文件查询用 `loop help --method <名称>`，个人覆盖优先、缺失回退随包默认；`loop doctor` 与 `loop config check` 只读展示 13 份覆盖清单、默认摘要、漂移提醒与 `hints.md` 边界）。
 - **内置 13 份默认方法论**（纯 ASCII 英文文件名，正文中文，在 `<loop_home>/methods/` 放置同名文件即可整份覆盖，实行「先自证、再非作者独立实证验收、高危按需深审」）：
   - 通用与顶层角色：`common.md`（通用）、`partner.md`（搭档）、`scheduler.md`（调度）、`patrol.md`（巡检）。
   - 阶段与专职单元：`intake.md`（需求承接）、`planning.md`（需求规划）、`delivery.md`（阶段交付）、`fix.md`（修复）、`verification.md`（环境验证）、`release.md`（上线准备）、`retro.md`（采集分析复盘）、`ruling.md`（裁决）、`follow.md`（跟进）。

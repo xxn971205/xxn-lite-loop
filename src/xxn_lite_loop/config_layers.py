@@ -37,6 +37,7 @@ from .config_schema import (
 )
 from .design_validate import ValidationError, check_no_host_call_table
 from .paths import active_loop_home, decode_repo_path, is_windows_style_path
+from .skills_catalog import inspect_methods_overrides, summarize_hints_sources
 
 __all__ = [
     "ConfigConflict",
@@ -773,6 +774,41 @@ def format_config_plan_defaults_text(payload: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _format_methods_and_hints_lines(payload: Mapping[str, Any]) -> list[str]:
+    lines: list[str] = []
+    methods_ov = payload.get("methods_overrides")
+    if isinstance(methods_ov, Mapping):
+        total = int(methods_ov.get("total", 0))
+        ov_cnt = int(methods_ov.get("override_count", 0))
+        aligned = int(methods_ov.get("aligned_count", 0))
+        drifted = int(methods_ov.get("drifted_count", 0))
+        untracked = int(methods_ov.get("untracked_count", 0))
+        lines.append(
+            f"方法论覆盖清单（只读提醒，不改变退出码）：共 {total} 份 | 个人覆盖={ov_cnt}"
+            f"（已对齐={aligned}，已漂移={drifted}，未标注={untracked}）"
+        )
+        for entry in methods_ov.get("entries") or ():
+            if isinstance(entry, Mapping) and entry.get("source") == "个人":
+                base_note = f"，基线={entry['base_token']}" if entry.get("base_token") else "，未标注基线"
+                lines.append(
+                    f"  - {entry.get('filename')}：个人覆盖（状态={entry.get('drift_status')}，默认摘要={entry.get('default_sha256')}{base_note}）"
+                )
+    drift_warnings = list(payload.get("drift_warnings") or [])
+    if drift_warnings:
+        lines.append("方法论漂移提醒（只读非阻塞）：")
+        lines.extend(f"  - {w}" for w in drift_warnings)
+    hints_summary = payload.get("hints_summary")
+    if isinstance(hints_summary, Mapping):
+        repo_h = hints_summary.get("repo") if isinstance(hints_summary.get("repo"), Mapping) else {}
+        pers_h = hints_summary.get("personal") if isinstance(hints_summary.get("personal"), Mapping) else {}
+        repo_state = "命中" if repo_h.get("active") else ("空文件/不可读" if repo_h.get("exists") else "未命中")
+        pers_state = "命中" if pers_h.get("active") else ("空文件/不可读" if pers_h.get("exists") else "未命中")
+        lines.append(f"提示词来源：仓库(.xxn-loop/hints.md)={repo_state} | 个人(<loop_home>/hints.md)={pers_state}")
+        if hints_summary.get("boundary"):
+            lines.append(f"提示词边界：{hints_summary['boundary']}")
+    return lines
+
+
 def format_config_check_text(payload: Mapping[str, Any]) -> str:
     lines: list[str] = [
         f"Loop 配置与目录校验：{'通过' if payload.get('ok') else '失败'}",
@@ -789,6 +825,7 @@ def format_config_check_text(payload: Mapping[str, Any]) -> str:
     if hints_errs:
         lines.extend(["提示词校验异常：", *(f"  - {e}" for e in hints_errs)])
     lines.extend(_format_conflicts_lines(list(payload.get("conflicts") or [])))
+    lines.extend(_format_methods_and_hints_lines(payload))
     lines.append(f"提示词说明：{payload.get('hints_notice', HINTS_ADVISORY_NOTICE)}")
     lines.append(f"全局规则隔离：{payload.get('rule_isolation', GENERIC_RULE_ISOLATION_GUIDANCE)}")
     lines.append("五条不可关闭底线：")
@@ -889,6 +926,8 @@ def cmd_config(args: argparse.Namespace) -> int:
         ok = not (layout_errors or config_errors or hints_errors)
         if config_errors:
             layered = None
+        methods_overrides = inspect_methods_overrides(loop_home=resolved_home)
+        hints_summary = summarize_hints_sources(repo_dir=resolved_repo, loop_home=resolved_home)
         payload: dict[str, Any] = {
             "ok": ok,
             "action": "check",
@@ -903,6 +942,9 @@ def cmd_config(args: argparse.Namespace) -> int:
             "rule_isolation": GENERIC_RULE_ISOLATION_GUIDANCE,
             "effective": layered.effective.to_dict() if layered is not None else None,
             "sources": {k: dict(v) for k, v in layered.sources.items()} if layered is not None else {},
+            "methods_overrides": methods_overrides,
+            "drift_warnings": list(methods_overrides["drift_warnings"]),
+            "hints_summary": hints_summary,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2) if as_json else format_config_check_text(payload))
         return 0 if ok else 1

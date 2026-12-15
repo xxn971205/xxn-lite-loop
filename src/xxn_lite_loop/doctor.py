@@ -13,8 +13,10 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .config_layers import GENERIC_RULE_ISOLATION_GUIDANCE
+from .config_layers import GENERIC_RULE_ISOLATION_GUIDANCE, _format_methods_and_hints_lines
 from .config_schema import (
+    _discover_repo_dir_from_cwd,
+    _norm_path,
     reject_legacy_json_preferences,
     validate_loop_home_layout,
     validate_preferences_for_doctor,
@@ -30,6 +32,7 @@ from .paths import (
     to_windows_extended_path,
 )
 from .schema import ValidationError
+from .skills_catalog import inspect_methods_overrides, summarize_hints_sources
 from .write_ops import load_config
 
 __all__ = [
@@ -157,6 +160,7 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
         f"守门 Hook 脚本：{'已就绪' if hooks.get('scripts_ready') else '缺失'}（POSIX: {hooks.get('posix_script')} | PowerShell: {hooks.get('powershell_script')}）",
         f"全局规则隔离：{report.get('rule_isolation') or GENERIC_RULE_ISOLATION_GUIDANCE}",
     ]
+    lines.extend(_format_methods_and_hints_lines(report))
     failed_checks = [c for c in report.get("checks", []) if isinstance(c, dict) and not c.get("ok")]
     if failed_checks:
         lines.extend(["异常项：", *(f"  - {c.get('name')}: {c.get('error', '检查未通过')}" for c in failed_checks)])
@@ -262,6 +266,12 @@ def run_doctor(
         checks.append(pref_check)
 
     methods = load_methods_for_unit("阶段", "1", loop_home=resolved_home)
+    methods_overrides = inspect_methods_overrides(loop_home=resolved_home, env=env_map)
+    discovered_repo = _discover_repo_dir_from_cwd(eff_cwd, local_home)
+    if discovered_repo is not None and local_home is not None:
+        if _norm_path(discovered_repo / ".xxn-loop") == _norm_path(local_home):
+            discovered_repo = None
+    hints_summary = summarize_hints_sources(repo_dir=discovered_repo, loop_home=resolved_home, env=env_map)
     methods_ok = bool(methods["common_text"])
     env_ok = env_ok and methods_ok
     checks.append(
@@ -270,6 +280,11 @@ def run_doctor(
             "ok": methods_ok,
             "common_source": methods["common_source"],
             "common_path": methods["common_path"],
+            "total": methods_overrides["total"],
+            "override_count": methods_overrides["override_count"],
+            "aligned_count": methods_overrides["aligned_count"],
+            "drifted_count": methods_overrides["drifted_count"],
+            "untracked_count": methods_overrides["untracked_count"],
         }
     )
 
@@ -316,6 +331,9 @@ def run_doctor(
         "cli_tools": cli_tools,
         "hooks": hooks,
         "rule_isolation": GENERIC_RULE_ISOLATION_GUIDANCE,
+        "methods_overrides": methods_overrides,
+        "drift_warnings": list(methods_overrides["drift_warnings"]),
+        "hints_summary": hints_summary,
         "checks": checks,
     }
     return (0 if env_ok else 1), report

@@ -2158,6 +2158,152 @@ class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
             [{"model": "m1", "use": "u1"}, {"model": "m2"}],
         )
 
+    def test_te8_methods_overrides_drift_and_hints_summary_readonly(self) -> None:
+        from xxn_lite_loop.skills_catalog import (
+            EXPECTED_METHOD_FILES,
+            check_no_host_or_model_binding,
+            inspect_methods_overrides,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "fresh-home"
+            repo = root / "demo-repo"
+            repo.mkdir(parents=True)
+            env = {k: v for k, v in os.environ.items() if k not in {"LOOP_CONFIG", "XXN_LOOP_SESSION_ROOT"}}
+            env["XXN_LOOP_HOME"] = str(home)
+
+            def _run_cmd(argv: list[str], cwd: Path) -> tuple[int, str, str]:
+                out_buf, err_buf = io.StringIO(), io.StringIO()
+                with (
+                    chdir(cwd),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    mock.patch.object(
+                        doctor_mod,
+                        "probe_cli_tools",
+                        return_value={"git": True, "uv": True, "gh": True, "glab": False},
+                    ),
+                    redirect_stdout(out_buf),
+                    redirect_stderr(err_buf),
+                ):
+                    rc = loop_mod.main(argv)
+                return rc, out_buf.getvalue(), err_buf.getvalue()
+
+            rc_doc0, out_doc0, _ = _run_cmd(["doctor", "--json"], repo)
+            rc_cfg0, out_cfg0, _ = _run_cmd(["config", "check", "--json"], repo)
+            self.assertEqual(rc_doc0, 0, out_doc0)
+            self.assertEqual(rc_cfg0, 0, out_cfg0)
+            self.assertFalse(home.exists(), "doctor/config check must remain strictly read-only")
+            self.assertEqual(list(repo.iterdir()), [])
+
+            d_doc0 = json.loads(out_doc0)
+            d_cfg0 = json.loads(out_cfg0)
+            for label, payload in (("doctor", d_doc0), ("config_check", d_cfg0)):
+                mo = payload["methods_overrides"]
+                self.assertEqual(mo["total"], 13, label)
+                self.assertEqual(mo["override_count"], 0, label)
+                self.assertEqual([e["filename"] for e in mo["entries"]], list(EXPECTED_METHOD_FILES), label)
+                self.assertTrue(all(e["source"] == "默认" and e["drift_status"] == "default" for e in mo["entries"]), label)
+                self.assertTrue(all(len(e["default_sha256"]) == 12 for e in mo["entries"]), label)
+                self.assertEqual(payload["drift_warnings"], [], label)
+                self.assertEqual(payload["hints_summary"]["active_sources"], [], label)
+                self.assertIn("仅作提醒", payload["hints_summary"]["boundary"])
+                self.assertIn("让位", payload["hints_summary"]["boundary"])
+            doc_m_chk0 = next(c for c in d_doc0["checks"] if c["name"] == "methods")
+            self.assertTrue(doc_m_chk0["ok"])
+            self.assertEqual(doc_m_chk0["common_source"], "默认")
+            self.assertTrue(Path(doc_m_chk0["common_path"]).is_file())
+
+            baseline = inspect_methods_overrides(loop_home=home)
+            common_sha = next(e["default_sha256"] for e in baseline["entries"] if e["name"] == "common")
+            (home / "methods").mkdir(parents=True)
+            (home / "methods" / "common.md").write_text(
+                f"<!-- loop-method-base: {common_sha} -->\r\n# 个人通用方法论\r\n- 实证优先\r\n",
+                encoding="utf-8",
+            )
+            (home / "methods" / "delivery.md").write_text(
+                "<!-- loop-method-base: deadbeef0000 -->\n# 个人交付方法论\n- 旧基线\n",
+                encoding="utf-8",
+            )
+            (home / "methods" / "fix.md").write_text(
+                "# 个人修复方法论\n- 未标注基线\n",
+                encoding="utf-8",
+            )
+            (home / "hints.md").write_text("# 个人提示\n- 记住核对单测\n", encoding="utf-8")
+            (repo / ".xxn-loop").mkdir(parents=True)
+            (repo / ".xxn-loop" / "hints.md").write_text("# 仓库提示\n- 运行 fast 门禁\n", encoding="utf-8")
+
+            before_home = sorted(p.relative_to(home).as_posix() for p in home.rglob("*"))
+            before_repo = sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*"))
+
+            rc_doc1, out_doc1, _ = _run_cmd(["doctor", "--json"], repo)
+            rc_doc1_txt, out_doc1_txt, _ = _run_cmd(["doctor", "--format", "text"], repo)
+            rc_cfg1, out_cfg1, _ = _run_cmd(["config", "check", "--json"], repo)
+            rc_cfg1_txt, out_cfg1_txt, _ = _run_cmd(["config", "check"], repo)
+            self.assertEqual(rc_doc1, 0, out_doc1)
+            self.assertEqual(rc_doc1_txt, 0, out_doc1_txt)
+            self.assertEqual(rc_cfg1, 0, out_cfg1)
+            self.assertEqual(rc_cfg1_txt, 0, out_cfg1_txt)
+            self.assertEqual(sorted(p.relative_to(home).as_posix() for p in home.rglob("*")), before_home)
+            self.assertEqual(sorted(p.relative_to(repo).as_posix() for p in repo.rglob("*")), before_repo)
+
+            d_doc1 = json.loads(out_doc1)
+            d_cfg1 = json.loads(out_cfg1)
+            for label, payload in (("doctor", d_doc1), ("config_check", d_cfg1)):
+                self.assertTrue(payload["ok"], label)
+                mo = payload["methods_overrides"]
+                self.assertEqual(mo["total"], 13, label)
+                self.assertEqual(mo["override_count"], 3, label)
+                self.assertEqual(mo["aligned_count"], 1, label)
+                self.assertEqual(mo["drifted_count"], 1, label)
+                self.assertEqual(mo["untracked_count"], 1, label)
+                by_name = {e["name"]: e for e in mo["entries"]}
+                self.assertEqual(by_name["common"]["source"], "个人")
+                self.assertEqual(by_name["common"]["drift_status"], "aligned")
+                self.assertEqual(by_name["common"]["base_token"], common_sha)
+                self.assertIsNone(by_name["common"]["warning"])
+                self.assertEqual(by_name["delivery"]["drift_status"], "drifted")
+                self.assertEqual(by_name["delivery"]["base_token"], "deadbeef0000")
+                self.assertIn("deadbeef0000", by_name["delivery"]["warning"])
+                self.assertEqual(by_name["fix"]["drift_status"], "untracked_override")
+                self.assertIsNone(by_name["fix"]["base_token"])
+                self.assertIn("loop-method-base", by_name["fix"]["warning"])
+                self.assertEqual(by_name["partner"]["source"], "默认")
+                self.assertEqual(by_name["partner"]["drift_status"], "default")
+                self.assertEqual(len(payload["drift_warnings"]), 2, label)
+                hs = payload["hints_summary"]
+                self.assertTrue(hs["repo"]["exists"] and hs["repo"]["active"], label)
+                self.assertTrue(hs["personal"]["exists"] and hs["personal"]["active"], label)
+                self.assertEqual(hs["active_sources"], ["仓库", "个人"], label)
+
+            doc_m_chk1 = next(c for c in d_doc1["checks"] if c["name"] == "methods")
+            self.assertTrue(doc_m_chk1["ok"])
+            self.assertEqual(doc_m_chk1["common_source"], "个人")
+            self.assertEqual(Path(doc_m_chk1["common_path"]).resolve(), (home / "methods" / "common.md").resolve())
+
+            for txt_label, txt in (("doctor_text", out_doc1_txt), ("config_check_text", out_cfg1_txt)):
+                self.assertIn("方法论覆盖清单", txt, txt_label)
+                self.assertIn("delivery.md", txt, txt_label)
+                self.assertIn("drifted", txt, txt_label)
+                self.assertIn("方法论漂移提醒", txt, txt_label)
+                self.assertIn("提示词来源", txt, txt_label)
+                self.assertIn("提示词边界", txt, txt_label)
+                self.assertEqual(check_no_host_or_model_binding(txt, label=txt_label), [])
+
+            (repo / ".xxn-loop" / "preferences.yaml").write_text("models:\n  stage: forbidden-in-repo\n", encoding="utf-8")
+            rc_doc_err, out_doc_err, _ = _run_cmd(["doctor", "--json"], repo)
+            rc_cfg_err, out_cfg_err, _ = _run_cmd(["config", "check", "--json"], repo)
+            self.assertEqual(rc_doc_err, 1, out_doc_err)
+            self.assertEqual(rc_cfg_err, 1, out_cfg_err)
+            d_doc_err = json.loads(out_doc_err)
+            d_cfg_err = json.loads(out_cfg_err)
+            self.assertFalse(d_doc_err["ok"])
+            self.assertFalse(d_cfg_err["ok"])
+            self.assertEqual(d_doc_err["methods_overrides"]["override_count"], 3)
+            self.assertEqual(d_cfg_err["methods_overrides"]["override_count"], 3)
+            self.assertEqual(len(d_cfg_err["drift_warnings"]), 2)
+            self.assertEqual(d_cfg_err["hints_summary"]["active_sources"], ["仓库", "个人"])
+
 
 if __name__ == "__main__":
     unittest.main()
