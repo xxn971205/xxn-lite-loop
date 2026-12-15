@@ -51,6 +51,7 @@ MAIN_CHECKOUT_COMMAND_ROLE_TABLE: dict[tuple[str, str | None], ManagementRole] =
     ("follow", "fetch-media"): "搭档",
     ("retro", "redact"): "搭档",
     ("retro", "apply"): "搭档",
+    ("retro", "notes"): "搭档",
 }
 
 # Record kinds accepted by `loop record <kind> --action ...` (scheduler-driven actions only).

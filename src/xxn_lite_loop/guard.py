@@ -73,7 +73,7 @@ _LOOP_PUBLIC_HELP_SUBCMDS = frozenset({
 _LOOP_PUBLIC_HELP_SUBACTIONS: dict[str, frozenset[str]] = {
     "pr": frozenset({"create"}),
     "follow": frozenset({"cursor", "check-reply", "poll", "send", "fetch-media"}),
-    "retro": frozenset({"metrics", "validate", "redact", "apply"}),
+    "retro": frozenset({"metrics", "validate", "redact", "apply", "notes"}),
     "config": frozenset({"show", "check", "plan-defaults", "template"}),
     "template": frozenset({"design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro"}),
     "record": frozenset({"intake", "plan", "run", "confirm", "ask", "bell", "follow", "problem", "patrol"}),
@@ -485,7 +485,15 @@ def _evaluate_loop_cli(
                     "复盘建议落地仅允许由搭档会话或 Loop 根目录外终端经用户确认审批单执行",
                 )
             return True, "放行", ""
-        return False, f"禁止执行未知的 loop retro 子命令 {subarg!r}", "仅允许 metrics / validate / redact / apply"
+        if subarg == "notes":
+            if _has_flag_token(rest[1:], "--apply") and role != "搭档":
+                return (
+                    False,
+                    f"{role or '未识别角色'}会话禁止执行 loop retro notes --apply（I5）",
+                    "复盘笔记闭环清理落盘仅允许由搭档会话或主检出/Loop 外终端执行；只读盘点请去掉 --apply",
+                )
+            return True, "放行", ""
+        return False, f"禁止执行未知的 loop retro 子命令 {subarg!r}", "仅允许 metrics / validate / redact / apply / notes"
 
     if subcmd in {"design-convert", "design-split"} and _has_design_write_flag(rest) and role == "跟进":
         return False, f"跟进会话禁止执行带写文件参数的 loop {subcmd}", f"跟进会话只允许只读预览 `loop {subcmd}` 或调用 `loop record follow --issue <仓#号>`"

@@ -1,4 +1,4 @@
-"""Thin CLI handlers for `loop retro` (5.11 deep retrospective: metrics, validate, redact, apply)."""
+"""Thin CLI handlers for `loop retro` (5.11 deep retrospective: metrics, validate, redact, apply, notes)."""
 
 from __future__ import annotations
 
@@ -27,9 +27,11 @@ from .retro_redact import (
     validate_redact_out_path,
     verify_redacted_for_outbound,
 )
+from .retro_notes import process_retro_notes
 from .retro_report import load_retro_report, validate_retro_report
 from .paths import active_loop_home
 from .schema import ValidationError
+from .session_context import require_partner_or_outside_session
 from .store import FakeForge
 from .write_log import canonicalize_issue_ref
 from .write_ops import load_config
@@ -40,6 +42,7 @@ __all__ = [
     "cmd_retro_validate",
     "cmd_retro_redact",
     "cmd_retro_apply",
+    "cmd_retro_notes",
 ]
 
 
@@ -518,8 +521,63 @@ def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argp
     return 0
 
 
+def _format_notes_text(payload: dict[str, Any]) -> str:
+    if not payload.get("exists"):
+        return f"复盘笔记不存在：{payload['path']}（未执行写入）"
+    mode_lbl = "已落盘" if payload.get("written") else ("预览（有变更，加 --apply 落盘）" if payload.get("changed") else "无变更")
+    lines = [
+        f"复盘笔记{mode_lbl}：{payload['path']}",
+        (
+            f"- 解析={payload['total_parsed']}，剩余未闭环={payload['open_count']}"
+            f"（全量未闭环={payload['total_open_count']}），闭环移除={payload['removed_count']}，"
+            f"去重合并={payload['deduplicated_count']}，保留自由块={payload['preserved_free_blocks']}"
+        ),
+    ]
+    for item in payload.get("open_notes") or ():
+        refs = f" [{', '.join(item['issue_refs'])}]" if item.get("issue_refs") else ""
+        lines.append(f"  - {item['id']}{refs}: {item['text']}")
+    for warn in payload.get("warnings") or ():
+        lines.append(f"  ! 告警：{warn}")
+    return "\n".join(lines)
+
+
+def cmd_retro_notes(args: argparse.Namespace) -> int:
+    raw_issues = _clean_issue_args(getattr(args, "issue", None))
+    apply_mode = bool(getattr(args, "apply", False))
+    if apply_mode and raw_issues:
+        raise ValidationError("--issue 只读过滤参数与 --apply 互斥，请移除 --issue 后再执行 --apply")
+
+    if apply_mode:
+        pre_config = _load_optional_explicit_config(args)
+        try:
+            require_partner_or_outside_session(
+                action_label="loop retro notes --apply",
+                cwd=os.getcwd(),
+                env=os.environ,
+                config=pre_config,
+                error_cls=ValidationError,
+            )
+        except ValidationError as exc:
+            msg = str(exc).replace("搭档/调度角色目录", "搭档角色目录或 Loop 根目录外终端")
+            raise ValidationError(msg) from exc
+
+    payload = process_retro_notes(
+        file_path=getattr(args, "file", None),
+        issue_filter=raw_issues,
+        resolve_ids=list(getattr(args, "resolve_id", None) or []),
+        track_specs=list(getattr(args, "track_id", None) or []),
+        wontfix_ids=list(getattr(args, "wontfix_id", None) or []),
+        apply=apply_mode,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(_format_notes_text(payload))
+    return 0
+
+
 def cmd_retro(args: argparse.Namespace) -> int:
-    """Top-level `loop retro` dispatcher (builds runtime lazily so offline `validate`/`redact` need no config)."""
+    """Top-level `loop retro` dispatcher (builds runtime lazily so offline `validate`/`redact`/`notes` need no config)."""
     action = getattr(args, "retro_action", None)
 
     def _build_runtime(ns: argparse.Namespace) -> Any:
@@ -533,4 +591,6 @@ def cmd_retro(args: argparse.Namespace) -> int:
         return cmd_retro_redact(args, runtime_builder=_build_runtime)
     if action == "apply":
         return cmd_retro_apply(args, runtime_builder=_build_runtime)
+    if action == "notes":
+        return cmd_retro_notes(args)
     raise ValidationError(f"未知的 loop retro 子命令：{action!r}")

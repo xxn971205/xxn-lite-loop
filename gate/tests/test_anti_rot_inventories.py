@@ -581,7 +581,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
             self.assertEqual(resolve_main_checkout_command_role("record", kind=partner_kind), "搭档")
         for follow_act in ("send", "cursor", "poll", "fetch-media"):
             self.assertEqual(resolve_main_checkout_command_role("follow", variant=follow_act), "搭档")
-        for retro_act in ("redact", "apply"):
+        for retro_act in ("redact", "apply", "notes"):
             self.assertEqual(resolve_main_checkout_command_role("retro", variant=retro_act), "搭档")
 
         # Every schema record kind must be cleanly partitioned between `record <kind>` in table vs dedicated/unit kinds
@@ -633,15 +633,16 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 f"unlisted/conflicting combo ({cmd_name!r}, {kwargs!r}) must be rejected under D2.3",
             )
 
-    def test_retro_four_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
+    def test_retro_five_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
         parser = loop.build_parser()
         self.assertFalse(parser.allow_abbrev, "top-level loop parser must disable flag abbreviation")
         top_sub_action = next(a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict) and "retro" in a.choices)
         retro_parser = top_sub_action.choices["retro"]
         self.assertFalse(retro_parser.allow_abbrev, "`loop retro` parser must disable flag abbreviation")
         retro_sub_action = next(a for a in retro_parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict))
-        expected_actions = {"metrics", "validate", "redact", "apply"}
+        expected_actions = {"metrics", "validate", "redact", "apply", "notes"}
         self.assertEqual(set(retro_sub_action.choices.keys()), expected_actions)
+        self.assertEqual(guard._LOOP_PUBLIC_HELP_SUBACTIONS["retro"], expected_actions)
         for act_name, sub_p in retro_sub_action.choices.items():
             self.assertFalse(sub_p.allow_abbrev, f"`loop retro {act_name}` parser must disable flag abbreviation")
 
@@ -651,6 +652,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
             "validate": (["retro", "validate", "--file", "r.json", "--json"], "xxn_lite_loop.commands_retro.cmd_retro_validate"),
             "redact": (["retro", "redact", "--file", "d.md", "--check", "--json"], "xxn_lite_loop.commands_retro.cmd_retro_redact"),
             "apply": (["retro", "apply", "--plan", "p.json", "--approval", "a.json", "--dry-run"], "xxn_lite_loop.commands_retro.cmd_retro_apply"),
+            "notes": (["retro", "notes", "--json"], "xxn_lite_loop.commands_retro.cmd_retro_notes"),
         }
         self.assertEqual(set(retro_dispatch_cases.keys()), expected_actions)
         for idx, (act_name, (argv, target)) in enumerate(sorted(retro_dispatch_cases.items()), start=200):
@@ -680,6 +682,9 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     ["retro", "metrics", "--issue", "o/r#1"],
                     ["retro", "validate", "--file", "r.json"],
                     ["retro", "redact", "--file", "d.md", "--check"],
+                    ["retro", "notes"],
+                    ["retro", "notes", "--help"],
+                    ["retro", "notes", "--issue", "o/r#1", "--json"],
                 ):
                     ok, reason, _ = guard._evaluate_loop_cli([*prefix, *ro_cmd], 0, role)
                     self.assertTrue(ok, f"expected allow for role={role!r} cmd={prefix + ro_cmd}: {reason}")
@@ -696,7 +701,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
                         f"unexpected guard decision for role={role!r} cmd={prefix + out_cmd}: {reason}",
                     )
 
-                # `retro apply`: ONLY 搭档
+                # `retro apply` & `retro notes --apply`: ONLY 搭档
                 ok_app, reason_app, _ = guard._evaluate_loop_cli(
                     [*prefix, "retro", "apply", "--plan", "p.json", "--approval", "a.json"], 0, role
                 )
@@ -705,9 +710,19 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     role == "搭档",
                     f"unexpected guard decision for role={role!r} retro apply (prefix={prefix}): {reason_app}",
                 )
+                for notes_app_cmd in (
+                    ["retro", "notes", "--apply"],
+                    ["retro", "notes", "--resolve-id", "n-1234567890", "--apply", "--json"],
+                ):
+                    ok_na, reason_na, _ = guard._evaluate_loop_cli([*prefix, *notes_app_cmd], 0, role)
+                    self.assertEqual(
+                        ok_na,
+                        role == "搭档",
+                        f"unexpected guard decision for role={role!r} cmd={prefix + notes_app_cmd}: {reason_na}",
+                    )
 
                 # Unknown or abbreviated retro subactions: fail-closed for ALL roles + None
-                for bad_sub in ("unknown", "app", "--out"):
+                for bad_sub in ("unknown", "app", "note", "--out"):
                     ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "retro", bad_sub], 0, role)
                     self.assertFalse(ok_bad, f"unknown retro subcommand {bad_sub!r} must be denied for role={role!r}")
 

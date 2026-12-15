@@ -1,4 +1,4 @@
-"""Unit tests for PR 2C: `guard.py` global flag + `retro` 4-subaction matrix and `commands_retro.py` CLI wiring."""
+"""Unit tests for PR 2C / v4.0.1: `guard.py` global flag + `retro` 5-subaction matrix and `commands_retro.py` CLI wiring."""
 
 from __future__ import annotations
 
@@ -60,6 +60,10 @@ class TestRetroGuardHighRiskScope1(unittest.TestCase):
             "uv run loop --forge=fake retro apply --plan p.json --approval a.json",
             "rtk loop --forge fake retro apply --plan p.json --approval a.json",
             "loop retro app --plan p.json --approval a.json",
+            "loop --forge fake retro notes --apply",
+            "python -m xxn_lite_loop.loop --forge fake retro notes --apply",
+            "uv run loop retro notes --resolve-id n-1234567890 --apply",
+            "rtk loop retro notes --apply",
         ]
         for cmd in blocked_for_retro_role:
             with self.subTest(cmd=cmd):
@@ -72,6 +76,7 @@ class TestRetroGuardHighRiskScope1(unittest.TestCase):
             "loop retro validate --file r.json --json",
             "loop retro redact --file d.md --check --json",
             "loop --forge fake retro redact --file d.md --out draft.md",
+            "loop --forge fake retro notes --issue team/api#1 --json",
         ):
             ok, reason, _ = guard.evaluate_guard_command(cmd, "复盘", "6#1")
             self.assertTrue(ok, f"expected allowed for 复盘: {cmd} ({reason})")
@@ -82,15 +87,17 @@ class TestRetroGuardHighRiskScope1(unittest.TestCase):
                 "loop --forge fake retro redact --file d.md --out draft.md",
                 "loop --host-sessions hs.json retro redact --file d.md --out=draft.md",
                 "loop --forge fake retro apply --plan p.json --approval a.json",
+                "loop --forge fake retro notes --apply",
             ):
                 ok, _, _ = guard.evaluate_guard_command(cmd, role)
                 self.assertFalse(ok, f"expected blocked for role={role!r}: {cmd}")
 
-        # 搭档 IS allowed to run `retro apply` & `retro redact --out`
         ok_p1, _, _ = guard.evaluate_guard_command("loop --forge fake retro apply --plan p.json --approval a.json", "搭档")
         ok_p2, _, _ = guard.evaluate_guard_command("loop --forge fake retro redact --file d.md --out draft.md", "搭档")
+        ok_p3, _, _ = guard.evaluate_guard_command("loop --forge fake retro notes --apply", "搭档")
         self.assertTrue(ok_p1)
         self.assertTrue(ok_p2)
+        self.assertTrue(ok_p3)
 
     def test_abbreviated_cli_flags_rejected_by_parser(self) -> None:
         parser = loop.build_parser()
@@ -98,6 +105,8 @@ class TestRetroGuardHighRiskScope1(unittest.TestCase):
             ["--fo", "fake", "retro", "metrics", "--issue", "o/r#1"],
             ["retro", "redact", "--file", "a.md", "--ou", "evil.md"],
             ["retro", "apply", "--plan", "p.json", "--approval", "a.json", "--dry"],
+            ["retro", "notes", "--ap"],
+            ["retro", "notes", "--resolve", "n-1234567890"],
         ):
             with self.subTest(argv=bad_argv), redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit) as cm:
