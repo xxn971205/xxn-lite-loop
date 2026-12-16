@@ -54,7 +54,7 @@ loop-install --upgrade
 
 - `--dry-run`：仅预览安装或升级动作，不写入任何文件。
 - `--target <目录>`：指定技能安装根目录（可重复传入；默认 `~/.agents/skills`，也可通过环境变量 `XXN_LOOP_SKILL_ROOTS` 指定多个目录）。
-- `--with-helper-skills`：除默认注册 `xxn-lite-loop` 与 `xxn-lite-loop-help` 外，额外注册 21 个随包辅助技能（目标目录已有同名技能时自动跳过，绝不覆盖）。
+- `--with-helper-skills`：除默认注册 `xxn-lite-loop` 与 `xxn-lite-loop-help` 外，额外注册 22 个随包辅助技能（目标目录已有同名技能时自动跳过，绝不覆盖）。
 - `XXN_LOOP_NO_UPDATE_CHECK=1`：禁用 `loop-install --check` 与 `loop-install --changelog` 的联网检查（`--changelog` 自动回退读取随包 `CHANGELOG.md`）。
 
 ### 离线安装兜底（本地 wheel 或完整源码目录）

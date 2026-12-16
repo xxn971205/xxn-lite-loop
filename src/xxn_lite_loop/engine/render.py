@@ -238,18 +238,10 @@ def _format_design_info(folded: FoldedIssue) -> str:
     return f"v{folded.design['version']} (hash={full_h}, design_hash={d_h}, te_hash={t_h})"
 
 
-def _render_methods_block(
-    session: str,
-    unit_id: str,
-    tier: str,
-    loop_home: str | None = None,
-    repo_dir: str | Path | None = None,
-) -> str:
-    del loop_home, repo_dir
+def _render_methods_block(session: str, unit_id: str) -> str:
     stage_fname = _stage_method_filename(session, unit_id)
     stage_name = stage_fname.removesuffix(".md")
     lines = [
-        f"档位：{tier}（三档：直行 / 定型 / 实证）",
         "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
         "方法论覆盖规则：本机 `<loop_home>/methods/` 同名文件整份替换仓库默认版；"
         "个人 `common.md` 优先于个人 `<阶段>.md`（除非个人 `<阶段>.md` 写明「本阶段例外：」）；"
@@ -381,7 +373,7 @@ def render_brief_body(
     )
     title = session_title(issue_title, unit_id, attempt, stage_name=st_name, reason_label=reason_label)
     tier = folded.effective_plan_tier
-    methods_block = _render_methods_block(session, unit_id, tier, loop_home=loop_home, repo_dir=repo_dir)
+    methods_block = _render_methods_block(session, unit_id)
     design_info = _format_design_info(folded)
 
     if session == "裁决":

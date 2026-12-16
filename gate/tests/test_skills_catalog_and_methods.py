@@ -1,4 +1,4 @@
-"""PR 1A contract tests: 5.9 default methods, 21 MIT skills, licenses, skills_catalog, and wheel manifest."""
+"""PR 1A contract tests: 5.9 default methods, 22 MIT skills, licenses, skills_catalog, and wheel manifest."""
 
 from __future__ import annotations
 
@@ -54,9 +54,9 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
         self.assertTrue(report.ok, f"Unexpected validation errors: {report.errors}")
         self.assertEqual(report.errors, ())
         self.assertEqual(report.checked_methods, EXPECTED_METHOD_FILES)
-        self.assertEqual(len(report.checked_skills), 22)
+        self.assertEqual(len(report.checked_skills), 23)
         self.assertEqual(report.checked_skills, ALL_BUNDLED_SKILLS)
-        self.assertEqual(len(ALL_BUNDLED_SKILLS), 22)
+        self.assertEqual(len(ALL_BUNDLED_SKILLS), 23)
         self.assertEqual(NATIVE_SKILLS, ("xxn-lite-loop-help",))
         self.assertEqual(set(SKILL_REGISTRY.keys()), set(ALL_BUNDLED_SKILLS))
 
@@ -93,6 +93,13 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("methods/scheduler.md", text)
                 self.assertIn("methods/patrol.md", text)
                 self.assertIn("loop help --method", text)
+                self.assertIn("tempfile.TemporaryDirectory", text)
+                self.assertIn("git init", text)
+                self.assertIn("单路非作者独立实证", text)
+                self.assertIn("第 2 轮仅复核缺陷修复与回归", text)
+                self.assertIn("fix-merge-conflicts", text)
+                self.assertIn("单向合入", text)
+                self.assertIn("严禁反向合入", text)
             elif fname == "follow.md":
                 # #8 accepted follow method must not regress.
                 self.assertIn("loop follow check-reply", text)
@@ -156,8 +163,21 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     ):
                         self.assertIn(anchor, text, f"methods/partner.md missing required clause: {anchor}")
                 elif fname == "intake.md":
-                    for anchor in ("深度可行性", "波及面", "风险评估"):
+                    for anchor in ("深度可行性", "波及面", "风险评估", "不再要求补齐完整 6 节设计与测试期望", "统一归阶段 2"):
                         self.assertIn(anchor, text, f"methods/intake.md missing required clause: {anchor}")
+                    self.assertNotIn("须补齐 6 个必选章节", text)
+                elif fname == "planning.md":
+                    for anchor in ("0 轮对抗", "最多执行 1 轮", "严禁第 2 轮及以上文字复审循环"):
+                        self.assertIn(anchor, text, f"methods/planning.md missing required clause: {anchor}")
+                elif fname == "delivery.md":
+                    for anchor in ("tempfile.TemporaryDirectory", "git init", "单路非作者独立实证", "第 2 轮仅复核缺陷修复与回归", "fix-merge-conflicts", "单向合入", "严禁反向合入"):
+                        self.assertIn(anchor, text, f"methods/delivery.md missing required clause: {anchor}")
+                elif fname == "fix.md":
+                    for anchor in ("fix-merge-conflicts", "单向合入", "严禁反向合入", "留痕通知"):
+                        self.assertIn(anchor, text, f"methods/fix.md missing required clause: {anchor}")
+                elif fname == "verification.md":
+                    for anchor in ("fix-merge-conflicts", "单向合入", "反向合入", "留痕通知"):
+                        self.assertIn(anchor, text, f"methods/verification.md missing required clause: {anchor}")
 
             if fname == "common.md":
                 self.assertIn("loop help --skill", text)
@@ -178,19 +198,20 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 )
 
         expected_refs = {
-            "common.md": {"bro", "ketchup", "xxn-lite-loop-help"},
+            "common.md": {"bro", "ketchup", "xxn-lite-loop-help", "fix-merge-conflicts", "why", "blast-radius"},
             "partner.md": {"bro", "ketchup"},
             "intake.md": {"how", "reframe", "why", "blast-radius", "sharpen", "figure-it-out"},
             "planning.md": {"architect", "interrogate", "arena"},
             "delivery.md": {
                 "tdd", "deslop", "no-comments", "thermo-nuclear-review",
                 "thermo-nuclear-code-quality-review", "thermos", "interrogate",
+                "fix-merge-conflicts", "why", "blast-radius",
             },
             "fix.md": {
-                "how", "why", "blast-radius", "tdd",
+                "how", "why", "blast-radius", "tdd", "fix-merge-conflicts",
                 "thermo-nuclear-review", "thermo-nuclear-code-quality-review", "thermos",
             },
-            "verification.md": {"create-verification-skill"},
+            "verification.md": {"create-verification-skill", "fix-merge-conflicts", "why", "blast-radius"},
             "release.md": {"make-pr-easy-to-review", "blast-radius"},
             "retro.md": {"recall", "reflect"},
             "ruling.md": {"why", "blast-radius"},
@@ -203,7 +224,9 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
         self.assertEqual(all_referenced_skills, set(ALL_BUNDLED_SKILLS))
 
     def test_licenses_and_third_party_notices_complete(self) -> None:
-        self.assertEqual(len(BUNDLED_MIT_SKILLS), 21)
+        self.assertEqual(len(BUNDLED_MIT_SKILLS), 22)
+        self.assertIn("fix-merge-conflicts", BUNDLED_MIT_SKILLS)
+        self.assertEqual(SKILL_REGISTRY["fix-merge-conflicts"].license_file, "LICENSE-cursor-team-kit")
         for fname in LICENSE_ATTRIBUTION_FILES:
             self.assertTrue((SKILLS_REPO_DIR / fname).is_file(), f"Missing {fname}")
 
@@ -247,12 +270,13 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
             self.assertEqual(via_env.source, "个人")
             self.assertEqual(via_env.path, override_file.resolve())
 
-            # list_available_skills returns all 22 bundled skills and marks override source accurately.
+            # list_available_skills returns all 23 bundled skills and marks override source accurately.
             available = list_available_skills(loop_home=missing_home)
-            self.assertEqual(len(available), 22)
+            self.assertEqual(len(available), 23)
             by_name = {item.name: item for item in available}
             self.assertEqual(by_name["how"].source, "个人")
             self.assertEqual(by_name["why"].source, "默认")
+            self.assertEqual(by_name["fix-merge-conflicts"].source, "默认")
             self.assertEqual(by_name["xxn-lite-loop-help"].source, "默认")
 
             # Simulated Windows-style loop_home on POSIX skips local stat and falls back cleanly.
@@ -508,6 +532,10 @@ class TestNegativeViolationDetection(unittest.TestCase):
         self.assertNotIn("without explicit user approval", text)
         self.assertIn("Never rewrite already-pushed history", text)
 
+        fmc = (SKILLS_REPO_DIR / "fix-merge-conflicts" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertEqual(check_no_host_or_model_binding(fmc, label="fix-merge-conflicts"), [])
+        self.assertIn("子代理严禁写 Git、严禁对外发消息", fmc)
+
     def test_root_skill_md_satisfies_contract_18_and_three_layer_sop(self) -> None:
         root_skill = REPO_ROOT / "SKILL.md"
         self.assertTrue(root_skill.is_file(), f"Missing {root_skill}")
@@ -664,6 +692,7 @@ class TestWheelPackagingIncludesSkillsAndMethods(unittest.TestCase):
             self.assertIn(f"xxn_lite_loop/skills/{fname}", names)
         for skill in ALL_BUNDLED_SKILLS:
             self.assertIn(f"xxn_lite_loop/skills/{skill}/SKILL.md", names)
+        self.assertIn("xxn_lite_loop/skills/fix-merge-conflicts/SKILL.md", names)
         self.assertIn("xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", names)
         for sample_doc in ("README.md", "create-note.md", "search.md"):
             self.assertIn(

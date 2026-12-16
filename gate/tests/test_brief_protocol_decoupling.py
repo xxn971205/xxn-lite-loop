@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import io
 import json
 import os
@@ -246,6 +247,7 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         ]
 
         unit_matrix = [
+            ("阶段", "1", "intake"),
             ("阶段", "2", "planning"),
             ("阶段", "3.1", "delivery"),
             ("修复", "3.修-B1", "fix"),
@@ -283,7 +285,10 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
                         loop_home=str(self.home),
                         repo_dir=self.repo_dir,
                     )
-                    self.assertEqual(len(_render_methods_block(session, unit_id, "定型").splitlines()), 6)
+                    self.assertEqual(list(inspect.signature(_render_methods_block).parameters.keys()), ["session", "unit_id"])
+                    self.assertEqual(len(_render_methods_block(session, unit_id).splitlines()), 5)
+                    self.assertIn("| 档位：定型", body.splitlines()[0])
+                    self.assertNotIn("三档：直行 / 定型 / 实证", body)
                     self.assertEqual(validate_brief_text(body, session=session, unit_id=unit_id), [], body)
                     self.assertEqual(check_no_host_or_model_binding(body, label=f"{label}:{unit_id}"), [])
                     assert_no_remote_local_path_leaks(body, context=f"{label}:{unit_id}")
@@ -298,6 +303,8 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
                     self.assertNotIn("按需读取", body)
                     self.assertNotIn("按需在本机读取", body)
                     if session == "跟进":
+                        self.assertIn("| 当前游标：", body.splitlines()[0])
+                        self.assertIn("| 拉取间隔：", body.splitlines()[0])
                         self.assertIn("五不红线", body)
                         self.assertIn(f"loop follow send --issue {ref} --group '<群名>' --file 回复稿.md --scenario '<场景>'", body)
                         self.assertNotIn("--scenario normal", body)
@@ -445,12 +452,13 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         self.assertEqual(rc_r31, 0, f"{out_r31}\n{err_r31}")
         self.assertEqual(json.loads(out_r31)["status"], "新记")
 
-    def test_te2_bundled_methods_static_gates_line_limits_and_22_skill_closure(self) -> None:
+    def test_te2_bundled_methods_static_gates_line_limits_and_23_skill_closure(self) -> None:
         report = validate_bundled_skills_and_methods(require_native=True)
         self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
         self.assertEqual(report.errors, ())
         self.assertEqual(report.checked_methods, EXPECTED_METHOD_FILES)
         self.assertEqual(report.checked_skills, ALL_BUNDLED_SKILLS)
+        self.assertEqual(len(ALL_BUNDLED_SKILLS), 23)
 
         referenced: set[str] = set()
         for fname in EXPECTED_METHOD_FILES:
@@ -684,6 +692,8 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         self.assertLessEqual(len(planning_md.splitlines()), 30)
         self.assertIn("review_limit", planning_md)
         self.assertIn("按需单次", planning_md)
+        self.assertIn("0 轮对抗", planning_md)
+        self.assertIn("严禁第 2 轮及以上文字复审循环", planning_md)
         self.assertIn("status: 卡住", planning_md)
         self.assertEqual(set(extract_method_skill_refs(planning_md)), {"architect", "interrogate", "arena"})
         self.assertEqual(check_no_host_or_model_binding(planning_md, label="methods/planning.md"), [])

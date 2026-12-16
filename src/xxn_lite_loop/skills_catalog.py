@@ -115,6 +115,7 @@ _SPECS: tuple[SkillSpec, ...] = (
     SkillSpec("bro", "去掉技术黑话，用业务大白话重述结论", "LICENSE", _PSTACK, ("搭档沟通",)),
     SkillSpec("ketchup", "用大白话和精简摘要同步近期进展与待拍板项", "LICENSE", _PSTACK, ("搭档沟通",)),
     SkillSpec("deslop", "清理分支 diff 中的冗余代码与风格噪音且不改行为", "LICENSE-cursor-team-kit", _TEAM_KIT, ("阶段交付",)),
+    SkillSpec("fix-merge-conflicts", "无交互解决合并冲突、核验双边意图并验证构建与测试通过", "LICENSE-cursor-team-kit", _TEAM_KIT, ("阶段交付", "修复")),
     SkillSpec("make-pr-easy-to-review", "整理 PR/MR 提交层次、审稿指引与上线风险说明", "LICENSE-cursor-team-kit", _TEAM_KIT, ("上线准备",)),
     SkillSpec("thermo-nuclear-review", "独立深审变更的正确性、安全性、Devex 与功能门控", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
     SkillSpec("thermo-nuclear-code-quality-review", "严苛审稿结构简化、千行红线与反面条化可维护性", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
