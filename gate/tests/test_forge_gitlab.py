@@ -2138,6 +2138,125 @@ class TestGitLabRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
         self.assertEqual(out_c[0]["comments"][0]["body"], "n2-0")
         self.assertEqual(peak, 4)
 
+    def test_r2_token_bound_writes_and_unpinned_merge_switch_protection(self) -> None:
+        sha = "d" * 40
+        base = "loop/g+r-1-main"
+
+        # 1. create_pr & ensure_baseline_branch bind verified Alice token when GET user 503 backoff switches to Bob
+        for op in ("create_pr", "ensure_baseline_branch"):
+            with self.subTest(write_op=op):
+                server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+                orig_runner = server.runner
+                alice_token = "glpat-pinned-test-token-alice"
+                write_tokens_seen: list[str] = []
+                forge_holder: list[GitLabForge] = []
+                user_get_hits = 0
+                armed = False
+
+                def on_sleep(_: float) -> None:
+                    server.auth_user = "bob"
+                    forge_holder[0].refresh()
+
+                def wrapped(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    nonlocal user_get_hits
+                    if cmd[:2] == ["glab", "api"]:
+                        _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                        if m == "GET" and ep == "projects/g%2Fr":
+                            return subprocess.CompletedProcess(
+                                list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
+                            )
+                        if m == "GET" and ep == "projects/g%2Fr/repository/branches/main":
+                            return subprocess.CompletedProcess(
+                                list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"name": "main", "commit": {"id": sha}}), stderr=b""
+                            )
+                        if m == "GET" and ep.startswith("projects/g%2Fr/repository/branches/loop%2F"):
+                            return subprocess.CompletedProcess(
+                                list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Branch Not Found"}), stderr=b""
+                            )
+                        if armed and m == "GET" and ep == "user":
+                            user_get_hits += 1
+                            if user_get_hits == 1:
+                                return subprocess.CompletedProcess(
+                                    list(cmd), 1, stdout=_http_bytes("HTTP/1.1 503 Service Unavailable", {"message": "retry"}), stderr=b""
+                                )
+                            env = kwargs.get("env") or {}
+                            uname = "alice" if env.get("GITLAB_TOKEN") == alice_token else server.auth_user
+                            return subprocess.CompletedProcess(
+                                list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", server._user_obj(uname)), stderr=b""
+                            )
+                        if armed and m == "POST":
+                            env = kwargs.get("env") or {}
+                            write_tokens_seen.append(str(env.get("GITLAB_TOKEN") or ""))
+                            if ep == "projects/g%2Fr/repository/branches":
+                                return subprocess.CompletedProcess(
+                                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", {"name": base, "commit": {"id": sha}}), stderr=b""
+                                )
+                    return orig_runner(cmd, **kwargs)
+
+                forge = GitLabForge(host="gitlab.example.com", owner="alice", runner=wrapped, base_env={}, retry_sleep=on_sleep)
+                forge_holder.append(forge)
+                forge._auth_user = None
+                armed = True
+                if op == "create_pr":
+                    forge.create_pr("g/r", head_branch="loopwork/g+r-1-3.1-r1", base_branch=base, title="MR", body="Loop: g/r#1")
+                else:
+                    self.assertTrue(forge.ensure_baseline_branch("g/r", base))
+                self.assertEqual(write_tokens_seen, [alice_token])
+
+        # 2. Unpinned merge_pr & merge_mainline_pr (explicit resolve_token=False & discovery-failed) block pre-snapshot switch
+        for unpinned_kind in ("explicit_unpinned", "discovery_failed"):
+            for mode in ("merge_pr", "merge_mainline_pr"):
+                with self.subTest(unpinned_kind=unpinned_kind, mode=mode):
+                    server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+                    orig_runner = server.runner
+                    fail_token_lookup = unpinned_kind == "discovery_failed"
+
+                    def wrapped_unp(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                        if fail_token_lookup and cmd[:4] == ["glab", "config", "get", "token"]:
+                            return subprocess.CompletedProcess(list(cmd), 1, stdout=b"", stderr=b"no token")
+                        if cmd[:2] == ["glab", "api"]:
+                            _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                            if m == "GET" and ep == "projects/g%2Fr":
+                                return subprocess.CompletedProcess(
+                                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
+                                )
+                        return orig_runner(cmd, **kwargs)
+
+                    forge = GitLabForge(
+                        host="gitlab.example.com",
+                        owner="alice",
+                        pinned_token=None,
+                        resolve_token=(unpinned_kind == "discovery_failed"),
+                        runner=wrapped_unp,
+                        base_env={},
+                        retry_sleep=lambda _: None,
+                    )
+                    self.assertIsNone(forge._client.pinned_token)
+                    iss = forge.create_issue("g/r", f"Unp-{mode}", "b", "alice", labels=["loop"])
+                    mr_id = server.seed_mr(
+                        "g/r",
+                        number=82,
+                        head=sha,
+                        head_branch=base if mode == "merge_mainline_pr" else "loopwork/g+r-1-3.1-r1",
+                        base_branch="main" if mode == "merge_mainline_pr" else base,
+                        state="open",
+                    )
+
+                    orig_acquire = forge._acquire_verified_merge_put_token
+
+                    def switch_then_acquire(active_token: list[str | None]) -> str | None:
+                        server.auth_user = "bob"
+                        forge.refresh()
+                        return orig_acquire(active_token)
+
+                    forge._acquire_verified_merge_put_token = switch_then_acquire  # type: ignore[method-assign]
+                    with self.assertRaises(ForgeAuthError):
+                        if mode == "merge_pr":
+                            forge.merge_pr(iss["ref"], "3.1#1", repo="g/r", pr_id=mr_id, expected_head=sha, expected_base_branch=base)
+                        else:
+                            forge.merge_mainline_pr(iss["ref"], repo="g/r", pr_id=mr_id, expected_head=sha, expected_base_branch="main")
+                    self.assertEqual([c for c in server.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")], [])
+
 
 if __name__ == "__main__":
     unittest.main()

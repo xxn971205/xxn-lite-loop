@@ -511,7 +511,12 @@ class GitHubForge:
             expected = active_token[0]
         if cur_token != expected:
             raise ForgeAuthError("合并前凭据已并发变更，拒绝使用未核验凭据执行合并（B7）")
-        return expected
+        if expected:
+            return expected
+        _, fresh_token = self._ensure_write_owner_with_token()
+        if fresh_token != expected:
+            raise ForgeAuthError("合并前凭据已并发变更，拒绝使用未核验凭据执行合并（B7）")
+        return fresh_token
 
     # ------------------------------------------------------------------
     # Issue & comment operations
@@ -566,16 +571,16 @@ class GitHubForge:
 
         def _list_repo(repo: str) -> list[dict[str, Any]]:
             validate_repo_slug("github", repo)
-            raw_list = self._client.paginate_list(
-                f"repos/{repo}/issues?state=all&labels=loop&assignee={enc_owner}&per_page=100",
-                max_pages=self._max_pages,
+            raw_list = _require_dicts(
+                self._client.paginate_list(
+                    f"repos/{repo}/issues?state=all&labels=loop&assignee={enc_owner}&per_page=100",
+                    max_pages=self._max_pages,
+                ),
+                "list_loop_issues",
             )
             matched: list[dict[str, Any]] = []
             parse_error: Exception | None = None
             for raw in raw_list:
-                if not isinstance(raw, Mapping):
-                    parse_error = ForgeNetworkError("github list_loop_issues contained non-object item", sent=True)
-                    break
                 if "pull_request" in raw:
                     continue
                 try:
@@ -634,14 +639,16 @@ class GitHubForge:
         assert raw is not None
         return _normalize_comment(raw)
 
-    def _validate_label_list_response(self, resp: HttpApiResponse, op_desc: str) -> list[Any]:
-        secrets = self._client._secrets()
+    def _validate_label_list_response(
+        self, resp: HttpApiResponse, op_desc: str, *, secrets: Sequence[str] | None = None
+    ) -> list[Any]:
+        eff_secrets = self._client._secrets() if secrets is None else secrets
         if resp.status is None or not (200 <= resp.status < 300):
-            raise classify_http_error("github", resp, secrets=secrets)
+            raise classify_http_error("github", resp, secrets=eff_secrets)
         if resp.returncode != 0:
-            raise ForgeNetworkError(redact_secrets(f"github {op_desc} HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+            raise ForgeNetworkError(redact_secrets(f"github {op_desc} HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", eff_secrets), sent=True)
         if not isinstance(resp.body_json, list):
-            raise ForgeNetworkError(redact_secrets(f"github {op_desc} HTTP {resp.status} returned truncated or non-list JSON (delivery uncertain)", secrets), sent=True)
+            raise ForgeNetworkError(redact_secrets(f"github {op_desc} HTTP {resp.status} returned truncated or non-list JSON (delivery uncertain)", eff_secrets), sent=True)
         return resp.body_json
 
     def update_issue(
@@ -652,7 +659,7 @@ class GitHubForge:
         repo, number = _parse_github_issue_ref(issue_ref)
         if state is not None and state not in ("open", "closed"):
             raise ValueError(f"invalid issue state: {state!r}")
-        self._ensure_write_owner()
+        _, write_tok = self._ensure_write_owner_with_token()
 
         completed: list[str] = []
         patch_payload = {
@@ -661,7 +668,10 @@ class GitHubForge:
         }
         latest_raw: dict[str, Any] | None = None
         if patch_payload:
-            patched = self._client.write_json("PATCH", f"repos/{repo}/issues/{number}", json_body=patch_payload, required_keys=("number",))
+            patched = self._client.write_json(
+                "PATCH", f"repos/{repo}/issues/{number}", json_body=patch_payload,
+                required_keys=("number",), pinned_token_override=write_tok,
+            )
             assert patched is not None
             _require_non_bool_int(patched, "number", "update_issue")
             latest_raw = dict(patched)
@@ -672,24 +682,32 @@ class GitHubForge:
             to_add, to_remove = compute_loop_label_delta(_extract_label_names(latest_raw.get("labels")), labels)
             if to_add:
                 try:
-                    self._ensure_write_owner()
-                    resp = self._client.request("POST", f"repos/{repo}/issues/{number}/labels", json_body={"labels": to_add})
-                    latest_raw["labels"] = self._validate_label_list_response(resp, "add_labels")
+                    _, add_tok = self._ensure_write_owner_with_token()
+                    add_secrets = self._client._secrets(add_tok)
+                    resp = self._client.request(
+                        "POST", f"repos/{repo}/issues/{number}/labels",
+                        json_body={"labels": to_add}, pinned_token_override=add_tok,
+                    )
+                    latest_raw["labels"] = self._validate_label_list_response(resp, "add_labels", secrets=add_secrets)
                     completed.append("add_labels:" + ",".join(to_add))
                 except ForgeError as exc:
                     raise _wrap_partial_failure(exc, completed) from exc
             for lb in to_remove:
                 try:
-                    self._ensure_write_owner()
-                    resp = self._client.request("DELETE", f"repos/{repo}/issues/{number}/labels/{quote(lb, safe='')}")
+                    _, rm_tok = self._ensure_write_owner_with_token()
+                    rm_secrets = self._client._secrets(rm_tok)
+                    resp = self._client.request(
+                        "DELETE", f"repos/{repo}/issues/{number}/labels/{quote(lb, safe='')}",
+                        pinned_token_override=rm_tok,
+                    )
                     if resp.status == 404 or (resp.status == 204 and resp.returncode == 0 and not resp.body_text.strip()):
                         latest_raw["labels"] = [x for x in _extract_label_names(latest_raw.get("labels")) if x != lb]
                     elif resp.status == 200:
-                        latest_raw["labels"] = self._validate_label_list_response(resp, "remove_label")
+                        latest_raw["labels"] = self._validate_label_list_response(resp, "remove_label", secrets=rm_secrets)
                     elif resp.status is not None and 200 <= resp.status < 300:
-                        raise ForgeNetworkError(redact_secrets(f"github remove_label HTTP {resp.status} unexpected status/body/exit={resp.returncode}", self._client._secrets()), sent=True)
+                        raise ForgeNetworkError(redact_secrets(f"github remove_label HTTP {resp.status} unexpected status/body/exit={resp.returncode}", rm_secrets), sent=True)
                     else:
-                        raise classify_http_error("github", resp, secrets=self._client._secrets())
+                        raise classify_http_error("github", resp, secrets=rm_secrets)
                     completed.append(f"remove_label:{lb}")
                 except ForgeError as exc:
                     raise _wrap_partial_failure(exc, completed) from exc
@@ -888,11 +906,12 @@ class GitHubForge:
         if read_branch_head(self._client, lookup, "sha") is not None:
             return False
         sha = read_default_branch_head(self._client, project, branches, "sha")
-        self._ensure_write_owner()
+        _, write_tok = self._ensure_write_owner_with_token()
         ref = f"refs/heads/{branch}"
         return create_baseline_ref(
             self._client, f"{project}/git/refs", {"ref": ref, "sha": sha},
             lookup=lookup, sha_key="sha", response_field="ref", expected=ref,
+            pinned_token_override=write_tok,
         )
 
     def create_pr(
@@ -906,7 +925,7 @@ class GitHubForge:
     ) -> dict[str, Any]:
         validate_repo_slug("github", repo)
         validate_create_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
-        self._ensure_write_owner()
+        _, write_tok = self._ensure_write_owner_with_token()
         payload = {
             "title": title.strip(),
             "head": head_branch,
@@ -914,7 +933,10 @@ class GitHubForge:
             "body": body,
             "draft": False,
         }
-        raw = self._client.write_json("POST", f"repos/{repo}/pulls", json_body=payload, required_keys=("number",))
+        raw = self._client.write_json(
+            "POST", f"repos/{repo}/pulls", json_body=payload, required_keys=("number",),
+            pinned_token_override=write_tok,
+        )
         assert raw is not None
         _require_non_bool_int(raw, "number", "create_pr")
         if not _is_same_repo_pr(raw, repo):
@@ -1217,7 +1239,7 @@ class GitHubForge:
         if hit_ac is not None:
             return _res("failed", f"PR 标题/正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干", head=actual_head, base=actual_base)
 
-        put_token = self._acquire_verified_merge_put_token(active_token)
+        put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))
         secrets = self._client._secrets(put_token)
         resp = self._client.request(
             "PUT", f"repos/{repo}/pulls/{pr_num}/merge",
@@ -1399,7 +1421,7 @@ class GitHubForge:
             return _res("queued_or_deferred", "PR already has auto-merge or merge queue enabled", head=actual_head, base=actual_base)
 
         # Stage-2: Direct REST PUT repos/{repo}/pulls/{num}/merge (NEVER `gh pr merge`)
-        put_token = self._acquire_verified_merge_put_token(active_token)
+        put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))
         secrets = self._client._secrets(put_token)
         resp = self._client.request(
             "PUT", f"repos/{repo}/pulls/{pr_num}/merge",
@@ -1495,11 +1517,12 @@ class GitHubForge:
         parsed = _try_parse_github_pr_id(resolved_pr_id)
         if parsed is None:
             return ClosePrResult(closed=False, status="not_found", pr_id=resolved_pr_id, repo=resolved_repo, detail="invalid PR id")
-        self._ensure_write_owner()
+        _, write_tok = self._ensure_write_owner_with_token()
         try:
             patched = self._client.write_json(
                 "PATCH", f"repos/{resolved_repo}/pulls/{parsed[1]}",
                 json_body={"state": "closed"}, required_keys=("number", "state"),
+                pinned_token_override=write_tok,
             )
             assert patched is not None
             _require_non_bool_int(patched, "number", "close_pr")

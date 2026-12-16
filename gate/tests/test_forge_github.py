@@ -2422,6 +2422,139 @@ class TestGitHubRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
         self.assertEqual([i["ref"] for i in routed], r1_refs)
         self.assertEqual(m_peak, 4)
 
+    def test_r2_token_bound_writes_unpinned_merge_switch_and_upfront_list_validation(self) -> None:
+        sha = "c" * 40
+        base = "loop/o+r-1-main"
+
+        # 1. All remaining write entry points bind verified Alice token when GET user 503 backoff switches to Bob
+        for op in ("create_pr", "ensure_baseline_branch", "update_issue", "close_pr"):
+            with self.subTest(write_op=op):
+                tok_alice = "ghp_r2_alice_verified"
+                tok_bob = "ghp_r2_bob_unverified"
+                server = MockGitHubServer(active_token=tok_alice, active_login="alice")
+                server.tokens[tok_bob] = "bob"
+                server.repo_settings["o/r"] = {"default_branch": "main", "allow_merge_commit": True}
+                server.branches[("o/r", "main")] = {"name": "main", "commit": {"sha": sha}}
+                write_tokens_seen: list[str] = []
+                forge_holder: list[GitHubForge] = []
+                user_get_hits = 0
+                armed = False
+
+                def on_sleep(_: float) -> None:
+                    server.active_cli_token = tok_bob
+                    forge_holder[0].refresh()
+
+                def handler(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+                    nonlocal user_get_hits
+                    del b
+                    if armed and m == "GET" and ep == "user":
+                        user_get_hits += 1
+                        if user_get_hits == 1:
+                            return _proc(["gh"], stdout=_http_bytes(503, "Service Unavailable", {"message": "retry"}), rc=1)
+                    if armed and m in ("POST", "PATCH", "DELETE"):
+                        write_tokens_seen.append(str(env.get("GH_TOKEN") or ""))
+                        if m == "POST" and ep == "repos/o/r/git/refs":
+                            return _proc(["gh"], stdout=_http_bytes(201, "Created", {"ref": f"refs/heads/{base}"}))
+                    return None
+
+                server.custom_handler = handler
+                forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=on_sleep)
+                forge_holder.append(forge)
+                iss = forge.create_issue("o/r", "Seed", "body", "alice", labels=["loop", "loop:待办"])
+                pr_id = (
+                    server.seed_pr("o/r", number=81, head=sha, head_branch="loopwork/o+r-1-3.1-r1", base_branch=base, state="open")
+                    if op == "close_pr"
+                    else ""
+                )
+                # Clear cached _auth_user so next write hits GET user
+                forge._auth_user = None
+                armed = True
+                if op == "create_pr":
+                    forge.create_pr("o/r", head_branch="loopwork/o+r-1-3.2-r1", base_branch=base, title="PR", body="Loop: o/r#1")
+                elif op == "ensure_baseline_branch":
+                    self.assertTrue(forge.ensure_baseline_branch("o/r", base))
+                elif op == "update_issue":
+                    # PATCH uses Alice snapshot; subsequent label subwrites re-check Bob and are blocked by B7 (0 Bob writes)
+                    with self.assertRaises(ForgeAuthError):
+                        forge.update_issue(iss["ref"], body="v2", labels=["loop", "loop:进行中"])
+                elif op == "close_pr":
+                    res = forge.close_pr(iss["ref"], "3.1#1", repo="o/r", pr_id=pr_id, reason="done")
+                    self.assertTrue(res.closed)
+
+                self.assertGreaterEqual(len(write_tokens_seen), 1)
+                self.assertTrue(all(t == tok_alice for t in write_tokens_seen), f"unexpected write tokens: {write_tokens_seen}")
+
+        # 2. Unpinned merge_pr & merge_mainline_pr (explicit resolve_token=False & discovery-failed) block pre-snapshot switch
+        for unpinned_kind in ("explicit_unpinned", "discovery_failed"):
+            for mode in ("merge_pr", "merge_mainline_pr"):
+                with self.subTest(unpinned_kind=unpinned_kind, mode=mode):
+                    tok_alice = "ghp_unp_alice"
+                    tok_bob = "ghp_unp_bob"
+                    server = MockGitHubServer(active_token=tok_alice, active_login="alice")
+                    server.tokens[tok_bob] = "bob"
+                    server.repo_settings["o/r"] = {"default_branch": "main", "allow_merge_commit": True}
+                    fail_token_lookup = unpinned_kind == "discovery_failed"
+
+                    def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                        if fail_token_lookup and cmd[:3] == ["gh", "auth", "token"]:
+                            return _proc(cmd, stdout=b"", stderr=b"no token", rc=1)
+                        return server(cmd, **kwargs)
+
+                    forge = GitHubForge(
+                        owner="alice",
+                        pinned_token=None,
+                        resolve_token=(unpinned_kind == "discovery_failed"),
+                        runner=runner,
+                        base_env={},
+                        retry_sleep=lambda _: None,
+                    )
+                    self.assertIsNone(forge._client.pinned_token)
+                    iss = forge.create_issue("o/r", f"Unp-{mode}", "b", "alice", labels=["loop"])
+                    pr_id = server.seed_pr(
+                        "o/r",
+                        number=82,
+                        head=sha,
+                        head_branch=base if mode == "merge_mainline_pr" else "loopwork/o+r-1-3.1-r1",
+                        base_branch="main" if mode == "merge_mainline_pr" else base,
+                        state="open",
+                    )
+
+                    orig_acquire = forge._acquire_verified_merge_put_token
+
+                    def switch_then_acquire(active_token: list[str | None]) -> str | None:
+                        server.active_cli_token = tok_bob
+                        forge.refresh()
+                        return orig_acquire(active_token)
+
+                    forge._acquire_verified_merge_put_token = switch_then_acquire  # type: ignore[method-assign]
+                    with self.assertRaises(ForgeAuthError):
+                        if mode == "merge_pr":
+                            forge.merge_pr(iss["ref"], "3.1#1", repo="o/r", pr_id=pr_id, expected_head=sha, expected_base_branch=base)
+                        else:
+                            forge.merge_mainline_pr(iss["ref"], repo="o/r", pr_id=pr_id, expected_head=sha, expected_base_branch="main")
+                    self.assertEqual([c for c in server.calls if c.get("method") == "PUT"], [])
+
+        # 3. list_loop_issues validates non-object list items upfront before fetching comments
+        comment_calls = 0
+
+        def non_obj_runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal comment_calls
+            ep = cmd[-1]
+            if ep.startswith("repos/o/r1/issues?"):
+                return _proc(cmd, stdout=_http_bytes(200, "OK", [
+                    {"number": 1, "title": "ok", "body": "", "state": "open", "assignees": [{"login": "alice"}], "labels": [{"name": "loop"}]},
+                    "not-an-object",
+                ]))
+            if "/comments" in ep:
+                comment_calls += 1
+                return _proc(cmd, stdout=_http_bytes(401, "Unauthorized", {"message": "bad auth"}), rc=1)
+            raise AssertionError(f"unexpected endpoint: {ep}")
+
+        forge_non_obj = GitHubForge(owner="alice", pinned_token="tok", runner=non_obj_runner, base_env={}, retry_sleep=lambda _: None)
+        with self.assertRaises(ForgeNetworkError):
+            forge_non_obj.list_loop_issues(["o/r1"], "alice", include_comments=True)
+        self.assertEqual(comment_calls, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

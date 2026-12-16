@@ -1355,6 +1355,45 @@ class TestReadonlyGetRetryAndBoundedConcurrency(unittest.TestCase):
             [0, 1, 2, 3],
         )
 
+        # 5. Async BaseException during inner slot re-acquire does not over-release BoundedSemaphore
+        from xxn_lite_loop import forge_http as fh_mod
+
+        orig_slots = fh_mod._READONLY_GLOBAL_SLOTS
+
+        class _InterruptOnReacquire:
+            def __init__(self, inner_sem: threading.BoundedSemaphore) -> None:
+                self._sem = inner_sem
+                self._acquires = 0
+
+            def acquire(self, *args: Any, **kwargs: Any) -> bool:
+                self._acquires += 1
+                if self._acquires == 4:
+                    raise KeyboardInterrupt("simulated async interrupt on reacquire")
+                return self._sem.acquire(*args, **kwargs)
+
+            def release(self) -> None:
+                self._sem.release()
+
+            def __enter__(self) -> bool:
+                return self.acquire()
+
+            def __exit__(self, *args: Any) -> None:
+                self.release()
+
+        proxy_sem = _InterruptOnReacquire(threading.BoundedSemaphore(READONLY_MAX_WORKERS))
+        fh_mod._READONLY_GLOBAL_SLOTS = proxy_sem  # type: ignore[assignment]
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                run_readonly_bounded([0], lambda _: run_readonly_bounded([1, 2], lambda y: y))
+            # Semaphore stays balanced at 4 permits and ContextVar is clean
+            for _ in range(READONLY_MAX_WORKERS):
+                self.assertTrue(proxy_sem._sem.acquire(blocking=False))
+            for _ in range(READONLY_MAX_WORKERS):
+                proxy_sem._sem.release()
+            self.assertFalse(fh_mod._HOLDS_READONLY_SLOT.get())
+        finally:
+            fh_mod._READONLY_GLOBAL_SLOTS = orig_slots
+
 
 if __name__ == "__main__":
     unittest.main()

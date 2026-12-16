@@ -468,7 +468,12 @@ class GitLabForge:
             expected = active_token[0]
         if cur_token != expected:
             raise ForgeAuthError("合并前凭据已并发变更，拒绝使用未核验凭据执行合并（B7）")
-        return expected
+        if expected:
+            return expected
+        _, fresh_token = self._ensure_write_owner_with_token()
+        if fresh_token != expected:
+            raise ForgeAuthError("合并前凭据已并发变更，拒绝使用未核验凭据执行合并（B7）")
+        return fresh_token
 
     def _resolve_user_id(self, username: str, *, repo: str | None = None) -> int:
         clean = username.strip()
@@ -759,10 +764,11 @@ class GitLabForge:
         if read_branch_head(self._client, lookup, "id") is not None:
             return False
         sha = read_default_branch_head(self._client, project, branches, "id")
-        self._ensure_write_owner()
+        _, write_tok = self._ensure_write_owner_with_token()
         return create_baseline_ref(
             self._client, branches, {"branch": branch, "ref": sha},
             lookup=lookup, sha_key="id", response_field="name", expected=branch,
+            pinned_token_override=write_tok,
         )
 
     def create_pr(
@@ -776,7 +782,7 @@ class GitLabForge:
     ) -> dict[str, Any]:
         enc = _encode_project(repo)
         validate_create_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
-        self._ensure_write_owner()
+        _, write_tok = self._ensure_write_owner_with_token()
         payload = {
             "source_branch": head_branch,
             "target_branch": base_branch,
@@ -784,7 +790,8 @@ class GitLabForge:
             "description": body,
         }
         raw = self._client.write_json(
-            "POST", f"projects/{enc}/merge_requests", json_body=payload, required_keys=("iid",)
+            "POST", f"projects/{enc}/merge_requests", json_body=payload, required_keys=("iid",),
+            pinned_token_override=write_tok,
         )
         assert raw is not None
         iid = raw.get("iid")
@@ -1189,7 +1196,7 @@ class GitLabForge:
 
         # Stage-2: Direct REST PUT projects/{enc}/merge_requests/{iid}/merge (NEVER `glab mr merge`)
         enc = _encode_project(repo)
-        put_token = self._acquire_verified_merge_put_token(active_token)
+        put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))
         secrets = self._client._secrets(put_token)
         merge_body: dict[str, Any] = {
             "sha": expected_head,
@@ -1352,7 +1359,7 @@ class GitLabForge:
             return _res("failed", f"MR 标题/正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干", head=actual_head, base=actual_base)
 
         enc = _encode_project(repo)
-        put_token = self._acquire_verified_merge_put_token(active_token)
+        put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))
         secrets = self._client._secrets(put_token)
         merge_body: dict[str, Any] = {
             "sha": expected_head,

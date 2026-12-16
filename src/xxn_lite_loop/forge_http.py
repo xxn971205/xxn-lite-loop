@@ -387,12 +387,15 @@ def run_readonly_bounded(
             return [fn(item) for item in item_list]
         serial_results: list[_R] = []
         for item in item_list:
-            with _READONLY_GLOBAL_SLOTS:
-                slot_tok = _HOLDS_READONLY_SLOT.set(True)
-                try:
-                    serial_results.append(fn(item))
-                finally:
-                    _HOLDS_READONLY_SLOT.reset(slot_tok)
+            _READONLY_GLOBAL_SLOTS.acquire()
+            slot_tok = _HOLDS_READONLY_SLOT.set(True)
+            try:
+                serial_results.append(fn(item))
+            finally:
+                still_held = _HOLDS_READONLY_SLOT.get()
+                _HOLDS_READONLY_SLOT.reset(slot_tok)
+                if still_held:
+                    _READONLY_GLOBAL_SLOTS.release()
         return serial_results
 
     def _run_in_worker(ctx: contextvars.Context, item: _T) -> tuple[bool, Any]:
@@ -416,8 +419,8 @@ def run_readonly_bounded(
             return [fut.result() for fut in futures]
 
     if holds_slot:
-        _READONLY_GLOBAL_SLOTS.release()
         slot_tok = _HOLDS_READONLY_SLOT.set(False)
+        _READONLY_GLOBAL_SLOTS.release()
         try:
             outcomes = _execute_pool()
         finally:
@@ -653,9 +656,13 @@ def create_baseline_ref(
     sha_key: str,
     response_field: str,
     expected: str,
+    pinned_token_override: Any = _USE_CLIENT_TOKEN,
 ) -> bool:
     try:
-        raw = client.write_json("POST", endpoint, json_body=payload, required_keys=(response_field,))
+        raw = client.write_json(
+            "POST", endpoint, json_body=payload, required_keys=(response_field,),
+            pinned_token_override=pinned_token_override,
+        )
         if raw is None or raw[response_field] != expected:
             raise ForgeNetworkError(f"创建基线分支返回的名称与 {expected!r} 不符", sent=True)
     except ForgeError as exc:
