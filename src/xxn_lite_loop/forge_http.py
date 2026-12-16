@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import contextvars
 import email.utils
 import json
 import os
 import re
 import subprocess
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timezone
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar
 from urllib.parse import quote, urlparse
 
 from .forge import (
@@ -22,6 +25,15 @@ SubprocessRunner = Callable[..., subprocess.CompletedProcess[bytes]]
 
 DEFAULT_HTTP_TIMEOUT_SECONDS: float = 30.0
 DEFAULT_MAX_PAGES: int = 200
+READONLY_MAX_WORKERS: int = 4
+READONLY_GET_RETRY_DELAYS: tuple[float, ...] = (0.2, 0.5)
+_RETRYABLE_GET_STATUSES: frozenset[int] = frozenset({502, 503, 504})
+_TRANSIENT_CONNECTION_DROP_RE = re.compile(r"(?:\bEOF\b|connection reset by peer)", re.IGNORECASE)
+_IN_READONLY_WORKER: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "xxn_loop_in_readonly_worker", default=False
+)
+_T = TypeVar("_T")
+_R = TypeVar("_R")
 
 _STATUS_LINE_RE = re.compile(r"^HTTP/\S+\s+(\d{3})\b")
 _REL_NEXT_HINT_RE = re.compile(r'(?:^|[;\s,])rel\s*=\s*"?[^";,]*\bnext\b[^";,]*"?(?=$|[;\s,])', re.IGNORECASE)
@@ -336,15 +348,80 @@ def _normalize_github_cli_host(host: str) -> str:
         return "github.com"
     return clean[4:] if (low.startswith("api.") and _is_ghe_cloud_host(clean[4:])) else clean
 
+def _is_retryable_readonly_get_response(platform: PlatformKind, resp: HttpApiResponse) -> bool:
+    """Return True iff `resp` represents a retryable transient failure for a pure read-only GET."""
+    if resp.status in _RETRYABLE_GET_STATUSES:
+        return True
+    if resp.status is not None or resp.cli_not_found or resp.timed_out:
+        return False
+    stderr = resp.stderr or ""
+    if (platform == "github" and resp.returncode == 4) or _LOCAL_UNAUTH_RE.search(stderr):
+        return False
+    if _PRE_SEND_TRANSPORT_RE.search(stderr) or _POST_SEND_READ_RE.search(stderr):
+        return False
+    return bool(_TRANSIENT_CONNECTION_DROP_RE.search(stderr))
+
+
+def run_readonly_bounded(
+    items: Sequence[_T],
+    fn: Callable[[_T], _R],
+    *,
+    max_workers: int = READONLY_MAX_WORKERS,
+    enabled: bool = True,
+) -> list[_R]:
+    """Run independent read-only tasks with bounded concurrency, ContextVar anti-reentrancy, and index-order replay."""
+    item_list = list(items)
+    if not item_list:
+        return []
+    workers = min(max(1, int(max_workers)), READONLY_MAX_WORKERS, len(item_list))
+    if not enabled or workers < 2 or _IN_READONLY_WORKER.get():
+        return [fn(item) for item in item_list]
+
+    def _run_in_worker(ctx: contextvars.Context, item: _T) -> tuple[bool, Any]:
+        def _invoke() -> tuple[bool, Any]:
+            tok = _IN_READONLY_WORKER.set(True)
+            try:
+                return True, fn(item)
+            except Exception as exc:
+                return False, exc
+            finally:
+                _IN_READONLY_WORKER.reset(tok)
+
+        return ctx.run(_invoke)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_run_in_worker, contextvars.copy_context(), item) for item in item_list]
+        outcomes = [fut.result() for fut in futures]
+
+    results: list[_R] = []
+    for ok, value in outcomes:
+        if not ok:
+            raise value
+        results.append(value)
+    return results
+
+
 class CliHttpClient:
     """Thin `gh api -i` / `glab api -i` runner with UTF-8 stdin payloads and memory-pinned tokens."""
 
-    def __init__(self, platform: PlatformKind, host: str, *, pinned_token: str | None = None, timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS, runner: SubprocessRunner | None = None, base_env: Mapping[str, str] | None = None, scheme: str = "https") -> None:
+    def __init__(
+        self,
+        platform: PlatformKind,
+        host: str,
+        *,
+        pinned_token: str | None = None,
+        timeout: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+        runner: SubprocessRunner | None = None,
+        base_env: Mapping[str, str] | None = None,
+        scheme: str = "https",
+        retry_sleep: Callable[[float], None] | None = None,
+    ) -> None:
         self.platform: PlatformKind = platform
         self.host = _normalize_github_cli_host(host) if platform == "github" else host.strip()
         if not self.host:
             raise ValueError("host must be non-empty")
         self.pinned_token, self.timeout, self._runner, self._base_env, self.scheme = pinned_token, float(timeout), (runner or subprocess.run), (dict(base_env) if base_env is not None else None), scheme
+        self._retry_sleep: Callable[[float], None] = retry_sleep if retry_sleep is not None else time.sleep
 
     @property
     def expected_api_host(self) -> str:
@@ -380,36 +457,59 @@ class CliHttpClient:
         return token if (token and token.lower() not in {"null", "none"}) else None
 
     def _secrets(self) -> tuple[str, ...]:
-        return (self.pinned_token,) if self.pinned_token else ()
+        token = self.pinned_token
+        return (token,) if token else ()
 
     def _build_env(self) -> dict[str, str]:
         env = dict(self._base_env) if self._base_env is not None else dict(os.environ)
         env["NO_COLOR"] = "1"
+        token = self.pinned_token
         if self.platform == "github":
             host_low = self.host.lower()
             if host_low == "github.com":
-                if self.pinned_token:
-                    env["GH_TOKEN"] = self.pinned_token
+                if token:
+                    env["GH_TOKEN"] = token
                     env.pop("GITHUB_TOKEN", None)
             elif _is_ghe_cloud_host(host_low):
                 env.pop("GITHUB_TOKEN", None)
-                if self.pinned_token:
-                    env["GH_TOKEN"] = self.pinned_token
+                if token:
+                    env["GH_TOKEN"] = token
                 else:
                     env.pop("GH_TOKEN", None)
-            elif self.pinned_token:
-                env["GH_ENTERPRISE_TOKEN"] = self.pinned_token
+            elif token:
+                env["GH_ENTERPRISE_TOKEN"] = token
                 env.pop("GITHUB_ENTERPRISE_TOKEN", None)
-        elif self.pinned_token:
-            env["GITLAB_TOKEN"] = self.pinned_token
+        elif token:
+            env["GITLAB_TOKEN"] = token
         return env
+
+    def _execute_once(
+        self,
+        cmd: list[str],
+        *,
+        exe: str,
+        input_bytes: bytes | None,
+        eff_timeout: float,
+    ) -> HttpApiResponse:
+        secrets = self._secrets()
+        try:
+            proc = self._runner(cmd, input=input_bytes, capture_output=True, timeout=eff_timeout, env=self._build_env(), check=False)
+        except FileNotFoundError:
+            return HttpApiResponse(None, {}, "", None, 127, f"{exe}: command not found", cli_not_found=True)
+        except subprocess.TimeoutExpired as exc:
+            msg = _decode(exc.stderr).strip() or f"timed out after {eff_timeout}s"
+            return HttpApiResponse(None, {}, "", None, -1, redact_secrets(msg, secrets), timed_out=True)
+        status, resp_headers, body_text = parse_include_stdout(_decode(proc.stdout))
+        return HttpApiResponse(status, resp_headers, body_text, parse_json_safe(body_text), int(proc.returncode), redact_secrets(_decode(proc.stderr), secrets))
 
     def request(
         self, method: str, endpoint: str, *, json_body: Any | None = None,
         headers: Mapping[str, str] | None = None, timeout: float | None = None,
+        before_retry: Callable[[], Any] | None = None,
     ) -> HttpApiResponse:
         exe = "gh" if self.platform == "github" else "glab"
-        cmd = [exe, "api", "-i", "--hostname", self.host, "-X", method.upper()]
+        method_upper = method.upper()
+        cmd = [exe, "api", "-i", "--hostname", self.host, "-X", method_upper]
         req_headers = dict(headers or {})
         if json_body is not None and not any(k.lower() == "content-type" for k in req_headers):
             req_headers["Content-Type"] = "application/json"
@@ -420,15 +520,17 @@ class CliHttpClient:
             cmd.extend(["--input", "-"])
         cmd.append(endpoint)
         eff_timeout = self.timeout if timeout is None else float(timeout)
-        try:
-            proc = self._runner(cmd, input=input_bytes, capture_output=True, timeout=eff_timeout, env=self._build_env(), check=False)
-        except FileNotFoundError:
-            return HttpApiResponse(None, {}, "", None, 127, f"{exe}: command not found", cli_not_found=True)
-        except subprocess.TimeoutExpired as exc:
-            msg = _decode(exc.stderr).strip() or f"timed out after {eff_timeout}s"
-            return HttpApiResponse(None, {}, "", None, -1, redact_secrets(msg, self._secrets()), timed_out=True)
-        status, resp_headers, body_text = parse_include_stdout(_decode(proc.stdout))
-        return HttpApiResponse(status, resp_headers, body_text, parse_json_safe(body_text), int(proc.returncode), redact_secrets(_decode(proc.stderr), self._secrets()))
+        can_retry = method_upper == "GET" and json_body is None
+        max_attempts = (len(READONLY_GET_RETRY_DELAYS) + 1) if can_retry else 1
+        resp = self._execute_once(cmd, exe=exe, input_bytes=input_bytes, eff_timeout=eff_timeout)
+        for retry_idx in range(max_attempts - 1):
+            if not _is_retryable_readonly_get_response(self.platform, resp):
+                return resp
+            self._retry_sleep(READONLY_GET_RETRY_DELAYS[retry_idx])
+            if before_retry is not None:
+                before_retry()
+            resp = self._execute_once(cmd, exe=exe, input_bytes=input_bytes, eff_timeout=eff_timeout)
+        return resp
 
     def get_json(self, endpoint: str, *, headers: Mapping[str, str] | None = None, timeout: float | None = None) -> Any:
         resp = self.request("GET", endpoint, headers=headers, timeout=timeout)

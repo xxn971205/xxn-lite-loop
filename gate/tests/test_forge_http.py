@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextvars
 import io
 import json
 import os
@@ -10,6 +11,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -29,10 +32,10 @@ from xxn_lite_loop.forge import (  # noqa: E402
     ForgeNetworkError, ForgeNotFoundError, ForgeRateLimitError, HostSessionStore, UnavailableHostSessionStore,
 )
 from xxn_lite_loop.forge_http import (  # noqa: E402
-    CliHttpClient, HttpApiResponse, assert_authenticated_owner, classify_http_error,
+    CliHttpClient, HttpApiResponse, READONLY_MAX_WORKERS, assert_authenticated_owner, classify_http_error,
     compute_loop_label_delta, extract_next_page_path, is_loop_label, paginate_json_list,
     parse_include_stdout, parse_json_safe, parse_server_date_second, redact_secrets,
-    validate_repo_slug, validate_write_json_response,
+    run_readonly_bounded, validate_repo_slug, validate_write_json_response,
 )
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -934,6 +937,254 @@ class TestWiringFixesAndB7IntentPreservation(unittest.TestCase):
         self.assertEqual(len(rcpt_comments), 1)
         self.assertGreater(int(rcpt_comments[0]["id"]), bad_cid)
         self.assertIn(int(rcpt_comments[0]["id"]), self.wl.load_issue_entries(ref))
+
+
+class TestReadonlyGetRetryAndBoundedConcurrency(unittest.TestCase):
+    def test_te5_readonly_get_transient_retries_recover_and_exhaust_rc3(self) -> None:
+        transient_cases = [
+            ("http_502", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 502 Bad Gateway", {}, "Bad Gateway"), returncode=1)),
+            ("http_503", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 503 Service Unavailable", {}, "Service Unavailable"), returncode=1)),
+            ("http_504", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 504 Gateway Timeout", {}, "Gateway Timeout"), returncode=1)),
+            ("eof", lambda cmd: _completed(cmd, stderr=b'Get "https://api.github.com/user": EOF', returncode=1)),
+            ("conn_reset", lambda cmd: _completed(cmd, stderr=b"read tcp 10.0.0.1:1->1.2.3.4:443: read: Connection Reset By Peer", returncode=1)),
+        ]
+        for label, make_fail in transient_cases:
+            for fail_count in (1, 2):
+                with self.subTest(case=label, fail_count=fail_count):
+                    attempts = 0
+                    sleeps: list[float] = []
+
+                    def runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+                        nonlocal attempts
+                        attempts += 1
+                        if attempts <= fail_count:
+                            return make_fail(cmd)
+                        return _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, {"ok": label}))
+
+                    client = CliHttpClient("github", "github.com", pinned_token="tok", runner=runner, base_env={}, retry_sleep=sleeps.append)
+                    self.assertEqual(client.get_json("user"), {"ok": label})
+                    self.assertEqual(attempts, fail_count + 1)
+                    self.assertEqual(len(sleeps), fail_count)
+
+            # Exhausting all 3 attempts raises ForgeNetworkError (CLI rc=3)
+            with self.subTest(case=label, exhausted=True):
+                attempts = 0
+                sleeps = []
+
+                def always_fail(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+                    nonlocal attempts
+                    attempts += 1
+                    return make_fail(cmd)
+
+                client = CliHttpClient("github", "github.com", pinned_token="tok", runner=always_fail, base_env={}, retry_sleep=sleeps.append)
+                with self.assertRaises(ForgeNetworkError):
+                    client.get_json("user")
+                self.assertEqual(attempts, 3)
+                self.assertEqual(len(sleeps), 2)
+
+        # Mid-pagination page-2 transient 503 recovers cleanly without losing page 1
+        p2_calls = 0
+        sleeps_pg: list[float] = []
+
+        def page_runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal p2_calls
+            ep = cmd[-1]
+            if ep == "repos/o/r/issues/1/comments?per_page=100":
+                hdrs = {"Link": '<https://api.github.com/repos/o/r/issues/1/comments?page=2>; rel="next"'}
+                return _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", hdrs, [{"id": 1}]))
+            if ep == "repos/o/r/issues/1/comments?page=2":
+                p2_calls += 1
+                if p2_calls == 1:
+                    return _completed(cmd, stdout=_http_bytes("HTTP/2.0 503 Service Unavailable", {}, "retry"), returncode=1)
+                return _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, [{"id": 2}]))
+            raise AssertionError(f"unexpected endpoint: {ep}")
+
+        pg_client = CliHttpClient("github", "github.com", pinned_token="tok", runner=page_runner, base_env={}, retry_sleep=sleeps_pg.append)
+        self.assertEqual(pg_client.paginate_list("repos/o/r/issues/1/comments?per_page=100"), [{"id": 1}, {"id": 2}])
+        self.assertEqual(p2_calls, 2)
+        self.assertEqual(len(sleeps_pg), 1)
+
+    def test_te5_non_transient_errors_timeout_dns_tls_and_local_unauth_never_retry(self) -> None:
+        non_retry_cases = [
+            ("http_401", "github", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 401 Unauthorized", {}, {"message": "bad"}), returncode=1), ForgeAuthError),
+            ("http_403", "github", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 403 Forbidden", {}, {"message": "denied"}), returncode=1), ForgeAuthError),
+            ("http_404", "github", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 404 Not Found", {}, {"message": "missing"}), returncode=1), ForgeNotFoundError),
+            ("http_409", "github", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 409 Conflict", {}, {"message": "conflict"}), returncode=1), ForgeConflictError),
+            ("http_422", "github", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 422 Unprocessable", {}, {"message": "bad"}), returncode=1), ForgeConflictError),
+            ("http_429", "github", lambda cmd: _completed(cmd, stdout=_http_bytes("HTTP/2.0 429 Too Many Requests", {"Retry-After": "10"}, {"message": "slow"}), returncode=1), ForgeRateLimitError),
+            ("dns_error", "github", lambda cmd: _completed(cmd, stderr=b"dial tcp: lookup api.github.com: no such host", returncode=1), ForgeNetworkError),
+            ("tls_error", "github", lambda cmd: _completed(cmd, stderr=b"tls: handshake failure: EOF", returncode=1), ForgeNetworkError),
+            ("gh_unauth_rc4", "github", lambda cmd: _completed(cmd, stderr=b"EOF while checking auth", returncode=4), ForgeAuthError),
+            ("glab_unauth", "gitlab", lambda cmd: _completed(cmd, stderr=b"no token found, run glab auth login (EOF)", returncode=1), ForgeAuthError),
+        ]
+        for label, platform, make_resp, exc_cls in non_retry_cases:
+            with self.subTest(case=label):
+                calls = 0
+                sleeps: list[float] = []
+
+                def runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+                    nonlocal calls
+                    calls += 1
+                    return make_resp(cmd)
+
+                client = CliHttpClient(platform, "github.com" if platform == "github" else "gitlab.com", pinned_token="tok", runner=runner, base_env={}, retry_sleep=sleeps.append)
+                with self.assertRaises(exc_cls):
+                    client.get_json("user")
+                self.assertEqual(calls, 1)
+                self.assertEqual(sleeps, [])
+
+        # TimeoutExpired must never retry
+        timeout_calls = 0
+        timeout_sleeps: list[float] = []
+
+        def timeout_runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal timeout_calls
+            timeout_calls += 1
+            raise subprocess.TimeoutExpired(cmd, 5.0, stderr=b"EOF")
+
+        t_client = CliHttpClient("github", "github.com", pinned_token="tok", runner=timeout_runner, base_env={}, retry_sleep=timeout_sleeps.append)
+        with self.assertRaises(ForgeNetworkError):
+            t_client.get_json("user")
+        self.assertEqual(timeout_calls, 1)
+        self.assertEqual(timeout_sleeps, [])
+
+    def test_te5_before_retry_runs_after_sleep_and_can_abort_next_get(self) -> None:
+        events: list[str] = []
+        calls = 0
+
+        def runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal calls
+            calls += 1
+            events.append(f"get:{calls}")
+            if calls == 1:
+                return _completed(cmd, stdout=_http_bytes("HTTP/2.0 503 Service Unavailable", {}, "busy"), returncode=1)
+            return _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {}, {"ok": True}))
+
+        def abort_check() -> None:
+            events.append("before_retry")
+            raise ForgeAuthError("switched user during backoff")
+
+        client = CliHttpClient(
+            "github", "github.com", pinned_token=None, runner=runner, base_env={},
+            retry_sleep=lambda secs: events.append(f"sleep:{secs}"),
+        )
+        with self.assertRaises(ForgeAuthError):
+            client.request("GET", "repos/o/r/pulls/1", before_retry=abort_check)
+        self.assertEqual(calls, 1)
+        self.assertEqual(events, ["get:1", f"sleep:{events[1].split(':', 1)[1]}", "before_retry"])
+
+    def test_te6_non_get_and_body_requests_never_retry_and_preserve_sent_tristate(self) -> None:
+        cases = [
+            ("POST", "repos/o/r/issues/1/comments", {"body": "hi"}),
+            ("PATCH", "repos/o/r/issues/1", {"body": "upd"}),
+            ("PUT", "repos/o/r/pulls/1/merge", {"sha": "a" * 40}),
+            ("DELETE", "repos/o/r/issues/1/labels/loop", None),
+            ("POST", "graphql", {"query": "{ viewer { login } }"}),
+            ("GET", "repos/o/r/issues/1", {"unexpected_body": True}),
+        ]
+        for method, ep, body in cases:
+            for fail_kind in ("502", "503", "504", "eof"):
+                with self.subTest(method=method, endpoint=ep, fail_kind=fail_kind):
+                    calls = 0
+                    sleeps: list[float] = []
+
+                    def runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+                        nonlocal calls
+                        calls += 1
+                        if fail_kind == "eof":
+                            return _completed(cmd, stderr=b'Post "https://api.github.com/x": EOF', returncode=1)
+                        return _completed(cmd, stdout=_http_bytes(f"HTTP/2.0 {fail_kind} Err", {}, "err"), returncode=1)
+
+                    client = CliHttpClient("github", "github.com", pinned_token="tok", runner=runner, base_env={}, retry_sleep=sleeps.append)
+                    resp = client.request(method, ep, json_body=body, before_retry=lambda: self.fail("must not retry"))
+                    self.assertEqual(calls, 1)
+                    self.assertEqual(sleeps, [])
+                    err = classify_http_error("github", resp)
+                    self.assertIsInstance(err, ForgeNetworkError)
+                    self.assertIsNone(err.sent)
+
+    def test_te4_run_readonly_bounded_peak_reentrancy_ordering_and_exception_replay(self) -> None:
+        self.assertEqual(READONLY_MAX_WORKERS, 4)
+
+        # 1. Real concurrency with 2 <= peak <= 4, ContextVar propagation, and strict index-order output
+        tag_var: contextvars.ContextVar[str] = contextvars.ContextVar("te4_tag", default="unset")
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        barrier = threading.Barrier(4, timeout=3.0)
+
+        def work(idx: int) -> tuple[int, str]:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if idx < 4:
+                    barrier.wait()
+                # Out-of-order completion: smaller indices finish later
+                time.sleep(0.015 * (6 - idx))
+                return idx, tag_var.get()
+            finally:
+                with lock:
+                    active -= 1
+
+        tok = tag_var.set("propagated-ctx")
+        try:
+            out = run_readonly_bounded(list(range(6)), work)
+        finally:
+            tag_var.reset(tok)
+        self.assertEqual(out, [(i, "propagated-ctx") for i in range(6)])
+        self.assertGreaterEqual(peak, 2)
+        self.assertLessEqual(peak, 4)
+
+        # 2. Nested calls automatically degrade to serial with global peak <= 4 and zero deadlock
+        nested_lock = threading.Lock()
+        nested_active = 0
+        nested_peak = 0
+        inner_threads_matched: list[bool] = []
+
+        def outer(x: int) -> list[int]:
+            outer_tid = threading.get_ident()
+
+            def inner(y: int) -> int:
+                nonlocal nested_active, nested_peak
+                with nested_lock:
+                    nested_active += 1
+                    nested_peak = max(nested_peak, nested_active)
+                    inner_threads_matched.append(threading.get_ident() == outer_tid)
+                try:
+                    time.sleep(0.01)
+                    return x * 10 + y
+                finally:
+                    with nested_lock:
+                        nested_active -= 1
+
+            return run_readonly_bounded([1, 2, 3, 4], inner)
+
+        nested_out = run_readonly_bounded([1, 2, 3, 4, 5], outer)
+        self.assertEqual(nested_out, [[x * 10 + y for y in (1, 2, 3, 4)] for x in (1, 2, 3, 4, 5)])
+        self.assertLessEqual(nested_peak, 4)
+        self.assertTrue(all(inner_threads_matched))
+
+        # 3. enabled=False and len < 2 run serially in caller thread
+        main_tid = threading.get_ident()
+        tids_disabled = run_readonly_bounded([1, 2, 3, 4], lambda _: threading.get_ident(), enabled=False)
+        self.assertEqual(tids_disabled, [main_tid] * 4)
+        tids_single = run_readonly_bounded([1], lambda _: threading.get_ident())
+        self.assertEqual(tids_single, [main_tid])
+        self.assertEqual(run_readonly_bounded([], lambda x: x), [])
+
+        # 4. Deterministic index-order exception replay (slower index-0 error wins over faster index-1 error)
+        def failing_work(idx: int) -> int:
+            if idx == 0:
+                time.sleep(0.04)
+                raise ValueError("index-0-first")
+            if idx == 1:
+                raise RuntimeError("index-1-faster")
+            return idx
+
+        with self.assertRaisesRegex(ValueError, "index-0-first"):
+            run_readonly_bounded([0, 1, 2, 3], failing_work)
 
 
 if __name__ == "__main__":
