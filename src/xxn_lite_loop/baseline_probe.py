@@ -103,12 +103,12 @@ class _ProbeCompareCache:
     def get_or_verify_commit(
         self,
         sha_key: str,
-        fetcher: Callable[[], tuple[str, bool]],
-    ) -> str:
+        fetcher: Callable[[], tuple[str, ForgeError | None, bool]],
+    ) -> tuple[str, ForgeError | None]:
         while True:
             with self._lock:
                 if sha_key in self._verified_commits:
-                    return "exists"
+                    return "exists", None
                 inflight = self._commit_inflight.get(sha_key)
                 if inflight is None:
                     evt = threading.Event()
@@ -117,26 +117,15 @@ class _ProbeCompareCache:
             inflight.wait()
 
         try:
-            status, cacheable = fetcher()
+            status, err, cacheable = fetcher()
             if cacheable and status == "exists":
                 with self._lock:
                     self._verified_commits.add(sha_key)
-            return status
+            return status, err
         finally:
             with self._lock:
                 self._commit_inflight.pop(sha_key, None)
             evt.set()
-
-    def is_commit_verified(self, sha: str) -> bool:
-        if not _is_full_sha40(sha):
-            return False
-        with self._lock:
-            return sha.strip().lower() in self._verified_commits
-
-    def mark_commit_verified(self, sha: str) -> None:
-        if _is_full_sha40(sha):
-            with self._lock:
-                self._verified_commits.add(sha.strip().lower())
 
 
 def _github_is_ancestor(
@@ -148,7 +137,7 @@ def _github_is_ancestor(
     cache: _ProbeCompareCache | None = None,
 ) -> tuple[bool, bool, bool]:
     """Return `(is_ancestor, compare_valid, truncated)` for GitHub `compare(desc_ref...ancestor_sha)`."""
-    if _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref) and ancestor_sha.strip().lower() == desc_ref.strip().lower():
+    if cache is not None and _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref) and ancestor_sha.strip().lower() == desc_ref.strip().lower():
         return True, True, False
 
     def _fetch() -> tuple[tuple[bool, bool, bool], bool]:
@@ -191,26 +180,26 @@ def _gitlab_verify_commit_exact(
     ancestor_sha: str,
     *,
     cache: _ProbeCompareCache | None = None,
-) -> str:
-    """Verify commit exists on GitLab with exact SHA match. Returns `'exists'`, `'missing'`, or `'error'`."""
+) -> tuple[str, ForgeError | None]:
+    """Verify commit exists on GitLab with exact SHA match. Returns `(status, error)`."""
     clean_sha = ancestor_sha.strip()
 
-    def _fetch_commit() -> tuple[str, bool]:
+    def _fetch_commit() -> tuple[str, ForgeError | None, bool]:
         try:
             c_obj = client.get_json(f"projects/{enc_repo}/repository/commits/{_encode_ref(clean_sha)}")
         except ForgeNotFoundError:
-            return "missing", False
-        except ForgeError:
-            return "error", False
+            return "missing", None, False
+        except ForgeError as exc:
+            return "error", exc, False
         actual = _clean_sha(c_obj.get("id") or c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
         if not actual or actual.lower() != clean_sha.lower():
-            return "missing", False
-        return "exists", True
+            return "missing", None, False
+        return "exists", None, True
 
     if cache is not None and _is_full_sha40(clean_sha):
         return cache.get_or_verify_commit(clean_sha.lower(), _fetch_commit)
-    status, _ = _fetch_commit()
-    return status
+    status, err, _ = _fetch_commit()
+    return status, err
 
 
 def _gitlab_is_ancestor(
@@ -222,9 +211,9 @@ def _gitlab_is_ancestor(
     cache: _ProbeCompareCache | None = None,
 ) -> tuple[bool, bool, bool]:
     """Return `(is_ancestor, compare_valid, truncated)` for GitLab `compare?from=desc_ref&to=ancestor_sha`."""
-    if _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref) and ancestor_sha.strip().lower() == desc_ref.strip().lower():
-        return True, True, False
     can_cache = cache is not None and _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref)
+    if can_cache and ancestor_sha.strip().lower() == desc_ref.strip().lower():
+        return True, True, False
 
     def _fetch() -> tuple[tuple[bool, bool, bool], bool]:
         ep = f"projects/{enc_repo}/repository/compare?from={_encode_ref(desc_ref)}&to={_encode_ref(ancestor_sha)}"
@@ -246,7 +235,7 @@ def _gitlab_is_ancestor(
         if raw_commits:
             return (False, True, False), True
         # Verify commit object exists on platform with exact SHA to rule out phantom refs returning empty commits.
-        commit_status = _gitlab_verify_commit_exact(client, enc_repo, ancestor_sha, cache=cache if can_cache else None)
+        commit_status, _ = _gitlab_verify_commit_exact(client, enc_repo, ancestor_sha, cache=cache if can_cache else None)
         if commit_status == "exists":
             return (True, True, False), True
         if commit_status == "missing":
@@ -777,16 +766,13 @@ def inspect_gitlab_baseline_integrity(
         exp_candidates.append(exp_sha)
 
     def _check_gl_expected_commit(exp_sha: str) -> tuple[str, ForgeError | None]:
-        if compare_cache.is_commit_verified(exp_sha):
-            return "ok", None
+        if _is_full_sha40(exp_sha):
+            status, err = _gitlab_verify_commit_exact(client, enc, exp_sha, cache=compare_cache)
+            return ("ok" if status == "exists" else status), err
         try:
             c_obj = client.get_json(f"projects/{enc}/repository/commits/{_encode_ref(exp_sha)}")
             actual_sha = _clean_sha(c_obj.get("id") or c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
-            if _sha_matches(actual_sha, exp_sha):
-                if _is_full_sha40(exp_sha) and actual_sha.lower() == exp_sha.lower():
-                    compare_cache.mark_commit_verified(exp_sha)
-                return "ok", None
-            return "missing", None
+            return ("ok" if _sha_matches(actual_sha, exp_sha) else "missing"), None
         except ForgeNotFoundError:
             return "missing", None
         except ForgeError as exc:

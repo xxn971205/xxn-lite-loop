@@ -378,6 +378,7 @@ class GitLabForge:
         self._retry_sleep = retry_sleep if retry_sleep is not None else time.sleep
         self._issue_fetcher = issue_fetcher
         self._auth_lock = threading.RLock()
+        self._refresh_gen: int = 0
         self._auth_user: str | None = None
         self._user_id_cache: dict[str, int] = {}
 
@@ -407,6 +408,7 @@ class GitLabForge:
     def refresh(self) -> None:
         with self._auth_lock:
             prev_token = self._client.pinned_token
+            self._refresh_gen += 1
             self._user_id_cache.clear()
             if self._explicit_pinned_token is None and self._resolve_token:
                 self._client.pinned_token = CliHttpClient.resolve_pinned_token(
@@ -416,35 +418,64 @@ class GitLabForge:
             if not (new_token and new_token == prev_token):
                 self._auth_user = None
 
-    def authenticated_user(self, *, force_refresh: bool = False) -> str:
+    def _authenticated_user_with_token(self, *, force_refresh: bool = False) -> tuple[str, str | None]:
         with self._auth_lock:
             pinned_before = self._client.pinned_token
             if not force_refresh and pinned_before and self._auth_user:
-                return self._auth_user
-        data = self._client.get_json("user")
+                return self._auth_user, pinned_before
+        data = self._client.get_json("user", pinned_token_override=pinned_before)
         if not isinstance(data, Mapping):
             raise ForgeAuthError("GitLab GET user 返回非对象响应，无法确认当前登录账号（B7）")
         username = str(data.get("username") or "").strip()
         if not username:
             raise ForgeAuthError("GitLab GET user 缺少 username 字段，无法确认当前登录账号（B7）")
         with self._auth_lock:
-            if self._client.pinned_token and self._client.pinned_token == pinned_before:
+            if pinned_before and self._client.pinned_token == pinned_before:
                 self._auth_user = username
             elif not self._client.pinned_token:
                 self._auth_user = None
+        return username, pinned_before
+
+    def authenticated_user(self, *, force_refresh: bool = False) -> str:
+        username, _ = self._authenticated_user_with_token(force_refresh=force_refresh)
         return username
 
-    def _ensure_write_owner(self, expected_owner: str | None = None) -> str:
-        actual = self.authenticated_user(force_refresh=not self._is_token_pinned())
+    def _ensure_write_owner_with_token(self, expected_owner: str | None = None) -> tuple[str, str | None]:
+        actual, verified_token = self._authenticated_user_with_token(force_refresh=not self._is_token_pinned())
         assert_authenticated_owner(actual, self._owner)
         assert_authenticated_owner(actual, expected_owner)
+        return actual, verified_token
+
+    def _ensure_write_owner(self, expected_owner: str | None = None) -> str:
+        actual, _ = self._ensure_write_owner_with_token(expected_owner=expected_owner)
         return actual
+
+    def _make_merge_owner_recheck(self, owner: str, active_token: list[str | None]) -> Callable[[], str]:
+        def _recheck() -> str:
+            with self._auth_lock:
+                cur_token = self._client.pinned_token
+            if active_token[0] and cur_token == active_token[0]:
+                return owner
+            new_owner, new_token = self._ensure_write_owner_with_token()
+            active_token[0] = new_token
+            return new_owner
+
+        return _recheck
+
+    def _acquire_verified_merge_put_token(self, active_token: list[str | None]) -> str | None:
+        with self._auth_lock:
+            cur_token = self._client.pinned_token
+            expected = active_token[0]
+        if cur_token != expected:
+            raise ForgeAuthError("合并前凭据已并发变更，拒绝使用未核验凭据执行合并（B7）")
+        return expected
 
     def _resolve_user_id(self, username: str, *, repo: str | None = None) -> int:
         clean = username.strip()
         if not clean:
             raise ForgeNotFoundError("GitLab username must be non-empty")
         with self._auth_lock:
+            gen_before = self._refresh_gen
             cached_uid = self._user_id_cache.get(clean)
         if cached_uid is not None:
             return cached_uid
@@ -467,7 +498,8 @@ class GitLabForge:
         if matched_id is None:
             raise ForgeNotFoundError(f"GitLab user not found: {clean!r}")
         with self._auth_lock:
-            self._user_id_cache[clean] = matched_id
+            if self._refresh_gen == gen_before:
+                self._user_id_cache[clean] = matched_id
         return matched_id
 
     def _fetch_notes(self, repo: str, iid: int, *, issue_web_url: str = "") -> list[dict[str, Any]]:
@@ -487,13 +519,19 @@ class GitLabForge:
         self, repo: str, title: str, body: str, assignee: str, labels: Sequence[str] | None = None
     ) -> dict[str, Any]:
         enc = _encode_project(repo)
-        self._ensure_write_owner()
-        assignee_ids = [self._resolve_user_id(assignee, repo=repo)] if (assignee and assignee.strip()) else []
+        _, write_tok = self._ensure_write_owner_with_token()
+        has_assignee = bool(assignee and assignee.strip())
+        assignee_ids = [self._resolve_user_id(assignee, repo=repo)] if has_assignee else []
+        if has_assignee:
+            _, write_tok = self._ensure_write_owner_with_token()
         payload = {
             "title": title, "description": body, "assignee_ids": assignee_ids,
             "labels": ",".join(sorted({lb for lb in (labels or []) if lb})),
         }
-        raw = self._client.write_json("POST", f"projects/{enc}/issues", json_body=payload, required_keys=("iid",))
+        raw = self._client.write_json(
+            "POST", f"projects/{enc}/issues", json_body=payload, required_keys=("iid",),
+            pinned_token_override=write_tok,
+        )
         assert raw is not None
         return _normalize_gitlab_issue(repo, raw, comments=[])
 
@@ -514,38 +552,46 @@ class GitLabForge:
         enc_owner = quote(owner, safe="")
         concurrent = not getattr(self, "self_hydrated_prs", False)
 
-        def _list_repo(repo: str) -> list[tuple[dict[str, Any], str]]:
+        def _list_repo(repo: str) -> list[dict[str, Any]]:
             endpoint = f"projects/{_encode_project(repo)}/issues?state=all&labels=loop&assignee_username={enc_owner}&per_page=100"
+            raw_items = self._client.paginate_list(endpoint, max_pages=self._max_pages)
             matched: list[tuple[dict[str, Any], str]] = []
-            for item in self._client.paginate_list(endpoint, max_pages=self._max_pages):
-                raw = _require_mapping(item, f"list_loop_issues({repo})")
-                norm = _normalize_gitlab_issue(repo, raw, comments=None)
+            parse_error: Exception | None = None
+            for item in raw_items:
+                try:
+                    raw = _require_mapping(item, f"list_loop_issues({repo})")
+                    norm = _normalize_gitlab_issue(repo, raw, comments=None)
+                except Exception as exc:
+                    parse_error = exc
+                    break
                 if is_owned_loop_issue(norm, owner) if include_ended else issue_visible_to_owner(norm, owner):
                     matched.append((norm, str(raw.get("web_url") or "")))
-            return matched
+            if include_comments and matched:
+                notes_lists = run_readonly_bounded(
+                    matched,
+                    lambda pair: self._fetch_notes(repo, pair[0]["number"], issue_web_url=pair[1]),
+                    enabled=concurrent,
+                )
+                for (norm, _), fetched in zip(matched, notes_lists):
+                    norm["comments"] = fetched
+                    if norm["comments_count"] is None:
+                        norm["comments_count"] = len(fetched)
+            if parse_error is not None:
+                raise parse_error
+            return [norm for norm, _ in matched]
 
         repo_chunks = run_readonly_bounded(list(repos), _list_repo, enabled=concurrent)
-        entries: list[tuple[dict[str, Any], str]] = [pair for chunk in repo_chunks for pair in chunk]
-        if include_comments and entries:
-            notes_lists = run_readonly_bounded(
-                entries,
-                lambda pair: self._fetch_notes(pair[0]["repo"], pair[0]["number"], issue_web_url=pair[1]),
-                enabled=concurrent,
-            )
-            for (norm, _), fetched in zip(entries, notes_lists):
-                norm["comments"] = fetched
-                if norm["comments_count"] is None:
-                    norm["comments_count"] = len(fetched)
-        return [norm for norm, _ in entries]
+        return [norm for chunk in repo_chunks for norm in chunk]
 
     def add_comment(
         self, issue_ref: str, body: str, *, author: str | None = None, created_at: str | None = None
     ) -> dict[str, Any]:
         del created_at
         repo, iid = parse_issue_ref(issue_ref)
-        expected_owner = self._ensure_write_owner(expected_owner=author)
+        expected_owner, write_tok = self._ensure_write_owner_with_token(expected_owner=author)
         raw = self._client.write_json(
-            "POST", f"projects/{_encode_project(repo)}/issues/{iid}/notes", json_body={"body": body}, required_keys=("id",)
+            "POST", f"projects/{_encode_project(repo)}/issues/{iid}/notes", json_body={"body": body},
+            required_keys=("id",), pinned_token_override=write_tok,
         )
         assert raw is not None
         raw_id = raw.get("id")
@@ -564,10 +610,10 @@ class GitLabForge:
         repo, iid = parse_issue_ref(issue_ref)
         if not _is_strict_int(comment_id) or comment_id <= 0:
             raise ValueError(f"invalid comment_id: {comment_id!r}")
-        self._ensure_write_owner()
+        _, write_tok = self._ensure_write_owner_with_token()
         raw = self._client.write_json(
             "PUT", f"projects/{_encode_project(repo)}/issues/{iid}/notes/{comment_id}",
-            json_body={"body": body}, required_keys=("id",),
+            json_body={"body": body}, required_keys=("id",), pinned_token_override=write_tok,
         )
         assert raw is not None
         return _normalize_gitlab_note(raw, fallback_url=f"{self.scheme}://{self.host}/{repo}/-/issues/{iid}#note_{comment_id}")
@@ -581,18 +627,23 @@ class GitLabForge:
         enc = _encode_project(repo)
         if state is not None and state not in ("open", "closed"):
             raise ValueError(f"invalid issue state: {state!r}")
-        self._ensure_write_owner()
+        _, write_tok = self._ensure_write_owner_with_token()
 
         payload: dict[str, Any] = {}
         current_raw: Mapping[str, Any] | None = None
+        did_intermediate_get = False
         if body is not None:
             payload["description"] = body
         if state is not None:
             payload["state_event"] = "close" if state == "closed" else "reopen"
         if assignees is not None:
-            payload["assignee_ids"] = [self._resolve_user_id(u, repo=repo) for u in assignees if isinstance(u, str) and u.strip()]
+            assignee_list = [u for u in assignees if isinstance(u, str) and u.strip()]
+            payload["assignee_ids"] = [self._resolve_user_id(u, repo=repo) for u in assignee_list]
+            if assignee_list:
+                did_intermediate_get = True
         if labels is not None:
             current_raw = _require_mapping(self._client.get_json(f"projects/{enc}/issues/{iid}"), f"update_issue({issue_ref})")
+            did_intermediate_get = True
             to_add, to_remove = compute_loop_label_delta(_extract_labels(current_raw.get("labels")), list(labels))
             if to_add:
                 payload["add_labels"] = ",".join(to_add)
@@ -600,7 +651,12 @@ class GitLabForge:
                 payload["remove_labels"] = ",".join(to_remove)
 
         if payload:
-            updated = self._client.write_json("PUT", f"projects/{enc}/issues/{iid}", json_body=payload, required_keys=("iid",))
+            if did_intermediate_get:
+                _, write_tok = self._ensure_write_owner_with_token()
+            updated = self._client.write_json(
+                "PUT", f"projects/{enc}/issues/{iid}", json_body=payload, required_keys=("iid",),
+                pinned_token_override=write_tok,
+            )
             assert updated is not None
             return _normalize_gitlab_issue(repo, updated, comments=[])
         if current_raw is None:
@@ -610,17 +666,25 @@ class GitLabForge:
     def _get_raw_mr_with_headers(
         self, repo: str, iid: int, *, wait_checking: bool = False,
         before_retry: Callable[[], Any] | None = None,
+        token_provider: Callable[[], str | None] | None = None,
     ) -> tuple[dict[str, Any] | None, Mapping[str, str]]:
         enc = _encode_project(repo)
         last_headers: Mapping[str, str] = {}
         for attempt in range(self._checking_retries + 1):
-            resp = self._client.request(
-                "GET", f"projects/{enc}/merge_requests/{iid}", before_retry=before_retry
-            )
+            if token_provider is not None:
+                resp = self._client.request(
+                    "GET", f"projects/{enc}/merge_requests/{iid}",
+                    before_retry=before_retry, pinned_token_override=token_provider,
+                )
+            else:
+                resp = self._client.request(
+                    "GET", f"projects/{enc}/merge_requests/{iid}", before_retry=before_retry
+                )
             if resp.status == 404:
                 return None, resp.headers
             raw, last_headers = decode_get_json_response(
-                "gitlab", resp, desc=f"get_mr({repo}!{iid})", secrets=self._client._secrets()
+                "gitlab", resp, desc=f"get_mr({repo}!{iid})",
+                secrets=self._client._secrets(token_provider) if token_provider is not None else self._client._secrets(),
             )
             if not isinstance(raw, Mapping) or not _is_strict_int(raw.get("iid")):
                 raise ForgeNetworkError(f"GitLab MR detail invalid for {repo}!{iid}", sent=True)
@@ -906,6 +970,7 @@ class GitLabForge:
             raise ForgeConflictError(
                 f"GitLab create_mainline_pr 目标分支 {base_branch!r} 必须等于仓库默认分支 {default_branch!r}"
             )
+        _, write_tok = self._ensure_write_owner_with_token()
         payload = {
             "source_branch": head_branch,
             "target_branch": base_branch,
@@ -913,7 +978,8 @@ class GitLabForge:
             "description": body,
         }
         raw = self._client.write_json(
-            "POST", f"projects/{enc}/merge_requests", json_body=payload, required_keys=("iid",)
+            "POST", f"projects/{enc}/merge_requests", json_body=payload, required_keys=("iid",),
+            pinned_token_override=write_tok,
         )
         assert raw is not None
         iid = raw.get("iid")
@@ -966,9 +1032,11 @@ class GitLabForge:
 
         _, iid = _parse_mr_id(resolved_pr_id)
         enc = _encode_project(resolved_repo)
+        _, write_tok = self._ensure_write_owner_with_token()
         try:
             updated_raw = self._client.write_json(
-                "PUT", f"projects/{enc}/merge_requests/{iid}", json_body={"state_event": "close"}, required_keys=("iid", "state")
+                "PUT", f"projects/{enc}/merge_requests/{iid}", json_body={"state_event": "close"},
+                required_keys=("iid", "state"), pinned_token_override=write_tok,
             )
         except ForgeConflictError:
             reread = self._get_raw_mr(resolved_repo, iid, wait_checking=False)
@@ -1069,7 +1137,9 @@ class GitLabForge:
             return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
 
         # Stage-1: B7 identity, B1 critical-comment server-Date boundary wait, then final pre-merge GET.
-        owner = run_stage1_read(self._ensure_write_owner)
+        owner, verified_token = run_stage1_read(self._ensure_write_owner_with_token)
+        active_token: list[str | None] = [verified_token]
+        recheck_merge_owner = self._make_merge_owner_recheck(owner, active_token)
         max_critical_sec, exists = prepare_merge_server_date_window(
             issue_ref=issue_ref,
             unit_attempt_key=unit_attempt_key,
@@ -1078,16 +1148,16 @@ class GitLabForge:
             fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
             probe_target=lambda: self._probe_server_date_for_mr(repo, iid),
             sleep_fn=self._retry_sleep,
-            recheck_unpinned_owner=(self._ensure_write_owner if not self._is_token_pinned() else None),
+            recheck_unpinned_owner=recheck_merge_owner,
         )
         if not exists:
             return _res("not_found", f"MR not found: {pr_id}")
 
-        # Final pre-merge GET (zero wait between final GET and Stage-2 PUT; unpinned rechecks after retry sleep)
-        unpinned_recheck = self._ensure_write_owner if not self._is_token_pinned() else None
+        # Final pre-merge GET (zero wait between final GET and Stage-2 PUT; rechecks on unpinned or concurrent refresh)
         raw_mr, final_headers = run_stage1_read(
             lambda: self._get_raw_mr_with_headers(
-                repo, iid, wait_checking=True, before_retry=unpinned_recheck
+                repo, iid, wait_checking=True, before_retry=recheck_merge_owner,
+                token_provider=lambda: active_token[0],
             )
         )
         if raw_mr is None:
@@ -1119,7 +1189,8 @@ class GitLabForge:
 
         # Stage-2: Direct REST PUT projects/{enc}/merge_requests/{iid}/merge (NEVER `glab mr merge`)
         enc = _encode_project(repo)
-        secrets = self._client._secrets()
+        put_token = self._acquire_verified_merge_put_token(active_token)
+        secrets = self._client._secrets(put_token)
         merge_body: dict[str, Any] = {
             "sha": expected_head,
             "auto_merge": False,
@@ -1132,6 +1203,7 @@ class GitLabForge:
         resp = self._client.request(
             "PUT", f"projects/{enc}/merge_requests/{iid}/merge",
             json_body=merge_body,
+            pinned_token_override=put_token,
         )
         if resp.status is None or resp.status in (401, 403, 429) or (500 <= resp.status <= 599):
             raise classify_http_error("gitlab", resp, secrets=secrets)
@@ -1220,7 +1292,9 @@ class GitLabForge:
         def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
             return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
 
-        owner = run_stage1_read(self._ensure_write_owner)
+        owner, verified_token = run_stage1_read(self._ensure_write_owner_with_token)
+        active_token: list[str | None] = [verified_token]
+        recheck_merge_owner = self._make_merge_owner_recheck(owner, active_token)
         enc_proj = _encode_project(repo)
         proj_meta = run_stage1_read(lambda: self._client.get_json(f"projects/{enc_proj}"))
         default_branch = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
@@ -1234,15 +1308,15 @@ class GitLabForge:
             fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
             probe_target=lambda: self._probe_server_date_for_mr(repo, iid),
             sleep_fn=self._retry_sleep,
-            recheck_unpinned_owner=(self._ensure_write_owner if not self._is_token_pinned() else None),
+            recheck_unpinned_owner=recheck_merge_owner,
         )
         if not exists:
             return _res("not_found", f"MR not found: {pr_id}")
 
-        unpinned_recheck = self._ensure_write_owner if not self._is_token_pinned() else None
         raw_mr, final_headers = run_stage1_read(
             lambda: self._get_raw_mr_with_headers(
-                repo, iid, wait_checking=True, before_retry=unpinned_recheck
+                repo, iid, wait_checking=True, before_retry=recheck_merge_owner,
+                token_provider=lambda: active_token[0],
             )
         )
         if raw_mr is None:
@@ -1278,7 +1352,8 @@ class GitLabForge:
             return _res("failed", f"MR 标题/正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干", head=actual_head, base=actual_base)
 
         enc = _encode_project(repo)
-        secrets = self._client._secrets()
+        put_token = self._acquire_verified_merge_put_token(active_token)
+        secrets = self._client._secrets(put_token)
         merge_body: dict[str, Any] = {
             "sha": expected_head,
             "auto_merge": False,
@@ -1291,6 +1366,7 @@ class GitLabForge:
         resp = self._client.request(
             "PUT", f"projects/{enc}/merge_requests/{iid}/merge",
             json_body=merge_body,
+            pinned_token_override=put_token,
         )
         if resp.status is None or resp.status in (401, 403, 429) or (500 <= resp.status <= 599):
             raise classify_http_error("gitlab", resp, secrets=secrets)

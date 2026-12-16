@@ -1186,6 +1186,42 @@ class TestReadonlyGetRetryAndBoundedConcurrency(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "index-0-first"):
             run_readonly_bounded([0, 1, 2, 3], failing_work)
 
+        # 5. Process-wide cap across two concurrent independent top-level calls stays <= 4
+        proc_lock = threading.Lock()
+        proc_active = 0
+        proc_peak = 0
+        start_evt = threading.Event()
+
+        def proc_work(val: int) -> int:
+            nonlocal proc_active, proc_peak
+            with proc_lock:
+                proc_active += 1
+                proc_peak = max(proc_peak, proc_active)
+            try:
+                time.sleep(0.03)
+                return val * 2
+            finally:
+                with proc_lock:
+                    proc_active -= 1
+
+        call_results: list[list[int]] = [[], []]
+
+        def _caller(slot: int, offset: int) -> None:
+            start_evt.wait()
+            call_results[slot] = run_readonly_bounded([offset + i for i in range(4)], proc_work)
+
+        t1 = threading.Thread(target=_caller, args=(0, 0))
+        t2 = threading.Thread(target=_caller, args=(1, 10))
+        t1.start()
+        t2.start()
+        start_evt.set()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        self.assertEqual(call_results[0], [0, 2, 4, 6])
+        self.assertEqual(call_results[1], [20, 22, 24, 26])
+        self.assertGreaterEqual(proc_peak, 2)
+        self.assertLessEqual(proc_peak, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

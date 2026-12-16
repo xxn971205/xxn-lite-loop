@@ -1389,6 +1389,47 @@ class TestBaselineProbeCompareDedupAndBoundedConcurrency(unittest.TestCase):
         self.assertEqual(gl_res["pr_commits_verified"], [shas[0], shas[2], shas[4]])
         self.assertEqual([u["sha"] for u in gl_res["unlinked_commits"]], [shas[1], shas[3], shas[5]])
 
+        # Verifier #2 regression: mixed-case 40-char expected_commits in GitLab dedup via single-flight to strictly 1 HTTP call
+        mixed_sha = "a" * 40
+        commit_hits = 0
+        c_lock = threading.Lock()
+
+        def mixed_case_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal commit_hits
+            del kwargs
+            ep = argv[-1]
+            if ep == f"projects/{enc}/repository/compare?from={anchor}&to={quote(gl_baseline, safe='')}":
+                return self._resp(argv, 200, {"commits": [], "compare_timeout": False, "truncated": False, "compare_same_ref": True})
+            if ep.lower() == f"projects/{enc}/repository/commits/{mixed_sha}".lower():
+                with c_lock:
+                    commit_hits += 1
+                time.sleep(0.03)
+                return self._resp(argv, 200, {"id": mixed_sha})
+            return self._resp(argv, 404, {"message": "not found"})
+
+        gl_mc = GitLabForge(owner=OWNER, pinned_token="tok", runner=mixed_case_runner, retry_sleep=lambda _: None)
+        res_mc = gl_mc.inspect_baseline_integrity(
+            GL_REPO, gl_baseline, anchor_sha=anchor, expected_commits=(mixed_sha, mixed_sha.upper())
+        )
+        self.assertEqual(res_mc["status"], "ok", res_mc)
+        self.assertEqual(commit_hits, 1)
+
+        # Verifier #3 non-blocking fix: dynamic default_branch whose name equals baseline_tip SHA does NOT short-circuit
+        tip_named_default = "b" * 40
+        da_cmp_ep = f"repos/{REPO}/compare/{tip_named_default}...{tip_named_default}"
+        da_routes = {
+            f"repos/{REPO}": (200, {"default_branch": tip_named_default}, {}),
+            f"repos/{REPO}/branches/{quote(baseline, safe='')}": (200, {"commit": {"sha": tip_named_default}}, {}),
+            f"repos/{REPO}/pulls?state=closed&base={tip_named_default}&head={quote(f'org:{baseline}', safe='')}&per_page=100": (200, [], {}),
+            f"repos/{REPO}/compare/{tip_named_default}...{anchor}": (200, {"status": "behind", "ahead_by": 0, "total_commits": 0, "commits": []}, {}),
+            da_cmp_ep: (200, {"status": "diverged", "ahead_by": 1, "total_commits": 1, "commits": [{"sha": tip_named_default}]}, {}),
+        }
+        da_runner, da_calls = _make_fake_http_runner(da_routes)
+        gh_dyn_name = GitHubForge(owner=OWNER, pinned_token="tok", runner=da_runner, retry_sleep=lambda _: None)
+        res_dyn_name = gh_dyn_name.inspect_mainline_landing(REPO, baseline, anchor_sha=anchor, required_stage_commits=(anchor,))
+        self.assertFalse(res_dyn_name["verified"])
+        self.assertIn(da_cmp_ep, da_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

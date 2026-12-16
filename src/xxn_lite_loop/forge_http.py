@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -32,6 +33,8 @@ _TRANSIENT_CONNECTION_DROP_RE = re.compile(r"(?:\bEOF\b|connection reset by peer
 _IN_READONLY_WORKER: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "xxn_loop_in_readonly_worker", default=False
 )
+_READONLY_GLOBAL_SLOTS = threading.BoundedSemaphore(READONLY_MAX_WORKERS)
+_USE_CLIENT_TOKEN = object()
 _T = TypeVar("_T")
 _R = TypeVar("_R")
 
@@ -379,13 +382,14 @@ def run_readonly_bounded(
 
     def _run_in_worker(ctx: contextvars.Context, item: _T) -> tuple[bool, Any]:
         def _invoke() -> tuple[bool, Any]:
-            tok = _IN_READONLY_WORKER.set(True)
-            try:
-                return True, fn(item)
-            except Exception as exc:
-                return False, exc
-            finally:
-                _IN_READONLY_WORKER.reset(tok)
+            with _READONLY_GLOBAL_SLOTS:
+                tok = _IN_READONLY_WORKER.set(True)
+                try:
+                    return True, fn(item)
+                except Exception as exc:
+                    return False, exc
+                finally:
+                    _IN_READONLY_WORKER.reset(tok)
 
         return ctx.run(_invoke)
 
@@ -456,31 +460,38 @@ class CliHttpClient:
         token = _decode(proc.stdout).strip() if proc.returncode == 0 else ""
         return token if (token and token.lower() not in {"null", "none"}) else None
 
-    def _secrets(self) -> tuple[str, ...]:
-        token = self.pinned_token
+    def _resolve_token_snapshot(self, pinned_token_override: Any = _USE_CLIENT_TOKEN) -> str | None:
+        if pinned_token_override is _USE_CLIENT_TOKEN:
+            return self.pinned_token
+        if callable(pinned_token_override):
+            return pinned_token_override()
+        return pinned_token_override
+
+    def _secrets(self, pinned_token_override: Any = _USE_CLIENT_TOKEN) -> tuple[str, ...]:
+        token = self._resolve_token_snapshot(pinned_token_override)
         return (token,) if token else ()
 
-    def _build_env(self) -> dict[str, str]:
+    def _build_env(self, *, token: Any = _USE_CLIENT_TOKEN) -> dict[str, str]:
         env = dict(self._base_env) if self._base_env is not None else dict(os.environ)
         env["NO_COLOR"] = "1"
-        token = self.pinned_token
+        resolved_token = self._resolve_token_snapshot(token)
         if self.platform == "github":
             host_low = self.host.lower()
             if host_low == "github.com":
-                if token:
-                    env["GH_TOKEN"] = token
+                if resolved_token:
+                    env["GH_TOKEN"] = resolved_token
                     env.pop("GITHUB_TOKEN", None)
             elif _is_ghe_cloud_host(host_low):
                 env.pop("GITHUB_TOKEN", None)
-                if token:
-                    env["GH_TOKEN"] = token
+                if resolved_token:
+                    env["GH_TOKEN"] = resolved_token
                 else:
                     env.pop("GH_TOKEN", None)
-            elif token:
-                env["GH_ENTERPRISE_TOKEN"] = token
+            elif resolved_token:
+                env["GH_ENTERPRISE_TOKEN"] = resolved_token
                 env.pop("GITHUB_ENTERPRISE_TOKEN", None)
-        elif token:
-            env["GITLAB_TOKEN"] = token
+        elif resolved_token:
+            env["GITLAB_TOKEN"] = resolved_token
         return env
 
     def _execute_once(
@@ -490,10 +501,12 @@ class CliHttpClient:
         exe: str,
         input_bytes: bytes | None,
         eff_timeout: float,
+        pinned_token_override: Any = _USE_CLIENT_TOKEN,
     ) -> HttpApiResponse:
-        secrets = self._secrets()
+        token = self._resolve_token_snapshot(pinned_token_override)
+        secrets = (token,) if token else ()
         try:
-            proc = self._runner(cmd, input=input_bytes, capture_output=True, timeout=eff_timeout, env=self._build_env(), check=False)
+            proc = self._runner(cmd, input=input_bytes, capture_output=True, timeout=eff_timeout, env=self._build_env(token=token), check=False)
         except FileNotFoundError:
             return HttpApiResponse(None, {}, "", None, 127, f"{exe}: command not found", cli_not_found=True)
         except subprocess.TimeoutExpired as exc:
@@ -506,6 +519,7 @@ class CliHttpClient:
         self, method: str, endpoint: str, *, json_body: Any | None = None,
         headers: Mapping[str, str] | None = None, timeout: float | None = None,
         before_retry: Callable[[], Any] | None = None,
+        pinned_token_override: Any = _USE_CLIENT_TOKEN,
     ) -> HttpApiResponse:
         exe = "gh" if self.platform == "github" else "glab"
         method_upper = method.upper()
@@ -522,24 +536,37 @@ class CliHttpClient:
         eff_timeout = self.timeout if timeout is None else float(timeout)
         can_retry = method_upper == "GET" and json_body is None
         max_attempts = (len(READONLY_GET_RETRY_DELAYS) + 1) if can_retry else 1
-        resp = self._execute_once(cmd, exe=exe, input_bytes=input_bytes, eff_timeout=eff_timeout)
+        resp = self._execute_once(
+            cmd, exe=exe, input_bytes=input_bytes, eff_timeout=eff_timeout,
+            pinned_token_override=pinned_token_override,
+        )
         for retry_idx in range(max_attempts - 1):
             if not _is_retryable_readonly_get_response(self.platform, resp):
                 return resp
             self._retry_sleep(READONLY_GET_RETRY_DELAYS[retry_idx])
             if before_retry is not None:
                 before_retry()
-            resp = self._execute_once(cmd, exe=exe, input_bytes=input_bytes, eff_timeout=eff_timeout)
+            resp = self._execute_once(
+                cmd, exe=exe, input_bytes=input_bytes, eff_timeout=eff_timeout,
+                pinned_token_override=pinned_token_override,
+            )
         return resp
 
-    def get_json(self, endpoint: str, *, headers: Mapping[str, str] | None = None, timeout: float | None = None) -> Any:
-        resp = self.request("GET", endpoint, headers=headers, timeout=timeout)
+    def get_json(
+        self, endpoint: str, *, headers: Mapping[str, str] | None = None,
+        timeout: float | None = None, pinned_token_override: Any = _USE_CLIENT_TOKEN,
+    ) -> Any:
+        secrets = self._secrets(pinned_token_override)
+        resp = self.request(
+            "GET", endpoint, headers=headers, timeout=timeout,
+            pinned_token_override=pinned_token_override,
+        )
         if resp.status is None or not (200 <= resp.status < 300):
-            raise classify_http_error(self.platform, resp, secrets=self._secrets())
+            raise classify_http_error(self.platform, resp, secrets=secrets)
         if resp.returncode != 0:
-            raise ForgeNetworkError(redact_secrets(f"{self.platform} GET HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", self._secrets()), sent=True)
+            raise ForgeNetworkError(redact_secrets(f"{self.platform} GET HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
         if resp.body_json is None:
-            raise ForgeNetworkError(redact_secrets(f"{self.platform} GET HTTP {resp.status} returned empty or malformed JSON", self._secrets()), sent=True)
+            raise ForgeNetworkError(redact_secrets(f"{self.platform} GET HTTP {resp.status} returned empty or malformed JSON", secrets), sent=True)
         return resp.body_json
 
     def paginate_list(self, endpoint: str, *, headers: Mapping[str, str] | None = None, max_pages: int = DEFAULT_MAX_PAGES, timeout: float | None = None) -> list[Any]:
@@ -553,9 +580,14 @@ class CliHttpClient:
         self, method: str, endpoint: str, *, json_body: Any | None = None,
         required_keys: Sequence[str] = (), allow_empty_204: bool = False,
         headers: Mapping[str, str] | None = None, timeout: float | None = None,
+        pinned_token_override: Any = _USE_CLIENT_TOKEN,
     ) -> dict[str, Any] | None:
-        resp = self.request(method, endpoint, json_body=json_body, headers=headers, timeout=timeout)
-        return validate_write_json_response(self.platform, resp, required_keys=required_keys, allow_empty_204=allow_empty_204, secrets=self._secrets())
+        secrets = self._secrets(pinned_token_override)
+        resp = self.request(
+            method, endpoint, json_body=json_body, headers=headers, timeout=timeout,
+            pinned_token_override=pinned_token_override,
+        )
+        return validate_write_json_response(self.platform, resp, required_keys=required_keys, allow_empty_204=allow_empty_204, secrets=secrets)
 
 
 def read_branch_head(client: CliHttpClient, endpoint: str, sha_key: str) -> str | None:

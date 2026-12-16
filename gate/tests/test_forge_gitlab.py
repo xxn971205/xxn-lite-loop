@@ -1948,6 +1948,125 @@ class TestGitLabRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
         self.assertGreaterEqual(peak, 2)
         self.assertLessEqual(peak, 4)
 
+    def test_r1_regressions_concurrent_refresh_merge_unpinned_writes_and_list_error_order(self) -> None:
+        sha = "e" * 40
+        base = "loop/g+r-1-main"
+
+        # 1. B1: Pinned merge_pr & merge_mainline_pr with concurrent refresh() to Bob during 503 backoff -> ForgeAuthError, 0 PUTs
+        for mode in ("merge_pr", "merge_mainline_pr"):
+            with self.subTest(b1_mode=mode):
+                server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+                orig_runner = server.runner
+                mr_gets = 0
+                forge_holder: list[GitLabForge] = []
+
+                def on_sleep(_: float) -> None:
+                    server.auth_user = "bob"
+                    forge_holder[0].refresh()
+
+                def wrapped(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    nonlocal mr_gets
+                    if cmd[:2] == ["glab", "api"]:
+                        _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                        if m == "GET" and ep == "projects/g%2Fr":
+                            return subprocess.CompletedProcess(
+                                list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
+                            )
+                        if m == "GET" and ep == "projects/g%2Fr/merge_requests/71":
+                            mr_gets += 1
+                            if mr_gets == 1:
+                                return subprocess.CompletedProcess(
+                                    list(cmd), 1, stdout=_http_bytes("HTTP/1.1 503 Service Unavailable", {"message": "retry"}), stderr=b""
+                                )
+                    return orig_runner(cmd, **kwargs)
+
+                forge = GitLabForge(host="gitlab.example.com", owner="alice", runner=wrapped, base_env={}, retry_sleep=on_sleep)
+                forge_holder.append(forge)
+                iss = forge.create_issue("g/r", f"GL-B1-{mode}", "b", "alice", labels=["loop"])
+                mr_id = server.seed_mr(
+                    "g/r",
+                    number=71,
+                    head=sha,
+                    head_branch=base if mode == "merge_mainline_pr" else "loopwork/g+r-1-3.1-r1",
+                    base_branch="main" if mode == "merge_mainline_pr" else base,
+                    state="open",
+                )
+                with self.assertRaises(ForgeAuthError):
+                    if mode == "merge_pr":
+                        forge.merge_pr(iss["ref"], "3.1#1", repo="g/r", pr_id=mr_id, expected_head=sha, expected_base_branch=base)
+                    else:
+                        forge.merge_mainline_pr(iss["ref"], repo="g/r", pr_id=mr_id, expected_head=sha, expected_base_branch="main")
+                self.assertEqual(mr_gets, 1)
+                self.assertEqual([c for c in server.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")], [])
+
+        # 2. B2: Unpinned create_mainline_pr / create_issue / update_issue / close_pr switch to Bob during intermediate GET 503 -> 0 writes
+        b2_cases = [
+            ("create_mainline_pr", "projects/g%2Fr", lambda f, iss, mr: f.create_mainline_pr("g/r", head_branch=base, base_branch="main", title="Main", body="Loop: g/r#1")),
+            ("create_issue", "users?username=bob", lambda f, iss, mr: f.create_issue("g/r", "New", "body", "bob", labels=["loop"])),
+            ("update_issue", "projects/g%2Fr/issues/1", lambda f, iss, mr: f.update_issue(iss["ref"], labels=["loop", "loop:进行中"])),
+            ("close_pr", "projects/g%2Fr/merge_requests/72", lambda f, iss, mr: f.close_pr(iss["ref"], "3.1#1", repo="g/r", pr_id=mr)),
+        ]
+        for label, flaky_ep, invoke in b2_cases:
+            with self.subTest(b2_op=label):
+                srv = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+                orig = srv.runner
+                fault_armed = False
+                fault_hits = 0
+
+                def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    nonlocal fault_hits
+                    if cmd[:2] == ["glab", "api"]:
+                        _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                        if m == "GET" and ep == "projects/g%2Fr":
+                            if fault_armed and ep == flaky_ep and fault_hits == 0:
+                                fault_hits += 1
+                                return subprocess.CompletedProcess(
+                                    list(cmd), 1, stdout=_http_bytes("HTTP/1.1 503 Service Unavailable", {"message": "retry"}), stderr=b""
+                                )
+                            return subprocess.CompletedProcess(
+                                list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
+                            )
+                        if fault_armed and m == "GET" and ep == flaky_ep and fault_hits == 0:
+                            fault_hits += 1
+                            return subprocess.CompletedProcess(
+                                list(cmd), 1, stdout=_http_bytes("HTTP/1.1 503 Service Unavailable", {"message": "retry"}), stderr=b""
+                            )
+                    return orig(cmd, **kwargs)
+
+                fg = GitLabForge(
+                    host="gitlab.example.com", owner="alice", pinned_token=None, resolve_token=False,
+                    runner=_runner, base_env={}, retry_sleep=lambda _: setattr(srv, "auth_user", "bob"),
+                )
+                seed_iss = fg.create_issue("g/r", "Seed", "body", "alice", labels=["loop"])
+                seed_mr = srv.seed_mr("g/r", number=72, head=sha, head_branch="loopwork/g+r-1-3.1-r1", base_branch=base, state="open")
+                writes_before = sum(1 for c in srv.calls if c["method"] in ("POST", "PUT", "PATCH", "DELETE"))
+                fault_armed = True
+                with self.assertRaises(ForgeAuthError):
+                    invoke(fg, seed_iss, seed_mr)
+                self.assertEqual(fault_hits, 1)
+                self.assertEqual(sum(1 for c in srv.calls if c["method"] in ("POST", "PUT", "PATCH", "DELETE")), writes_before)
+
+        # 3. Verifier #1: list_loop_issues preserves serial first-exception order across repos & malformed items
+        def err_order_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            _, _, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if ep.startswith("projects/g%2Fr1/issues?"):
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [
+                    {"iid": 1, "title": "ok", "description": "", "state": "opened", "assignees": [{"username": "alice"}], "labels": ["loop"]},
+                    {"iid": "bad-iid", "title": "bad", "description": "", "state": "opened", "assignees": [{"username": "alice"}], "labels": ["loop"]},
+                ]), stderr=b"")
+            if ep.startswith("projects/g%2Fr1/issues/1/notes"):
+                time.sleep(0.02)
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 401 Unauthorized", {"message": "bad auth"}), stderr=b"")
+            if ep.startswith("projects/g%2Fr2/issues?"):
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 429 Too Many Requests", {"message": "slow"}, headers={"Retry-After": "10"}), stderr=b"")
+            raise AssertionError(f"unexpected endpoint: {ep}")
+
+        fg_err = GitLabForge(host="gitlab.example.com", owner="alice", pinned_token="tok", runner=err_order_runner, base_env={}, retry_sleep=lambda _: None)
+        with self.assertRaises(ForgeAuthError):
+            fg_err.list_loop_issues(["g/r1", "g/r2"], "alice", include_comments=True)
+        with self.assertRaises(ForgeAuthError):
+            fg_err.list_loop_issues(["g/r1"], "alice", include_comments=True)
+
 
 if __name__ == "__main__":
     unittest.main()
