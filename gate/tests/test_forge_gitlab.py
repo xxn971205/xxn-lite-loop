@@ -8,6 +8,8 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -195,6 +197,7 @@ class _OfflineGitLabServer:
         self.mr_merge_behaviors: dict[tuple[str, int], dict[str, Any]] = {}
         self.calls: list[dict[str, Any]] = []
         self.force_note_author: str | None = None
+        self._lock = threading.RLock()
 
     def _project_id(self, repo: str) -> int:
         if repo not in self.project_ids:
@@ -291,7 +294,19 @@ class _OfflineGitLabServer:
     ) -> subprocess.CompletedProcess[bytes]:
         del capture_output, timeout, check
         if cmd[:3] == ["glab", "config", "get"]:
-            return subprocess.CompletedProcess(list(cmd), 0, stdout=b"glpat-pinned-test-token\n", stderr=b"")
+            with self._lock:
+                user = self.auth_user
+            if not user:
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=b"", stderr=b"no token found\n")
+            return subprocess.CompletedProcess(
+                list(cmd), 0, stdout=f"glpat-pinned-test-token-{user}\n".encode("utf-8"), stderr=b""
+            )
+        with self._lock:
+            return self._dispatch_runner(cmd, input=input, env=env)
+
+    def _dispatch_runner(
+        self, cmd: Sequence[str], *, input: bytes | None = None, env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
         host, method, endpoint, headers, payload = _parse_glab_cmd(cmd, input)
         self.calls.append({"host": host, "method": method, "endpoint": endpoint, "headers": headers, "payload": payload, "env": dict(env or {})})
         if method in {"POST", "PUT", "PATCH"} and payload is not None:
@@ -1750,6 +1765,188 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
                 title="GL14 dup",
                 body="Loop: acme/demo-repo#1",
             )
+
+
+class TestGitLabRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
+    def test_te2_refresh_retains_auth_user_on_same_token_clears_user_id_cache_and_blocks_switch(self) -> None:
+        server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+        forge = GitLabForge(host="gitlab.example.com", owner="alice", runner=server.runner, base_env={}, retry_sleep=lambda _: None)
+
+        iss = forge.create_issue("g/r", "TE2", "body", "bob", labels=["loop"])
+        self.assertIn("bob", forge._user_id_cache)
+        user_gets_before = sum(1 for c in server.calls if c["method"] == "GET" and c["endpoint"] == "user")
+        self.assertEqual(user_gets_before, 1)
+
+        # Same non-empty pinned_token: refresh() retains _auth_user (0 extra GET /user) but clears _user_id_cache
+        forge.refresh()
+        self.assertEqual(forge._user_id_cache, {})
+        self.assertEqual(forge.authenticated_user(), "alice")
+        forge.add_comment(iss["ref"], "same token ok", author="alice")
+        user_gets_same = sum(1 for c in server.calls if c["method"] == "GET" and c["endpoint"] == "user")
+        self.assertEqual(user_gets_same, 1)
+
+        # Switched account -> glab config get token returns bob's token -> refresh() invalidates _auth_user -> B7 blocks
+        server.auth_user = "bob"
+        forge.refresh()
+        writes_before = sum(1 for c in server.calls if c["method"] in ("POST", "PUT", "PATCH", "DELETE"))
+        with self.assertRaises(ForgeAuthError):
+            forge.add_comment(iss["ref"], "must not land", author="alice")
+        self.assertEqual(
+            sum(1 for c in server.calls if c["method"] in ("POST", "PUT", "PATCH", "DELETE")),
+            writes_before,
+        )
+        self.assertEqual(sum(1 for c in server.calls if c["method"] == "GET" and c["endpoint"] == "user"), 2)
+
+        # Logout (empty auth_user -> empty token): refresh() clears _auth_user
+        server.auth_user = "alice"
+        forge.refresh()
+        self.assertEqual(forge.authenticated_user(), "alice")
+        server.auth_user = ""
+        forge.refresh()
+        self.assertIsNone(forge._client.pinned_token)
+        self.assertIsNone(forge._auth_user)
+
+    def test_te2_te5_unpinned_merge_final_get_503_backoff_switch_blocks_with_zero_puts(self) -> None:
+        sha = "c" * 40
+        base = "loop/g+r-1-main"
+        for mode in ("merge_pr", "merge_mainline_pr"):
+            with self.subTest(mode=mode):
+                server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+                orig_runner = server.runner
+                mr_get_count = 0
+                sleeps: list[float] = []
+
+                def on_sleep(secs: float) -> None:
+                    sleeps.append(secs)
+                    server.auth_user = "bob"
+
+                def wrapped_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    nonlocal mr_get_count
+                    if cmd[:2] == ["glab", "api"]:
+                        _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                        if m == "GET" and ep == "projects/g%2Fr":
+                            return subprocess.CompletedProcess(
+                                list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
+                            )
+                        if m == "GET" and ep == "projects/g%2Fr/merge_requests/91":
+                            mr_get_count += 1
+                            if mr_get_count == 1:
+                                return subprocess.CompletedProcess(
+                                    list(cmd), 1, stdout=_http_bytes("HTTP/1.1 503 Service Unavailable", {"message": "transient"}), stderr=b""
+                                )
+                    return orig_runner(cmd, **kwargs)
+
+                forge = GitLabForge(
+                    host="gitlab.example.com", owner="alice", pinned_token=None, resolve_token=False,
+                    runner=wrapped_runner, base_env={}, retry_sleep=on_sleep,
+                )
+                iss = forge.create_issue("g/r", f"GLSwitch503-{mode}", "body", "alice", labels=["loop"])
+                mr_id = server.seed_mr(
+                    "g/r",
+                    number=91,
+                    head=sha,
+                    head_branch=base if mode == "merge_mainline_pr" else "loopwork/g+r-1-3.1-r1",
+                    base_branch="main" if mode == "merge_mainline_pr" else base,
+                    state="open",
+                )
+                with self.assertRaises(ForgeAuthError):
+                    if mode == "merge_pr":
+                        forge.merge_pr(iss["ref"], "3.1#1", repo="g/r", pr_id=mr_id, expected_head=sha, expected_base_branch=base)
+                    else:
+                        forge.merge_mainline_pr(iss["ref"], repo="g/r", pr_id=mr_id, expected_head=sha, expected_base_branch="main")
+
+                self.assertEqual(len(sleeps), 1)
+                self.assertEqual(mr_get_count, 1)
+                self.assertEqual([c for c in server.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")], [])
+
+    def test_te6_gitlab_writes_and_merge_put_never_retry_on_502_503_eof(self) -> None:
+        sha = "d" * 40
+        base = "loop/g+r-1-main"
+        server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+        orig_runner = server.runner
+        sleeps: list[float] = []
+        fault_spec: dict[str, Any] = {"method": "", "ep": "", "kind": "", "hits": 0}
+
+        def wrapped_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            if cmd[:2] == ["glab", "api"]:
+                _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                if m == "GET" and ep == "projects/g%2Fr":
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
+                    )
+                if m == fault_spec["method"] and ep == fault_spec["ep"]:
+                    fault_spec["hits"] += 1
+                    if fault_spec["kind"] == "eof":
+                        return subprocess.CompletedProcess(list(cmd), 1, stdout=b"", stderr=b'Put "https://gitlab.example.com/api/v4/x": EOF')
+                    return subprocess.CompletedProcess(
+                        list(cmd), 1, stdout=_http_bytes(f"HTTP/1.1 {fault_spec['kind']} Err", {"message": "upstream"}), stderr=b""
+                    )
+            return orig_runner(cmd, **kwargs)
+
+        forge = GitLabForge(host="gitlab.example.com", owner="alice", runner=wrapped_runner, base_env={}, retry_sleep=sleeps.append)
+        iss = forge.create_issue("g/r", "TE6-GL", "body", "alice", labels=["loop"])
+        mr_base = server.seed_mr("g/r", number=41, head=sha, head_branch="loopwork/g+r-1-3.1-r1", base_branch=base, state="open")
+        mr_main = server.seed_mr("g/r", number=42, head=sha, head_branch=base, base_branch="main", state="open")
+
+        ops = [
+            ("add_comment", "POST", f"projects/g%2Fr/issues/{iss['number']}/notes", lambda: forge.add_comment(iss["ref"], "hi", author="alice")),
+            ("update_issue", "PUT", f"projects/g%2Fr/issues/{iss['number']}", lambda: forge.update_issue(iss["ref"], body="upd")),
+            ("merge_pr_put", "PUT", "projects/g%2Fr/merge_requests/41/merge", lambda: forge.merge_pr(iss["ref"], "3.1#1", repo="g/r", pr_id=mr_base, expected_head=sha, expected_base_branch=base)),
+            ("merge_mainline_put", "PUT", "projects/g%2Fr/merge_requests/42/merge", lambda: forge.merge_mainline_pr(iss["ref"], repo="g/r", pr_id=mr_main, expected_head=sha, expected_base_branch="main")),
+        ]
+        for label, tm, tep, invoke in ops:
+            for fk in ("502", "503", "eof"):
+                with self.subTest(op=label, fail_kind=fk):
+                    sleeps.clear()
+                    fault_spec.update({"method": tm, "ep": tep, "kind": fk, "hits": 0})
+                    with self.assertRaises(ForgeNetworkError) as cm:
+                        invoke()
+                    self.assertEqual(fault_spec["hits"], 1)
+                    self.assertEqual(sleeps, [])
+                    self.assertIsNone(cm.exception.sent)
+
+    def test_te4_gitlab_list_loop_issues_bounded_concurrency_and_order(self) -> None:
+        server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+        orig_runner = server.runner
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        entered = 0
+        barrier = threading.Barrier(4, timeout=3.0)
+        delay_enabled = False
+
+        def wrapped_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal active, peak, entered
+            if delay_enabled and cmd[:2] == ["glab", "api"]:
+                _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                if m == "GET" and "/notes" in ep:
+                    with lock:
+                        active += 1
+                        peak = max(peak, active)
+                        entered += 1
+                        wait_now = entered <= 4
+                    try:
+                        if wait_now:
+                            barrier.wait()
+                        time.sleep(0.02)
+                    finally:
+                        with lock:
+                            active -= 1
+            return orig_runner(cmd, **kwargs)
+
+        forge = GitLabForge(host="gitlab.example.com", owner="alice", runner=wrapped_runner, base_env={}, retry_sleep=lambda _: None)
+        created_refs: list[str] = []
+        for idx in range(6):
+            iss = forge.create_issue("g/r", f"GL Issue {idx}", "body", "alice", labels=["loop"])
+            forge.add_comment(iss["ref"], f"note-{idx}", author="alice")
+            created_refs.append(iss["ref"])
+
+        delay_enabled = True
+        listed = forge.list_loop_issues(["g/r"], "alice", include_comments=True)
+        self.assertEqual([iss["ref"] for iss in listed], created_refs)
+        self.assertEqual([iss["comments"][0]["body"] for iss in listed], [f"note-{i}" for i in range(6)])
+        self.assertGreaterEqual(peak, 2)
+        self.assertLessEqual(peak, 4)
 
 
 if __name__ == "__main__":

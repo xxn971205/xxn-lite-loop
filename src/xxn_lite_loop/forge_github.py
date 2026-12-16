@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -18,7 +19,8 @@ from .forge_http import (
     CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
     SubprocessRunner, assert_authenticated_owner, classify_http_error,
     compute_loop_label_delta, extract_next_page_path, parse_server_date_second,
-    create_baseline_ref, read_branch_head, read_default_branch_head, redact_secrets, validate_repo_slug,
+    create_baseline_ref, read_branch_head, read_default_branch_head, redact_secrets,
+    run_readonly_bounded, validate_repo_slug,
 )
 from .forge_merge import (
     _QUEUE_OR_AUTO_RE,
@@ -414,19 +416,20 @@ class GitHubForge:
             raise ValueError(f"mergeable_retries must be >= 0, got {mergeable_retries}")
         self._explicit_pinned_token, self._resolve_token, self._runner = pinned_token, bool(resolve_token), runner
         self._base_env = dict(base_env) if base_env is not None else None
+        self._retry_sleep: Callable[[float], None] = retry_sleep if retry_sleep is not None else time.sleep
         effective_token = pinned_token if (pinned_token is not None or not self._resolve_token) else CliHttpClient.resolve_pinned_token(
             "github", host, runner=runner, env=self._base_env,
         )
         self._client = CliHttpClient(
             "github", host, pinned_token=effective_token, timeout=timeout,
-            runner=runner, base_env=self._base_env, scheme=scheme,
+            runner=runner, base_env=self._base_env, scheme=scheme, retry_sleep=self._retry_sleep,
         )
         self._owner: str | None = owner.strip() if isinstance(owner, str) and owner.strip() else None
         self._issue_owner: str | None = issue_owner.strip() if isinstance(issue_owner, str) and issue_owner.strip() else None
         self._repos_config = {str(k): dict(v) for k, v in (repos_config or {}).items() if isinstance(v, Mapping)}
         self._max_pages, self._mergeable_retries = int(max_pages), int(mergeable_retries)
-        self._retry_sleep: Callable[[float], None] = retry_sleep or time.sleep
         self._issue_fetcher = issue_fetcher
+        self._auth_lock = threading.RLock()
         self._auth_user: str | None = None
         self._repo_merge_methods: dict[str, str] = {}
 
@@ -438,26 +441,40 @@ class GitHubForge:
     def owner(self) -> str | None:
         return self._owner
 
+    def _is_token_pinned(self) -> bool:
+        with self._auth_lock:
+            return bool(self._client.pinned_token)
+
     def authenticated_user(self) -> str:
-        """Fetch authenticated GitHub login; cached until refresh() only when credential is memory-pinned."""
-        if self._client.pinned_token and self._auth_user:
-            return self._auth_user
+        """Fetch authenticated GitHub login; cached across unchanged pinned tokens until token changes or clears."""
+        with self._auth_lock:
+            pinned_before = self._client.pinned_token
+            if pinned_before and self._auth_user:
+                return self._auth_user
         data = self._client.get_json("user")
         if not isinstance(data, Mapping):
             raise ForgeNetworkError("github GET user returned non-object JSON", sent=True)
         login = str(data.get("login") or "").strip()
         if not login:
             raise ForgeAuthError("无法从 GitHub GET user 获取有效 login（B7）")
-        self._auth_user = login if self._client.pinned_token else None
+        with self._auth_lock:
+            if self._client.pinned_token and self._client.pinned_token == pinned_before:
+                self._auth_user = login
+            elif not self._client.pinned_token:
+                self._auth_user = None
         return login
 
     def refresh(self) -> None:
-        self._auth_user = None
-        self._repo_merge_methods.clear()
-        if self._explicit_pinned_token is None and self._resolve_token:
-            self._client.pinned_token = CliHttpClient.resolve_pinned_token(
-                "github", self._client.host, runner=self._runner, env=self._base_env,
-            )
+        with self._auth_lock:
+            prev_token = self._client.pinned_token
+            self._repo_merge_methods.clear()
+            if self._explicit_pinned_token is None and self._resolve_token:
+                self._client.pinned_token = CliHttpClient.resolve_pinned_token(
+                    "github", self._client.host, runner=self._runner, env=self._base_env,
+                )
+            new_token = self._client.pinned_token
+            if not (new_token and new_token == prev_token):
+                self._auth_user = None
 
     def _ensure_write_owner(self, expected_owner: str | None = None) -> str:
         actual = self.authenticated_user()
@@ -512,26 +529,38 @@ class GitHubForge:
         include_comments: bool = True,
     ) -> list[dict[str, Any]]:
         enc_owner = quote(owner, safe="")
-        results: list[dict[str, Any]] = []
-        for repo in repos:
+        concurrent = not getattr(self, "self_hydrated_prs", False)
+
+        def _list_repo(repo: str) -> list[dict[str, Any]]:
             validate_repo_slug("github", repo)
             raw_items = _require_dicts(
                 self._client.paginate_list(
-                    f"repos/{repo}/issues?state=all&labels=loop&assignee={enc_owner}&per_page=100", max_pages=self._max_pages,
+                    f"repos/{repo}/issues?state=all&labels=loop&assignee={enc_owner}&per_page=100",
+                    max_pages=self._max_pages,
                 ),
                 "list_loop_issues",
             )
+            matched: list[dict[str, Any]] = []
             for raw in raw_items:
                 if "pull_request" in raw:
                     continue
                 issue = _normalize_issue(repo, raw, comments=None)
                 if is_owned_loop_issue(issue, owner) if include_ended else issue_visible_to_owner(issue, owner):
-                    if include_comments:
-                        fetched = self._fetch_issue_comments(repo, issue["number"])
-                        issue["comments"] = fetched
-                        if issue["comments_count"] is None:
-                            issue["comments_count"] = len(fetched)
-                    results.append(issue)
+                    matched.append(issue)
+            return matched
+
+        repo_chunks = run_readonly_bounded(list(repos), _list_repo, enabled=concurrent)
+        results: list[dict[str, Any]] = [issue for chunk in repo_chunks for issue in chunk]
+        if include_comments and results:
+            comment_lists = run_readonly_bounded(
+                results,
+                lambda iss: self._fetch_issue_comments(iss["repo"], iss["number"]),
+                enabled=concurrent,
+            )
+            for issue, fetched in zip(results, comment_lists):
+                issue["comments"] = fetched
+                if issue["comments_count"] is None:
+                    issue["comments_count"] = len(fetched)
         return results
 
     def add_comment(
@@ -639,7 +668,7 @@ class GitHubForge:
                 self._retry_sleep(0.25 * idx)
                 if before_retry is not None:
                     before_retry()
-            resp = self._client.request("GET", endpoint)
+            resp = self._client.request("GET", endpoint, before_retry=before_retry)
             if resp.status == 404:
                 return None, resp.headers
             raw, last_headers = decode_get_json_response(
@@ -1093,12 +1122,12 @@ class GitHubForge:
             fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
             probe_target=lambda: self._probe_server_date_for_pr(repo, pr_num),
             sleep_fn=self._retry_sleep,
-            recheck_unpinned_owner=(self._ensure_write_owner if not self._client.pinned_token else None),
+            recheck_unpinned_owner=(self._ensure_write_owner if not self._is_token_pinned() else None),
         )
         if not exists:
             return _res("not_found", f"PR not found: {pr_id}")
 
-        unpinned_recheck = self._ensure_write_owner if not self._client.pinned_token else None
+        unpinned_recheck = self._ensure_write_owner if not self._is_token_pinned() else None
         raw_pr, final_headers = run_stage1_read(
             lambda: self._fetch_pr_detail_with_headers(
                 repo, pr_num, retry_mergeable=True, before_retry=unpinned_recheck
@@ -1210,8 +1239,10 @@ class GitHubForge:
         )
         if policy is not None:
             return policy
-        if repo in self._repo_merge_methods:
-            return self._repo_merge_methods[repo]
+        with self._auth_lock:
+            cached_method = self._repo_merge_methods.get(repo)
+        if cached_method is not None:
+            return cached_method
         obj, unreadable = self._optional_get_dict(f"repos/{repo}", "repo merge settings")
         method = "merge"
         if not unreadable and isinstance(obj, Mapping):
@@ -1221,7 +1252,8 @@ class GitHubForge:
                 method = "squash"
             elif obj.get("allow_rebase_merge") is True:
                 method = "rebase"
-            self._repo_merge_methods[repo] = method
+            with self._auth_lock:
+                self._repo_merge_methods[repo] = method
         return method
 
     def _probe_server_date_for_pr(self, repo: str, pr_num: int) -> tuple[int | None, bool]:
@@ -1269,13 +1301,13 @@ class GitHubForge:
             fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
             probe_target=lambda: self._probe_server_date_for_pr(repo, pr_num),
             sleep_fn=self._retry_sleep,
-            recheck_unpinned_owner=(self._ensure_write_owner if not self._client.pinned_token else None),
+            recheck_unpinned_owner=(self._ensure_write_owner if not self._is_token_pinned() else None),
         )
         if not exists:
             return _res("not_found", f"PR not found: {pr_id}")
 
         # Final pre-merge GET (zero wait between final GET and Stage-2 PUT; unpinned rechecks after retry sleep)
-        unpinned_recheck = self._ensure_write_owner if not self._client.pinned_token else None
+        unpinned_recheck = self._ensure_write_owner if not self._is_token_pinned() else None
         raw_pr, final_headers = run_stage1_read(
             lambda: self._fetch_pr_detail_with_headers(
                 repo, pr_num, retry_mergeable=True, before_retry=unpinned_recheck
