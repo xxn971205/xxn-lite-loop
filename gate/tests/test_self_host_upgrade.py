@@ -7,7 +7,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 import shlex
 import shutil
 import subprocess
@@ -226,12 +226,9 @@ def _parse_powershell_native_command(command: str) -> list[str]:
     return tokens
 
 
-def _run_recovery_in_host_shells(recovery_cmd: str) -> list[tuple[str, subprocess.CompletedProcess[str]]]:
-    results: list[tuple[str, subprocess.CompletedProcess[str]]] = []
-    run_env = dict(os.environ)
-    run_env["PYTHONUTF8"] = "1"
-    run_env["PYTHONIOENCODING"] = "utf-8"
+def _host_shell_specs() -> list[tuple[str, list[str]]]:
     if os.name == "nt":
+        specs: list[tuple[str, list[str]]] = []
         seen: set[str] = set()
         for name in ("pwsh", "powershell"):
             ps_bin = shutil.which(name)
@@ -241,23 +238,24 @@ def _run_recovery_in_host_shells(recovery_cmd: str) -> list[tuple[str, subproces
             if key in seen:
                 continue
             seen.add(key)
-            proc = subprocess.run(
-                [ps_bin, "-NoProfile", "-NonInteractive", "-Command", recovery_cmd],
-                cwd=str(REPO_ROOT),
-                env=run_env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-            )
-            results.append((name, proc))
-        if not results:
+            specs.append((name, [ps_bin, "-NoProfile", "-NonInteractive", "-Command"]))
+        if not specs:
             raise AssertionError("PowerShell executable (pwsh/powershell) not found on Windows")
-        return results
+        return specs
 
-    sh_proc = subprocess.run(
-        ["/bin/sh", "-c", recovery_cmd],
+    specs = [("/bin/sh", ["/bin/sh", "-c"])]
+    pwsh_bin = shutil.which("pwsh")
+    if pwsh_bin:
+        specs.append(("pwsh", [pwsh_bin, "-NoProfile", "-NonInteractive", "-Command"]))
+    return specs
+
+
+def _run_recovery_in_shell(shell_argv: list[str], recovery_cmd: str) -> subprocess.CompletedProcess[str]:
+    run_env = dict(os.environ)
+    run_env["PYTHONUTF8"] = "1"
+    run_env["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run(
+        [*shell_argv, recovery_cmd],
         cwd=str(REPO_ROOT),
         env=run_env,
         capture_output=True,
@@ -266,24 +264,40 @@ def _run_recovery_in_host_shells(recovery_cmd: str) -> list[tuple[str, subproces
         errors="replace",
         check=False,
     )
-    results.append(("/bin/sh", sh_proc))
-    pwsh_bin = shutil.which("pwsh")
-    if pwsh_bin:
-        pwsh_proc = subprocess.run(
-            [pwsh_bin, "-NoProfile", "-NonInteractive", "-Command", recovery_cmd],
-            cwd=str(REPO_ROOT),
-            env=run_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-        )
-        results.append(("pwsh", pwsh_proc))
-    return results
 
 
 class TestSelfHostUpgrade(unittest.TestCase):
+    def _assert_recovery_command_in_host_shells(
+        self,
+        recovery_cmd: str,
+        *,
+        history_path: Path,
+        initial_bytes: bytes,
+        expected_entries: list[dict[str, str]],
+        context: str = "",
+        shell_specs: list[tuple[str, list[str]]] | None = None,
+    ) -> None:
+        specs = _host_shell_specs() if shell_specs is None else shell_specs
+        for shell_name, shell_argv in specs:
+            subtest_kwargs: dict[str, str] = {"shell": shell_name}
+            if context:
+                subtest_kwargs["path_dir"] = context
+            with self.subTest(**subtest_kwargs):
+                history_path.write_bytes(initial_bytes)
+                try:
+                    shell_proc = _run_recovery_in_shell(shell_argv, recovery_cmd)
+                    ctx_suffix = f" for {context!r}" if context else ""
+                    self.assertEqual(
+                        shell_proc.returncode,
+                        0,
+                        f"{shell_name} failed{ctx_suffix}: stderr={shell_proc.stderr!r}\n"
+                        f"stdout={shell_proc.stdout!r}\ncmd={recovery_cmd}",
+                    )
+                    lines = [json.loads(line) for line in history_path.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(lines, expected_entries)
+                finally:
+                    history_path.write_bytes(initial_bytes)
+
     def test_script_imports_only_python_stdlib(self) -> None:
         source = SCRIPT_PATH.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(SCRIPT_PATH))
@@ -988,46 +1002,64 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 ],
             )
 
-            history_b.write_bytes(initial_bytes)
-            for shell_name, shell_proc in _run_recovery_in_host_shells(recovery_cmd):
-                with self.subTest(shell=shell_name):
-                    self.assertEqual(
-                        shell_proc.returncode,
-                        0,
-                        f"{shell_name} failed: stderr={shell_proc.stderr!r}\nstdout={shell_proc.stdout!r}\ncmd={recovery_cmd}",
-                    )
-                    lines = [json.loads(line) for line in history_b.read_text(encoding="utf-8").splitlines()]
-                    self.assertEqual(lines[0], initial_entry)
-                    self.assertEqual(
-                        lines[-1],
-                        {
-                            "upgraded_at": "2026-12-17T04:55:00+08:00",
-                            "from_sha": sha1,
-                            "to_sha": sha2,
-                        },
-                    )
-                    self.assertEqual(len(lines), 2)
-                    history_b.write_bytes(initial_bytes)
+            self._assert_recovery_command_in_host_shells(
+                recovery_cmd,
+                history_path=history_b,
+                initial_bytes=initial_bytes,
+                expected_entries=[
+                    initial_entry,
+                    {
+                        "upgraded_at": "2026-12-17T04:55:00+08:00",
+                        "from_sha": sha1,
+                        "to_sha": sha2,
+                    },
+                ],
+            )
 
     def test_recovery_command_cross_platform_quoting_and_record_history_subcommand(self) -> None:
         sha1 = "a" * 40
         sha2 = "b" * 40
         ts = "2026-12-17T05:30:00+08:00"
 
-        cross_cases = [
-            ("posix_simple", "/tmp/loop-home/state/cli-upgrade-history.jsonl", False),
-            ("posix_space_and_meta", "/tmp/home with space & $VAR (1)/state/cli-upgrade-history.jsonl", False),
-            ("posix_apostrophe", "/tmp/o'brien/state/cli-upgrade-history.jsonl", False),
-            ("posix_apostrophe_and_dollar", "/tmp/O'Brien $HOME/state/cli-upgrade-history.jsonl", True),
-            ("posix_double_quote", '/tmp/foo "bar"/state/cli-upgrade-history.jsonl', True),
-            ("win_space", r"C:\Users\Alice Smith\.xxn-loop\state\cli-upgrade-history.jsonl", False),
-            ("win_apostrophe", r"C:\Users\O'Brien\.xxn-loop\state\cli-upgrade-history.jsonl", True),
-            ("win_apostrophe_and_dollar", r"C:\Users\O'Brien $HOME\.xxn-loop\state\cli-upgrade-history.jsonl", True),
+        cross_cases: list[tuple[str, type[PurePath], str, bool]] = [
+            ("posix_simple", PurePosixPath, "/tmp/loop-home/state/cli-upgrade-history.jsonl", False),
+            (
+                "posix_space_and_meta",
+                PurePosixPath,
+                "/tmp/home with space & $VAR (1)/state/cli-upgrade-history.jsonl",
+                False,
+            ),
+            ("posix_apostrophe", PurePosixPath, "/tmp/o'brien/state/cli-upgrade-history.jsonl", False),
+            (
+                "posix_apostrophe_and_dollar",
+                PurePosixPath,
+                "/tmp/O'Brien $HOME/state/cli-upgrade-history.jsonl",
+                True,
+            ),
+            ("posix_double_quote", PurePosixPath, '/tmp/foo "bar"/state/cli-upgrade-history.jsonl', True),
+            (
+                "win_space",
+                PureWindowsPath,
+                r"C:\Users\Alice Smith\.xxn-loop\state\cli-upgrade-history.jsonl",
+                False,
+            ),
+            (
+                "win_apostrophe",
+                PureWindowsPath,
+                r"C:\Users\O'Brien\.xxn-loop\state\cli-upgrade-history.jsonl",
+                True,
+            ),
+            (
+                "win_apostrophe_and_dollar",
+                PureWindowsPath,
+                r"C:\Users\O'Brien $HOME\.xxn-loop\state\cli-upgrade-history.jsonl",
+                True,
+            ),
         ]
-        for label, raw_path, uses_b64 in cross_cases:
+        for label, path_cls, raw_path, uses_b64 in cross_cases:
             with self.subTest(case=label):
                 cmd = shu.build_recovery_command(
-                    Path(raw_path),
+                    path_cls(raw_path),
                     upgraded_at=ts,
                     from_sha=sha1,
                     to_sha=sha2,
@@ -1088,20 +1120,37 @@ class TestSelfHostUpgrade(unittest.TestCase):
                         [json.loads(line) for line in target_history.read_text(encoding="utf-8").splitlines()],
                         [first_entry, {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2}],
                     )
-                    target_history.write_bytes(initial_bytes)
-                    for shell_name, shell_proc in _run_recovery_in_host_shells(cmd):
-                        with self.subTest(shell=shell_name):
-                            self.assertEqual(
-                                shell_proc.returncode,
-                                0,
-                                f"{shell_name} failed for {dir_name!r}: stderr={shell_proc.stderr!r}\ncmd={cmd}",
-                            )
-                            lines = [json.loads(line) for line in target_history.read_text(encoding="utf-8").splitlines()]
-                            self.assertEqual(
-                                lines,
-                                [first_entry, {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2}],
-                            )
-                            target_history.write_bytes(initial_bytes)
+                    self._assert_recovery_command_in_host_shells(
+                        cmd,
+                        history_path=target_history,
+                        initial_bytes=initial_bytes,
+                        expected_entries=[first_entry, {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2}],
+                        context=dir_name,
+                    )
+
+            base_specs = _host_shell_specs()
+            if len(base_specs) < 2:
+                multi_specs = [
+                    (f"{base_specs[0][0]}#1", base_specs[0][1]),
+                    (f"{base_specs[0][0]}#2", base_specs[0][1]),
+                ]
+                apos_path = root / "o'brien home" / "state" / "cli-upgrade-history.jsonl"
+                apos_initial = apos_path.read_bytes()
+                apos_first = json.loads(apos_initial.decode("utf-8").splitlines()[0])
+                apos_cmd = shu.build_recovery_command(
+                    apos_path,
+                    upgraded_at=ts,
+                    from_sha=sha1,
+                    to_sha=sha2,
+                )
+                self._assert_recovery_command_in_host_shells(
+                    apos_cmd,
+                    history_path=apos_path,
+                    initial_bytes=apos_initial,
+                    expected_entries=[apos_first, {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2}],
+                    context="multi_shell_isolation",
+                    shell_specs=multi_specs,
+                )
 
             apos_history = root / "o'brien home" / "state" / "cli-upgrade-history.jsonl"
 

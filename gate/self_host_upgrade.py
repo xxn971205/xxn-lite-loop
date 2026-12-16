@@ -14,7 +14,7 @@ import inspect
 import io
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePath
 import re
 import shlex
 import shutil
@@ -1200,7 +1200,7 @@ def _require_cross_platform_shell_arg(name: str, value: str) -> str:
 
 
 def build_recovery_command(
-    history_path: Path | str,
+    history_path: PurePath | str,
     *,
     upgraded_at: str,
     from_sha: str,
