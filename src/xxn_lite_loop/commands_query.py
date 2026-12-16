@@ -20,6 +20,7 @@ from .forge import (
     now_iso,
     readonly_forge_guard,
 )
+from .forge_http import run_readonly_bounded
 from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings, hydrate_issue_prs
 from .schema import (
     CorruptedRecord,
@@ -671,6 +672,7 @@ def cmd_status(
                 write_log_entries=wl_entries,
                 host_store=host_store,
                 ignore_corrupt_log=True,
+                readonly_skip_merged_prs=True,
             )
             result = loop_status(
                 issues,
@@ -690,16 +692,24 @@ def cmd_status(
             issues = [iss] if visible else []
         else:
             issues = forge.list_loop_issues(config.get("repos", []), owner, include_ended=include_ended)
-        out = []
-        for iss in issues:
-            _, folded = hydrate_and_fold_issue(
-                forge,
+        folded_pairs = run_readonly_bounded(
+            issues,
+            lambda iss: (
                 iss,
-                owner,
-                write_log=wl_store,
-                write_log_entries=wl_entries,
-                ignore_corrupt_log=True,
-            )
+                hydrate_and_fold_issue(
+                    forge,
+                    iss,
+                    owner,
+                    write_log=wl_store,
+                    write_log_entries=wl_entries,
+                    ignore_corrupt_log=True,
+                    readonly_skip_merged_prs=True,
+                )[1],
+            ),
+            enabled=not getattr(forge, "self_hydrated_prs", False),
+        )
+        out = []
+        for iss, folded in folded_pairs:
             if folded.intake is None:
                 continue
             st = current_stage_obj(folded)
@@ -743,6 +753,7 @@ def cmd_next(
         write_log=write_log,
         host_store=host_store,
         ignore_corrupt_log=False,
+        readonly_skip_merged_prs=True,
     )
     result = loop_next(
         issues,
