@@ -710,15 +710,17 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     role == "搭档",
                     f"unexpected guard decision for role={role!r} retro apply (prefix={prefix}): {reason_app}",
                 )
-                for notes_app_cmd in (
+                for notes_write_cmd in (
                     ["retro", "notes", "--apply"],
                     ["retro", "notes", "--resolve-id", "n-1234567890", "--apply", "--json"],
+                    ["retro", "notes", "--add", "摩擦记录"],
+                    ["retro", "notes", "--add=摩擦记录", "--issue", "o/r#1", "--json"],
                 ):
-                    ok_na, reason_na, _ = guard._evaluate_loop_cli([*prefix, *notes_app_cmd], 0, role)
+                    ok_na, reason_na, _ = guard._evaluate_loop_cli([*prefix, *notes_write_cmd], 0, role)
                     self.assertEqual(
                         ok_na,
                         role == "搭档",
-                        f"unexpected guard decision for role={role!r} cmd={prefix + notes_app_cmd}: {reason_na}",
+                        f"unexpected guard decision for role={role!r} cmd={prefix + notes_write_cmd}: {reason_na}",
                     )
 
                 # Unknown or abbreviated retro subactions: fail-closed for ALL roles + None

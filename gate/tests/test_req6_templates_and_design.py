@@ -32,6 +32,7 @@ from gate.scenarios.run_scenarios import (  # noqa: E402
     _run_md,
 )
 from xxn_lite_loop import cli, design_doc, messages, schema  # noqa: E402
+from xxn_lite_loop.engine import fold_issue  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.guard import evaluate_guard_command  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -116,9 +117,11 @@ class TestDesignDocValidationAndParsing(unittest.TestCase):
 
                     source.write_text(doc, encoding="utf-8")
                     with redirect_stdout(io.StringIO()) as stdout:
-                        rc = cli.main(["design-check", "--file", str(source)])
+                        rc = cli.main(["design-check", "--file", str(source), "--tier", "直行"])
                     self.assertEqual(rc, 0 if expected_ok else 1, stdout.getvalue())
-                    self.assertEqual(json.loads(stdout.getvalue())["ok"], expected_ok)
+                    parsed_out = json.loads(stdout.getvalue())
+                    self.assertEqual(parsed_out["ok"], expected_ok)
+                    self.assertEqual(parsed_out["tier"], "直行")
 
     def test_valid_pipe_table_with_sep_and_explore_list_style(self) -> None:
         r1 = design_doc.validate_design_doc(VALID_DESIGN_PIPE_WITH_SEP, expected_repos=["org/group/orders"])
@@ -288,7 +291,12 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
                 self.assertTrue(Path(tpl["path"]).is_file())
                 self.assertEqual(messages.check_no_host_call_table(tpl["content"]), [], f"{name} contains host call table")
             design_tpl = messages.load_template("design", loop_home=empty_home)
-            self.assertTrue(design_doc.validate_design_doc(design_tpl["content"], allow_template_placeholders=True).ok)
+            self.assertTrue(
+                design_doc.validate_design_doc(
+                    design_tpl["content"], allow_template_placeholders=True, tier="定型"
+                ).ok
+            )
+            self.assertFalse(design_doc.validate_design_doc(design_tpl["content"], tier="定型").ok)
             self.assertFalse(design_doc.validate_design_doc(design_tpl["content"]).ok)
 
     def test_template_override_priority_and_host_table_guard(self) -> None:
@@ -383,7 +391,7 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             env.pop("LOOP_CONFIG", None)
 
             p_chk = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "design-check", "--file", str(dfile), "--json"],
+                [sys.executable, "-m", "xxn_lite_loop", "design-check", "--file", str(dfile), "--tier", "直行", "--json"],
                 cwd=str(root),
                 env=env,
                 capture_output=True,
@@ -392,7 +400,21 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(p_chk.returncode, 0, p_chk.stdout + p_chk.stderr)
-            self.assertTrue(json.loads(p_chk.stdout)["ok"])
+            chk_data = json.loads(p_chk.stdout)
+            self.assertTrue(chk_data["ok"])
+            self.assertEqual(chk_data["tier"], "直行")
+
+            p_tpl_design = subprocess.run(
+                [sys.executable, "-m", "xxn_lite_loop", "template", "design", "--validate", "--json"],
+                cwd=str(root),
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(p_tpl_design.returncode, 0, p_tpl_design.stdout + p_tpl_design.stderr)
+            self.assertTrue(json.loads(p_tpl_design.stdout)["ok"])
 
             p_tpl = subprocess.run(
                 [sys.executable, "-m", "xxn_lite_loop", "template", "bell", "--validate", "--json"],
@@ -1144,6 +1166,326 @@ class TestCompanionOutputFailures(unittest.TestCase):
                     self.assertEqual(self.log.read_bytes(), before_log)
                     self.assertEqual(list(self.intent_dir.glob("*.json")), [])
         self.assertEqual(list(bad_output.parent.iterdir()), [])
+
+
+class TestTE2DesignTierAndTrustBoundaryValidation(unittest.TestCase):
+    _STRICT_VALID_5COL = """# 订单导出改造
+
+## 需求目标
+为运营提供按门店和日期导出订单对账表的能力。
+
+## 范围
+### 做
+- 支持按门店与日期范围导出 xlsx
+
+### 不做
+- 暂不支持跨季度批量导出
+
+### 信任边界与明确不防
+- 外部不可信输入：校验门店编码、日期范围与导出行数上限
+- 受信任本地环境：单用户本机运行目录权限不防
+
+## 验收标准
+- AC-1 导出文件包含门店编码与订单号列
+
+## 测试期望
+| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 AC |
+| --- | --- | --- | --- | --- | --- |
+| TE-1 | 正常导出 | 选择门店 A 与 12-01 点击导出 | 下载 xlsx 含门店编码与订单号列 | 测试环境 | AC-1 |
+
+## 阶段拆分
+| 编号 | 任务 | 完成判定 | 仓库 | 评审深度 |
+| --- | --- | --- | --- | --- |
+| S-1 | 实现导出接口 | 单测通过 | org/group/orders | 标准独立实证 |
+| S-2 | 补齐守门校验 | 权限单测通过 | org/group/orders | 高危追加深审（高危面 #1 guard.py） |
+
+## 涉及仓库
+- 主仓：org/group/orders
+"""
+
+    def test_tier_matrix_review_depth_and_cli_default(self) -> None:
+        # 1) Full 5-col + trust boundary doc passes every tier
+        for tier in (None, "直行", "定型", "实证"):
+            rep = design_doc.validate_design_doc(
+                self._STRICT_VALID_5COL,
+                expected_repos=["org/group/orders"],
+                tier=tier,
+            )
+            self.assertTrue(rep.ok, f"tier={tier!r} errors={rep.errors}")
+
+        # Half-width parens & nested parens in 高危追加深审 also pass
+        half_paren = self._STRICT_VALID_5COL.replace(
+            "高危追加深审（高危面 #1 guard.py）",
+            "高危追加深审(高危面 #3 (patrol*.py))",
+        )
+        self.assertTrue(design_doc.validate_design_doc(half_paren, tier="定型").ok)
+
+        # Reordered 5-column stage header passes
+        reordered = self._STRICT_VALID_5COL.replace(
+            "| 编号 | 任务 | 完成判定 | 仓库 | 评审深度 |\n| --- | --- | --- | --- | --- |\n"
+            "| S-1 | 实现导出接口 | 单测通过 | org/group/orders | 标准独立实证 |\n"
+            "| S-2 | 补齐守门校验 | 权限单测通过 | org/group/orders | 高危追加深审（高危面 #1 guard.py） |",
+            "| 编号 | 评审深度 | 仓库 | 完成判定 | 任务 |\n| --- | --- | --- | --- | --- |\n"
+            "| S-1 | 标准独立实证 | org/group/orders | 单测通过 | 实现导出接口 |",
+        )
+        self.assertTrue(design_doc.validate_design_doc(reordered, tier="实证").ok)
+
+        # 2) Legacy 4-col doc without trust boundary: fails 定型/实证, passes 直行/None
+        for strict_t in ("定型", "实证"):
+            rep_s = design_doc.validate_design_doc(VALID_DESIGN_PIPE_WITH_SEP, tier=strict_t)
+            self.assertFalse(rep_s.ok)
+            self.assertIn("范围", rep_s.missing)
+            self.assertIn("阶段拆分", rep_s.missing)
+        for loose_t in (None, "直行"):
+            self.assertTrue(design_doc.validate_design_doc(VALID_DESIGN_PIPE_WITH_SEP, tier=loose_t).ok)
+
+        # 3) Missing only trust boundary or empty trust boundary fails 定型/实证
+        no_tb = self._STRICT_VALID_5COL.replace(
+            "### 信任边界与明确不防\n- 外部不可信输入：校验门店编码、日期范围与导出行数上限\n- 受信任本地环境：单用户本机运行目录权限不防\n",
+            "",
+        )
+        rep_no_tb = design_doc.validate_design_doc(no_tb, tier="定型")
+        self.assertFalse(rep_no_tb.ok)
+        self.assertEqual(rep_no_tb.missing, ["范围"])
+        self.assertTrue(design_doc.validate_design_doc(no_tb, tier="直行").ok)
+
+        empty_tb = self._STRICT_VALID_5COL.replace(
+            "- 外部不可信输入：校验门店编码、日期范围与导出行数上限\n- 受信任本地环境：单用户本机运行目录权限不防",
+            "- TBD",
+        )
+        rep_empty_tb = design_doc.validate_design_doc(empty_tb, tier="实证")
+        self.assertFalse(rep_empty_tb.ok)
+        self.assertEqual(rep_empty_tb.missing, ["范围"])
+
+        # 4) Invalid review depth rejected across ALL tiers (including 直行 and None)
+        for bad_depth in (
+            "随意评审",
+            "标准独立实证（多余说明）",
+            "高危追加深审",
+            "高危追加深审（）",
+            "高危追加深审()",
+            "高危追加深审（   ）",
+            "高危追加深审（TBD）",
+            "高危追加深审（写明命中的高危面）",
+            "高危追加深审（面1）与（面2）",
+        ):
+            bad_doc = self._STRICT_VALID_5COL.replace("标准独立实证", bad_depth)
+            for tier in (None, "直行", "定型", "实证"):
+                with self.subTest(bad_depth=bad_depth, tier=tier):
+                    rep_bad = design_doc.validate_design_doc(bad_doc, tier=tier)
+                    self.assertFalse(rep_bad.ok, f"expected fail for {bad_depth!r} under tier={tier!r}")
+                    self.assertIn("阶段拆分", rep_bad.missing)
+
+        # 5) List-item stage format with 评审深度 label
+        list_with_depth = (
+            EXPLORE_STYLE_DESIGN
+            .replace("### 不做\n- 生产部署。", "### 不做\n- 生产部署。\n### 信任边界与明确不防\n- 校验外部参数，不防本机内存。")
+            .replace("仓库：xiet0104/demo。", "仓库：xiet0104/demo。评审深度：标准独立实证。")
+        )
+        self.assertTrue(design_doc.validate_design_doc(list_with_depth, tier="定型").ok)
+        self.assertFalse(design_doc.validate_design_doc(EXPLORE_STYLE_DESIGN, tier="定型").ok)
+        bad_list_depth = list_with_depth.replace("评审深度：标准独立实证。", "评审深度：高危追加深审（）。")
+        self.assertFalse(design_doc.validate_design_doc(bad_list_depth, tier="直行").ok)
+
+        # 6) Invalid tier raises ValidationError
+        with self.assertRaises(design_doc.ValidationError):
+            design_doc.validate_design_doc(self._STRICT_VALID_5COL, tier="未知档")
+
+        # 7) CLI `design-check` defaults to 定型, echoes "tier", and respects --tier
+        with tempfile.TemporaryDirectory() as td:
+            f_legacy = Path(td) / "legacy.md"
+            f_strict = Path(td) / "strict.md"
+            f_legacy.write_text(VALID_DESIGN_PIPE_WITH_SEP, encoding="utf-8")
+            f_strict.write_text(self._STRICT_VALID_5COL, encoding="utf-8")
+
+            buf_def = io.StringIO()
+            with redirect_stdout(buf_def):
+                rc_def = cli.main(["design-check", "--file", str(f_legacy), "--json"])
+            self.assertEqual(rc_def, 1)
+            d_def = json.loads(buf_def.getvalue())
+            self.assertEqual(d_def["tier"], "定型")
+            self.assertFalse(d_def["ok"])
+
+            buf_zh = io.StringIO()
+            with redirect_stdout(buf_zh):
+                rc_zh = cli.main(["design-check", "--file", str(f_legacy), "--tier", "直行", "--json"])
+            self.assertEqual(rc_zh, 0)
+            d_zh = json.loads(buf_zh.getvalue())
+            self.assertEqual(d_zh["tier"], "直行")
+            self.assertTrue(d_zh["ok"])
+
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = cli.main(["design-check", "--file", str(f_strict), "--json"])
+            self.assertEqual(rc_ok, 0)
+            d_ok = json.loads(buf_ok.getvalue())
+            self.assertEqual(d_ok["tier"], "定型")
+            self.assertTrue(d_ok["ok"])
+
+    def test_design_convert_trust_boundary_mapping_tier_passthrough_and_fold_compat(self) -> None:
+        raw_with_tb = """# 带信任边界旧文档
+
+## 背景
+实现自动对账。
+
+## 范围
+### 做
+- 对账任务
+### 不做
+- 人工干预
+
+## 安全边界
+- 校验外部接口签名，不防单机进程内存
+
+## 验收标准
+- AC-1 对账准确
+
+## 测试期望
+| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 AC |
+| --- | --- | --- | --- | --- | --- |
+| TE-1 | 对账 | 执行对账 | 结果准确 | 单测 | AC-1 |
+
+## 阶段拆分
+| 编号 | 任务 | 完成判定 | 仓库 | 评审深度 |
+| --- | --- | --- | --- | --- |
+| S-1 | 实现对账 | 单测通过 | org/api | 标准独立实证 |
+
+## 涉及仓库
+- 主仓：org/api
+"""
+        conv = design_doc.convert_existing_design_doc(
+            raw_with_tb,
+            source_link="https://wiki.example.test/tb",
+            tier="定型",
+        )
+        self.assertTrue(conv.validation.ok, conv.validation.errors)
+        self.assertIn("### 信任边界与明确不防", conv.markdown)
+        self.assertNotIn("安全边界", conv.unmapped_headings)
+
+        # split_oversized_design_doc & prepare_design_submission honor tier passthrough
+        big_legacy = VALID_DESIGN_PIPE_WITH_SEP + "\n## 风险与待定问题\n" + ("长说明。" * 100) + "\n"
+        sp_strict = design_doc.split_oversized_design_doc(
+            big_legacy, max_chars=len(VALID_DESIGN_PIPE_WITH_SEP) + 180, detail_link="docs/d.md", tier="定型"
+        )
+        self.assertFalse(sp_strict.validation.ok)
+        prep_strict = design_doc.prepare_design_submission(VALID_DESIGN_PIPE_WITH_SEP, tier="定型")
+        self.assertFalse(prep_strict.report.ok)
+        prep_default = design_doc.prepare_design_submission(VALID_DESIGN_PIPE_WITH_SEP)
+        self.assertTrue(prep_default.report.ok)
+
+        # Historical fold_issue replay of old 4-column design stays 100% compatible
+        with tempfile.TemporaryDirectory() as td:
+            forge = FakeForge(Path(td) / "store.json")
+            iss = forge.create_issue("org/group/orders", "LegacyDesign", VALID_DESIGN_PIPE_WITH_SEP, "alice", labels=["loop"])
+            fh, dh, th = design_doc.compute_design_hashes(VALID_DESIGN_PIPE_WITH_SEP)
+            forge.add_comment(
+                iss["ref"],
+                "alice",
+                schema.render_record_comment(
+                    "LegacyDesign",
+                    {
+                        "v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": [],
+                        "version": 1, "origin": "用户", "hash": fh, "design_hash": dh, "te_hash": th,
+                        "missing": [], "at": "2026-01-01T00:00:00Z",
+                    },
+                    "legacy design",
+                ),
+            )
+            folded = fold_issue(forge.get_issue(iss["ref"]), "alice")
+            self.assertIsNotNone(folded.design)
+            assert folded.design is not None
+            self.assertEqual(folded.design["version"], 1)
+            self.assertEqual(folded.design["missing"], [])
+
+    def test_r1_review_regressions_4col_missing_repo_list_semicolon_dup_label_and_formatted_placeholders(self) -> None:
+        # B5: 4-column stage header replacing `仓库` with `评审深度` must return structured error, never KeyError
+        bad_4col = VALID_DESIGN_PIPE_WITH_SEP.replace(
+            "| 编号 | 任务 | 完成判定 | 仓库 |\n| --- | --- | --- | --- |\n"
+            "| S-1 | 实现导出接口与脱敏 | 单测与独立评审无阻塞 | org/group/orders |",
+            "| 编号 | 任务 | 完成判定 | 评审深度 |\n| --- | --- | --- | --- |\n"
+            "| S-1 | 实现导出接口与脱敏 | 单测与独立评审无阻塞 | 标准独立实证 |",
+        )
+        for loose_tier in (None, "直行"):
+            rep_b5 = design_doc.validate_design_doc(bad_4col, tier=loose_tier)
+            self.assertFalse(rep_b5.ok)
+            self.assertIn("阶段拆分", rep_b5.missing)
+            self.assertTrue(any("仓库" in e for e in rep_b5.errors), rep_b5.errors)
+        with tempfile.TemporaryDirectory() as td:
+            f_b5 = Path(td) / "b5.md"
+            f_b5.write_text(bad_4col, encoding="utf-8")
+            buf_b5 = io.StringIO()
+            with redirect_stdout(buf_b5):
+                rc_b5 = cli.main(["design-check", "--file", str(f_b5), "--tier", "直行", "--json"])
+            self.assertEqual(rc_b5, 1)
+            self.assertFalse(json.loads(buf_b5.getvalue())["ok"])
+
+        # B6: list-item 评审深度 with semicolon inside parens succeeds; duplicate invalid+valid fails
+        list_semi = (
+            EXPLORE_STYLE_DESIGN
+            .replace("### 不做\n- 生产部署。", "### 不做\n- 生产部署。\n### 信任边界与明确不防\n- 校验外部参数，不防本机内存。")
+            .replace("仓库：xiet0104/demo。", "仓库：xiet0104/demo。评审深度：高危追加深审（#1 守门；#2 写权限）。")
+        )
+        rep_semi = design_doc.validate_design_doc(list_semi, tier="定型")
+        self.assertTrue(rep_semi.ok, rep_semi.errors)
+
+        list_dup = list_semi.replace(
+            "评审深度：高危追加深审（#1 守门；#2 写权限）。",
+            "评审深度：无效；评审深度：标准独立实证。",
+            1,
+        )
+        rep_dup = design_doc.validate_design_doc(list_dup, tier="定型")
+        self.assertFalse(rep_dup.ok)
+        self.assertIn("阶段拆分", rep_dup.missing)
+        self.assertFalse(design_doc.validate_design_doc(list_dup, tier="直行").ok)
+
+        # B7: formatted placeholders (`**待定**`, `` `TBD` ``) and finalized quote marker over `- TBD` fail strict tier
+        for formatted_ph in ("- **待定**", "- `TBD`", "- ~~todo~~"):
+            doc_ph = self._STRICT_VALID_5COL.replace(
+                "- 外部不可信输入：校验门店编码、日期范围与导出行数上限\n- 受信任本地环境：单用户本机运行目录权限不防",
+                formatted_ph,
+            )
+            rep_ph = design_doc.validate_design_doc(doc_ph, tier="定型")
+            self.assertFalse(rep_ph.ok, f"expected reject for {formatted_ph!r}")
+            self.assertEqual(rep_ph.missing, ["范围"])
+
+        raw_finalized_tbd = """# 已定稿占位安全边界
+
+## 需求目标
+实现导出。
+
+## 范围
+### 做
+- 导出功能
+### 不做
+- 暂不跨月
+
+## 安全边界
+- TBD
+
+## 验收标准
+- AC-1 正常导出
+
+## 测试期望
+| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 AC |
+| --- | --- | --- | --- | --- | --- |
+| TE-1 | 导出 | 运行导出 | 输出文件 | 单测 | AC-1 |
+
+## 阶段拆分
+| 编号 | 任务 | 完成判定 | 仓库 | 评审深度 |
+| --- | --- | --- | --- | --- |
+| S-1 | 实现导出 | 单测通过 | org/api | 标准独立实证 |
+
+## 涉及仓库
+- 主仓：org/api
+"""
+        conv_tbd = design_doc.convert_existing_design_doc(
+            raw_finalized_tbd,
+            source_link="https://wiki.example.test/tbd",
+            finalized_sections=["安全边界"],
+            tier="定型",
+        )
+        self.assertFalse(conv_tbd.validation.ok)
+        self.assertIn("范围", conv_tbd.validation.missing)
 
 
 if __name__ == "__main__":

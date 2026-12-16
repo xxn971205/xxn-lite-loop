@@ -486,11 +486,14 @@ def _evaluate_loop_cli(
                 )
             return True, "放行", ""
         if subarg == "notes":
-            if _has_flag_token(rest[1:], "--apply") and role != "搭档":
+            has_apply = _has_flag_token(rest[1:], "--apply")
+            has_add = _has_flag_token(rest[1:], "--add")
+            if (has_apply or has_add) and role != "搭档":
+                flag_label = "--add" if has_add and not has_apply else "--apply"
                 return (
                     False,
-                    f"{role or '未识别角色'}会话禁止执行 loop retro notes --apply（I5）",
-                    "复盘笔记闭环清理落盘仅允许由搭档会话或主检出/Loop 外终端执行；只读盘点请去掉 --apply",
+                    f"{role or '未识别角色'}会话禁止执行 loop retro notes {flag_label}（I5）",
+                    "复盘笔记写入落盘（--add / --apply）仅允许由搭档会话或主检出/Loop 外终端执行；只读盘点请去掉写参数",
                 )
             return True, "放行", ""
         return False, f"禁止执行未知的 loop retro 子命令 {subarg!r}", "仅允许 metrics / validate / redact / apply / notes"

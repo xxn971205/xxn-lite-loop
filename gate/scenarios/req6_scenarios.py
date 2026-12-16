@@ -359,16 +359,49 @@ TBD
     h.execute_action(bell_act)
     assert h.next(iss)["actions"] == [] and h.next(iss)["waiting"][0]["on"] == "搭档"
 
-    # Record complete valid design -> offline check rc=0, live design validation ok, then D2 auto-confirm -> open 3.1#1!
+    # Record complete valid design -> offline check rc=0 under --tier 直行 (legacy 4-col) & strict 5-col under default 定型
     f_ok = h.write_md("full_ok", FULL_DESIGN_MD)
-    proc_ok = _run_offline_cli(
+    proc_strict_reject = _run_offline_cli(
         ["design-check", "--file", str(f_ok), "--json"],
         cwd=h.dir,
         loop_home=fresh_home,
         cli_worker=h.cli_worker,
     )
+    assert proc_strict_reject.returncode == 1, proc_strict_reject.stdout + proc_strict_reject.stderr
+    strict_rej_data = json.loads(proc_strict_reject.stdout)
+    assert strict_rej_data["tier"] == "定型" and "范围" in strict_rej_data["missing"] and "阶段拆分" in strict_rej_data["missing"], strict_rej_data
+
+    proc_ok = _run_offline_cli(
+        ["design-check", "--file", str(f_ok), "--tier", "直行", "--json"],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
     assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
-    assert json.loads(proc_ok.stdout)["ok"] is True
+    ok_data = json.loads(proc_ok.stdout)
+    assert ok_data["ok"] is True and ok_data["tier"] == "直行", ok_data
+
+    strict_5col_md = (
+        FULL_DESIGN_MD
+        .replace(
+            "### 不做\n- 暂不支持跨月批量打包导出",
+            "### 不做\n- 暂不支持跨月批量打包导出\n\n### 信任边界与明确不防\n- 校验门店与日期参数，不防单用户本机运行态",
+        )
+        .replace(
+            "| 编号 | 任务 | 完成判定 | 仓库 |\n| S-1 | 导出接口与脱敏实现 | 单测通过、评审无阻塞 | xiet0104/demo |",
+            "| 编号 | 任务 | 完成判定 | 仓库 | 评审深度 |\n| --- | --- | --- | --- | --- |\n| S-1 | 导出接口与脱敏实现 | 单测通过、评审无阻塞 | xiet0104/demo | 标准独立实证 |",
+        )
+    )
+    f_strict = h.write_md("full_strict_ok", strict_5col_md)
+    proc_strict_ok = _run_offline_cli(
+        ["design-check", "--file", str(f_strict), "--json"],
+        cwd=h.dir,
+        loop_home=fresh_home,
+        cli_worker=h.cli_worker,
+    )
+    assert proc_strict_ok.returncode == 0, proc_strict_ok.stdout + proc_strict_ok.stderr
+    strict_ok_data = json.loads(proc_strict_ok.stdout)
+    assert strict_ok_data["ok"] is True and strict_ok_data["tier"] == "定型", strict_ok_data
 
     d2 = h.record_design(iss, FULL_DESIGN_MD)
     assert d2["missing"] == [] and d2["validation"]["ok"] is True and "missing_prompt" not in d2, d2

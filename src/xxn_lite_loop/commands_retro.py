@@ -27,7 +27,7 @@ from .retro_redact import (
     validate_redact_out_path,
     verify_redacted_for_outbound,
 )
-from .retro_notes import process_retro_notes
+from .retro_notes import add_retro_note, process_retro_notes
 from .retro_report import load_retro_report, validate_retro_report
 from .paths import active_loop_home
 from .schema import ValidationError
@@ -88,9 +88,8 @@ def _split_repo_dir_arg(raw: str, *, cwd: Path, allow_mapping: bool) -> tuple[st
     return None, cand_bare
 
 
-def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
-    if not repo_dir.is_dir():
-        raise ValidationError(f"--repo-dir 目录不存在或不是目录：{repo_dir}")
+def _read_git_remote_slugs(repo_dir: Path, *, fallback_path_segments: bool = False) -> tuple[list[str], str | None]:
+    """Read unique `owner/repo` slugs from `git config remote.*.url`, returning `(slugs, error_reason)`."""
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "config", "--get-regexp", r"^remote\..*\.url$"],
@@ -102,14 +101,11 @@ def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
             timeout=5.0,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        raise ValidationError(
-            f"读取 --repo-dir {repo_dir} 的 Git remote 失败：{exc}，请使用 --repo-dir <仓名>=<路径>"
-        ) from exc
+        return [], f"exec_error:{exc}"
     if proc.returncode != 0 or not proc.stdout.strip():
-        raise ValidationError(
-            f"无法从 --repo-dir {repo_dir} 推断仓库名（未检测到 Git remote），请使用 --repo-dir <仓名>=<路径>"
-        )
+        return [], "no_remote"
     slugs: list[str] = []
+    seen_low: set[str] = set()
     for line in proc.stdout.splitlines():
         parts = line.strip().split(None, 1)
         if len(parts) < 2:
@@ -117,17 +113,37 @@ def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
         url = parts[1].strip()
         parsed = forge_factory.parse_git_remote_url(url)
         if parsed is not None and parsed.repo:
-            if parsed.repo not in slugs:
+            low = parsed.repo.lower()
+            if low not in seen_low:
+                seen_low.add(low)
                 slugs.append(parsed.repo)
             continue
-        norm_u = url.replace("\\", "/").rstrip("/")
-        if norm_u.endswith(".git"):
-            norm_u = norm_u[:-4]
-        segs = [seg for seg in norm_u.split("/") if seg]
-        if len(segs) >= 2:
-            cand = f"{segs[-2]}/{segs[-1]}"
-            if cand not in slugs:
-                slugs.append(cand)
+        if fallback_path_segments:
+            norm_u = url.replace("\\", "/").rstrip("/")
+            if norm_u.endswith(".git"):
+                norm_u = norm_u[:-4]
+            segs = [seg for seg in norm_u.split("/") if seg]
+            if len(segs) >= 2:
+                cand = f"{segs[-2]}/{segs[-1]}"
+                low = cand.lower()
+                if low not in seen_low:
+                    seen_low.add(low)
+                    slugs.append(cand)
+    return slugs, None
+
+
+def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
+    if not repo_dir.is_dir():
+        raise ValidationError(f"--repo-dir 目录不存在或不是目录：{repo_dir}")
+    slugs, err = _read_git_remote_slugs(repo_dir, fallback_path_segments=True)
+    if err is not None:
+        if err.startswith("exec_error:"):
+            raise ValidationError(
+                f"读取 --repo-dir {repo_dir} 的 Git remote 失败：{err.removeprefix('exec_error:')}，请使用 --repo-dir <仓名>=<路径>"
+            )
+        raise ValidationError(
+            f"无法从 --repo-dir {repo_dir} 推断仓库名（未检测到 Git remote），请使用 --repo-dir <仓名>=<路径>"
+        )
     if not slugs:
         raise ValidationError(f"无法从 --repo-dir {repo_dir} 的 Git remote 解析仓库名，请显式传 --repo-dir <仓名>=<路径>")
     return slugs
@@ -521,7 +537,43 @@ def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argp
     return 0
 
 
+def _resolve_retro_notes_default_repo(config: dict[str, Any] | None, *, cwd: Path) -> str | None:
+    """Resolve single-repo context: explicit config with exactly 1 repo, else unique Git remote slug of cwd."""
+    if isinstance(config, dict):
+        cfg_repos: list[str] = []
+        seen_low: set[str] = set()
+        raw_repos = config.get("repos")
+        if isinstance(raw_repos, list):
+            for r in raw_repos:
+                if isinstance(r, str) and r.strip():
+                    rc = r.strip()
+                    if rc.lower() not in seen_low:
+                        seen_low.add(rc.lower())
+                        cfg_repos.append(rc)
+        raw_rcfg = config.get("repos_config")
+        if isinstance(raw_rcfg, dict):
+            for r in raw_rcfg:
+                if isinstance(r, str) and r.strip():
+                    rc = r.strip()
+                    if rc.lower() not in seen_low:
+                        seen_low.add(rc.lower())
+                        cfg_repos.append(rc)
+        if len(cfg_repos) == 1:
+            return cfg_repos[0]
+        if len(cfg_repos) > 1:
+            return None
+
+    slugs, err = _read_git_remote_slugs(cwd, fallback_path_segments=False)
+    if err is not None:
+        return None
+    return slugs[0] if len(slugs) == 1 else None
+
+
 def _format_notes_text(payload: dict[str, Any]) -> str:
+    if payload.get("action") == "add":
+        added = payload.get("added_note") or {}
+        refs = f" [{', '.join(added['issue_refs'])}]" if added.get("issue_refs") else ""
+        return f"复盘笔记已追加：{payload['path']}\n  - {added.get('id', '')}{refs}: {added.get('text', '')}"
     if not payload.get("exists"):
         return f"复盘笔记不存在：{payload['path']}（未执行写入）"
     mode_lbl = "已落盘" if payload.get("written") else ("预览（有变更，加 --apply 落盘）" if payload.get("changed") else "无变更")
@@ -544,14 +596,19 @@ def _format_notes_text(payload: dict[str, Any]) -> str:
 def cmd_retro_notes(args: argparse.Namespace) -> int:
     raw_issues = _clean_issue_args(getattr(args, "issue", None))
     apply_mode = bool(getattr(args, "apply", False))
-    if apply_mode and raw_issues:
-        raise ValidationError("--issue 只读过滤参数与 --apply 互斥，请移除 --issue 后再执行 --apply")
+    add_raw = getattr(args, "add", None)
+    add_mode = add_raw is not None
+    resolve_ids = list(getattr(args, "resolve_id", None) or [])
+    track_specs = list(getattr(args, "track_id", None) or [])
+    wontfix_ids = list(getattr(args, "wontfix_id", None) or [])
 
-    if apply_mode:
+    pre_config: dict[str, Any] | None = None
+    if apply_mode or add_mode:
         pre_config = _load_optional_explicit_config(args)
+        action_flag = "--add" if add_mode else "--apply"
         try:
             require_partner_or_outside_session(
-                action_label="loop retro notes --apply",
+                action_label=f"loop retro notes {action_flag}",
                 cwd=os.getcwd(),
                 env=os.environ,
                 config=pre_config,
@@ -561,14 +618,37 @@ def cmd_retro_notes(args: argparse.Namespace) -> int:
             msg = str(exc).replace("搭档/调度角色目录", "搭档角色目录或 Loop 根目录外终端")
             raise ValidationError(msg) from exc
 
-    payload = process_retro_notes(
-        file_path=getattr(args, "file", None),
-        issue_filter=raw_issues,
-        resolve_ids=list(getattr(args, "resolve_id", None) or []),
-        track_specs=list(getattr(args, "track_id", None) or []),
-        wontfix_ids=list(getattr(args, "wontfix_id", None) or []),
-        apply=apply_mode,
-    )
+    if add_mode:
+        if apply_mode or resolve_ids or track_specs or wontfix_ids:
+            raise ValidationError("--add 与 --apply / --resolve-id / --track-id / --wontfix-id 互斥，请分开执行")
+        if len(raw_issues) > 1:
+            raise ValidationError("--add 最多只允许搭配一个 --issue 参数")
+        if not str(add_raw).strip():
+            raise ValidationError("--add 便签内容不能为空")
+        default_repo = _resolve_retro_notes_default_repo(pre_config, cwd=Path(os.getcwd()))
+        payload = add_retro_note(
+            str(add_raw),
+            issue_ref=raw_issues[0] if raw_issues else None,
+            file_path=getattr(args, "file", None),
+            default_repo=default_repo,
+        )
+    else:
+        if apply_mode and raw_issues:
+            raise ValidationError("--issue 只读过滤参数与 --apply 互斥，请移除 --issue 后再执行 --apply")
+        default_repo = None
+        if raw_issues:
+            if pre_config is None:
+                pre_config = _load_optional_explicit_config(args)
+            default_repo = _resolve_retro_notes_default_repo(pre_config, cwd=Path(os.getcwd()))
+        payload = process_retro_notes(
+            file_path=getattr(args, "file", None),
+            issue_filter=raw_issues,
+            resolve_ids=resolve_ids,
+            track_specs=track_specs,
+            wontfix_ids=wontfix_ids,
+            apply=apply_mode,
+            default_repo=default_repo,
+        )
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:

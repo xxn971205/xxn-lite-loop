@@ -781,5 +781,362 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             self.assertEqual(lock_target.read_text(encoding="utf-8"), "untouched\n")
 
 
+class TestTE5RetroNotesAddAndBareIssueMatching(unittest.TestCase):
+    def test_add_single_repo_config_and_git_remote_normalization_and_atomic_append(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            partner_dir = home / "roles" / "搭档"
+            partner_dir.mkdir(parents=True)
+            (home / ".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["team/api"]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            notes_path = default_retro_notes_path(home)
+            env = _base_env(home, session_root=partner_dir)
+
+            # 1) Initial non-existent file: --add with bare #189 + bare #190 in body & inline code `#191`
+            rc1, out1, err1 = _run_loop_inproc(
+                [
+                    "retro", "notes",
+                    "--add", "排查 #190 并在示例 `#191` 中保留原样",
+                    "--issue", "#189",
+                    "--json",
+                ],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc1, 0, err1)
+            d1 = json.loads(out1)
+            self.assertTrue(d1["ok"])
+            self.assertEqual(d1["action"], "add")
+            self.assertTrue(d1["written"])
+            self.assertEqual(d1["default_repo"], "team/api")
+            self.assertEqual(d1["added_note"]["issue_refs"], ["team/api#189", "team/api#190"])
+            disk1 = notes_path.read_text(encoding="utf-8")
+            self.assertIn("`team/api#189` | 排查 team/api#190 并在示例 `#191` 中保留原样\n", disk1)
+
+            # 2) Append second note with numeric --issue 42 and lock timeout -> rc=3
+            with mock.patch("xxn_lite_loop.retro_notes.file_lock", side_effect=TimeoutError("lock busy")):
+                rc_to, out_to, err_to = _run_loop_inproc(
+                    ["retro", "notes", "--add", "锁超时测试", "--issue", "42", "--json"],
+                    cwd=partner_dir,
+                    env=env,
+                )
+            self.assertEqual(rc_to, 3, err_to)
+            self.assertEqual(json.loads(out_to)["exit_code"], 3)
+            self.assertEqual(notes_path.read_text(encoding="utf-8"), disk1)
+
+            rc2, out2, err2 = _run_loop_inproc(
+                ["retro", "notes", "--add", "第二条记录", "--issue", "42", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc2, 0, err2)
+            d2 = json.loads(out2)
+            self.assertEqual(d2["added_note"]["issue_refs"], ["team/api#42"])
+            self.assertEqual(len(notes_path.read_text(encoding="utf-8").splitlines()), 2)
+
+            # 3) No explicit config: infer single repo uniquely from cwd Git remote
+            home2 = root / "loop-home-git"
+            main_repo, _, _ = _init_git_repo_with_worktree(root / "gitcase", "org/solo")
+            env_git = _base_env(home2)
+            rc3, out3, err3 = _run_loop_inproc(
+                ["retro", "notes", "--add", "关联 #7 摩擦", "--issue", "#7", "--json"],
+                cwd=main_repo,
+                env=env_git,
+            )
+            self.assertEqual(rc3, 0, err3)
+            d3 = json.loads(out3)
+            self.assertEqual(d3["default_repo"], "org/solo")
+            self.assertEqual(d3["added_note"]["issue_refs"], ["org/solo#7"])
+
+    def test_add_stage_a_rejections_multirepo_and_invalid_combos_zero_disk_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            home.mkdir(parents=True)
+            outside = root / "outside"
+            outside.mkdir()
+            (home / ".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["team/api", "team/web"]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            env = _base_env(home)
+            notes_path = default_retro_notes_path(home)
+
+            bad_cases = (
+                ["retro", "notes", "--add", "   "],
+                ["retro", "notes", "--add", "互斥apply", "--apply"],
+                ["retro", "notes", "--add", "互斥resolve", "--resolve-id", "n-1234567890"],
+                ["retro", "notes", "--add", "互斥track", "--track-id", "n-1234567890=team/api#1"],
+                ["retro", "notes", "--add", "互斥wontfix", "--wontfix-id", "n-1234567890"],
+                ["retro", "notes", "--add", "多issue", "--issue", "team/api#1", "--issue", "team/web#2"],
+                ["retro", "notes", "--add", "多仓裸单号参数", "--issue", "#189"],
+                ["retro", "notes", "--add", "多仓纯数字参数", "--issue", "189"],
+                ["retro", "notes", "--add", "多仓正文裸 #189 拒绝"],
+            )
+            for argv in bad_cases:
+                with self.subTest(argv=argv):
+                    rc, _, _ = _run_loop_inproc(argv, cwd=outside, env=env)
+                    self.assertEqual(rc, 1)
+                    self.assertFalse(notes_path.exists())
+                    self.assertFalse((home / "state").exists())
+
+            # Multi-repo with fully qualified issue & bare #189 ONLY inside inline code succeeds
+            rc_ok, out_ok, err_ok = _run_loop_inproc(
+                ["retro", "notes", "--add", "代码段 `#189` 不算裸单号", "--issue", "team/api#189", "--json"],
+                cwd=outside,
+                env=env,
+            )
+            self.assertEqual(rc_ok, 0, err_ok)
+            self.assertEqual(json.loads(out_ok)["added_note"]["issue_refs"], ["team/api#189"])
+
+    def test_read_filter_matches_bare_issue_in_single_repo_and_excludes_noise(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            outside = root / "outside"
+            outside.mkdir()
+            notes_path = default_retro_notes_path(home)
+            notes_path.parent.mkdir(parents=True)
+            notes_path.write_text(
+                (
+                    "```markdown\n"
+                    "- [2026-12-10] #189 顶层围栏代码块干扰\n"
+                    "```\n"
+                    "\n"
+                    "- [2026-12-10] `team/api#189` | 全限定命中\n"
+                    "- [2026-12-10] 单仓正文裸 #189 命中\n"
+                    "- [2026-12-10] 行内代码 `#189` 干扰项\n"
+                    "- [2026-12-10] 缩进围栏干扰项\n"
+                    "  ```text\n"
+                    "  #189\n"
+                    "  ```\n"
+                    "- [2026-12-10] 他仓 other/repo#189 干扰项\n"
+                    "- [2026-12-10] 前缀数字 #1890 干扰项\n"
+                ),
+                encoding="utf-8",
+            )
+
+            # Single-repo context via config: hits full ref + standalone bare #189 (2 notes), excludes all 4 noise items
+            (home / ".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["team/api"]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            env = _base_env(home)
+            rc_s, out_s, err_s = _run_loop_inproc(
+                ["retro", "notes", "--issue", "team/api#189", "--json"],
+                cwd=outside,
+                env=env,
+            )
+            self.assertEqual(rc_s, 0, err_s)
+            ds = json.loads(out_s)
+            self.assertEqual(ds["open_count"], 2, ds)
+            texts = [n["text"] for n in ds["open_notes"]]
+            self.assertTrue(any("全限定命中" in t for t in texts))
+            self.assertTrue(any("单仓正文裸 #189 命中" in t for t in texts))
+
+            # Single-repo context querying a DIFFERENT repo does NOT match bare #189
+            rc_other, out_other, err_other = _run_loop_inproc(
+                ["retro", "notes", "--issue", "other/repo#189", "--json"],
+                cwd=outside,
+                env=env,
+            )
+            self.assertEqual(rc_other, 0, err_other)
+            do = json.loads(out_other)
+            self.assertEqual(do["open_count"], 1, do)
+            self.assertIn("他仓 other/repo#189 干扰项", do["open_notes"][0]["text"])
+
+            # Multi-repo context: bare #189 does NOT match team/api#189
+            (home / ".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["team/api", "team/web"]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            rc_m, out_m, err_m = _run_loop_inproc(
+                ["retro", "notes", "--issue", "team/api#189", "--json"],
+                cwd=outside,
+                env=env,
+            )
+            self.assertEqual(rc_m, 0, err_m)
+            dm = json.loads(out_m)
+            self.assertEqual(dm["open_count"], 1, dm)
+            self.assertIn("全限定命中", dm["open_notes"][0]["text"])
+
+    def test_add_double_layer_i5_permissions_and_symlink_rejection(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            notes_path = default_retro_notes_path(home)
+            role_dirs: dict[str, Path] = {
+                "搭档": home / "roles" / "搭档",
+                "调度": home / "roles" / "调度",
+                "巡检": home / "roles" / "巡检",
+                "阶段": home / "work" / "team+api-1" / "3.1#1" / "team+api",
+                "修复": home / "work" / "team+api-1" / "3.修-B1#1" / "team+api",
+                "复盘": home / "work" / "team+api-1" / "6#1" / "team+api",
+                "裁决": home / "work" / "team+api-1" / "裁决+1#1#1" / "team+api",
+                "跟进": home / "work" / "team+api-1" / "跟进#1" / "team+api",
+            }
+            for d in role_dirs.values():
+                d.mkdir(parents=True, exist_ok=True)
+
+            for role_name, rdir in role_dirs.items():
+                env = _base_env(home, session_root=rdir)
+                rc_g, _, _ = _run_loop_inproc(
+                    ["guard", "--", "loop", "retro", "notes", "--add", "权限检查"],
+                    cwd=rdir,
+                    env=env,
+                )
+                self.assertEqual(rc_g, 0 if role_name == "搭档" else 2, f"guard mismatch for {role_name}")
+
+                rc_c, _, _ = _run_loop_inproc(
+                    ["retro", "notes", "--add", f"{role_name}尝试写入", "--json"],
+                    cwd=rdir,
+                    env=env,
+                )
+                self.assertEqual(rc_c, 0 if role_name == "搭档" else 1, f"cli mismatch for {role_name}")
+
+            # Symlink target rejected on --add
+            secret = root / "secret.md"
+            secret.write_text("do not touch\n", encoding="utf-8")
+            if notes_path.exists():
+                notes_path.unlink()
+            try:
+                os.symlink(secret, notes_path)
+            except (OSError, NotImplementedError):
+                self.skipTest("symlink creation not supported in this environment")
+            rc_sym, _, err_sym = _run_loop_inproc(
+                ["retro", "notes", "--add", "软链拦截"],
+                cwd=role_dirs["搭档"],
+                env=_base_env(home, session_root=role_dirs["搭档"]),
+            )
+            self.assertEqual(rc_sym, 1)
+            self.assertIn("符号链接", err_sym)
+            self.assertEqual(secret.read_text(encoding="utf-8"), "do not touch\n")
+
+    def test_r1_review_regressions_multiline_closure_marker_fence_and_write_oserror_rc3(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            partner_dir = home / "roles" / "搭档"
+            partner_dir.mkdir(parents=True)
+            (home / ".loop-config.json").write_text(
+                json.dumps({"owner": "alice", "repos": ["team/api"]}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            notes_path = default_retro_notes_path(home)
+            env = _base_env(home, session_root=partner_dir)
+
+            # B1: multi-paragraph --add keeps exact ID, issue association, and clean resolve with zero residue
+            rc_b1, out_b1, err_b1 = _run_loop_inproc(
+                ["retro", "notes", "--add", "标题\n\n继续跟进 #189", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc_b1, 0, err_b1)
+            d_b1 = json.loads(out_b1)
+            added_id = d_b1["added_note"]["id"]
+            self.assertEqual(d_b1["added_note"]["issue_refs"], ["team/api#189"])
+
+            rc_q1, out_q1, err_q1 = _run_loop_inproc(
+                ["retro", "notes", "--issue", "team/api#189", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc_q1, 0, err_q1)
+            dq1 = json.loads(out_q1)
+            self.assertEqual(dq1["open_count"], 1, dq1)
+            self.assertEqual(dq1["open_notes"][0]["id"], added_id)
+
+            rc_res, _, err_res = _run_loop_inproc(
+                ["retro", "notes", "--resolve-id", added_id, "--apply", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc_res, 0, err_res)
+            self.assertEqual(notes_path.read_text(encoding="utf-8"), "")
+
+            # B2: unescaped closure marker rejected in Stage A; backtick-quoted literal succeeds and stays open
+            for bad_marker in ("标签 [已处理] 显示错误", "忽略项 [不处理]", "已转出 [已转单: team/api#99]"):
+                rc_b2, _, _ = _run_loop_inproc(
+                    ["retro", "notes", "--add", bad_marker, "--json"],
+                    cwd=partner_dir,
+                    env=env,
+                )
+                self.assertEqual(rc_b2, 1, f"expected Stage A reject for {bad_marker!r}")
+            self.assertEqual(notes_path.read_text(encoding="utf-8"), "")
+
+            rc_b2_ok, out_b2_ok, err_b2_ok = _run_loop_inproc(
+                ["retro", "notes", "--add", "标签 `[已处理]` 显示错误", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc_b2_ok, 0, err_b2_ok)
+            self.assertTrue(json.loads(out_b2_ok)["written"])
+            rc_b2_prev, out_b2_prev, _ = _run_loop_inproc(
+                ["retro", "notes", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc_b2_prev, 0)
+            self.assertEqual(json.loads(out_b2_prev)["open_count"], 1)
+            self.assertEqual(json.loads(out_b2_prev)["removed_count"], 0)
+
+            # B3: first-line fenced block keeps `#189` inside indented fence -> 0 hits on team/api#189; unclosed rejected
+            notes_path.write_text("", encoding="utf-8")
+            rc_unclosed, _, _ = _run_loop_inproc(
+                ["retro", "notes", "--add", "~~~text\n#189", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc_unclosed, 1)
+
+            rc_b3, out_b3, err_b3 = _run_loop_inproc(
+                ["retro", "notes", "--add", "~~~text\n#189\n~~~", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc_b3, 0, err_b3)
+            rc_q3, out_q3, err_q3 = _run_loop_inproc(
+                ["retro", "notes", "--issue", "team/api#189", "--json"],
+                cwd=partner_dir,
+                env=env,
+            )
+            self.assertEqual(rc_q3, 0, err_q3)
+            self.assertEqual(json.loads(out_q3)["open_count"], 0, out_q3)
+
+            # B4: Stage B OSError (ENOSPC) during atomic_write_text maps to CommitStageError rc=3 with recovery JSON
+            with mock.patch(
+                "xxn_lite_loop.retro_notes.atomic_write_text",
+                side_effect=OSError(28, "No space left on device"),
+            ):
+                rc_b4_add, out_b4_add, _ = _run_loop_inproc(
+                    ["retro", "notes", "--add", "磁盘满测试", "--json"],
+                    cwd=partner_dir,
+                    env=env,
+                )
+            self.assertEqual(rc_b4_add, 3)
+            p_b4_add = json.loads(out_b4_add)
+            self.assertEqual(p_b4_add["exit_code"], 3)
+            self.assertEqual(p_b4_add["stage"], "B")
+            self.assertIn("recovery", p_b4_add)
+
+            notes_path.write_text("- [x] 待清理\n- 保留\n", encoding="utf-8")
+            with mock.patch(
+                "xxn_lite_loop.retro_notes.atomic_write_text",
+                side_effect=OSError(28, "No space left on device"),
+            ):
+                rc_b4_app, out_b4_app, _ = _run_loop_inproc(
+                    ["retro", "notes", "--apply", "--json"],
+                    cwd=partner_dir,
+                    env=env,
+                )
+            self.assertEqual(rc_b4_app, 3)
+            p_b4_app = json.loads(out_b4_app)
+            self.assertEqual(p_b4_app["exit_code"], 3)
+            self.assertEqual(p_b4_app["stage"], "B")
+
+
 if __name__ == "__main__":
     unittest.main()
