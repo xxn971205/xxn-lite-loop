@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -1159,23 +1160,43 @@ def append_upgrade_history(
     return entry
 
 
-def _format_recovery_arg(value: str, *, platform_nt: bool | None = None) -> str:
+def _encode_b64_arg(value: str) -> str:
+    return base64.urlsafe_b64encode(value.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _decode_b64_arg(raw: str) -> str:
+    token = raw.strip()
+    if not token or not re.fullmatch(r"[A-Za-z0-9_-]+={0,2}", token):
+        raise ValueError("非法的 --history-path-b64 编码")
+    pad = "=" * (-len(token) % 4)
+    try:
+        decoded = base64.urlsafe_b64decode((token + pad).encode("ascii")).decode("utf-8")
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"解码 --history-path-b64 失败: {exc}") from exc
+    if not decoded.strip():
+        raise ValueError("--history-path-b64 解码结果不能为空")
+    return decoded
+
+
+def _try_cross_platform_shell_arg(value: str) -> str | None:
     if not value:
         return "''"
-    if _SAFE_BARE_ARG_RE.fullmatch(value) and not value.startswith("-"):
+    if value.startswith("-"):
+        return None
+    if _SAFE_BARE_ARG_RE.fullmatch(value):
         return value
-    if not any(ch in value for ch in ("'", "\r", "\n", *_PS_SMART_SINGLE_QUOTES)):
+    if not any(ch in value for ch in ("'", '"', "\r", "\n", *_PS_SMART_SINGLE_QUOTES, *_PS_SMART_DOUBLE_QUOTES)):
         return f"'{value}'"
     if not any(ch in value for ch in ('"', "$", "`", "\\", "!", "\r", "\n", *_PS_SMART_DOUBLE_QUOTES)):
         return f'"{value}"'
-    is_nt = (os.name == "nt") if platform_nt is None else platform_nt
-    if is_nt:
-        escaped = value
-        for quote_ch in ("'", *_PS_SMART_SINGLE_QUOTES):
-            if quote_ch in escaped:
-                escaped = escaped.replace(quote_ch, quote_ch + quote_ch)
-        return f"'{escaped}'"
-    return shlex.quote(value)
+    return None
+
+
+def _require_cross_platform_shell_arg(name: str, value: str) -> str:
+    quoted = _try_cross_platform_shell_arg(value)
+    if quoted is None:
+        raise ValueError(f"参数 {name} 包含无法跨 POSIX/PowerShell 统一引用的字符: {value!r}")
+    return quoted
 
 
 def build_recovery_command(
@@ -1184,8 +1205,13 @@ def build_recovery_command(
     upgraded_at: str,
     from_sha: str,
     to_sha: str,
-    platform_nt: bool | None = None,
 ) -> str:
+    raw_history = str(history_path)
+    quoted_history = _try_cross_platform_shell_arg(raw_history)
+    if quoted_history is not None:
+        history_args = ("--history-path", quoted_history)
+    else:
+        history_args = ("--history-path-b64", _encode_b64_arg(raw_history))
     parts = (
         "uv",
         "run",
@@ -1193,14 +1219,13 @@ def build_recovery_command(
         "python",
         "gate/self_host_upgrade.py",
         "record-history",
-        "--history-path",
-        _format_recovery_arg(str(history_path), platform_nt=platform_nt),
+        *history_args,
         "--upgraded-at",
-        _format_recovery_arg(upgraded_at, platform_nt=platform_nt),
+        _require_cross_platform_shell_arg("--upgraded-at", upgraded_at),
         "--from-sha",
-        _format_recovery_arg(from_sha, platform_nt=platform_nt),
+        _require_cross_platform_shell_arg("--from-sha", from_sha),
         "--to-sha",
-        _format_recovery_arg(to_sha, platform_nt=platform_nt),
+        _require_cross_platform_shell_arg("--to-sha", to_sha),
     )
     return " ".join(parts)
 
@@ -1568,6 +1593,11 @@ def build_parser() -> argparse.ArgumentParser:
     target_group = rec.add_mutually_exclusive_group()
     target_group.add_argument("--history-path", default=None, help="显式指定 cli-upgrade-history.jsonl 路径")
     target_group.add_argument(
+        "--history-path-b64",
+        default=None,
+        help="以 URL-safe Base64 传入 cli-upgrade-history.jsonl 路径（用于含冲突引号与特殊字符的路径）",
+    )
+    target_group.add_argument(
         "--loop-home",
         default=None,
         help="显式指定 Loop 根目录（默认读取 XXN_LOOP_HOME 或 ~/.xxn-loop）",
@@ -1637,7 +1667,9 @@ def main(
         entry: dict[str, str] | None = None
         history_path_str = ""
         try:
-            if args.history_path is not None:
+            if args.history_path_b64 is not None:
+                target_history = _expand_user_with_env(_decode_b64_arg(str(args.history_path_b64)), env_map)
+            elif args.history_path is not None:
                 raw_hp = str(args.history_path)
                 if not raw_hp.strip():
                     raise ValueError("--history-path 不能为空")

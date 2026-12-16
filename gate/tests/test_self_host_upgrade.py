@@ -1015,75 +1015,95 @@ class TestSelfHostUpgrade(unittest.TestCase):
         ts = "2026-12-17T05:30:00+08:00"
 
         cross_cases = [
-            ("posix_simple", "/tmp/loop-home/state/cli-upgrade-history.jsonl", False, True),
-            ("posix_space_and_meta", "/tmp/home with space & $VAR (1)/state/cli-upgrade-history.jsonl", False, True),
-            ("posix_apostrophe", "/tmp/o'brien/state/cli-upgrade-history.jsonl", False, True),
-            ("win_space", r"C:\Users\Alice Smith\.xxn-loop\state\cli-upgrade-history.jsonl", True, True),
-            ("win_apostrophe", r"C:\Users\O'Brien\.xxn-loop\state\cli-upgrade-history.jsonl", True, False),
+            ("posix_simple", "/tmp/loop-home/state/cli-upgrade-history.jsonl", False),
+            ("posix_space_and_meta", "/tmp/home with space & $VAR (1)/state/cli-upgrade-history.jsonl", False),
+            ("posix_apostrophe", "/tmp/o'brien/state/cli-upgrade-history.jsonl", False),
+            ("posix_apostrophe_and_dollar", "/tmp/O'Brien $HOME/state/cli-upgrade-history.jsonl", True),
+            ("posix_double_quote", '/tmp/foo "bar"/state/cli-upgrade-history.jsonl', True),
+            ("win_space", r"C:\Users\Alice Smith\.xxn-loop\state\cli-upgrade-history.jsonl", False),
+            ("win_apostrophe", r"C:\Users\O'Brien\.xxn-loop\state\cli-upgrade-history.jsonl", True),
+            ("win_apostrophe_and_dollar", r"C:\Users\O'Brien $HOME\.xxn-loop\state\cli-upgrade-history.jsonl", True),
         ]
-        for label, raw_path, is_nt, check_posix in cross_cases:
+        for label, raw_path, uses_b64 in cross_cases:
             with self.subTest(case=label):
                 cmd = shu.build_recovery_command(
                     Path(raw_path),
                     upgraded_at=ts,
                     from_sha=sha1,
                     to_sha=sha2,
-                    platform_nt=is_nt,
                 )
                 self.assertNotIn(" -c ", cmd)
                 self.assertNotIn("'\"'\"'", cmd)
-                expected_tokens = [
-                    "uv",
-                    "run",
-                    "--locked",
-                    "python",
-                    "gate/self_host_upgrade.py",
-                    "record-history",
-                    "--history-path",
-                    raw_path,
-                    "--upgraded-at",
-                    ts,
-                    "--from-sha",
-                    sha1,
-                    "--to-sha",
-                    sha2,
-                ]
-                self.assertEqual(_parse_powershell_native_command(cmd), expected_tokens)
-                if check_posix:
-                    self.assertEqual(shlex.split(cmd), expected_tokens)
+                ps_tokens = _parse_powershell_native_command(cmd)
+                sh_tokens = shlex.split(cmd)
+                self.assertEqual(ps_tokens, sh_tokens)
+                self.assertEqual(
+                    ps_tokens[:6],
+                    ["uv", "run", "--locked", "python", "gate/self_host_upgrade.py", "record-history"],
+                )
+                if uses_b64:
+                    self.assertEqual(ps_tokens[6], "--history-path-b64")
+                    self.assertEqual(shu._decode_b64_arg(ps_tokens[7]), raw_path)
+                else:
+                    self.assertEqual(ps_tokens[6], "--history-path")
+                    self.assertEqual(ps_tokens[7], raw_path)
+                self.assertEqual(
+                    ps_tokens[8:],
+                    ["--upgraded-at", ts, "--from-sha", sha1, "--to-sha", sha2],
+                )
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            apos_dir = root / "o'brien home" / "state"
-            apos_history = apos_dir / "cli-upgrade-history.jsonl"
-            first_entry = shu.append_upgrade_history(
-                apos_history,
-                upgraded_at="2026-12-16T10:00:00+08:00",
-                from_sha="unknown",
-                to_sha=sha1,
-            )
-            apos_cmd = shu.build_recovery_command(
-                apos_history,
-                upgraded_at=ts,
-                from_sha=sha1,
-                to_sha=sha2,
-            )
-            for shell_name, shell_proc in _run_recovery_in_host_shells(apos_cmd):
-                with self.subTest(shell=shell_name):
+            for dir_name in ("o'brien home", "O'Brien $HOME"):
+                with self.subTest(path_dir=dir_name):
+                    target_history = root / dir_name / "state" / "cli-upgrade-history.jsonl"
+                    first_entry = shu.append_upgrade_history(
+                        target_history,
+                        upgraded_at="2026-12-16T10:00:00+08:00",
+                        from_sha="unknown",
+                        to_sha=sha1,
+                    )
+                    initial_bytes = target_history.read_bytes()
+                    cmd = shu.build_recovery_command(
+                        target_history,
+                        upgraded_at=ts,
+                        from_sha=sha1,
+                        to_sha=sha2,
+                    )
+                    ps_tokens = _parse_powershell_native_command(cmd)
+                    ps_proc = subprocess.run(
+                        [sys.executable, *ps_tokens[4:]],
+                        cwd=str(REPO_ROOT),
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        check=False,
+                    )
                     self.assertEqual(
-                        shell_proc.returncode,
+                        ps_proc.returncode,
                         0,
-                        f"{shell_name} apostrophe path failed: stderr={shell_proc.stderr!r}\ncmd={apos_cmd}",
+                        f"PowerShell-parsed execution failed for {dir_name!r}: stderr={ps_proc.stderr!r}\ncmd={cmd}",
                     )
-                    lines = [json.loads(line) for line in apos_history.read_text(encoding="utf-8").splitlines()]
                     self.assertEqual(
-                        lines,
-                        [
-                            first_entry,
-                            {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2},
-                        ],
+                        [json.loads(line) for line in target_history.read_text(encoding="utf-8").splitlines()],
+                        [first_entry, {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2}],
                     )
-                    apos_history.write_text(json.dumps(first_entry) + "\n", encoding="utf-8")
+                    target_history.write_bytes(initial_bytes)
+                    for shell_name, shell_proc in _run_recovery_in_host_shells(cmd):
+                        with self.subTest(shell=shell_name):
+                            self.assertEqual(
+                                shell_proc.returncode,
+                                0,
+                                f"{shell_name} failed for {dir_name!r}: stderr={shell_proc.stderr!r}\ncmd={cmd}",
+                            )
+                            lines = [json.loads(line) for line in target_history.read_text(encoding="utf-8").splitlines()]
+                            self.assertEqual(
+                                lines,
+                                [first_entry, {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2}],
+                            )
+                            target_history.write_bytes(initial_bytes)
+
+            apos_history = root / "o'brien home" / "state" / "cli-upgrade-history.jsonl"
 
             rc_blank, out_blank, _ = _run_main_captured(
                 [
@@ -1101,6 +1121,23 @@ class TestSelfHostUpgrade(unittest.TestCase):
             )
             self.assertEqual(rc_blank, 1, out_blank)
             self.assertFalse(json.loads(out_blank)["ok"])
+
+            rc_bad_b64, out_bad_b64, _ = _run_main_captured(
+                [
+                    "record-history",
+                    "--json",
+                    "--history-path-b64",
+                    "!!!not-base64!!!",
+                    "--upgraded-at",
+                    ts,
+                    "--from-sha",
+                    sha1,
+                    "--to-sha",
+                    sha2,
+                ]
+            )
+            self.assertEqual(rc_bad_b64, 1, out_bad_b64)
+            self.assertFalse(json.loads(out_bad_b64)["ok"])
 
             lock_path = apos_history.parent / shu.HISTORY_LOCK_NAME
             with shu._exclusive_lock(lock_path):
