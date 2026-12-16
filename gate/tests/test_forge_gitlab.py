@@ -2067,6 +2067,77 @@ class TestGitLabRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
         with self.assertRaises(ForgeAuthError):
             fg_err.list_loop_issues(["g/r1"], "alice", include_comments=True)
 
+    def test_te4_gitlab_list_loop_issues_mixed_4_plus_1_and_serial_process_cap(self) -> None:
+        server = _OfflineGitLabServer(host="gitlab.example.com", scheme="https", auth_user="alice")
+        orig_runner = server.runner
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        r1_notes_active = 0
+        four_in_flight = threading.Event()
+        release = threading.Event()
+        armed = False
+
+        def wrapped(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal active, peak, r1_notes_active
+            if armed and cmd[:2] == ["glab", "api"]:
+                _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                if m == "GET" and "/issues" in ep:
+                    is_r1_note = ep.startswith("projects/g%2Fr1/issues/") and "/notes" in ep
+                    with lock:
+                        active += 1
+                        peak = max(peak, active)
+                        if is_r1_note:
+                            r1_notes_active += 1
+                            if r1_notes_active == 4:
+                                four_in_flight.set()
+                    try:
+                        if is_r1_note:
+                            self.assertTrue(release.wait(timeout=3.0))
+                        else:
+                            time.sleep(0.01)
+                    finally:
+                        with lock:
+                            active -= 1
+            return orig_runner(cmd, **kwargs)
+
+        forge = GitLabForge(host="gitlab.example.com", owner="alice", runner=wrapped, base_env={}, retry_sleep=lambda _: None)
+        serial_forge = GitLabForge(host="gitlab.example.com", owner="alice", runner=wrapped, base_env={}, retry_sleep=lambda _: None)
+        serial_forge.self_hydrated_prs = True  # type: ignore[attr-defined]
+
+        r1_refs: list[str] = []
+        for idx in range(4):
+            iss = forge.create_issue("g/r1", f"GL-R1-{idx}", "b", "alice", labels=["loop"])
+            forge.add_comment(iss["ref"], f"n1-{idx}", author="alice")
+            r1_refs.append(iss["ref"])
+        r2_iss = forge.create_issue("g/r2", "GL-R2-0", "b", "alice", labels=["loop"])
+        forge.add_comment(r2_iss["ref"], "n2-0", author="alice")
+
+        armed = True
+        out_a: list[dict[str, Any]] = []
+        out_b: list[dict[str, Any]] = []
+        out_c: list[dict[str, Any]] = []
+
+        ta = threading.Thread(target=lambda: out_a.extend(forge.list_loop_issues(["g/r1"], "alice", include_comments=True)))
+        ta.start()
+        self.assertTrue(four_in_flight.wait(timeout=3.0))
+        tb = threading.Thread(target=lambda: out_b.extend(forge.list_loop_issues(["g/r2"], "alice", include_comments=True)))
+        tc = threading.Thread(target=lambda: out_c.extend(serial_forge.list_loop_issues(["g/r2"], "alice", include_comments=True)))
+        tb.start()
+        tc.start()
+        time.sleep(0.05)
+        release.set()
+        for t in (ta, tb, tc):
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual([i["ref"] for i in out_a], r1_refs)
+        self.assertEqual([i["ref"] for i in out_b], [r2_iss["ref"]])
+        self.assertEqual([i["ref"] for i in out_c], [r2_iss["ref"]])
+        self.assertEqual(out_b[0]["comments"][0]["body"], "n2-0")
+        self.assertEqual(out_c[0]["comments"][0]["body"], "n2-0")
+        self.assertEqual(peak, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

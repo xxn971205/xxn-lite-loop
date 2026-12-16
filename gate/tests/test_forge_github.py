@@ -2327,6 +2327,101 @@ class TestGitHubRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
         with self.assertRaises(ForgeAuthError):
             forge_err.list_loop_issues(["o/r1"], "alice", include_comments=True)
 
+    def test_te4_github_list_loop_issues_mixed_4_plus_1_and_serial_process_cap(self) -> None:
+        server = MockGitHubServer()
+        forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+        serial_forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+        serial_forge.self_hydrated_prs = True  # type: ignore[attr-defined]
+
+        r1_refs: list[str] = []
+        for idx in range(4):
+            iss = forge.create_issue("o/r1", f"R1-{idx}", "b", "alice", labels=["loop"])
+            forge.add_comment(iss["ref"], f"c1-{idx}", author="alice")
+            r1_refs.append(iss["ref"])
+        r2_iss = forge.create_issue("o/r2", "R2-0", "b", "alice", labels=["loop"])
+        forge.add_comment(r2_iss["ref"], "c2-0", author="alice")
+
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        r1_comments_active = 0
+        four_in_flight = threading.Event()
+        release = threading.Event()
+
+        def handler(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            nonlocal active, peak, r1_comments_active
+            del b, env
+            if m == "GET" and "/issues" in ep:
+                is_r1_comment = ep.startswith("repos/o/r1/issues/") and "/comments" in ep
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                    if is_r1_comment:
+                        r1_comments_active += 1
+                        if r1_comments_active == 4:
+                            four_in_flight.set()
+                try:
+                    if is_r1_comment:
+                        self.assertTrue(release.wait(timeout=3.0))
+                    else:
+                        time.sleep(0.01)
+                finally:
+                    with lock:
+                        active -= 1
+            return None
+
+        server.custom_handler = handler
+        out_a: list[dict[str, Any]] = []
+        out_b: list[dict[str, Any]] = []
+        out_c: list[dict[str, Any]] = []
+
+        ta = threading.Thread(target=lambda: out_a.extend(forge.list_loop_issues(["o/r1"], "alice", include_comments=True)))
+        ta.start()
+        self.assertTrue(four_in_flight.wait(timeout=3.0))
+        tb = threading.Thread(target=lambda: out_b.extend(forge.list_loop_issues(["o/r2"], "alice", include_comments=True)))
+        tc = threading.Thread(target=lambda: out_c.extend(serial_forge.list_loop_issues(["o/r2"], "alice", include_comments=True)))
+        tb.start()
+        tc.start()
+        time.sleep(0.05)
+        release.set()
+        for t in (ta, tb, tc):
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual([i["ref"] for i in out_a], r1_refs)
+        self.assertEqual([i["ref"] for i in out_b], [r2_iss["ref"]])
+        self.assertEqual([i["ref"] for i in out_c], [r2_iss["ref"]])
+        self.assertEqual(out_b[0]["comments"][0]["body"], "c2-0")
+        self.assertEqual(out_c[0]["comments"][0]["body"], "c2-0")
+        self.assertEqual(peak, 4)
+
+        # Single-repo MultiRepoForge (len=1 -> GitHubForge len=1 -> 4 comments) preserves 4-way concurrency
+        m_lock = threading.Lock()
+        m_active = 0
+        m_peak = 0
+        m_barrier = threading.Barrier(4, timeout=3.0)
+        cfg = {"owner": "alice", "repos": ["o/r1"], "forge": "github"}
+        router, _ = create_multi_repo_forge(cfg, default_forge="github", runner=server, base_env={}, retry_sleep=lambda _: None)
+
+        def single_repo_router_handler(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            nonlocal m_active, m_peak
+            del b, env
+            if m == "GET" and ep.startswith("repos/o/r1/issues/") and "/comments" in ep:
+                with m_lock:
+                    m_active += 1
+                    m_peak = max(m_peak, m_active)
+                try:
+                    m_barrier.wait()
+                finally:
+                    with m_lock:
+                        m_active -= 1
+            return None
+
+        server.custom_handler = single_repo_router_handler
+        routed = router.list_loop_issues(["o/r1"], "alice", include_comments=True)
+        self.assertEqual([i["ref"] for i in routed], r1_refs)
+        self.assertEqual(m_peak, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

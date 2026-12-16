@@ -1222,6 +1222,139 @@ class TestReadonlyGetRetryAndBoundedConcurrency(unittest.TestCase):
         self.assertGreaterEqual(proc_peak, 2)
         self.assertLessEqual(proc_peak, 4)
 
+    def test_te4_run_readonly_bounded_mixed_single_serial_and_nested_fanout_budget(self) -> None:
+        # 1. 4-way parallel + 1-item direct + enabled=False serial mixed calls share one <= 4 process cap
+        for mode in ("single_item", "enabled_false"):
+            with self.subTest(mixed_mode=mode):
+                lock = threading.Lock()
+                active = 0
+                peak = 0
+                four_paused = threading.Event()
+                release = threading.Event()
+                b_tids: list[int] = []
+                b_thread_ident: list[int] = []
+                res_a: list[int] = []
+                res_b: list[int] = []
+
+                def work(val: int) -> int:
+                    nonlocal active, peak
+                    with lock:
+                        active += 1
+                        peak = max(peak, active)
+                        if active == 4 and val < 4:
+                            four_paused.set()
+                    try:
+                        if val < 4:
+                            self.assertTrue(release.wait(timeout=3.0))
+                        else:
+                            b_tids.append(threading.get_ident())
+                            time.sleep(0.01)
+                        return val * 10
+                    finally:
+                        with lock:
+                            active -= 1
+
+                def caller_a() -> None:
+                    res_a.extend(run_readonly_bounded([0, 1, 2, 3], work))
+
+                def caller_b() -> None:
+                    b_thread_ident.append(threading.get_ident())
+                    if mode == "single_item":
+                        res_b.extend(run_readonly_bounded([9], work))
+                    else:
+                        res_b.extend(run_readonly_bounded([10, 11], work, enabled=False))
+
+                ta = threading.Thread(target=caller_a)
+                ta.start()
+                self.assertTrue(four_paused.wait(timeout=3.0))
+                tb = threading.Thread(target=caller_b)
+                tb.start()
+                time.sleep(0.05)
+                release.set()
+                ta.join(timeout=5.0)
+                tb.join(timeout=5.0)
+                self.assertFalse(ta.is_alive())
+                self.assertFalse(tb.is_alive())
+                self.assertEqual(res_a, [0, 10, 20, 30])
+                expected_b = [90] if mode == "single_item" else [100, 110]
+                self.assertEqual(res_b, expected_b)
+                self.assertEqual(b_tids, [b_thread_ident[0]] * len(expected_b))
+                self.assertEqual(peak, 4)
+
+        # 2. Single-item outer -> 4-item inner fan-out keeps full 4-way concurrency (does not serialize or cap at 3)
+        inner_lock = threading.Lock()
+        inner_active = 0
+        inner_peak = 0
+        inner_barrier = threading.Barrier(4, timeout=3.0)
+
+        def inner_work(y: int) -> int:
+            nonlocal inner_active, inner_peak
+            with inner_lock:
+                inner_active += 1
+                inner_peak = max(inner_peak, inner_active)
+            try:
+                inner_barrier.wait()
+                return y + 1
+            finally:
+                with inner_lock:
+                    inner_active -= 1
+
+        single_outer_out = run_readonly_bounded([0], lambda _: run_readonly_bounded([1, 2, 3, 4], inner_work))
+        self.assertEqual(single_outer_out, [[2, 3, 4, 5]])
+        self.assertEqual(inner_peak, 4)
+
+        # 3. 4 concurrent single-item outer callers entering 4-item inner fan-outs: zero deadlock and peak <= 4
+        fan_lock = threading.Lock()
+        fan_active = 0
+        fan_peak = 0
+        fan_start = threading.Event()
+        fan_results: list[list[list[int]]] = [[] for _ in range(4)]
+
+        def fan_inner(val: int) -> int:
+            nonlocal fan_active, fan_peak
+            with fan_lock:
+                fan_active += 1
+                fan_peak = max(fan_peak, fan_active)
+            try:
+                time.sleep(0.015)
+                return val
+            finally:
+                with fan_lock:
+                    fan_active -= 1
+
+        def fan_caller(slot: int) -> None:
+            fan_start.wait()
+            fan_results[slot] = run_readonly_bounded(
+                [slot],
+                lambda s: run_readonly_bounded([s * 10 + j for j in range(4)], fan_inner),
+            )
+
+        threads = [threading.Thread(target=fan_caller, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        fan_start.set()
+        for t in threads:
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(fan_results, [[[i * 10 + j for j in range(4)]] for i in range(4)])
+        self.assertGreaterEqual(fan_peak, 2)
+        self.assertLessEqual(fan_peak, 4)
+
+        # 4. Exception inside single-item outer -> inner fan-out releases all slots cleanly (4-way barrier still passes)
+        def boom_inner(val: int) -> int:
+            if val == 0:
+                raise RuntimeError("boom-0")
+            return val
+
+        with self.assertRaisesRegex(RuntimeError, "boom-0"):
+            run_readonly_bounded([0], lambda _: run_readonly_bounded([0, 1, 2, 3], boom_inner))
+
+        verify_barrier = threading.Barrier(4, timeout=3.0)
+        self.assertEqual(
+            run_readonly_bounded([0, 1, 2, 3], lambda x: (verify_barrier.wait(), x)[1]),
+            [0, 1, 2, 3],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
