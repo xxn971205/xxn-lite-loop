@@ -6,6 +6,7 @@ import argparse
 import io
 import json
 import os
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -774,6 +775,60 @@ class TestCrossLayerBoundedConcurrencyAndSpeedup(unittest.TestCase):
         self._env_patch.stop()
         self.tmp.cleanup()
 
+    def _measure_bounded_speedup(
+        self,
+        forge: _DelayedControlPlaneForge,
+        run_parallel: Any,
+        run_serial: Any,
+        *,
+        expected_calls_attr: str,
+        expected_calls: int,
+        nominal_serial_seconds: float,
+        min_parallel_seconds: float,
+        rounds: int = 3,
+        label: str,
+        after_parallel: Any | None = None,
+    ) -> tuple[Any, Any]:
+        par_runs: list[float] = []
+        ser_runs: list[float] = []
+        par_peaks: list[int] = []
+        par_out: Any = None
+        ser_out: Any = None
+        for _ in range(rounds):
+            forge.reset_metrics(barrier_count=4)
+            t0 = time.monotonic()
+            par_out = run_parallel()
+            par_runs.append(time.monotonic() - t0)
+            self.assertGreaterEqual(forge.peak, 2, f"{label}: expected peak >= 2, got {forge.peak}")
+            self.assertLessEqual(forge.peak, 4, f"{label}: expected peak <= 4, got {forge.peak}")
+            self.assertEqual(getattr(forge, expected_calls_attr), expected_calls)
+            par_peaks.append(forge.peak)
+            if after_parallel is not None:
+                after_parallel(par_out)
+
+            forge.reset_metrics(barrier_count=0)
+            t1 = time.monotonic()
+            ser_out = run_serial()
+            ser_runs.append(time.monotonic() - t1)
+            self.assertEqual(forge.peak, 1, f"{label}: serial baseline must have peak == 1")
+            self.assertEqual(getattr(forge, expected_calls_attr), expected_calls)
+            self.assertEqual(par_out, ser_out)
+
+        par_med = statistics.median(par_runs)
+        ser_med = statistics.median(ser_runs)
+        measured_speedup = ser_med / max(par_med, 1e-6)
+        nominal_speedup = nominal_serial_seconds / max(par_med, 1e-6)
+        diag = (
+            f"{label}: measured={measured_speedup:.2f}x, nominal={nominal_speedup:.2f}x, "
+            f"par_med={par_med:.4f}s (runs={[round(x, 4) for x in par_runs]}), "
+            f"ser_med={ser_med:.4f}s (runs={[round(x, 4) for x in ser_runs]}), peaks={par_peaks}"
+        )
+        self.assertGreaterEqual(ser_med, nominal_serial_seconds * 0.9, f"serial under-ran fixed delay: {diag}")
+        self.assertGreaterEqual(par_med, min_parallel_seconds * 0.9, f"parallel under-ran 4-worker floor: {diag}")
+        self.assertGreaterEqual(measured_speedup, 2.0, f"expected >=2x speedup: {diag}")
+        self.assertLessEqual(nominal_speedup, 4.5, f"unexpected speedup beyond 4-worker limit: {diag}")
+        return par_out, ser_out
+
     def test_te4_single_issue_multi_pr_hydration_peak_order_error_and_speedup(self) -> None:
         """TE-4: Single-issue multi-PR hydration achieves 2 <= peak <= 4, 2x-4x speedup vs serial,
         exact sorted dict key order under out-of-order completion, and deterministic index-0 error replay."""
@@ -794,7 +849,6 @@ class TestCrossLayerBoundedConcurrencyAndSpeedup(unittest.TestCase):
             }
             for i in range(1, 5)
         }
-        # Reverse delays so 3.4 finishes fastest and 3.1 finishes slowest
         fixed_delay = 0.06
         forge = _DelayedControlPlaneForge(
             issues_by_repo={"o/r": [raw_issue]},
@@ -803,29 +857,60 @@ class TestCrossLayerBoundedConcurrencyAndSpeedup(unittest.TestCase):
             barrier_count=4,
         )
 
-        # Parallel timed run (4 PRs * 0.06s -> ~0.06s)
-        t0 = time.monotonic()
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            par_hyd = hydrate_issue_prs(forge, raw_issue, "alice", write_log=self.wl)
-        par_elapsed = time.monotonic() - t0
-        self.assertGreaterEqual(forge.peak, 2)
-        self.assertLessEqual(forge.peak, 4)
-        self.assertEqual(forge.get_pr_calls, 4)
+        def _run_par() -> dict[str, Any]:
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                return hydrate_issue_prs(forge, raw_issue, "alice", write_log=self.wl)
+
+        def _run_ser() -> dict[str, Any]:
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with mock.patch(
+                    "xxn_lite_loop.pr_hydration.run_readonly_bounded",
+                    side_effect=lambda items, fn, **kw: [fn(x) for x in items],
+                ):
+                    return hydrate_issue_prs(forge, raw_issue, "alice", write_log=self.wl)
+
+        par_hyd, _ = self._measure_bounded_speedup(
+            forge,
+            _run_par,
+            _run_ser,
+            expected_calls_attr="get_pr_calls",
+            expected_calls=4,
+            nominal_serial_seconds=4 * fixed_delay,
+            min_parallel_seconds=fixed_delay,
+            label="single_issue_multi_pr",
+        )
         self.assertEqual(list(par_hyd["prs"].keys()), ["3.1#1", "3.2#1", "3.3#1", "3.4#1"])
 
-        # Serial baseline on identical fixed-delay stub (4 PRs * 0.06s -> >= 0.24s)
-        forge.reset_metrics(barrier_count=0)
-        t1 = time.monotonic()
+        # >4 PRs on a single issue still respect the 4-worker cap
+        six_units = [(f"3.{i}", "o/r") for i in range(1, 7)]
+        raw_six = _make_raw_issue("o/r", 2, unit_specs=six_units)
+        six_ref = raw_six["ref"]
+        six_base = raw_six["baseline_branch"]
+        six_prs = {
+            (six_ref, f"3.{i}#1"): {
+                "pr": f"o/r#{20 + i}",
+                "repo": "o/r",
+                "head": f"{i}" * 40,
+                "head_branch": f"loopwork/o+r-2-3.{i}-r1",
+                "base_branch": six_base,
+                "state": "open",
+                "merged": False,
+                "body": f"Loop: {six_ref}",
+            }
+            for i in range(1, 7)
+        }
+        forge_six = _DelayedControlPlaneForge(
+            issues_by_repo={"o/r": [raw_six]},
+            prs_by_key=six_prs,
+            delay_seconds=0.02,
+            barrier_count=4,
+        )
         with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            with mock.patch("xxn_lite_loop.pr_hydration.run_readonly_bounded", side_effect=lambda items, fn, **kw: [fn(x) for x in items]):
-                ser_hyd = hydrate_issue_prs(forge, raw_issue, "alice", write_log=self.wl)
-        ser_elapsed = time.monotonic() - t1
-        self.assertEqual(forge.peak, 1)
-        self.assertEqual(forge.get_pr_calls, 4)
-        self.assertEqual(par_hyd, ser_hyd)
-        speedup = ser_elapsed / max(par_elapsed, 1e-6)
-        self.assertGreaterEqual(speedup, 2.0, f"expected >=2x speedup, got {speedup:.2f}x (ser={ser_elapsed:.3f}s, par={par_elapsed:.3f}s)")
-        self.assertLessEqual(speedup, 4.5, f"unexpected speedup beyond 4-worker limit: {speedup:.2f}x")
+            six_hyd = hydrate_issue_prs(forge_six, raw_six, "alice", write_log=self.wl)
+        self.assertEqual(forge_six.get_pr_calls, 6)
+        self.assertGreaterEqual(forge_six.peak, 2)
+        self.assertLessEqual(forge_six.peak, 4)
+        self.assertEqual(list(six_hyd["prs"].keys()), [f"3.{i}#1" for i in range(1, 7)])
 
         # Out-of-order completion still preserves exact sorted key order
         forge_ooo = _DelayedControlPlaneForge(
@@ -930,42 +1015,47 @@ class TestCrossLayerBoundedConcurrencyAndSpeedup(unittest.TestCase):
             for i in range(1, 5)
         }
 
+        fixed_delay = 0.06
         forge = _DelayedControlPlaneForge(
             issues_by_repo={"o/r1": [raw_with_pref]},
             prs_by_key=prs_by_key,
             mainline_by_repo=mainline_by_repo,
-            delay_seconds=0.06,
+            delay_seconds=fixed_delay,
             barrier_count=4,
         )
-        t0 = time.monotonic()
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            par_hyd = hydrate_issue_prs(
-                forge, raw_with_pref, "alice", write_log=self.wl,
-                force_mainline_check=True, readonly_skip_merged_prs=True,
-            )
-        par_elapsed = time.monotonic() - t0
-        self.assertEqual(forge.get_pr_calls, 0)
-        self.assertEqual(forge.mainline_calls, 4)
-        self.assertGreaterEqual(forge.peak, 2)
-        self.assertLessEqual(forge.peak, 4)
-        self.assertEqual(list(par_hyd["mainline_evidence"].keys()), repos)
-        self.assertEqual(list(par_hyd["mainline_status"]["repos"].keys()), repos)
-        self.assertTrue(par_hyd["mainline_status"]["verified"])
 
-        forge.reset_metrics(barrier_count=0)
-        t1 = time.monotonic()
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            with mock.patch("xxn_lite_loop.pr_hydration.run_readonly_bounded", side_effect=lambda items, fn, **kw: [fn(x) for x in items]):
-                ser_hyd = hydrate_issue_prs(
+        def _run_ml_par() -> dict[str, Any]:
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                return hydrate_issue_prs(
                     forge, raw_with_pref, "alice", write_log=self.wl,
                     force_mainline_check=True, readonly_skip_merged_prs=True,
                 )
-        ser_elapsed = time.monotonic() - t1
-        self.assertEqual(forge.peak, 1)
-        self.assertEqual(par_hyd, ser_hyd)
-        speedup = ser_elapsed / max(par_elapsed, 1e-6)
-        self.assertGreaterEqual(speedup, 2.0, f"expected >=2x mainline speedup, got {speedup:.2f}x")
-        self.assertLessEqual(speedup, 4.5, f"unexpected speedup: {speedup:.2f}x")
+
+        def _run_ml_ser() -> dict[str, Any]:
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with mock.patch(
+                    "xxn_lite_loop.pr_hydration.run_readonly_bounded",
+                    side_effect=lambda items, fn, **kw: [fn(x) for x in items],
+                ):
+                    return hydrate_issue_prs(
+                        forge, raw_with_pref, "alice", write_log=self.wl,
+                        force_mainline_check=True, readonly_skip_merged_prs=True,
+                    )
+
+        par_hyd, _ = self._measure_bounded_speedup(
+            forge,
+            _run_ml_par,
+            _run_ml_ser,
+            expected_calls_attr="mainline_calls",
+            expected_calls=4,
+            nominal_serial_seconds=4 * fixed_delay,
+            min_parallel_seconds=fixed_delay,
+            label="multi_repo_mainline",
+            after_parallel=lambda _: self.assertEqual(forge.get_pr_calls, 0),
+        )
+        self.assertEqual(list(par_hyd["mainline_evidence"].keys()), repos)
+        self.assertEqual(list(par_hyd["mainline_status"]["repos"].keys()), repos)
+        self.assertTrue(par_hyd["mainline_status"]["verified"])
 
         # Self-hydrated forge degrades to serial (peak == 1)
         forge_self = _DelayedControlPlaneForge(
@@ -1023,52 +1113,57 @@ class TestCrossLayerBoundedConcurrencyAndSpeedup(unittest.TestCase):
                 }
 
         cfg = {"owner": "alice", "repos": ["o/r"]}
+        fixed_delay = 0.05
         forge = _DelayedControlPlaneForge(
             issues_by_repo={"o/r": raw_issues},
             prs_by_key=prs_by_key,
-            delay_seconds=0.05,
+            delay_seconds=fixed_delay,
             barrier_count=4,
         )
 
-        # 1. Cross-layer Branch 3 (4 issues x 2 PRs = 8 remote PR fetches): nested inner PR fetches MUST run on
-        # the outer worker thread (1 unique thread per issue) and global active peak strictly 2 <= peak <= 4.
-        t0 = time.monotonic()
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            par_issues, par_inflight, _, par_inc = collect_eval_inputs_with_faults(
-                forge, cfg, write_log=self.wl, readonly_skip_merged_prs=True
-            )
-        par_elapsed = time.monotonic() - t0
-        self.assertEqual(forge.get_pr_calls, 8)
-        self.assertGreaterEqual(forge.peak, 2)
-        self.assertLessEqual(forge.peak, 4)
+        # 1. Cross-layer Branch 3 (1 repo list + 4 issues x 2 PRs = 8 remote PR fetches): nested inner PR fetches
+        # MUST run on the outer worker thread (1 unique thread per issue) and global active peak strictly 2 <= peak <= 4.
+        def _run_cross_par() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None, set[str]]:
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                return collect_eval_inputs_with_faults(
+                    forge, cfg, write_log=self.wl, readonly_skip_merged_prs=True
+                )
+
+        def _run_cross_ser() -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None, set[str]]:
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+                with mock.patch(
+                    "xxn_lite_loop.action_recheck.run_readonly_bounded",
+                    side_effect=lambda items, fn, **kw: [fn(x) for x in items],
+                ), mock.patch(
+                    "xxn_lite_loop.pr_hydration.run_readonly_bounded",
+                    side_effect=lambda items, fn, **kw: [fn(x) for x in items],
+                ):
+                    return collect_eval_inputs_with_faults(
+                        forge, cfg, write_log=self.wl, readonly_skip_merged_prs=True
+                    )
+
+        def _verify_cross_reentrancy(_: Any) -> None:
+            for num in range(1, 5):
+                self.assertEqual(
+                    len(forge.pr_thread_ids_by_issue[f"o/r#{num}"]),
+                    1,
+                    f"inner PR reads for o/r#{num} must degrade to serial on the outer worker thread",
+                )
+
+        (par_issues, par_inflight, _, par_inc), _ = self._measure_bounded_speedup(
+            forge,
+            _run_cross_par,
+            _run_cross_ser,
+            expected_calls_attr="get_pr_calls",
+            expected_calls=8,
+            nominal_serial_seconds=9 * fixed_delay,
+            min_parallel_seconds=3 * fixed_delay,
+            label="cross_layer_collect",
+            after_parallel=_verify_cross_reentrancy,
+        )
         self.assertEqual([i["ref"] for i in par_issues], [f"o/r#{n}" for n in range(1, 5)])
         self.assertEqual(list(par_inflight.keys()), [f"o/r#{n}" for n in range(1, 5)])
         self.assertEqual(par_inc, set())
-        # ContextVar anti-reentrancy proof: each issue's 2 inner PR fetches ran serially on ONE thread
-        for num in range(1, 5):
-            self.assertEqual(
-                len(forge.pr_thread_ids_by_issue[f"o/r#{num}"]),
-                1,
-                f"inner PR reads for o/r#{num} must degrade to serial on the outer worker thread",
-            )
-
-        # Serial baseline comparison (8 PRs * 0.05s = 0.40s vs parallel ~0.10s -> ~3.5-4.0x)
-        forge.reset_metrics(barrier_count=0)
-        t1 = time.monotonic()
-        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
-            with mock.patch("xxn_lite_loop.action_recheck.run_readonly_bounded", side_effect=lambda items, fn, **kw: [fn(x) for x in items]), \
-                 mock.patch("xxn_lite_loop.pr_hydration.run_readonly_bounded", side_effect=lambda items, fn, **kw: [fn(x) for x in items]):
-                ser_issues, ser_inflight, _, ser_inc = collect_eval_inputs_with_faults(
-                    forge, cfg, write_log=self.wl, readonly_skip_merged_prs=True
-                )
-        ser_elapsed = time.monotonic() - t1
-        self.assertEqual(forge.peak, 1)
-        self.assertEqual(par_issues, ser_issues)
-        self.assertEqual(par_inflight, ser_inflight)
-        self.assertEqual(par_inc, ser_inc)
-        speedup = ser_elapsed / max(par_elapsed, 1e-6)
-        self.assertGreaterEqual(speedup, 2.0, f"expected >=2x cross-layer speedup, got {speedup:.2f}x")
-        self.assertLessEqual(speedup, 4.5, f"unexpected cross-layer speedup: {speedup:.2f}x")
 
         # 2. cmd_status (default non-json) across 4 issues also runs bounded 4-way parallel & preserves exact order
         forge.reset_metrics(barrier_count=4)
