@@ -33,6 +33,9 @@ _TRANSIENT_CONNECTION_DROP_RE = re.compile(r"(?:\bEOF\b|connection reset by peer
 _IN_READONLY_WORKER: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "xxn_loop_in_readonly_worker", default=False
 )
+_HOLDS_READONLY_SLOT: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "xxn_loop_holds_readonly_slot", default=False
+)
 _READONLY_GLOBAL_SLOTS = threading.BoundedSemaphore(READONLY_MAX_WORKERS)
 _USE_CLIENT_TOKEN = object()
 _T = TypeVar("_T")
@@ -377,25 +380,51 @@ def run_readonly_bounded(
     if not item_list:
         return []
     workers = min(max(1, int(max_workers)), READONLY_MAX_WORKERS, len(item_list))
-    if not enabled or workers < 2 or _IN_READONLY_WORKER.get():
-        return [fn(item) for item in item_list]
+    in_worker = _IN_READONLY_WORKER.get()
+    holds_slot = _HOLDS_READONLY_SLOT.get()
+    if not enabled or workers < 2 or in_worker:
+        if holds_slot:
+            return [fn(item) for item in item_list]
+        serial_results: list[_R] = []
+        for item in item_list:
+            with _READONLY_GLOBAL_SLOTS:
+                slot_tok = _HOLDS_READONLY_SLOT.set(True)
+                try:
+                    serial_results.append(fn(item))
+                finally:
+                    _HOLDS_READONLY_SLOT.reset(slot_tok)
+        return serial_results
 
     def _run_in_worker(ctx: contextvars.Context, item: _T) -> tuple[bool, Any]:
         def _invoke() -> tuple[bool, Any]:
             with _READONLY_GLOBAL_SLOTS:
-                tok = _IN_READONLY_WORKER.set(True)
+                slot_tok = _HOLDS_READONLY_SLOT.set(True)
+                worker_tok = _IN_READONLY_WORKER.set(True)
                 try:
                     return True, fn(item)
                 except Exception as exc:
                     return False, exc
                 finally:
-                    _IN_READONLY_WORKER.reset(tok)
+                    _IN_READONLY_WORKER.reset(worker_tok)
+                    _HOLDS_READONLY_SLOT.reset(slot_tok)
 
         return ctx.run(_invoke)
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(_run_in_worker, contextvars.copy_context(), item) for item in item_list]
-        outcomes = [fut.result() for fut in futures]
+    def _execute_pool() -> list[tuple[bool, Any]]:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(_run_in_worker, contextvars.copy_context(), item) for item in item_list]
+            return [fut.result() for fut in futures]
+
+    if holds_slot:
+        _READONLY_GLOBAL_SLOTS.release()
+        slot_tok = _HOLDS_READONLY_SLOT.set(False)
+        try:
+            outcomes = _execute_pool()
+        finally:
+            _READONLY_GLOBAL_SLOTS.acquire()
+            _HOLDS_READONLY_SLOT.reset(slot_tok)
+    else:
+        outcomes = _execute_pool()
 
     results: list[_R] = []
     for ok, value in outcomes:
