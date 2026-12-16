@@ -9,6 +9,8 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -35,6 +37,7 @@ from xxn_lite_loop.forge import (  # noqa: E402
     ForgeRateLimitError,
     UnavailableHostSessionStore,
 )
+from xxn_lite_loop.forge_factory import create_multi_repo_forge  # noqa: E402
 from xxn_lite_loop.forge_github import (  # noqa: E402
     GitHubForge,
     RequiredCheckSpec,
@@ -211,6 +214,7 @@ class MockGitHubServer:
         self.statuses_page_size: int = 100
         self.custom_handler: Callable[[str, str, Any, dict[str, str]], subprocess.CompletedProcess[bytes] | None] | None = None
         self.override_comment_author: str | None = None
+        self._lock = threading.RLock()
 
     def _repo_id(self, repo: str) -> int:
         if repo not in self.repo_ids:
@@ -324,21 +328,36 @@ class MockGitHubServer:
         cmd_list = list(cmd)
         env_dict = dict(env or {})
         if cmd_list[:3] == ["gh", "auth", "token"]:
-            self.calls.append({"kind": "auth_token", "cmd": cmd_list, "env": env_dict})
-            if not self.active_cli_token:
+            with self._lock:
+                self.calls.append({"kind": "auth_token", "cmd": cmd_list, "env": env_dict})
+                active_tok = self.active_cli_token
+            if not active_tok:
                 return _proc(cmd_list, stderr=b"not logged into any GitHub hosts\n", rc=1)
-            return _proc(cmd_list, stdout=(self.active_cli_token + "\n").encode("utf-8"), rc=0)
+            return _proc(cmd_list, stdout=(active_tok + "\n").encode("utf-8"), rc=0)
 
         method = cmd_list[cmd_list.index("-X") + 1]
         endpoint = cmd_list[-1]
         body = json.loads(input.decode("utf-8")) if input is not None else None
-        self.calls.append({"kind": "api", "method": method, "endpoint": endpoint, "body": body, "cmd": cmd_list, "env": env_dict})
+        with self._lock:
+            self.calls.append({"kind": "api", "method": method, "endpoint": endpoint, "body": body, "cmd": cmd_list, "env": env_dict})
+            handler = self.custom_handler
 
-        if self.custom_handler is not None:
-            override = self.custom_handler(method, endpoint, body, env_dict)
+        if handler is not None:
+            override = handler(method, endpoint, body, env_dict)
             if override is not None:
                 return override
 
+        with self._lock:
+            return self._dispatch_api(cmd_list, method, endpoint, body, env_dict)
+
+    def _dispatch_api(
+        self,
+        cmd_list: list[str],
+        method: str,
+        endpoint: str,
+        body: Any,
+        env_dict: dict[str, str],
+    ) -> subprocess.CompletedProcess[bytes]:
         login = self._resolve_login(env_dict)
         if not login:
             return _proc(cmd_list, stdout=_http_bytes(401, "Unauthorized", {"message": "Bad credentials"}), rc=1)
@@ -853,7 +872,7 @@ class TestGitHubForgeFixturesAndPagination(unittest.TestCase):
                         return _proc(cmd, stdout=_http_bytes(502, "Bad Gateway", {"message": "upstream fail"}), rc=1)
                     raise AssertionError(f"unexpected endpoint: {ep}")
 
-                forge = GitHubForge(owner="alice", pinned_token="ghp_tok_1", runner=runner, base_env={})
+                forge = GitHubForge(owner="alice", pinned_token="ghp_tok_1", runner=runner, base_env={}, retry_sleep=lambda _: None)
                 with self.assertRaises(expected_exc):
                     forge.get_issue("o/r#1")
 
@@ -1973,6 +1992,568 @@ class TestGitHubForgeB6B7AndWriteEdgeCases(unittest.TestCase):
         prs_ghes = forge.find_prs("o/r", state="open")
         self.assertEqual(len(prs_ghes), 1)
         self.assertIs(prs_ghes[0]["queued"], False)
+
+
+class TestGitHubRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
+    def test_te2_refresh_retains_auth_user_on_same_token_and_clears_on_change_or_logout(self) -> None:
+        tok_alice = "ghp_te2_alice_1111"
+        tok_bob = "ghp_te2_bob_2222"
+        server = MockGitHubServer(active_token=tok_alice, active_login="alice")
+        server.tokens[tok_bob] = "bob"
+        server.repo_settings["o/r"] = {"allow_merge_commit": False, "allow_squash_merge": True}
+        forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+
+        iss = forge.create_issue("o/r", "TE2", "body", "alice", labels=["loop"])
+        self.assertEqual(forge._resolve_merge_method("o/r"), "squash")
+        self.assertEqual(forge._repo_merge_methods.get("o/r"), "squash")
+        user_gets_before = sum(1 for c in server.calls if c.get("method") == "GET" and c.get("endpoint") == "user")
+        self.assertEqual(user_gets_before, 1)
+
+        # Same non-empty pinned_token: refresh() keeps _auth_user (0 extra GET /user) but clears _repo_merge_methods
+        forge.refresh()
+        self.assertEqual(forge._repo_merge_methods, {})
+        self.assertEqual(forge.authenticated_user(), "alice")
+        forge.add_comment(iss["ref"], "after same-token refresh", author="alice")
+        user_gets_after_same = sum(1 for c in server.calls if c.get("method") == "GET" and c.get("endpoint") == "user")
+        self.assertEqual(user_gets_after_same, 1)
+
+        # Switched CLI token: refresh() clears _auth_user -> next write re-queries GET /user and blocks with 0 writes
+        server.active_cli_token = tok_bob
+        forge.refresh()
+        writes_before = sum(1 for c in server.calls if c.get("method") in ("POST", "PATCH", "DELETE", "PUT"))
+        with self.assertRaises(ForgeAuthError):
+            forge.add_comment(iss["ref"], "must not land", author="alice")
+        self.assertEqual(
+            sum(1 for c in server.calls if c.get("method") in ("POST", "PATCH", "DELETE", "PUT")),
+            writes_before,
+        )
+        self.assertEqual(
+            sum(1 for c in server.calls if c.get("method") == "GET" and c.get("endpoint") == "user"),
+            2,
+        )
+
+        # Logout (empty token): refresh() clears _auth_user -> re-queries and fails with 0 writes
+        server.active_cli_token = tok_alice
+        forge.refresh()
+        self.assertEqual(forge.authenticated_user(), "alice")
+        server.active_cli_token = ""
+        forge.refresh()
+        writes_before_logout = sum(1 for c in server.calls if c.get("method") in ("POST", "PATCH", "DELETE", "PUT"))
+        with self.assertRaises(ForgeAuthError):
+            forge.add_comment(iss["ref"], "must not land logged out", author="alice")
+        self.assertEqual(
+            sum(1 for c in server.calls if c.get("method") in ("POST", "PATCH", "DELETE", "PUT")),
+            writes_before_logout,
+        )
+
+    def test_te2_te5_unpinned_merge_final_get_503_backoff_switch_blocks_with_zero_puts(self) -> None:
+        sha = "a" * 40
+        base = "loop/o+r-1-main"
+        for mode in ("merge_pr", "merge_mainline_pr"):
+            with self.subTest(mode=mode):
+                tok_alice = "ghp_unpinned_alice_503"
+                tok_bob = "ghp_unpinned_bob_503"
+                server = MockGitHubServer(active_token=tok_alice, active_login="alice")
+                server.tokens[tok_bob] = "bob"
+                server.repo_settings["o/r"] = {"default_branch": "main", "allow_merge_commit": True}
+                pr_get_count = 0
+                sleeps: list[float] = []
+
+                def on_sleep(secs: float) -> None:
+                    sleeps.append(secs)
+                    server.active_cli_token = tok_bob
+
+                forge = GitHubForge(
+                    owner="alice", pinned_token=None, resolve_token=False,
+                    runner=server, base_env={}, retry_sleep=on_sleep,
+                )
+                iss = forge.create_issue("o/r", f"Switch503-{mode}", "body", "alice", labels=["loop"])
+                pr_id = server.seed_pr(
+                    "o/r",
+                    number=91,
+                    head=sha,
+                    head_branch=base if mode == "merge_mainline_pr" else "loopwork/o+r-1-3.1-r1",
+                    base_branch="main" if mode == "merge_mainline_pr" else base,
+                    state="open",
+                )
+
+                def flaky_final_get(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+                    nonlocal pr_get_count
+                    del b, env
+                    if m == "GET" and ep == "repos/o/r/pulls/91":
+                        pr_get_count += 1
+                        if pr_get_count == 1:
+                            return _proc(["gh"], stdout=_http_bytes(503, "Service Unavailable", {"message": "transient"}), rc=1)
+                    return None
+
+                server.custom_handler = flaky_final_get
+                with self.assertRaises(ForgeAuthError):
+                    if mode == "merge_pr":
+                        forge.merge_pr(iss["ref"], "3.1#1", repo="o/r", pr_id=pr_id, expected_head=sha, expected_base_branch=base)
+                    else:
+                        forge.merge_mainline_pr(iss["ref"], repo="o/r", pr_id=pr_id, expected_head=sha, expected_base_branch="main")
+
+                self.assertEqual(len(sleeps), 1)
+                self.assertEqual(pr_get_count, 1)
+                self.assertEqual([c for c in server.calls if c.get("method") == "PUT"], [])
+
+    def test_te6_github_writes_graphql_and_merge_put_never_retry_on_502_503_eof(self) -> None:
+        sha = "b" * 40
+        base = "loop/o+r-1-main"
+        server = MockGitHubServer()
+        server.repo_settings["o/r"] = {"default_branch": "main", "allow_merge_commit": True}
+        sleeps: list[float] = []
+        forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=sleeps.append)
+        iss = forge.create_issue("o/r", "TE6", "body", "alice", labels=["loop"])
+        pr_base = server.seed_pr("o/r", number=41, head=sha, head_branch="loopwork/o+r-1-3.1-r1", base_branch=base, state="open")
+        pr_main = server.seed_pr("o/r", number=42, head=sha, head_branch=base, base_branch="main", state="open")
+
+        def fail_once_resp(fail_kind: str) -> subprocess.CompletedProcess[bytes]:
+            if fail_kind == "eof":
+                return _proc(["gh"], stderr=b'Post "https://api.github.com/x": EOF', rc=1)
+            return _proc(["gh"], stdout=_http_bytes(int(fail_kind), "Err", {"message": "upstream"}), rc=1)
+
+        ops = [
+            ("add_comment", "POST", f"repos/o/r/issues/{iss['number']}/comments", lambda: forge.add_comment(iss["ref"], "hi", author="alice")),
+            ("update_issue", "PATCH", f"repos/o/r/issues/{iss['number']}", lambda: forge.update_issue(iss["ref"], body="new")),
+            ("graphql", "POST", "graphql", lambda: forge.find_prs("o/r", state="open")),
+            ("merge_pr_put", "PUT", "repos/o/r/pulls/41/merge", lambda: forge.merge_pr(iss["ref"], "3.1#1", repo="o/r", pr_id=pr_base, expected_head=sha, expected_base_branch=base)),
+            ("merge_mainline_put", "PUT", "repos/o/r/pulls/42/merge", lambda: forge.merge_mainline_pr(iss["ref"], repo="o/r", pr_id=pr_main, expected_head=sha, expected_base_branch="main")),
+        ]
+        for label, target_method, target_ep, invoke in ops:
+            for fail_kind in ("502", "503", "eof"):
+                with self.subTest(op=label, fail_kind=fail_kind):
+                    sleeps.clear()
+                    hit_count = 0
+
+                    def _handler(m: str, ep: str, b: Any, env: dict[str, str], *, tm: str = target_method, tep: str = target_ep, fk: str = fail_kind) -> subprocess.CompletedProcess[bytes] | None:
+                        nonlocal hit_count
+                        del b, env
+                        if m == tm and ep == tep:
+                            hit_count += 1
+                            return fail_once_resp(fk)
+                        return None
+
+                    server.custom_handler = _handler
+                    with self.assertRaises(ForgeNetworkError) as cm:
+                        invoke()
+                    self.assertEqual(hit_count, 1)
+                    self.assertEqual(sleeps, [])
+                    if label == "graphql":
+                        self.assertIs(cm.exception.sent, False)
+                    else:
+                        self.assertIsNone(cm.exception.sent)
+
+    def test_te4_github_and_multirepo_list_loop_issues_bounded_concurrency_and_order(self) -> None:
+        server = MockGitHubServer()
+        forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+        created_refs: list[str] = []
+        for idx in range(6):
+            iss = forge.create_issue("o/r", f"Issue {idx}", f"body {idx}", "alice", labels=["loop"])
+            forge.add_comment(iss["ref"], f"comment for {idx}", author="alice")
+            created_refs.append(iss["ref"])
+
+        # Measure real concurrent peak across comment fetches in single-repo list_loop_issues
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        barrier = threading.Barrier(4, timeout=3.0)
+        entered = 0
+
+        def delayed_comments(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            nonlocal active, peak, entered
+            del b, env
+            if m == "GET" and "/comments" in ep:
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                    entered += 1
+                    should_wait = entered <= 4
+                try:
+                    if should_wait:
+                        barrier.wait()
+                    time.sleep(0.02)
+                finally:
+                    with lock:
+                        active -= 1
+            return None
+
+        server.custom_handler = delayed_comments
+        listed = forge.list_loop_issues(["o/r"], "alice", include_comments=True)
+        self.assertEqual([iss["ref"] for iss in listed], created_refs)
+        self.assertEqual([iss["comments"][0]["body"] for iss in listed], [f"comment for {i}" for i in range(6)])
+        self.assertGreaterEqual(peak, 2)
+        self.assertLessEqual(peak, 4)
+
+        # MultiRepoForge.list_loop_issues across 4 repos: 2 <= peak <= 4, nested comments stay <= 4, order preserved
+        multi_server = MockGitHubServer()
+        repos = [f"o/r{i}" for i in range(4)]
+        cfg = {"owner": "alice", "repos": repos, "forge": "github"}
+        router, _ = create_multi_repo_forge(cfg, default_forge="github", runner=multi_server, base_env={}, retry_sleep=lambda _: None)
+        for r in repos:
+            for j in range(2):
+                iss = router.create_issue(r, f"{r}#{j}", "b", "alice", labels=["loop"])
+                router.add_comment(iss["ref"], f"c-{r}-{j}", author="alice")
+
+        m_lock = threading.Lock()
+        m_active = 0
+        m_peak = 0
+        m_barrier = threading.Barrier(4, timeout=3.0)
+        m_list_entered = 0
+
+        def multi_delay(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            nonlocal m_active, m_peak, m_list_entered
+            del b, env
+            if m == "GET" and "/issues" in ep:
+                with m_lock:
+                    m_active += 1
+                    m_peak = max(m_peak, m_active)
+                    is_list = "/comments" not in ep
+                    wait_now = False
+                    if is_list:
+                        m_list_entered += 1
+                        wait_now = m_list_entered <= 4
+                try:
+                    if wait_now:
+                        m_barrier.wait()
+                    time.sleep(0.015)
+                finally:
+                    with m_lock:
+                        m_active -= 1
+            return None
+
+        multi_server.custom_handler = multi_delay
+        all_issues = router.list_loop_issues(repos, "alice", include_comments=True)
+        self.assertEqual(
+            [(iss["repo"], iss["title"], iss["comments"][0]["body"]) for iss in all_issues],
+            [(r, f"{r}#{j}", f"c-{r}-{j}") for r in repos for j in range(2)],
+        )
+        self.assertGreaterEqual(m_peak, 2)
+        self.assertLessEqual(m_peak, 4)
+
+    def test_r1_regressions_concurrent_refresh_merge_unpinned_create_mainline_and_list_error_order(self) -> None:
+        sha = "f" * 40
+        base = "loop/o+r-1-main"
+
+        # 1. B1: Pinned merge_pr & merge_mainline_pr with concurrent refresh() to Bob during 503 backoff -> ForgeAuthError, 0 PUTs
+        for mode in ("merge_pr", "merge_mainline_pr"):
+            with self.subTest(b1_mode=mode):
+                tok_alice = "ghp_b1_alice"
+                tok_bob = "ghp_b1_bob"
+                server = MockGitHubServer(active_token=tok_alice, active_login="alice")
+                server.tokens[tok_bob] = "bob"
+                server.repo_settings["o/r"] = {"default_branch": "main", "allow_merge_commit": True}
+                pr_gets = 0
+                forge_holder: list[GitHubForge] = []
+
+                def on_sleep(_: float) -> None:
+                    server.active_cli_token = tok_bob
+                    forge_holder[0].refresh()
+
+                forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=on_sleep)
+                forge_holder.append(forge)
+                iss = forge.create_issue("o/r", f"B1-{mode}", "b", "alice", labels=["loop"])
+                pr_id = server.seed_pr(
+                    "o/r",
+                    number=71,
+                    head=sha,
+                    head_branch=base if mode == "merge_mainline_pr" else "loopwork/o+r-1-3.1-r1",
+                    base_branch="main" if mode == "merge_mainline_pr" else base,
+                    state="open",
+                )
+
+                def flaky_get(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+                    nonlocal pr_gets
+                    del b, env
+                    if m == "GET" and ep == "repos/o/r/pulls/71":
+                        pr_gets += 1
+                        if pr_gets == 1:
+                            return _proc(["gh"], stdout=_http_bytes(503, "Service Unavailable", {"message": "retry"}), rc=1)
+                    return None
+
+                server.custom_handler = flaky_get
+                with self.assertRaises(ForgeAuthError):
+                    if mode == "merge_pr":
+                        forge.merge_pr(iss["ref"], "3.1#1", repo="o/r", pr_id=pr_id, expected_head=sha, expected_base_branch=base)
+                    else:
+                        forge.merge_mainline_pr(iss["ref"], repo="o/r", pr_id=pr_id, expected_head=sha, expected_base_branch="main")
+                self.assertEqual(pr_gets, 1)
+                self.assertEqual([c for c in server.calls if c.get("method") == "PUT"], [])
+
+        # 2. B2: Unpinned create_mainline_pr switches CLI to Bob during GET repos/{repo} 503 backoff -> ForgeAuthError, 0 POSTs
+        tok_a2, tok_b2 = "ghp_b2_alice", "ghp_b2_bob"
+        srv_b2 = MockGitHubServer(active_token=tok_a2, active_login="alice")
+        srv_b2.tokens[tok_b2] = "bob"
+        srv_b2.repo_settings["o/r"] = {"default_branch": "main"}
+        repo_gets = 0
+        forge_b2 = GitHubForge(
+            owner="alice", pinned_token=None, resolve_token=False, runner=srv_b2, base_env={},
+            retry_sleep=lambda _: setattr(srv_b2, "active_cli_token", tok_b2),
+        )
+
+        def flaky_repo(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            nonlocal repo_gets
+            del b, env
+            if m == "GET" and ep == "repos/o/r":
+                repo_gets += 1
+                if repo_gets == 1:
+                    return _proc(["gh"], stdout=_http_bytes(503, "Service Unavailable", {"message": "retry"}), rc=1)
+            return None
+
+        srv_b2.custom_handler = flaky_repo
+        with self.assertRaises(ForgeAuthError):
+            forge_b2.create_mainline_pr("o/r", head_branch=base, base_branch="main", title="Mainline", body="Loop: o/r#1")
+        self.assertEqual(repo_gets, 2)
+        self.assertEqual([c for c in srv_b2.calls if c.get("method") == "POST"], [])
+
+        # 3. Verifier #1: list_loop_issues preserves exact serial first-exception order across repos & malformed items
+        def err_order_runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            ep = cmd[-1]
+            if ep.startswith("repos/o/r1/issues?"):
+                return _proc(cmd, stdout=_http_bytes(200, "OK", [
+                    {"number": 1, "title": "ok", "body": "", "state": "open", "assignees": [{"login": "alice"}], "labels": [{"name": "loop"}]},
+                    {"number": "bad-int", "title": "malformed", "body": "", "state": "open", "assignees": [{"login": "alice"}], "labels": [{"name": "loop"}]},
+                ]))
+            if ep == "repos/o/r1/issues/1/comments?per_page=100":
+                time.sleep(0.02)
+                return _proc(cmd, stdout=_http_bytes(401, "Unauthorized", {"message": "bad auth"}), rc=1)
+            if ep.startswith("repos/o/r2/issues?"):
+                return _proc(cmd, stdout=_http_bytes(429, "Too Many Requests", {"message": "rate limit"}, headers={"Retry-After": "10"}), rc=1)
+            raise AssertionError(f"unexpected endpoint: {ep}")
+
+        forge_err = GitHubForge(owner="alice", pinned_token="tok", runner=err_order_runner, base_env={}, retry_sleep=lambda _: None)
+        with self.assertRaises(ForgeAuthError):
+            forge_err.list_loop_issues(["o/r1", "o/r2"], "alice", include_comments=True)
+        with self.assertRaises(ForgeAuthError):
+            forge_err.list_loop_issues(["o/r1"], "alice", include_comments=True)
+
+    def test_te4_github_list_loop_issues_mixed_4_plus_1_and_serial_process_cap(self) -> None:
+        server = MockGitHubServer()
+        forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+        serial_forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+        serial_forge.self_hydrated_prs = True  # type: ignore[attr-defined]
+
+        r1_refs: list[str] = []
+        for idx in range(4):
+            iss = forge.create_issue("o/r1", f"R1-{idx}", "b", "alice", labels=["loop"])
+            forge.add_comment(iss["ref"], f"c1-{idx}", author="alice")
+            r1_refs.append(iss["ref"])
+        r2_iss = forge.create_issue("o/r2", "R2-0", "b", "alice", labels=["loop"])
+        forge.add_comment(r2_iss["ref"], "c2-0", author="alice")
+
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        r1_comments_active = 0
+        four_in_flight = threading.Event()
+        release = threading.Event()
+
+        def handler(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            nonlocal active, peak, r1_comments_active
+            del b, env
+            if m == "GET" and "/issues" in ep:
+                is_r1_comment = ep.startswith("repos/o/r1/issues/") and "/comments" in ep
+                with lock:
+                    active += 1
+                    peak = max(peak, active)
+                    if is_r1_comment:
+                        r1_comments_active += 1
+                        if r1_comments_active == 4:
+                            four_in_flight.set()
+                try:
+                    if is_r1_comment:
+                        self.assertTrue(release.wait(timeout=3.0))
+                    else:
+                        time.sleep(0.01)
+                finally:
+                    with lock:
+                        active -= 1
+            return None
+
+        server.custom_handler = handler
+        out_a: list[dict[str, Any]] = []
+        out_b: list[dict[str, Any]] = []
+        out_c: list[dict[str, Any]] = []
+
+        ta = threading.Thread(target=lambda: out_a.extend(forge.list_loop_issues(["o/r1"], "alice", include_comments=True)))
+        ta.start()
+        self.assertTrue(four_in_flight.wait(timeout=3.0))
+        tb = threading.Thread(target=lambda: out_b.extend(forge.list_loop_issues(["o/r2"], "alice", include_comments=True)))
+        tc = threading.Thread(target=lambda: out_c.extend(serial_forge.list_loop_issues(["o/r2"], "alice", include_comments=True)))
+        tb.start()
+        tc.start()
+        time.sleep(0.05)
+        release.set()
+        for t in (ta, tb, tc):
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+
+        self.assertEqual([i["ref"] for i in out_a], r1_refs)
+        self.assertEqual([i["ref"] for i in out_b], [r2_iss["ref"]])
+        self.assertEqual([i["ref"] for i in out_c], [r2_iss["ref"]])
+        self.assertEqual(out_b[0]["comments"][0]["body"], "c2-0")
+        self.assertEqual(out_c[0]["comments"][0]["body"], "c2-0")
+        self.assertEqual(peak, 4)
+
+        # Single-repo MultiRepoForge (len=1 -> GitHubForge len=1 -> 4 comments) preserves 4-way concurrency
+        m_lock = threading.Lock()
+        m_active = 0
+        m_peak = 0
+        m_barrier = threading.Barrier(4, timeout=3.0)
+        cfg = {"owner": "alice", "repos": ["o/r1"], "forge": "github"}
+        router, _ = create_multi_repo_forge(cfg, default_forge="github", runner=server, base_env={}, retry_sleep=lambda _: None)
+
+        def single_repo_router_handler(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+            nonlocal m_active, m_peak
+            del b, env
+            if m == "GET" and ep.startswith("repos/o/r1/issues/") and "/comments" in ep:
+                with m_lock:
+                    m_active += 1
+                    m_peak = max(m_peak, m_active)
+                try:
+                    m_barrier.wait()
+                finally:
+                    with m_lock:
+                        m_active -= 1
+            return None
+
+        server.custom_handler = single_repo_router_handler
+        routed = router.list_loop_issues(["o/r1"], "alice", include_comments=True)
+        self.assertEqual([i["ref"] for i in routed], r1_refs)
+        self.assertEqual(m_peak, 4)
+
+    def test_r2_token_bound_writes_unpinned_merge_switch_and_upfront_list_validation(self) -> None:
+        sha = "c" * 40
+        base = "loop/o+r-1-main"
+
+        # 1. All remaining write entry points bind verified Alice token when GET user 503 backoff switches to Bob
+        for op in ("create_pr", "ensure_baseline_branch", "update_issue", "close_pr"):
+            with self.subTest(write_op=op):
+                tok_alice = "ghp_r2_alice_verified"
+                tok_bob = "ghp_r2_bob_unverified"
+                server = MockGitHubServer(active_token=tok_alice, active_login="alice")
+                server.tokens[tok_bob] = "bob"
+                server.repo_settings["o/r"] = {"default_branch": "main", "allow_merge_commit": True}
+                server.branches[("o/r", "main")] = {"name": "main", "commit": {"sha": sha}}
+                write_tokens_seen: list[str] = []
+                forge_holder: list[GitHubForge] = []
+                user_get_hits = 0
+                armed = False
+
+                def on_sleep(_: float) -> None:
+                    server.active_cli_token = tok_bob
+                    forge_holder[0].refresh()
+
+                def handler(m: str, ep: str, b: Any, env: dict[str, str]) -> subprocess.CompletedProcess[bytes] | None:
+                    nonlocal user_get_hits
+                    del b
+                    if armed and m == "GET" and ep == "user":
+                        user_get_hits += 1
+                        if user_get_hits == 1:
+                            return _proc(["gh"], stdout=_http_bytes(503, "Service Unavailable", {"message": "retry"}), rc=1)
+                    if armed and m in ("POST", "PATCH", "DELETE"):
+                        write_tokens_seen.append(str(env.get("GH_TOKEN") or ""))
+                        if m == "POST" and ep == "repos/o/r/git/refs":
+                            return _proc(["gh"], stdout=_http_bytes(201, "Created", {"ref": f"refs/heads/{base}"}))
+                    return None
+
+                server.custom_handler = handler
+                forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=on_sleep)
+                forge_holder.append(forge)
+                iss = forge.create_issue("o/r", "Seed", "body", "alice", labels=["loop", "loop:待办"])
+                pr_id = (
+                    server.seed_pr("o/r", number=81, head=sha, head_branch="loopwork/o+r-1-3.1-r1", base_branch=base, state="open")
+                    if op == "close_pr"
+                    else ""
+                )
+                # Clear cached _auth_user so next write hits GET user
+                forge._auth_user = None
+                armed = True
+                if op == "create_pr":
+                    forge.create_pr("o/r", head_branch="loopwork/o+r-1-3.2-r1", base_branch=base, title="PR", body="Loop: o/r#1")
+                elif op == "ensure_baseline_branch":
+                    self.assertTrue(forge.ensure_baseline_branch("o/r", base))
+                elif op == "update_issue":
+                    # PATCH uses Alice snapshot; subsequent label subwrites re-check Bob and are blocked by B7 (0 Bob writes)
+                    with self.assertRaises(ForgeAuthError):
+                        forge.update_issue(iss["ref"], body="v2", labels=["loop", "loop:进行中"])
+                elif op == "close_pr":
+                    res = forge.close_pr(iss["ref"], "3.1#1", repo="o/r", pr_id=pr_id, reason="done")
+                    self.assertTrue(res.closed)
+
+                self.assertGreaterEqual(len(write_tokens_seen), 1)
+                self.assertTrue(all(t == tok_alice for t in write_tokens_seen), f"unexpected write tokens: {write_tokens_seen}")
+
+        # 2. Unpinned merge_pr & merge_mainline_pr (explicit resolve_token=False & discovery-failed) block pre-snapshot switch
+        for unpinned_kind in ("explicit_unpinned", "discovery_failed"):
+            for mode in ("merge_pr", "merge_mainline_pr"):
+                with self.subTest(unpinned_kind=unpinned_kind, mode=mode):
+                    tok_alice = "ghp_unp_alice"
+                    tok_bob = "ghp_unp_bob"
+                    server = MockGitHubServer(active_token=tok_alice, active_login="alice")
+                    server.tokens[tok_bob] = "bob"
+                    server.repo_settings["o/r"] = {"default_branch": "main", "allow_merge_commit": True}
+                    fail_token_lookup = unpinned_kind == "discovery_failed"
+
+                    def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                        if fail_token_lookup and cmd[:3] == ["gh", "auth", "token"]:
+                            return _proc(cmd, stdout=b"", stderr=b"no token", rc=1)
+                        return server(cmd, **kwargs)
+
+                    forge = GitHubForge(
+                        owner="alice",
+                        pinned_token=None,
+                        resolve_token=(unpinned_kind == "discovery_failed"),
+                        runner=runner,
+                        base_env={},
+                        retry_sleep=lambda _: None,
+                    )
+                    self.assertIsNone(forge._client.pinned_token)
+                    iss = forge.create_issue("o/r", f"Unp-{mode}", "b", "alice", labels=["loop"])
+                    pr_id = server.seed_pr(
+                        "o/r",
+                        number=82,
+                        head=sha,
+                        head_branch=base if mode == "merge_mainline_pr" else "loopwork/o+r-1-3.1-r1",
+                        base_branch="main" if mode == "merge_mainline_pr" else base,
+                        state="open",
+                    )
+
+                    orig_acquire = forge._acquire_verified_merge_put_token
+
+                    def switch_then_acquire(active_token: list[str | None]) -> str | None:
+                        server.active_cli_token = tok_bob
+                        forge.refresh()
+                        return orig_acquire(active_token)
+
+                    forge._acquire_verified_merge_put_token = switch_then_acquire  # type: ignore[method-assign]
+                    with self.assertRaises(ForgeAuthError):
+                        if mode == "merge_pr":
+                            forge.merge_pr(iss["ref"], "3.1#1", repo="o/r", pr_id=pr_id, expected_head=sha, expected_base_branch=base)
+                        else:
+                            forge.merge_mainline_pr(iss["ref"], repo="o/r", pr_id=pr_id, expected_head=sha, expected_base_branch="main")
+                    self.assertEqual([c for c in server.calls if c.get("method") == "PUT"], [])
+
+        # 3. list_loop_issues validates non-object list items upfront before fetching comments
+        comment_calls = 0
+
+        def non_obj_runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal comment_calls
+            ep = cmd[-1]
+            if ep.startswith("repos/o/r1/issues?"):
+                return _proc(cmd, stdout=_http_bytes(200, "OK", [
+                    {"number": 1, "title": "ok", "body": "", "state": "open", "assignees": [{"login": "alice"}], "labels": [{"name": "loop"}]},
+                    "not-an-object",
+                ]))
+            if "/comments" in ep:
+                comment_calls += 1
+                return _proc(cmd, stdout=_http_bytes(401, "Unauthorized", {"message": "bad auth"}), rc=1)
+            raise AssertionError(f"unexpected endpoint: {ep}")
+
+        forge_non_obj = GitHubForge(owner="alice", pinned_token="tok", runner=non_obj_runner, base_env={}, retry_sleep=lambda _: None)
+        with self.assertRaises(ForgeNetworkError):
+            forge_non_obj.list_loop_issues(["o/r1"], "alice", include_comments=True)
+        self.assertEqual(comment_calls, 0)
 
 
 if __name__ == "__main__":
