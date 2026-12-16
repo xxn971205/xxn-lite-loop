@@ -19,6 +19,7 @@ import hashlib
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,6 +32,7 @@ from .write_log import canonicalize_issue_ref
 __all__ = [
     "DispositionStatus",
     "ParsedNote",
+    "add_retro_note",
     "default_retro_notes_path",
     "parse_cli_dispositions",
     "parse_retro_notes_text",
@@ -58,6 +60,8 @@ _INLINE_TRACKED_BARE_RE = re.compile(r"\[\s*已转单[\s:：]*\]")
 _ISSUE_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_.\-/])([A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+#[0-9\uFF10-\uFF19]+)(?![A-Za-z0-9_])"
 )
+_FULL_ISSUE_REF_ONLY_RE = re.compile(r"^[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+#[1-9][0-9]*$")
+_BARE_ISSUE_NUM_RE = re.compile(r"(?<![A-Za-z0-9_.\-/:#])#([1-9][0-9]*)(?![0-9A-Za-z_])")
 _BRACKET_DATE_PREFIX_RE = re.compile(
     r"^\[\s*(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)\s*\]\s*"
 )
@@ -104,6 +108,7 @@ class ParsedNote:
     inline_warning: str | None
     dedup_key: str
     had_open_checkbox: bool = False
+    bare_issue_nums: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -263,6 +268,101 @@ def _extract_issue_refs(text: str) -> tuple[str, ...]:
     return tuple(refs)
 
 
+def _extract_bare_issue_numbers(first_content: str, cont_lines: Sequence[str]) -> tuple[str, ...]:
+    """Extract standalone bare `#N` numbers outside fenced blocks and inline code spans."""
+    non_fence_parts: list[str] = [first_content]
+    ci = 0
+    total = len(cont_lines)
+    while ci < total:
+        fence_end = _find_indented_fence_close(cont_lines, ci)
+        if fence_end is not None:
+            ci = fence_end + 1
+            continue
+        non_fence_parts.append(cont_lines[ci])
+        ci += 1
+    scan_text = "\n".join(non_fence_parts)
+    code_spans = _find_inline_code_spans(scan_text)
+    seen: set[str] = set()
+    nums: list[str] = []
+    for m in _BARE_ISSUE_NUM_RE.finditer(scan_text):
+        if _overlaps_any_code(m.start(), m.end(), code_spans):
+            continue
+        num = str(int(m.group(1)))
+        if num not in seen:
+            seen.add(num)
+            nums.append(num)
+    return tuple(nums)
+
+
+def _normalize_single_issue_arg(raw_ref: str, *, default_repo: str | None) -> str:
+    s = str(raw_ref).strip()
+    if not s:
+        raise ValidationError("--issue 参数不能为空")
+    canon = canonicalize_issue_ref(s)
+    if _FULL_ISSUE_REF_ONLY_RE.fullmatch(canon):
+        return canon
+    bare = s[1:] if s.startswith("#") else s
+    if bare and all(("0" <= ch <= "9") or ("\uFF10" <= ch <= "\uFF19") for ch in bare):
+        num = int(bare)
+        if num >= 1:
+            if not default_repo:
+                raise ValidationError(
+                    f"当前非单仓上下文，无法自动补全裸需求号 {raw_ref!r}，请使用全限定 <owner/repo#{num}>"
+                )
+            return canonicalize_issue_ref(f"{default_repo}#{num}")
+    raise ValidationError(f"非法需求号格式：{raw_ref!r}（应为 owner/repo#N，或单仓上下文下的 #N / N）")
+
+
+def _normalize_bare_refs_in_add_text(text: str, *, default_repo: str | None) -> str:
+    """Normalize standalone bare `#N` outside fenced blocks & inline code spans to `default_repo#N`."""
+    lines = text.split("\n")
+    out_parts: list[str] = []
+    plain_buf: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+
+    def _flush_plain() -> None:
+        if not plain_buf:
+            return
+        chunk = "\n".join(plain_buf)
+        plain_buf.clear()
+        code_spans = _find_inline_code_spans(chunk)
+        pieces: list[str] = []
+        pos = 0
+        for m in _BARE_ISSUE_NUM_RE.finditer(chunk):
+            if _overlaps_any_code(m.start(), m.end(), code_spans):
+                continue
+            num = str(int(m.group(1)))
+            if not default_repo:
+                raise ValidationError(
+                    f"当前非单仓上下文，便签正文包含未限定仓库前缀的裸需求号 #{num}，请写明全限定 <owner/repo#{num}>"
+                )
+            pieces.append(chunk[pos : m.start()])
+            pieces.append(f"{default_repo}#{num}")
+            pos = m.end()
+        pieces.append(chunk[pos:])
+        out_parts.append("".join(pieces))
+
+    for line in lines:
+        if fence_char is not None:
+            out_parts.append(line)
+            if re.match(rf"^[ \t]*{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
+                fence_char = None
+                fence_len = 0
+            continue
+        m_fence = _FENCE_OPEN_RE.match(line) or _INDENTED_FENCE_OPEN_RE.match(line)
+        if m_fence:
+            marker, info = m_fence.group(1), m_fence.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                _flush_plain()
+                fence_char, fence_len = marker[0], len(marker)
+                out_parts.append(line)
+                continue
+        plain_buf.append(line)
+    _flush_plain()
+    return "\n".join(out_parts)
+
+
 def _strip_issue_ref_segments(text: str) -> str:
     cur = _LEADING_REFS_SEGMENT_RE.sub("", text.strip()).strip()
     cur = _PAREN_ONLY_REFS_RE.sub("", cur)
@@ -340,6 +440,7 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
 
     full_for_refs = "\n".join((semantic_first, *cont_lines))
     issue_refs = _extract_issue_refs(full_for_refs)
+    bare_issue_nums = _extract_bare_issue_numbers(semantic_first, cont_lines)
 
     date_val: str | None = None
     remainder = semantic_first
@@ -409,6 +510,7 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
         inline_warning=inline_warning,
         dedup_key=dedup_key,
         had_open_checkbox=had_open_checkbox,
+        bare_issue_nums=bare_issue_nums,
     )
 
 
@@ -525,9 +627,11 @@ def parse_cli_dispositions(
     return out
 
 
-def _collect_group_metadata(group: list[ParsedNote]) -> tuple[str | None, list[str]]:
+def _collect_group_metadata(group: list[ParsedNote]) -> tuple[str | None, list[str], tuple[str, ...]]:
     merged_refs: list[str] = []
     seen_refs: set[str] = set()
+    merged_bare: list[str] = []
+    seen_bare: set[str] = set()
     dates: list[str] = []
 
     for note in group:
@@ -538,7 +642,11 @@ def _collect_group_metadata(group: list[ParsedNote]) -> tuple[str | None, list[s
             if low not in seen_refs:
                 seen_refs.add(low)
                 merged_refs.append(ref)
-    return (max(dates) if dates else None), merged_refs
+        for num in note.bare_issue_nums:
+            if num not in seen_bare:
+                seen_bare.add(num)
+                merged_bare.append(num)
+    return (max(dates) if dates else None), merged_refs, tuple(merged_bare)
 
 
 def _try_render_merged_note(
@@ -607,8 +715,20 @@ def _collapse_non_fenced_blank_lines(rendered_blocks: list[tuple[bool, tuple[str
     return out
 
 
-def _matches_issue_filter(issue_refs: Sequence[str], filter_low: set[str]) -> bool:
-    return any(r.lower() in filter_low for r in issue_refs)
+def _matches_issue_filter(
+    issue_refs: Sequence[str],
+    filter_low: set[str],
+    *,
+    bare_issue_nums: Sequence[str] = (),
+    default_repo: str | None = None,
+) -> bool:
+    if any(r.lower() in filter_low for r in issue_refs):
+        return True
+    if default_repo and bare_issue_nums:
+        repo_low = default_repo.lower()
+        if any(f"{repo_low}#{num}" in filter_low for num in bare_issue_nums):
+            return True
+    return False
 
 
 def _plan_transform(
@@ -617,6 +737,7 @@ def _plan_transform(
     needs_encoding_norm: bool,
     cli_dispositions: dict[str, _CliDisposition],
     issue_filter: list[str],
+    default_repo: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     blocks = parse_retro_notes_text(lf_text)
     all_notes = [b for b in blocks if isinstance(b, ParsedNote)]
@@ -626,8 +747,8 @@ def _plan_transform(
     if missing_ids:
         raise ValidationError(f"未找到指定的复盘笔记 ID：{', '.join(missing_ids)}")
 
-    warning_entries: list[tuple[tuple[str, ...], str]] = []
-    removed_entries: list[dict[str, Any]] = []
+    warning_entries: list[tuple[tuple[str, ...], tuple[str, ...], str]] = []
+    removed_entries: list[tuple[dict[str, Any], tuple[str, ...]]] = []
     removed_indices: set[int] = set()
     open_groups: dict[str, list[ParsedNote]] = {}
     first_occurrence_idx: dict[str, int] = {}
@@ -639,44 +760,50 @@ def _plan_transform(
         if cli_disp is not None:
             removed_indices.add(idx)
             removed_entries.append(
-                {
-                    "id": block.note_id,
-                    "disposition": cli_disp.disposition,
-                    "tracked_ref": cli_disp.tracked_ref,
-                    "source": "cli",
-                    "issue_refs": list(block.issue_refs),
-                    "text": block.clean_body,
-                }
+                (
+                    {
+                        "id": block.note_id,
+                        "disposition": cli_disp.disposition,
+                        "tracked_ref": cli_disp.tracked_ref,
+                        "source": "cli",
+                        "issue_refs": list(block.issue_refs),
+                        "text": block.clean_body,
+                    },
+                    block.bare_issue_nums,
+                )
             )
             continue
         if block.disposition != "open":
             removed_indices.add(idx)
             removed_entries.append(
-                {
-                    "id": block.note_id,
-                    "disposition": block.disposition,
-                    "tracked_ref": block.tracked_ref,
-                    "source": "inline",
-                    "issue_refs": list(block.issue_refs),
-                    "text": block.clean_body,
-                }
+                (
+                    {
+                        "id": block.note_id,
+                        "disposition": block.disposition,
+                        "tracked_ref": block.tracked_ref,
+                        "source": "inline",
+                        "issue_refs": list(block.issue_refs),
+                        "text": block.clean_body,
+                    },
+                    block.bare_issue_nums,
+                )
             )
             continue
         if block.inline_warning:
-            warning_entries.append((block.issue_refs, block.inline_warning))
+            warning_entries.append((block.issue_refs, block.bare_issue_nums, block.inline_warning))
         if block.dedup_key not in open_groups:
             open_groups[block.dedup_key] = [block]
             first_occurrence_idx[block.dedup_key] = idx
         else:
             open_groups[block.dedup_key].append(block)
 
-    merged_renders: dict[str, tuple[tuple[str, ...], str | None, list[str]]] = {}
+    merged_renders: dict[str, tuple[tuple[str, ...], str | None, list[str], tuple[str, ...]]] = {}
     for key, group in open_groups.items():
         if len(group) > 1:
-            best_date, merged_refs = _collect_group_metadata(group)
+            best_date, merged_refs, merged_bare = _collect_group_metadata(group)
             candidate = _try_render_merged_note(group, best_date=best_date, merged_refs=merged_refs)
             if candidate is not None:
-                merged_renders[key] = (candidate, best_date, merged_refs)
+                merged_renders[key] = (candidate, best_date, merged_refs, merged_bare)
 
     deduplicated_count = sum(len(open_groups[key]) - 1 for key in merged_renders)
     total_removed_count = len(removed_entries)
@@ -705,10 +832,10 @@ def _plan_transform(
 
     changed = structural_change or needs_encoding_norm or (rendered_text != lf_text)
 
-    canon_filter = [canonicalize_issue_ref(ref) for ref in issue_filter]
+    canon_filter = [_normalize_single_issue_arg(ref, default_repo=default_repo) for ref in issue_filter]
     filter_low = {ref.lower() for ref in canon_filter}
 
-    all_open_views: list[dict[str, Any]] = []
+    all_open_views: list[tuple[dict[str, Any], tuple[str, ...]]] = []
     for idx, block in enumerate(blocks):
         if not isinstance(block, ParsedNote) or idx in removed_indices:
             continue
@@ -716,31 +843,51 @@ def _plan_transform(
         if merged is not None:
             if first_occurrence_idx[block.dedup_key] != idx:
                 continue
-            raw_lines, date_val, refs_val = merged
+            raw_lines, date_val, refs_val, bare_val = merged
             merged_count = len(open_groups[block.dedup_key])
         else:
-            raw_lines, date_val, refs_val = block.raw_lines, block.date, list(block.issue_refs)
+            raw_lines, date_val, refs_val, bare_val = (
+                block.raw_lines,
+                block.date,
+                list(block.issue_refs),
+                block.bare_issue_nums,
+            )
             merged_count = 1
         all_open_views.append(
-            {
-                "id": block.note_id,
-                "date": date_val,
-                "issue_refs": refs_val,
-                "stage": block.stage_hint,
-                "text": block.clean_body,
-                "raw": "\n".join(raw_lines),
-                "merged_count": merged_count,
-            }
+            (
+                {
+                    "id": block.note_id,
+                    "date": date_val,
+                    "issue_refs": refs_val,
+                    "stage": block.stage_hint,
+                    "text": block.clean_body,
+                    "raw": "\n".join(raw_lines),
+                    "merged_count": merged_count,
+                },
+                bare_val,
+            )
         )
 
     if filter_low:
-        visible_open = [item for item in all_open_views if _matches_issue_filter(item["issue_refs"], filter_low)]
-        visible_removed = [item for item in removed_entries if _matches_issue_filter(item["issue_refs"], filter_low)]
-        visible_warnings = [msg for refs, msg in warning_entries if _matches_issue_filter(refs, filter_low)]
+        visible_open = [
+            item
+            for item, bare in all_open_views
+            if _matches_issue_filter(item["issue_refs"], filter_low, bare_issue_nums=bare, default_repo=default_repo)
+        ]
+        visible_removed = [
+            item
+            for item, bare in removed_entries
+            if _matches_issue_filter(item["issue_refs"], filter_low, bare_issue_nums=bare, default_repo=default_repo)
+        ]
+        visible_warnings = [
+            msg
+            for refs, bare, msg in warning_entries
+            if _matches_issue_filter(refs, filter_low, bare_issue_nums=bare, default_repo=default_repo)
+        ]
     else:
-        visible_open = all_open_views
-        visible_removed = removed_entries
-        visible_warnings = [msg for _, msg in warning_entries]
+        visible_open = [item for item, _ in all_open_views]
+        visible_removed = [item for item, _ in removed_entries]
+        visible_warnings = [msg for _, _, msg in warning_entries]
 
     summary = {
         "total_parsed": len(all_notes),
@@ -783,6 +930,81 @@ def _read_notes_file_bytes(target_path: Path) -> tuple[bool, str, bool]:
     return True, lf_text, (has_bom or has_cr)
 
 
+def add_retro_note(
+    content: str,
+    *,
+    issue_ref: str | None = None,
+    file_path: str | Path | None = None,
+    loop_home: str | Path | None = None,
+    default_repo: str | None = None,
+    date_str: str | None = None,
+) -> dict[str, Any]:
+    """Validate and atomically append a standard list note under `file_lock` with symlink rejection."""
+    raw_text = (content or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not raw_text:
+        raise ValidationError("--add 便签内容不能为空")
+
+    norm_issue = _normalize_single_issue_arg(issue_ref, default_repo=default_repo) if issue_ref is not None else None
+    norm_text = _normalize_bare_refs_in_add_text(raw_text, default_repo=default_repo)
+
+    eff_date = (date_str or datetime.now().strftime("%Y-%m-%d")).strip()
+    lines = norm_text.split("\n")
+    first_line = lines[0].strip()
+    cont_lines = [f"  {ln}" if ln.strip() else "" for ln in lines[1:]]
+    if norm_issue:
+        head = f"- [{eff_date}] `{norm_issue}` | {first_line}"
+    else:
+        head = f"- [{eff_date}] {first_line}"
+    item_lines = tuple([head, *cont_lines])
+    item_text = "\n".join(item_lines)
+    parsed_added = _parse_single_note(item_lines)
+
+    target_path = Path(file_path) if file_path is not None else default_retro_notes_path(loop_home)
+    lock_path = retro_notes_lock_path(target_path)
+    _reject_symlink(target_path, label="复盘笔记文件")
+    _reject_symlink(lock_path, label="复盘笔记锁文件")
+    if target_path.exists() and not target_path.is_file():
+        raise ValidationError(f"复盘笔记路径不是普通文件：{target_path}")
+
+    try:
+        with file_lock(lock_path):
+            _reject_symlink(target_path, label="复盘笔记文件")
+            _reject_symlink(lock_path, label="复盘笔记锁文件")
+            live_exists, live_lf_text, _ = _read_notes_file_bytes(target_path)
+            if not live_exists or not live_lf_text:
+                new_text = item_text + "\n"
+            else:
+                prefix = live_lf_text if live_lf_text.endswith("\n") else (live_lf_text + "\n")
+                new_text = prefix + item_text + "\n"
+            atomic_write_text(target_path, new_text, newline="\n")
+    except TimeoutError as exc:
+        raise CommitStageError(
+            f"获取复盘笔记写锁超时（{lock_path}）：{exc}",
+            exit_code=3,
+            stage="B",
+            issue_ref=str(target_path),
+            recovery="请稍后重试 loop retro notes --add",
+            cause=exc,
+        ) from exc
+
+    return {
+        "ok": True,
+        "action": "add",
+        "path": str(target_path),
+        "exists": True,
+        "written": True,
+        "changed": True,
+        "default_repo": default_repo,
+        "added_note": {
+            "id": parsed_added.note_id,
+            "date": parsed_added.date,
+            "issue_refs": list(parsed_added.issue_refs),
+            "text": parsed_added.clean_body,
+            "raw": item_text,
+        },
+    }
+
+
 def process_retro_notes(
     *,
     file_path: str | Path | None = None,
@@ -792,11 +1014,14 @@ def process_retro_notes(
     track_specs: Sequence[str] = (),
     wontfix_ids: Sequence[str] = (),
     apply: bool = False,
+    default_repo: str | None = None,
 ) -> dict[str, Any]:
     """Preview or atomically apply closure cleanup and deduplication on `retro-notes.md`."""
     cleaned_issues = [str(ref).strip() for ref in issue_filter if str(ref).strip()]
     if apply and cleaned_issues:
         raise ValidationError("--issue 只读过滤参数与 --apply 互斥，请移除 --issue 后再执行 --apply")
+
+    norm_issues = [_normalize_single_issue_arg(r, default_repo=default_repo) for r in cleaned_issues]
 
     cli_dispositions = parse_cli_dispositions(
         resolve_ids=resolve_ids,
@@ -817,7 +1042,7 @@ def process_retro_notes(
             "apply": apply,
             "changed": False,
             "written": False,
-            "issue_filter": [canonicalize_issue_ref(r) for r in cleaned_issues],
+            "issue_filter": norm_issues,
             "total_parsed": 0,
             "open_count": 0,
             "total_open_count": 0,
@@ -834,7 +1059,8 @@ def process_retro_notes(
         lf_text,
         needs_encoding_norm=needs_encoding_norm,
         cli_dispositions=cli_dispositions,
-        issue_filter=cleaned_issues,
+        issue_filter=norm_issues,
+        default_repo=default_repo,
     )
 
     written = False
@@ -858,7 +1084,8 @@ def process_retro_notes(
                         live_lf_text,
                         needs_encoding_norm=live_needs_norm,
                         cli_dispositions=cli_dispositions,
-                        issue_filter=cleaned_issues,
+                        issue_filter=norm_issues,
+                        default_repo=default_repo,
                     )
                     if summary["changed"]:
                         atomic_write_text(target_path, rendered_text, newline="\n")

@@ -1085,6 +1085,7 @@ def cmd_patrol(
     reminders, new_mgmt_bells = _collect_management_context_reminders(
         latest_host_sessions,
         context_pct_threshold=thresholds["context_pct"],
+        max_turns_threshold=thresholds["max_turns"],
         rt_all=rt_all,
         now_dt=now_dt,
         cooldown_seconds=int(thresholds["bell_reminder_minutes"]) * 60,

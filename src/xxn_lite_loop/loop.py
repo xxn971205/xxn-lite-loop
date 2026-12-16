@@ -468,6 +468,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dc = _add_sub(sub, "design-check")
     p_dc.add_argument("--file", required=True)
     p_dc.add_argument("--repos")
+    p_dc.add_argument("--tier", choices=["直行", "定型", "实证"], default="定型")
     p_dc.add_argument("--json", action="store_true")
 
     p_dv = _add_sub(sub, "design-convert")
@@ -573,10 +574,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_rnot = _add_sub(
         ret_sub,
         "notes",
-        description="盘点、闭环清理并去重重整本机复盘笔记（默认只读预览；--apply 仅允许搭档会话或主检出/Loop 外终端落盘）",
+        description="盘点、追加、闭环清理并去重重整本机复盘笔记（默认只读预览；--add 与 --apply 仅允许搭档会话或主检出/Loop 外终端落盘）",
     )
     p_rnot.add_argument("--file", default=None, help="显式指定复盘笔记路径（默认 <loop_home>/state/retro-notes.md）")
-    p_rnot.add_argument("--issue", action="append", default=[], help="按全限定需求号只读过滤（与 --apply 互斥）")
+    p_rnot.add_argument("--add", default=None, help="加锁原子追加一条标准复盘笔记（可选搭配单个 --issue，与 --apply/--resolve-id/--track-id/--wontfix-id 互斥）")
+    p_rnot.add_argument("--issue", action="append", default=[], help="按需求号只读过滤或搭配 --add 标定单号（与 --apply 互斥）")
     p_rnot.add_argument("--resolve-id", dest="resolve_id", action="append", default=[], help="将指定笔记 ID 标为已处理并整条移除（可重复）")
     p_rnot.add_argument("--track-id", dest="track_id", action="append", default=[], help="将指定笔记以 <id>=<ref> 标为已转单并整条移除（可重复）")
     p_rnot.add_argument("--wontfix-id", dest="wontfix_id", action="append", default=[], help="将指定笔记 ID 标为不处理并整条移除（可重复）")

@@ -25,6 +25,8 @@ from xxn_lite_loop.commands_partner import cmd_design, cmd_sync  # noqa: E402
 from xxn_lite_loop.engine import evaluate_issue, fold_issue, running_session_stop_reason  # noqa: E402
 from xxn_lite_loop.forge import ForgeError  # noqa: E402
 from xxn_lite_loop.patrol import PatrolRuntimeStore, cmd_patrol  # noqa: E402
+from xxn_lite_loop.patrol_runtime import _collect_management_context_reminders  # noqa: E402
+from xxn_lite_loop.skills_catalog import METHODS_REPO_DIR, check_no_host_or_model_binding  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -400,6 +402,77 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         self.forge.set_session("role:搭档", state="running", role="搭档", context_pct=78, session_id="partner-s2")
         p4 = self._run_patrol(["--issue", ref])
         self.assertTrue(any(r["type"] == "management_context_high" and r["context_pct"] == 78 for r in p4["reminders"]), p4)
+
+    def test_management_max_turns_dual_threshold_and_partner_method_rules(self) -> None:
+        ref, _ = self._seed_running_issue("MgmtMaxTurns")
+        rt_path = self.home / "state" / "patrol-runtime.json"
+
+        # 1) turns=59 without context_pct stays below default max_turns=60
+        self.forge.set_session("role:搭档", state="running", role="搭档", turns=59, session_id="turn-s1")
+        p_below = self._run_patrol(["--issue", ref])
+        self.assertFalse(any(r["type"] == "management_context_high" for r in p_below["reminders"]), p_below)
+
+        # 2) turns=60 without context_pct triggers management_context_high and persists cooldown key
+        self.forge.set_session("role:搭档", state="running", role="搭档", turns=60, session_id="turn-s1")
+        p_hit = self._run_patrol(["--issue", ref])
+        hit_rems = [r for r in p_hit["reminders"] if r["type"] == "management_context_high"]
+        self.assertEqual(len(hit_rems), 1, p_hit)
+        self.assertEqual(hit_rems[0]["session_key"], "role:搭档")
+        self.assertEqual(hit_rems[0]["context_pct"], 0)
+        self.assertEqual(hit_rems[0]["threshold"], 70)
+        self.assertEqual(hit_rems[0]["turns"], 60)
+        self.assertEqual(hit_rems[0]["max_turns_threshold"], 60)
+        self.assertIn("60 轮", hit_rems[0]["message"])
+        self.assertIn("mgmt_context:role:搭档:turn-s1", PatrolRuntimeStore(path=rt_path).load_all()["reminded_bells"])
+
+        # 3) Cooldown deduplicates immediate rerun; new session_id re-triggers immediately
+        p_dup = self._run_patrol(["--issue", ref])
+        self.assertFalse(any(r["type"] == "management_context_high" for r in p_dup["reminders"]), p_dup)
+
+        self.forge.set_session("role:搭档", state="running", role="搭档", turns=62, session_id="turn-s2")
+        p_new = self._run_patrol(["--issue", ref])
+        new_rems = [r for r in p_new["reminders"] if r["type"] == "management_context_high"]
+        self.assertEqual(len(new_rems), 1, p_new)
+        self.assertEqual(new_rems[0]["turns"], 62)
+
+        # 4) Direct helper compatibility: omitted max_turns_threshold, bool/negative turns ignored, dual hit message
+        now_dt = datetime.now(timezone.utc)
+        rems_legacy, _ = _collect_management_context_reminders(
+            {"role:搭档": {"state": "running", "role": "搭档", "context_pct": 75, "turns": 99}},
+            context_pct_threshold=70,
+            now_dt=now_dt,
+        )
+        self.assertEqual(len(rems_legacy), 1)
+        self.assertNotIn("turns", rems_legacy[0])
+        self.assertNotIn("max_turns_threshold", rems_legacy[0])
+
+        rems_bad_turns, _ = _collect_management_context_reminders(
+            {
+                "role:搭档": {"state": "running", "role": "搭档", "turns": True},
+                "role:调度": {"state": "running", "role": "调度", "turns": -5, "context_pct": "bad"},
+            },
+            context_pct_threshold=70,
+            max_turns_threshold=1,
+            now_dt=now_dt,
+        )
+        self.assertEqual(rems_bad_turns, [])
+
+        rems_both, _ = _collect_management_context_reminders(
+            {"role:搭档": {"state": "running", "role": "搭档", "context_pct": 80, "turns": 65, "session_id": "dual-1"}},
+            context_pct_threshold=70,
+            max_turns_threshold=60,
+            now_dt=now_dt,
+        )
+        self.assertEqual(len(rems_both), 1)
+        self.assertIn("80%", rems_both[0]["message"])
+        self.assertIn("65 轮", rems_both[0]["message"])
+
+        # 5) methods/partner.md stays <= 29 lines, includes handoff & skip-stage-1 rules, zero host binding
+        partner_text = (METHODS_REPO_DIR / "partner.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(partner_text.splitlines()), 29)
+        self.assertEqual(check_no_host_or_model_binding(partner_text, label="methods/partner.md"), [])
+        for phrase in ("loop status --json", "管理会话满量交接", "默认省略阶段", "plan.md", "design.md"):
+            self.assertIn(phrase, partner_text)
 
 
 if __name__ == "__main__":

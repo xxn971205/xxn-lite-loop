@@ -72,9 +72,16 @@ _TEMPLATE_PLACEHOLDER_SENTENCES: frozenset[str] = frozenset({
     "一句话说明本需求要解决什么问题、面向谁使用以及核心价值。", "明确列出本次纳入交付的核心改动与能力",
     "明确列出本次不包含的范围与边界，防止蔓延", "写出可客观验证的第一条业务或技术验收标准",
     "执行关键操作或输入典型数据", "输出符合预期且无报错",
+    "外部不可信或易变输入（必须校验与隔离）：明确列出外部用户输入、接口回调或并发争用等需防御的边界",
+    "受信任本地环境（明确不防）：明确列出单用户本机运行态等无需过度防御的假设边界",
 })
 _TEMPLATE_TE_EXAMPLE = ("核心主路径", "执行关键操作或输入典型数据", "输出符合预期且无报错")
 _TEMPLATE_STAGE_EXAMPLE = ("完成核心实现与自测", "单测通过、独立评审无阻塞")
+VALID_DESIGN_TIERS: tuple[str, ...] = ("直行", "定型", "实证")
+_STRICT_DESIGN_TIERS: frozenset[str] = frozenset({"定型", "实证"})
+_REVIEW_DEPTH_PLACEHOLDERS: frozenset[str] = frozenset({
+    "写明命中的高危面", "命中的高危面", "高危面说明", "非空高危面说明", "写明高危面",
+})
 _TE_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "编号": ("编号", "id", "te"), "场景": ("场景", "测试场景", "scenario"),
     "输入或步骤": ("输入或步骤", "输入", "步骤", "前置条件", "input", "steps"),
@@ -85,6 +92,7 @@ _TE_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
 _STAGE_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "编号": ("编号", "id", "阶段", "stage"), "任务": ("任务", "工作内容", "task"),
     "完成判定": ("完成判定", "判定", "验收", "donewhen"), "仓库": ("仓库", "涉及仓库", "repo", "repos"),
+    "评审深度": ("评审深度", "评审级别", "reviewdepth"),
 }
 
 _FORBIDDEN_HOST_TOKENS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -106,7 +114,7 @@ _TE_LABELS: tuple[str, ...] = (
     "在哪测", "测试环境", "环境", "对应 AC", "对应",
 )
 
-_STAGE_LABELS: tuple[str, ...] = ("任务", "完成判定", "判定", "涉及仓库", "仓库")
+_STAGE_LABELS: tuple[str, ...] = ("任务", "完成判定", "判定", "涉及仓库", "仓库", "评审深度")
 
 
 @dataclass(frozen=True)
@@ -373,13 +381,44 @@ def _check_structured_labels(text: str, labels: Sequence[str], item_tag: str, er
     return ok, valid_map
 
 
+def _validate_review_depth(raw_val: str, *, allow_template_placeholders: bool = False) -> str | None:
+    val = re.sub(r"[*_`~]", "", (raw_val or "")).strip()
+    if not val:
+        return "缺少「评审深度」（仅允许「标准独立实证」或「高危追加深审（<非空高危面说明>）」）"
+    if val == "标准独立实证":
+        return None
+    if val.startswith("高危追加深审"):
+        rest = val[len("高危追加深审") :].strip()
+        if len(rest) >= 2 and rest[0] in "（(" and rest[-1] in "）)":
+            depth = 0
+            balanced_outer = True
+            for idx, ch in enumerate(rest):
+                if ch in "（(":
+                    depth += 1
+                elif ch in "）)":
+                    depth -= 1
+                    if depth < 0 or (depth == 0 and idx != len(rest) - 1):
+                        balanced_outer = False
+                        break
+            if balanced_outer and depth == 0:
+                inner = rest[1:-1].strip()
+                if (
+                    not inner
+                    or _is_placeholder(inner, allow_template_placeholders=allow_template_placeholders)
+                    or (not allow_template_placeholders and inner in _REVIEW_DEPTH_PLACEHOLDERS)
+                ):
+                    return f"「评审深度」高危追加深审缺少具体高危面说明：{raw_val!r}"
+                return None
+    return f"「评审深度」取值非法：{raw_val!r}（仅允许「标准独立实证」或「高危追加深审（<非空高危面说明>）」）"
+
+
 def _stage_list_item_has_task(rest: str, valid_labels: dict[str, str]) -> bool:
     """Return True if a `阶段拆分` list item provides a non-empty, non-placeholder task description."""
     if "任务" in valid_labels:
         return True
     if re.search(r"任务\s*[:：]", rest):
         return False
-    rem = _strip_structured_labels(rest, ("完成判定", "判定", "涉及仓库", "仓库"))
+    rem = _strip_structured_labels(rest, ("完成判定", "判定", "涉及仓库", "仓库", "评审深度"))
     rem = re.sub(r"^\s*(?:阶段\s*)?\d+(?:\.\d+)?(?:\s*[。，,、；;：:|\-]\s*|\s+|$)", "", rem)
     rem = _REPO_PATH_RE.sub("", _URL_RE.sub("", rem))
     rem = rem.strip(" ，,。；;：:|\t-/")
@@ -430,8 +469,13 @@ def validate_design_doc(
     *,
     expected_repos: Sequence[str] | None = None,
     allow_template_placeholders: bool = False,
+    tier: str | None = None,
 ) -> DesignValidationReport:
     """Deeply validate 5.8's 6 required sections, bidirectional AC<->TE coverage, IDs, tables, and repos."""
+    if tier is not None and tier not in VALID_DESIGN_TIERS:
+        raise ValidationError(f"非法设计档位 tier={tier!r}（仅允许 None / 直行 / 定型 / 实证）")
+    strict_tier = tier in _STRICT_DESIGN_TIERS
+
     def _is_ph(val: str) -> bool:
         return _is_placeholder(val, allow_template_placeholders=allow_template_placeholders)
 
@@ -462,6 +506,7 @@ def validate_design_doc(
 
     has_do = "做" in sub_blocks
     has_dont = "不做" in sub_blocks
+    has_trust_boundary = "信任边界与明确不防" in sub_blocks
     do_items: list[str] = []
     if has_do:
         for ln, inf in sub_blocks["做"]:
@@ -470,7 +515,19 @@ def validate_design_doc(
             lm = _LIST_ITEM_RE.match(ln)
             if lm and not _is_ph(lm.group(1)):
                 do_items.append(lm.group(1).strip())
-    if not scope or not has_do or not has_dont or len(do_items) < 1:
+    trust_items: list[str] = []
+    if has_trust_boundary:
+        for ln, inf in sub_blocks["信任边界与明确不防"]:
+            if inf or not ln.strip():
+                continue
+            lm = _LIST_ITEM_RE.match(ln)
+            candidate = lm.group(1).strip() if lm else ln.strip()
+            if candidate and not _is_ph(candidate):
+                trust_items.append(candidate)
+    scope_ok = bool(scope) and has_do and has_dont and len(do_items) >= 1
+    if strict_tier and (not has_trust_boundary or len(trust_items) < 1):
+        scope_ok = False
+    if not scope_ok:
         missing.append("范围")
         if not scope:
             errors.append("缺少「范围」章节")
@@ -481,6 +538,11 @@ def validate_design_doc(
                 errors.append("「范围 / ### 做」至少需要 1 条非空列表项")
             if not has_dont:
                 errors.append("「范围」缺少「### 不做」子章节")
+            if strict_tier:
+                if not has_trust_boundary:
+                    errors.append("「范围」缺少「### 信任边界与明确不防」子章节（定型/实证档必填）")
+                elif len(trust_items) < 1:
+                    errors.append("「范围 / ### 信任边界与明确不防」至少需要 1 条非空非占位说明（定型/实证档必填）")
 
     # 3. 验收标准
     ac_sec = sections.get("验收标准", "")
@@ -683,8 +745,10 @@ def validate_design_doc(
         stage_ok = False
         errors.append("缺少「阶段拆分」章节")
     else:
-        s_default_cols = ("编号", "任务", "完成判定", "仓库")
-        s_col_map = {name: i for i, name in enumerate(s_default_cols)}
+        s_cols_4 = ("编号", "任务", "完成判定", "仓库")
+        s_cols_5 = ("编号", "任务", "完成判定", "仓库", "评审深度")
+        s_active_cols: tuple[str, ...] = s_cols_5 if strict_tier else s_cols_4
+        s_col_map = {name: i for i, name in enumerate(s_active_cols)}
         seen_s_header = False
         for ln, inf in _iter_fenced_lines(split_sec):
             if inf or not ln.strip():
@@ -700,15 +764,35 @@ def validate_design_doc(
                 first_has_s = bool(_STAGE_ID_RE.search(cells[0])) if cells else False
                 if not first_has_s and not seen_s_header:
                     seen_s_header = True
-                    s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_default_cols, "阶段拆分")
+                    if strict_tier:
+                        s_active_cols = s_cols_5
+                        s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_cols_5, "阶段拆分")
+                    elif len(cells) == 5:
+                        s_active_cols = s_cols_5
+                        s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_cols_5, "阶段拆分")
+                    elif len(cells) == 4:
+                        s_active_cols = s_cols_4
+                        s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_cols_4, "阶段拆分")
+                    else:
+                        s_active_cols = s_cols_4
+                        s_col_map = {name: i for i, name in enumerate(s_cols_4)}
+                        hdr_err = f"「阶段拆分」表头必须为 4 列或 5 列（编号/任务/完成判定/仓库[/评审深度]），收到 {len(cells)} 列"
                     if hdr_err:
                         stage_ok = False
                         errors.append(hdr_err)
                     continue
-                if len(cells) != 4:
+                if not seen_s_header:
+                    if strict_tier:
+                        s_active_cols = s_cols_5
+                    elif len(cells) == 5:
+                        s_active_cols = s_cols_5
+                    else:
+                        s_active_cols = s_cols_4
+                    s_col_map = {name: i for i, name in enumerate(s_active_cols)}
+                if len(cells) != len(s_active_cols):
                     stage_ok = False
                     errors.append(
-                        f"「阶段拆分」表格行必须为 4 列（编号/任务/完成判定/仓库），收到 {len(cells)} 列：{s}"
+                        f"「阶段拆分」表格行必须为 {len(s_active_cols)} 列（{'/'.join(s_active_cols)}），收到 {len(cells)} 列：{s}"
                     )
                     continue
                 s_id_col = s_col_map["编号"]
@@ -722,11 +806,19 @@ def validate_design_doc(
                 if not allow_template_placeholders and (cells[s_col_map["任务"]], cells[s_col_map["完成判定"]]) == _TEMPLATE_STAGE_EXAMPLE:
                     stage_ok = False
                     errors.append(f"阶段拆分 {sid} 仍为模板示例占位内容，请替换为具体任务与完成判定")
-                for col_name in s_default_cols:
+                for col_name in s_active_cols:
                     idx_c = s_col_map[col_name]
                     if not cells[idx_c] or _is_ph(cells[idx_c]):
                         stage_ok = False
                         errors.append(f"阶段拆分 {sid} 缺少「{col_name}」列内容")
+                if "评审深度" in s_col_map:
+                    rd_err = _validate_review_depth(
+                        cells[s_col_map["评审深度"]],
+                        allow_template_placeholders=allow_template_placeholders,
+                    )
+                    if rd_err:
+                        stage_ok = False
+                        errors.append(f"阶段拆分 {sid} {rd_err}")
             else:
                 lm = _LIST_ITEM_RE.match(ln)
                 if not lm:
@@ -760,6 +852,17 @@ def validate_design_doc(
                 if not has_done_when or not has_repo:
                     stage_ok = False
                     errors.append(f"阶段拆分 {sid} 列表项必须写明完成判定及涉及仓库")
+                if "评审深度" in valid_labels:
+                    rd_err = _validate_review_depth(
+                        valid_labels["评审深度"],
+                        allow_template_placeholders=allow_template_placeholders,
+                    )
+                    if rd_err:
+                        stage_ok = False
+                        errors.append(f"阶段拆分 {sid} {rd_err}")
+                elif strict_tier and not re.search(r"评审深度\s*[:：]", rest):
+                    stage_ok = False
+                    errors.append(f"阶段拆分 {sid} 列表项缺少「评审深度」（定型/实证档必填）")
 
         if not stage_ids_all:
             stage_ok = False
