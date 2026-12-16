@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import re
-from typing import Any
+import threading
+from typing import Any, Callable
 from urllib.parse import quote
 
 from .forge import ForgeError, ForgeNotFoundError, is_valid_git_branch_name
-from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, validate_repo_slug
+from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, run_readonly_bounded, validate_repo_slug
 
 __all__ = [
     "GITHUB_COMPARE_MAX_COMMITS",
@@ -61,40 +62,155 @@ def _parse_iso_tz(value: Any) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
+class _ProbeCompareCache:
+    """Single-probe scoped cache with per-key single-flight for immutable 40-char SHA compares."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._compare: dict[tuple[str, str], tuple[bool, bool, bool]] = {}
+        self._compare_inflight: dict[tuple[str, str], threading.Event] = {}
+        self._verified_commits: set[str] = set()
+        self._commit_inflight: dict[str, threading.Event] = {}
+
+    def get_or_fetch_compare(
+        self,
+        key: tuple[str, str],
+        fetcher: Callable[[], tuple[tuple[bool, bool, bool], bool]],
+    ) -> tuple[bool, bool, bool]:
+        while True:
+            with self._lock:
+                cached = self._compare.get(key)
+                if cached is not None:
+                    return cached
+                inflight = self._compare_inflight.get(key)
+                if inflight is None:
+                    evt = threading.Event()
+                    self._compare_inflight[key] = evt
+                    break
+            inflight.wait()
+
+        try:
+            result, cacheable = fetcher()
+            if cacheable:
+                with self._lock:
+                    self._compare[key] = result
+            return result
+        finally:
+            with self._lock:
+                self._compare_inflight.pop(key, None)
+            evt.set()
+
+    def get_or_verify_commit(
+        self,
+        sha_key: str,
+        fetcher: Callable[[], tuple[str, bool]],
+    ) -> str:
+        while True:
+            with self._lock:
+                if sha_key in self._verified_commits:
+                    return "exists"
+                inflight = self._commit_inflight.get(sha_key)
+                if inflight is None:
+                    evt = threading.Event()
+                    self._commit_inflight[sha_key] = evt
+                    break
+            inflight.wait()
+
+        try:
+            status, cacheable = fetcher()
+            if cacheable and status == "exists":
+                with self._lock:
+                    self._verified_commits.add(sha_key)
+            return status
+        finally:
+            with self._lock:
+                self._commit_inflight.pop(sha_key, None)
+            evt.set()
+
+    def is_commit_verified(self, sha: str) -> bool:
+        if not _is_full_sha40(sha):
+            return False
+        with self._lock:
+            return sha.strip().lower() in self._verified_commits
+
+    def mark_commit_verified(self, sha: str) -> None:
+        if _is_full_sha40(sha):
+            with self._lock:
+                self._verified_commits.add(sha.strip().lower())
+
+
 def _github_is_ancestor(
     client: CliHttpClient,
     repo: str,
     ancestor_sha: str,
     desc_ref: str,
+    *,
+    cache: _ProbeCompareCache | None = None,
 ) -> tuple[bool, bool, bool]:
     """Return `(is_ancestor, compare_valid, truncated)` for GitHub `compare(desc_ref...ancestor_sha)`."""
-    if _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref) and ancestor_sha.lower() == desc_ref.lower():
+    if _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref) and ancestor_sha.strip().lower() == desc_ref.strip().lower():
         return True, True, False
-    ep = f"repos/{repo}/compare/{_encode_ref(desc_ref)}...{_encode_ref(ancestor_sha)}"
-    try:
-        data = client.get_json(ep)
-    except ForgeNotFoundError:
-        return False, True, False
-    except ForgeError:
-        return False, False, False
-    if not isinstance(data, Mapping):
-        return False, False, False
-    raw_commits = data.get("commits")
-    if not isinstance(raw_commits, list):
-        return False, False, False
-    total_commits = data.get("total_commits")
-    truncated = (
-        (isinstance(total_commits, int) and not isinstance(total_commits, bool) and total_commits > len(raw_commits))
-        or len(raw_commits) >= GITHUB_COMPARE_MAX_COMMITS
-    )
-    if truncated:
-        return False, False, True
-    status = str(data.get("status") or "").strip().lower()
-    ahead_by = data.get("ahead_by")
-    if isinstance(ahead_by, bool) or not isinstance(ahead_by, int):
-        return False, False, False
-    is_anc = status in {"identical", "behind"} and ahead_by == 0
-    return is_anc, True, False
+
+    def _fetch() -> tuple[tuple[bool, bool, bool], bool]:
+        ep = f"repos/{repo}/compare/{_encode_ref(desc_ref)}...{_encode_ref(ancestor_sha)}"
+        try:
+            data = client.get_json(ep)
+        except ForgeNotFoundError:
+            return (False, True, False), False
+        except ForgeError:
+            return (False, False, False), False
+        if not isinstance(data, Mapping):
+            return (False, False, False), False
+        raw_commits = data.get("commits")
+        if not isinstance(raw_commits, list):
+            return (False, False, False), False
+        total_commits = data.get("total_commits")
+        truncated = (
+            (isinstance(total_commits, int) and not isinstance(total_commits, bool) and total_commits > len(raw_commits))
+            or len(raw_commits) >= GITHUB_COMPARE_MAX_COMMITS
+        )
+        if truncated:
+            return (False, False, True), False
+        status = str(data.get("status") or "").strip().lower()
+        ahead_by = data.get("ahead_by")
+        if isinstance(ahead_by, bool) or not isinstance(ahead_by, int):
+            return (False, False, False), False
+        is_anc = status in {"identical", "behind"} and ahead_by == 0
+        cacheable = status in {"identical", "behind", "ahead", "diverged"}
+        return (is_anc, True, False), cacheable
+
+    if cache is not None and _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref):
+        return cache.get_or_fetch_compare((ancestor_sha.strip().lower(), desc_ref.strip().lower()), _fetch)
+    result, _ = _fetch()
+    return result
+
+
+def _gitlab_verify_commit_exact(
+    client: CliHttpClient,
+    enc_repo: str,
+    ancestor_sha: str,
+    *,
+    cache: _ProbeCompareCache | None = None,
+) -> str:
+    """Verify commit exists on GitLab with exact SHA match. Returns `'exists'`, `'missing'`, or `'error'`."""
+    clean_sha = ancestor_sha.strip()
+
+    def _fetch_commit() -> tuple[str, bool]:
+        try:
+            c_obj = client.get_json(f"projects/{enc_repo}/repository/commits/{_encode_ref(clean_sha)}")
+        except ForgeNotFoundError:
+            return "missing", False
+        except ForgeError:
+            return "error", False
+        actual = _clean_sha(c_obj.get("id") or c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
+        if not actual or actual.lower() != clean_sha.lower():
+            return "missing", False
+        return "exists", True
+
+    if cache is not None and _is_full_sha40(clean_sha):
+        return cache.get_or_verify_commit(clean_sha.lower(), _fetch_commit)
+    status, _ = _fetch_commit()
+    return status
 
 
 def _gitlab_is_ancestor(
@@ -102,39 +218,45 @@ def _gitlab_is_ancestor(
     enc_repo: str,
     ancestor_sha: str,
     desc_ref: str,
+    *,
+    cache: _ProbeCompareCache | None = None,
 ) -> tuple[bool, bool, bool]:
     """Return `(is_ancestor, compare_valid, truncated)` for GitLab `compare?from=desc_ref&to=ancestor_sha`."""
-    if _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref) and ancestor_sha.lower() == desc_ref.lower():
+    if _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref) and ancestor_sha.strip().lower() == desc_ref.strip().lower():
         return True, True, False
-    ep = f"projects/{enc_repo}/repository/compare?from={_encode_ref(desc_ref)}&to={_encode_ref(ancestor_sha)}"
-    try:
-        data = client.get_json(ep)
-    except ForgeNotFoundError:
-        return False, True, False
-    except ForgeError:
-        return False, False, False
-    if not isinstance(data, Mapping):
-        return False, False, False
-    if data.get("compare_timeout") is True or data.get("truncated") is True:
-        return False, False, True
-    raw_commits = data.get("commits")
-    if not isinstance(raw_commits, list):
-        return False, False, False
-    if len(raw_commits) >= GITLAB_COMPARE_MAX_COMMITS:
-        return False, False, True
-    if raw_commits:
-        return False, True, False
-    # Verify commit object exists on platform with exact SHA to rule out phantom refs returning empty commits.
-    try:
-        c_obj = client.get_json(f"projects/{enc_repo}/repository/commits/{_encode_ref(ancestor_sha)}")
-    except ForgeNotFoundError:
-        return False, True, False
-    except ForgeError:
-        return False, False, False
-    actual = _clean_sha(c_obj.get("id") or c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
-    if not actual or actual.lower() != ancestor_sha.lower():
-        return False, True, False
-    return True, True, False
+    can_cache = cache is not None and _is_full_sha40(ancestor_sha) and _is_full_sha40(desc_ref)
+
+    def _fetch() -> tuple[tuple[bool, bool, bool], bool]:
+        ep = f"projects/{enc_repo}/repository/compare?from={_encode_ref(desc_ref)}&to={_encode_ref(ancestor_sha)}"
+        try:
+            data = client.get_json(ep)
+        except ForgeNotFoundError:
+            return (False, True, False), False
+        except ForgeError:
+            return (False, False, False), False
+        if not isinstance(data, Mapping):
+            return (False, False, False), False
+        if data.get("compare_timeout") is True or data.get("truncated") is True:
+            return (False, False, True), False
+        raw_commits = data.get("commits")
+        if not isinstance(raw_commits, list):
+            return (False, False, False), False
+        if len(raw_commits) >= GITLAB_COMPARE_MAX_COMMITS:
+            return (False, False, True), False
+        if raw_commits:
+            return (False, True, False), True
+        # Verify commit object exists on platform with exact SHA to rule out phantom refs returning empty commits.
+        commit_status = _gitlab_verify_commit_exact(client, enc_repo, ancestor_sha, cache=cache if can_cache else None)
+        if commit_status == "exists":
+            return (True, True, False), True
+        if commit_status == "missing":
+            return (False, True, False), False
+        return (False, False, False), False
+
+    if can_cache and cache is not None:
+        return cache.get_or_fetch_compare((ancestor_sha.strip().lower(), desc_ref.strip().lower()), _fetch)
+    result, _ = _fetch()
+    return result
 
 
 def _make_integrity_result(
@@ -239,6 +361,7 @@ def inspect_github_baseline_integrity(
     compare_shas: list[str] = []
     unlinked: list[dict[str, Any]] = []
     verified: list[str] = []
+    compare_cache = _ProbeCompareCache()
 
     if clean_anchor:
         compare_ep = f"repos/{repo}/compare/{_encode_ref(clean_anchor)}...{_encode_ref(effective_ref)}"
@@ -298,17 +421,25 @@ def inspect_github_baseline_integrity(
                     "reason": f"基线 {baseline_branch} 相对不可变锚点 {clean_anchor[:12]} 状态为 {compare_status}（疑似强推改写基线历史）",
                 }
             )
-        for sha in compare_shas:
+        def _fetch_commit_pulls(sha: str) -> tuple[str, Any]:
             try:
                 pulls = client.paginate_list(
                     f"repos/{repo}/commits/{_encode_ref(sha)}/pulls?per_page=100",
                     max_pages=max_pages,
                 )
+                return "ok", pulls
             except ForgeError as exc:
                 if _is_pagination_truncation_error(exc):
-                    truncated = True
-                    unlinked.append({"sha": sha, "reason": f"提交关联 PR 分页截断：{exc}"})
-                    continue
+                    return "truncated", exc
+                return "error", exc
+
+        pull_outcomes = run_readonly_bounded(compare_shas, _fetch_commit_pulls)
+        for sha, (kind, payload) in zip(compare_shas, pull_outcomes):
+            if kind == "truncated":
+                truncated = True
+                unlinked.append({"sha": sha, "reason": f"提交关联 PR 分页截断：{payload}"})
+                continue
+            if kind == "error":
                 return _make_integrity_result(
                     repo=repo,
                     baseline_branch=baseline_branch,
@@ -318,9 +449,9 @@ def inspect_github_baseline_integrity(
                     commits_checked=len(compare_shas),
                     unlinked_commits=unlinked,
                     pr_commits_verified=verified,
-                    error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{exc}",
+                    error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{payload}",
                 )
-            matched = any(_is_same_github_repo_pr(pr, repo, baseline_branch) for pr in pulls if isinstance(pr, Mapping))
+            matched = any(_is_same_github_repo_pr(pr, repo, baseline_branch) for pr in payload if isinstance(pr, Mapping))
             if matched:
                 verified.append(sha)
             else:
@@ -328,13 +459,19 @@ def inspect_github_baseline_integrity(
 
     compare_sha_set = set(compare_shas)
     missing_expected: list[str] = []
-    for raw_landed in expected_landed_commits:
-        exp_sha = _clean_sha(raw_landed)
-        if not exp_sha or exp_sha in missing_expected:
+    landed_cache = compare_cache if target_ref is not None else None
+    landed_candidates = [
+        exp_sha
+        for raw_landed in expected_landed_commits
+        if (exp_sha := _clean_sha(raw_landed)) and not any(_sha_matches(s, exp_sha) for s in compare_sha_set)
+    ]
+    landed_results = run_readonly_bounded(
+        landed_candidates,
+        lambda exp_sha: _github_is_ancestor(client, repo, exp_sha, effective_ref, cache=landed_cache),
+    )
+    for exp_sha, (is_anc, cmp_valid, cmp_trunc) in zip(landed_candidates, landed_results):
+        if exp_sha in missing_expected:
             continue
-        if any(_sha_matches(s, exp_sha) for s in compare_sha_set):
-            continue
-        is_anc, cmp_valid, cmp_trunc = _github_is_ancestor(client, repo, exp_sha, effective_ref)
         if not cmp_valid:
             return _make_integrity_result(
                 repo=repo,
@@ -351,18 +488,33 @@ def inspect_github_baseline_integrity(
         if not is_anc:
             missing_expected.append(exp_sha)
 
+    exp_candidates: list[str] = []
+    seen_exp: set[str] = set()
     for raw_exp in expected_commits:
         exp_sha = _clean_sha(raw_exp)
-        if not exp_sha or exp_sha in missing_expected or any(_sha_matches(s, exp_sha) for s in compare_sha_set):
+        if (
+            not exp_sha
+            or exp_sha in missing_expected
+            or exp_sha in seen_exp
+            or any(_sha_matches(s, exp_sha) for s in compare_sha_set)
+        ):
             continue
+        seen_exp.add(exp_sha)
+        exp_candidates.append(exp_sha)
+
+    def _check_gh_expected_commit(exp_sha: str) -> tuple[str, ForgeError | None]:
         try:
             c_obj = client.get_json(f"repos/{repo}/commits/{_encode_ref(exp_sha)}")
             actual_sha = _clean_sha(c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
-            if not _sha_matches(actual_sha, exp_sha):
-                missing_expected.append(exp_sha)
+            return ("ok" if _sha_matches(actual_sha, exp_sha) else "missing"), None
         except ForgeNotFoundError:
-            missing_expected.append(exp_sha)
+            return "missing", None
         except ForgeError as exc:
+            return "error", exc
+
+    exp_outcomes = run_readonly_bounded(exp_candidates, _check_gh_expected_commit)
+    for exp_sha, (kind, err) in zip(exp_candidates, exp_outcomes):
+        if kind == "error":
             return _make_integrity_result(
                 repo=repo,
                 baseline_branch=baseline_branch,
@@ -373,8 +525,10 @@ def inspect_github_baseline_integrity(
                 unlinked_commits=unlinked,
                 missing_expected_commits=missing_expected,
                 pr_commits_verified=verified,
-                error=f"GitHub 核验期望提交 {exp_sha[:8]} 失败：{exc}",
+                error=f"GitHub 核验期望提交 {exp_sha[:8]} 失败：{err}",
             )
+        if kind == "missing":
+            missing_expected.append(exp_sha)
 
     status = "mismatch" if (truncated or unlinked or missing_expected) else "ok"
     return _make_integrity_result(
@@ -439,6 +593,7 @@ def inspect_gitlab_baseline_integrity(
     compare_shas: list[str] = []
     unlinked: list[dict[str, Any]] = []
     verified: list[str] = []
+    compare_cache = _ProbeCompareCache()
 
     if clean_anchor:
         compare_ep = f"projects/{enc}/repository/compare?from={_encode_ref(clean_anchor)}&to={_encode_ref(effective_ref)}"
@@ -527,17 +682,25 @@ def inspect_gitlab_baseline_integrity(
                     }
                 )
 
-        for sha in compare_shas:
+        def _fetch_commit_mrs(sha: str) -> tuple[str, Any]:
             try:
                 mrs = client.paginate_list(
                     f"projects/{enc}/repository/commits/{_encode_ref(sha)}/merge_requests?per_page=100",
                     max_pages=max_pages,
                 )
+                return "ok", mrs
             except ForgeError as exc:
                 if _is_pagination_truncation_error(exc):
-                    truncated = True
-                    unlinked.append({"sha": sha, "reason": f"提交关联 MR 分页截断：{exc}"})
-                    continue
+                    return "truncated", exc
+                return "error", exc
+
+        mr_outcomes = run_readonly_bounded(compare_shas, _fetch_commit_mrs)
+        for sha, (kind, payload) in zip(compare_shas, mr_outcomes):
+            if kind == "truncated":
+                truncated = True
+                unlinked.append({"sha": sha, "reason": f"提交关联 MR 分页截断：{payload}"})
+                continue
+            if kind == "error":
                 return _make_integrity_result(
                     repo=repo,
                     baseline_branch=baseline_branch,
@@ -547,10 +710,10 @@ def inspect_gitlab_baseline_integrity(
                     commits_checked=len(compare_shas),
                     unlinked_commits=unlinked,
                     pr_commits_verified=verified,
-                    error=f"GitLab 查询提交 {sha[:8]} 关联 MR 失败：{exc}",
+                    error=f"GitLab 查询提交 {sha[:8]} 关联 MR 失败：{payload}",
                 )
             matched = False
-            for mr in mrs:
+            for mr in payload:
                 if not isinstance(mr, Mapping):
                     continue
                 if str(mr.get("state") or "").strip().lower() != "merged":
@@ -570,13 +733,19 @@ def inspect_gitlab_baseline_integrity(
 
     compare_sha_set = set(compare_shas)
     missing_expected: list[str] = []
-    for raw_landed in expected_landed_commits:
-        exp_sha = _clean_sha(raw_landed)
-        if not exp_sha or exp_sha in missing_expected:
+    landed_cache = compare_cache if target_ref is not None else None
+    landed_candidates = [
+        exp_sha
+        for raw_landed in expected_landed_commits
+        if (exp_sha := _clean_sha(raw_landed)) and not any(_sha_matches(s, exp_sha) for s in compare_sha_set)
+    ]
+    landed_results = run_readonly_bounded(
+        landed_candidates,
+        lambda exp_sha: _gitlab_is_ancestor(client, enc, exp_sha, effective_ref, cache=landed_cache),
+    )
+    for exp_sha, (is_anc, cmp_valid, cmp_trunc) in zip(landed_candidates, landed_results):
+        if exp_sha in missing_expected:
             continue
-        if any(_sha_matches(s, exp_sha) for s in compare_sha_set):
-            continue
-        is_anc, cmp_valid, cmp_trunc = _gitlab_is_ancestor(client, enc, exp_sha, effective_ref)
         if not cmp_valid:
             return _make_integrity_result(
                 repo=repo,
@@ -593,18 +762,39 @@ def inspect_gitlab_baseline_integrity(
         if not is_anc:
             missing_expected.append(exp_sha)
 
+    exp_candidates: list[str] = []
+    seen_exp: set[str] = set()
     for raw_exp in expected_commits:
         exp_sha = _clean_sha(raw_exp)
-        if not exp_sha or exp_sha in missing_expected or any(_sha_matches(s, exp_sha) for s in compare_sha_set):
+        if (
+            not exp_sha
+            or exp_sha in missing_expected
+            or exp_sha in seen_exp
+            or any(_sha_matches(s, exp_sha) for s in compare_sha_set)
+        ):
             continue
+        seen_exp.add(exp_sha)
+        exp_candidates.append(exp_sha)
+
+    def _check_gl_expected_commit(exp_sha: str) -> tuple[str, ForgeError | None]:
+        if compare_cache.is_commit_verified(exp_sha):
+            return "ok", None
         try:
             c_obj = client.get_json(f"projects/{enc}/repository/commits/{_encode_ref(exp_sha)}")
             actual_sha = _clean_sha(c_obj.get("id") or c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
-            if not _sha_matches(actual_sha, exp_sha):
-                missing_expected.append(exp_sha)
+            if _sha_matches(actual_sha, exp_sha):
+                if _is_full_sha40(exp_sha) and actual_sha.lower() == exp_sha.lower():
+                    compare_cache.mark_commit_verified(exp_sha)
+                return "ok", None
+            return "missing", None
         except ForgeNotFoundError:
-            missing_expected.append(exp_sha)
+            return "missing", None
         except ForgeError as exc:
+            return "error", exc
+
+    exp_outcomes = run_readonly_bounded(exp_candidates, _check_gl_expected_commit)
+    for exp_sha, (kind, err) in zip(exp_candidates, exp_outcomes):
+        if kind == "error":
             return _make_integrity_result(
                 repo=repo,
                 baseline_branch=baseline_branch,
@@ -615,8 +805,10 @@ def inspect_gitlab_baseline_integrity(
                 unlinked_commits=unlinked,
                 missing_expected_commits=missing_expected,
                 pr_commits_verified=verified,
-                error=f"GitLab 核验期望提交 {exp_sha[:8]} 失败：{exc}",
+                error=f"GitLab 核验期望提交 {exp_sha[:8]} 失败：{err}",
             )
+        if kind == "missing":
+            missing_expected.append(exp_sha)
 
     status = "mismatch" if (truncated or unlinked or missing_expected) else "ok"
     return _make_integrity_result(
@@ -1103,15 +1295,14 @@ def inspect_github_mainline_landing(
             error=f"GitHub 查询基线分支 {repo}:{baseline_branch} 失败：{exc}",
         )
 
+    compare_cache = _ProbeCompareCache()
     baseline_covers_required = False
     if not baseline_deleted and baseline_tip is not None:
-        all_cov = True
-        for sha in req_shas:
-            is_anc, cmp_valid, _ = _github_is_ancestor(client, repo, sha, baseline_tip)
-            if not (cmp_valid and is_anc):
-                all_cov = False
-                break
-        baseline_covers_required = all_cov
+        cov_results = run_readonly_bounded(
+            req_shas,
+            lambda sha: _github_is_ancestor(client, repo, sha, baseline_tip, cache=compare_cache),
+        )
+        baseline_covers_required = all(cmp_valid and is_anc for is_anc, cmp_valid, _ in cov_results)
 
     repo_owner = repo.split("/", 1)[0]
     head_filter = f"{repo_owner}:{baseline_branch}"
@@ -1131,7 +1322,7 @@ def inspect_github_mainline_landing(
             error=f"GitHub 查询主干 PR 失败（{repo} {baseline_branch}->{default_branch}）：{exc}",
         )
 
-    prs_evidence: list[dict[str, Any]] = []
+    eligible_pulls: list[tuple[Mapping[str, Any], int, bool, str, str]] = []
     for raw_pr in raw_pulls:
         if not isinstance(raw_pr, Mapping) or not raw_pr.get("merged_at"):
             continue
@@ -1145,15 +1336,22 @@ def inspect_github_mainline_landing(
             continue
         pr_head = _clean_sha(head_obj.get("sha"))
         landed_sha = _clean_sha(raw_pr.get("merge_commit_sha"))
+        eligible_pulls.append((raw_pr, pr_num, same_repo, pr_head, landed_sha))
+
+    def _build_gh_pr_evidence(item: tuple[Mapping[str, Any], int, bool, str, str]) -> dict[str, Any]:
+        raw_pr, pr_num, same_repo, pr_head, landed_sha = item
         compare_valid = True
         covers_required = False
         covers_baseline = False
         landed_on_default = False
 
         if same_repo and _is_full_sha40(pr_head):
+            req_results = run_readonly_bounded(
+                req_shas,
+                lambda sha: _github_is_ancestor(client, repo, sha, pr_head, cache=compare_cache),
+            )
             cov_ok = True
-            for sha in req_shas:
-                is_anc, c_ok, _ = _github_is_ancestor(client, repo, sha, pr_head)
+            for is_anc, c_ok, _ in req_results:
                 if not c_ok:
                     compare_valid = False
                     cov_ok = False
@@ -1165,36 +1363,36 @@ def inspect_github_mainline_landing(
                 if pr_head.lower() == baseline_tip.lower():
                     covers_baseline = True
                 else:
-                    b_anc, b_ok, _ = _github_is_ancestor(client, repo, baseline_tip, pr_head)
+                    b_anc, b_ok, _ = _github_is_ancestor(client, repo, baseline_tip, pr_head, cache=compare_cache)
                     if not b_ok:
                         compare_valid = False
                     covers_baseline = b_anc and b_ok
             if _is_full_sha40(landed_sha) and compare_valid:
-                l_anc, l_ok, _ = _github_is_ancestor(client, repo, landed_sha, default_branch)
+                l_anc, l_ok, _ = _github_is_ancestor(client, repo, landed_sha, default_branch, cache=None)
                 if not l_ok:
                     compare_valid = False
                 landed_on_default = l_anc and l_ok
 
-        prs_evidence.append(
-            {
-                "repo": repo,
-                "pr": f"{repo}#{pr_num}",
-                "head": pr_head or None,
-                "head_branch": baseline_branch,
-                "base_branch": default_branch,
-                "same_repo": same_repo,
-                "state": "merged",
-                "merged": True,
-                "landed_sha": landed_sha if _is_full_sha40(landed_sha) else None,
-                "squash": bool(raw_pr.get("squash", False)),
-                "merged_at": str(raw_pr.get("merged_at") or "") or None,
-                "after_comment_id": None,
-                "covers_baseline": covers_baseline,
-                "covers_required_commits": covers_required,
-                "landed_on_default": landed_on_default,
-                "compare_valid": compare_valid,
-            }
-        )
+        return {
+            "repo": repo,
+            "pr": f"{repo}#{pr_num}",
+            "head": pr_head or None,
+            "head_branch": baseline_branch,
+            "base_branch": default_branch,
+            "same_repo": same_repo,
+            "state": "merged",
+            "merged": True,
+            "landed_sha": landed_sha if _is_full_sha40(landed_sha) else None,
+            "squash": bool(raw_pr.get("squash", False)),
+            "merged_at": str(raw_pr.get("merged_at") or "") or None,
+            "after_comment_id": None,
+            "covers_baseline": covers_baseline,
+            "covers_required_commits": covers_required,
+            "landed_on_default": landed_on_default,
+            "compare_valid": compare_valid,
+        }
+
+    prs_evidence = run_readonly_bounded(eligible_pulls, _build_gh_pr_evidence)
 
     # First check Path 1; only probe Path 2 (direct ancestry) if Path 1 did not verify.
     prelim = _evaluate_mainline_landing_evidence(
@@ -1215,8 +1413,13 @@ def inspect_github_mainline_landing(
         and baseline_tip.lower() != clean_anchor.lower()
         and baseline_covers_required
     ):
-        on_def, def_ok, _ = _github_is_ancestor(client, repo, baseline_tip, default_branch)
-        anc_ok, anc_valid, _ = _github_is_ancestor(client, repo, clean_anchor, baseline_tip)
+        (on_def, def_ok, _), (anc_ok, anc_valid, _) = run_readonly_bounded(
+            [
+                (baseline_tip, default_branch, None),
+                (clean_anchor, baseline_tip, compare_cache),
+            ],
+            lambda pair: _github_is_ancestor(client, repo, pair[0], pair[1], cache=pair[2]),
+        )
         cmp_valid = def_ok and anc_valid
         direct_ancestry = {
             "baseline_tip": baseline_tip,
@@ -1327,15 +1530,14 @@ def inspect_gitlab_mainline_landing(
             error=f"GitLab 查询基线分支 {repo}:{baseline_branch} 失败：{exc}",
         )
 
+    compare_cache = _ProbeCompareCache()
     baseline_covers_required = False
     if not baseline_deleted and baseline_tip is not None:
-        all_cov = True
-        for sha in req_shas:
-            is_anc, cmp_valid, _ = _gitlab_is_ancestor(client, enc, sha, baseline_tip)
-            if not (cmp_valid and is_anc):
-                all_cov = False
-                break
-        baseline_covers_required = all_cov
+        cov_results = run_readonly_bounded(
+            req_shas,
+            lambda sha: _gitlab_is_ancestor(client, enc, sha, baseline_tip, cache=compare_cache),
+        )
+        baseline_covers_required = all(cmp_valid and is_anc for is_anc, cmp_valid, _ in cov_results)
 
     mrs_ep = (
         f"projects/{enc}/merge_requests?state=merged"
@@ -1354,7 +1556,7 @@ def inspect_gitlab_mainline_landing(
             error=f"GitLab 查询主干 MR 失败（{repo} {baseline_branch}->{default_branch}）：{exc}",
         )
 
-    prs_evidence: list[dict[str, Any]] = []
+    eligible_mrs: list[tuple[Mapping[str, Any], int, bool, str, bool, str, str]] = []
     for raw_mr in raw_mrs:
         if not isinstance(raw_mr, Mapping):
             continue
@@ -1378,7 +1580,10 @@ def inspect_gitlab_mainline_landing(
         is_squash = bool(raw_mr.get("squash") is True)
         sq_sha = _clean_sha(raw_mr.get("squash_commit_sha"))
         mg_sha = _clean_sha(raw_mr.get("merge_commit_sha"))
+        eligible_mrs.append((raw_mr, iid, same_repo, pr_head, is_squash, sq_sha, mg_sha))
 
+    def _build_gl_mr_evidence(item: tuple[Mapping[str, Any], int, bool, str, bool, str, str]) -> dict[str, Any]:
+        raw_mr, iid, same_repo, pr_head, is_squash, sq_sha, mg_sha = item
         compare_valid = True
         covers_required = False
         covers_baseline = False
@@ -1386,9 +1591,12 @@ def inspect_gitlab_mainline_landing(
         landed_sha: str | None = None
 
         if same_repo and _is_full_sha40(pr_head):
+            req_results = run_readonly_bounded(
+                req_shas,
+                lambda sha: _gitlab_is_ancestor(client, enc, sha, pr_head, cache=compare_cache),
+            )
             cov_ok = True
-            for sha in req_shas:
-                is_anc, c_ok, _ = _gitlab_is_ancestor(client, enc, sha, pr_head)
+            for is_anc, c_ok, _ in req_results:
                 if not c_ok:
                     compare_valid = False
                     cov_ok = False
@@ -1400,7 +1608,7 @@ def inspect_gitlab_mainline_landing(
                 if pr_head.lower() == baseline_tip.lower():
                     covers_baseline = True
                 else:
-                    b_anc, b_ok, _ = _gitlab_is_ancestor(client, enc, baseline_tip, pr_head)
+                    b_anc, b_ok, _ = _gitlab_is_ancestor(client, enc, baseline_tip, pr_head, cache=compare_cache)
                     if not b_ok:
                         compare_valid = False
                     covers_baseline = b_anc and b_ok
@@ -1413,7 +1621,7 @@ def inspect_gitlab_mainline_landing(
                     landed_sha = mg_sha
                 elif not sq_sha and not mg_sha:
                     # Fast-forward MR: both merge_commit_sha and squash_commit_sha are empty.
-                    ff_anc, ff_ok, _ = _gitlab_is_ancestor(client, enc, pr_head, default_branch)
+                    ff_anc, ff_ok, _ = _gitlab_is_ancestor(client, enc, pr_head, default_branch, cache=None)
                     if not ff_ok:
                         compare_valid = False
                     elif ff_anc:
@@ -1421,31 +1629,31 @@ def inspect_gitlab_mainline_landing(
                         landed_on_default = True
 
             if landed_sha and not landed_on_default and compare_valid:
-                l_anc, l_ok, _ = _gitlab_is_ancestor(client, enc, landed_sha, default_branch)
+                l_anc, l_ok, _ = _gitlab_is_ancestor(client, enc, landed_sha, default_branch, cache=None)
                 if not l_ok:
                     compare_valid = False
                 landed_on_default = l_anc and l_ok
 
-        prs_evidence.append(
-            {
-                "repo": repo,
-                "pr": f"{repo}!{iid}",
-                "head": pr_head or None,
-                "head_branch": baseline_branch,
-                "base_branch": default_branch,
-                "same_repo": same_repo,
-                "state": "merged",
-                "merged": True,
-                "landed_sha": landed_sha,
-                "squash": is_squash,
-                "merged_at": str(raw_mr.get("merged_at") or "") or None,
-                "after_comment_id": None,
-                "covers_baseline": covers_baseline,
-                "covers_required_commits": covers_required,
-                "landed_on_default": landed_on_default,
-                "compare_valid": compare_valid,
-            }
-        )
+        return {
+            "repo": repo,
+            "pr": f"{repo}!{iid}",
+            "head": pr_head or None,
+            "head_branch": baseline_branch,
+            "base_branch": default_branch,
+            "same_repo": same_repo,
+            "state": "merged",
+            "merged": True,
+            "landed_sha": landed_sha,
+            "squash": is_squash,
+            "merged_at": str(raw_mr.get("merged_at") or "") or None,
+            "after_comment_id": None,
+            "covers_baseline": covers_baseline,
+            "covers_required_commits": covers_required,
+            "landed_on_default": landed_on_default,
+            "compare_valid": compare_valid,
+        }
+
+    prs_evidence = run_readonly_bounded(eligible_mrs, _build_gl_mr_evidence)
 
     prelim = _evaluate_mainline_landing_evidence(
         repo=repo, default_branch=default_branch, baseline_branch=baseline_branch,
@@ -1465,8 +1673,13 @@ def inspect_gitlab_mainline_landing(
         and baseline_tip.lower() != clean_anchor.lower()
         and baseline_covers_required
     ):
-        on_def, def_ok, _ = _gitlab_is_ancestor(client, enc, baseline_tip, default_branch)
-        anc_ok, anc_valid, _ = _gitlab_is_ancestor(client, enc, clean_anchor, baseline_tip)
+        (on_def, def_ok, _), (anc_ok, anc_valid, _) = run_readonly_bounded(
+            [
+                (baseline_tip, default_branch, None),
+                (clean_anchor, baseline_tip, compare_cache),
+            ],
+            lambda pair: _gitlab_is_ancestor(client, enc, pair[0], pair[1], cache=pair[2]),
+        )
         cmp_valid = def_ok and anc_valid
         direct_ancestry = {
             "baseline_tip": baseline_tip,
