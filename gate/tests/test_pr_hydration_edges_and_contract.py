@@ -35,8 +35,8 @@ from xxn_lite_loop.engine import default_baseline_branch, default_work_branch, l
 from xxn_lite_loop.forge import AMBIGUOUS_PR_ERROR, ForgeNetworkError  # noqa: E402
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
-from xxn_lite_loop.pr_hydration import MergePendingStore, hydrate_issue_prs  # noqa: E402
-from xxn_lite_loop.schema import ValidationError, parse_comment_record, render_record_comment  # noqa: E402
+from xxn_lite_loop.pr_hydration import MergePendingStore, MergeWitnessStore, hydrate_issue_prs  # noqa: E402
+from xxn_lite_loop.schema import ValidationError, parse_comment_record, pr_token, render_record_comment  # noqa: E402
 from xxn_lite_loop.tooling import cmd_where  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 from xxn_lite_loop.write_ops import CommitStageError  # noqa: E402
@@ -365,6 +365,133 @@ class TestUntrustedVoidAndHttpRoundTripParity(unittest.TestCase):
         self.assertEqual(len(gl_list_calls), 1, f"expected 1 GitLab MR list GET, got {gl_list_calls}")
         self.assertEqual(len(gl_detail_calls), 1, f"expected 1 GitLab MR detail GET, got {gl_detail_calls}")
 
+    def test_readonly_skip_merged_prs_edges_superseded_derived_tip_and_fallbacks(self) -> None:
+        """TE-3 edge contract: witness-derived tip, superseded attempt prs-only write, stale after_comment_id
+        rejection, and silent fallback on every invalid snapshot or pending record."""
+        server = MockGitHubServer(active_login="alice")
+        forge = GitHubForge(runner=server)
+        head1 = "1" * 40
+        head2 = "2" * 40
+        landed1 = "a" * 40
+        landed2 = "b" * 40
+        stages = [
+            {"id": "3.1", "name": "交付1", "kind": "交付"},
+            {"id": "3.2", "name": "交付2", "kind": "交付"},
+        ]
+        issue_ref, expected_base, work_b1 = seed_issue_after_3_1(
+            forge, self.wl, self.home, stages=stages, pr_id="o/r#31", head=head1, merge_3_1=True
+        )
+        # Seed attempt 2 for 3.1 so 3.1#1 is superseded (is_active_latest=False) and 3.1#2 is active latest
+        work_b2 = work_b1.replace("-r1", "-r2")
+        add_logged_comment(
+            forge, self.wl, issue_ref, "alice",
+            {"kind": "brief", "key": "brief:3.1#2", "by": "调度", "stage": "3.1", "attempt": 2, "refs": [], "title": "HydrationDemo·3.1", "session": "阶段", "done_when": ["C1"], "branch": work_b2},
+            "简报 3.1#2", created_at="2026-12-06T12:05:00Z",
+        )
+        add_logged_comment(
+            forge, self.wl, issue_ref, "alice",
+            {"kind": "receipt", "key": "receipt:3.1#2", "by": "阶段", "stage": "3.1", "attempt": 2, "refs": ["brief:3.1#2"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}], "delivery_pr": {"pr": "o/r#32", "head": head2}},
+            "回执 3.1#2", created_at="2026-12-06T12:06:00Z",
+        )
+        conf2_comment = add_logged_comment(
+            forge, self.wl, issue_ref, "alice",
+            {"kind": "confirm", "key": f"confirm:自动:合并进基线:3.1#2:{pr_token('o/r#32')}:{head2[:8]}", "by": "偏好", "stage": "3.1", "attempt": 2, "refs": ["receipt:3.1#2"], "decision": "同意", "pr": "o/r#32", "head": head2},
+            "自动确认 3.1#2", created_at="2026-12-06T12:07:00Z",
+        )
+        conf1_cid = None
+        for c in server.comments[("o/r", 1)]:
+            if c["id"] < conf2_comment["id"] and not str(c.get("created_at") or "").startswith("2026-12-06"):
+                c["created_at"] = "2026-12-06T11:00:00Z"
+            rec = parse_comment_record(c)
+            if isinstance(rec, dict) and rec.get("kind") == "confirm" and rec.get("pr") == "o/r#31":
+                conf1_cid = c["id"]
+        assert conf1_cid is not None
+
+        server.seed_pr(
+            "o/r", number=31, head=head1, head_branch=work_b1, base_branch=expected_base,
+            state="merged", required_ci={"build": "success"},
+            body=f"Loop: {issue_ref}\nExtra dynamic body 1",
+        )
+        server.prs["o/r"][31]["merged_at"] = "2026-12-06T12:00:05Z"
+        server.prs["o/r"][31]["merge_commit_sha"] = landed1
+        server.seed_pr(
+            "o/r", number=32, head=head2, head_branch=work_b2, base_branch=expected_base,
+            state="merged", required_ci={"build": "success"},
+            body=f"Loop: {issue_ref}\nExtra dynamic body 2",
+        )
+        server.prs["o/r"][32]["merged_at"] = "2026-12-06T12:08:05Z"
+        server.prs["o/r"][32]["merge_commit_sha"] = landed2
+
+        w_store = MergeWitnessStore(fallback_dir=self.home)
+        p_store = MergePendingStore(fallback_dir=self.home)
+        raw = forge.get_issue(issue_ref)
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            # Witness for 3.1#1 omits baseline_tip_sha (must derive from 40-char landed_sha)
+            w_store.save(
+                issue_ref, "3.1#1", repo="o/r", pr_id="o/r#31", head=head1, base_branch=expected_base,
+                confirm_cid=conf1_cid, merged_at="2026-12-06T12:00:05Z", landed_sha=landed1,
+            )
+            w_store.save(
+                issue_ref, "3.1#2", repo="o/r", pr_id="o/r#32", head=head2, base_branch=expected_base,
+                confirm_cid=conf2_comment["id"], merged_at="2026-12-06T12:08:05Z", landed_sha=landed2,
+                baseline_tip_sha=landed2,
+            )
+
+            server.calls.clear()
+            fast_hyd = hydrate_issue_prs(
+                forge, raw, "alice", write_log=self.wl, pending_store=p_store, witness_store=w_store,
+                readonly_skip_merged_prs=True,
+            )
+            self.assertEqual([c for c in server.calls if "/pulls" in str(c.get("endpoint", ""))], [])
+            # Superseded 3.1#1 writes prs only (not merged_prs); active 3.1#2 writes both
+            self.assertIn("3.1#1", fast_hyd["prs"])
+            self.assertEqual(fast_hyd["prs"]["3.1#1"]["baseline_tip_sha"], landed1)
+            self.assertNotIn("3.1#1", fast_hyd["merged_prs"])
+            self.assertIn("3.1#2", fast_hyd["merged_prs"])
+            self.assertEqual(fast_hyd["merged_prs"]["3.1#2"]["landed_sha"], landed2)
+            self.assertEqual(fast_hyd["merged_prs"]["3.1#2"]["baseline_tip_sha"], landed2)
+
+            # Compare core merged_prs evidence against live hydration
+            server.calls.clear()
+            live_hyd = hydrate_issue_prs(
+                forge, raw, "alice", write_log=self.wl, pending_store=p_store, witness_store=w_store,
+                readonly_skip_merged_prs=False,
+            )
+            self.assertEqual(len([c for c in server.calls if "/pulls/" in str(c.get("endpoint", ""))]), 2)
+            core_fields = ("pr", "repo", "head", "base_branch", "merged_at", "after_comment_id", "landed_sha", "baseline_tip_sha")
+            self.assertEqual(
+                {k: fast_hyd["merged_prs"]["3.1#2"][k] for k in core_fields},
+                {k: live_hyd["merged_prs"]["3.1#2"][k] for k in core_fields},
+            )
+
+            # Stale prefilled after_comment_id must NOT bypass _derive_merge_order on same-second conflict
+            w_store.clear(issue_ref, "3.1#2")
+            d9_comment = add_logged_comment(
+                forge, self.wl, issue_ref, "alice",
+                {"kind": "design", "key": "design:v9", "by": "搭档", "stage": "", "refs": [], "version": 9, "hash": "1234567890ab"},
+                "同秒设计变更", created_at="2026-12-06T12:08:05Z",
+            )
+            for c in server.comments[("o/r", 1)]:
+                if c["id"] == d9_comment["id"]:
+                    c["created_at"] = "2026-12-06T12:08:05Z"
+            raw_conflict = forge.get_issue(issue_ref)
+            raw_conflict["merged_prs"] = {
+                "3.1#2": {
+                    "pr": "o/r#32", "repo": "o/r", "head": head2, "base_branch": expected_base,
+                    "merged_at": "2026-12-06T12:08:05Z", "after_comment_id": 999999,
+                    "landed_sha": landed2, "baseline_tip_sha": landed2,
+                }
+            }
+            server.calls.clear()
+            conflict_hyd = hydrate_issue_prs(
+                forge, raw_conflict, "alice", write_log=self.wl, pending_store=p_store, witness_store=w_store,
+                readonly_skip_merged_prs=True,
+            )
+            pr_gets = [c for c in server.calls if str(c.get("endpoint", "")).endswith("/pulls/32")]
+            self.assertEqual(len(pr_gets), 1, "same-second critical comment must invalidate prefilled shortcut and fall back to get_pr")
+            self.assertTrue(conflict_hyd["prs"]["3.1#2"].get("merge_order_unknown"))
+            self.assertNotIn("3.1#2", conflict_hyd["merged_prs"])
+
 
 class TestStaticPrHydrationDataflowContract(unittest.TestCase):
     """Dataflow-aware AST contract guard verifying every `fold_issue` consumes a hydrated issue
@@ -589,6 +716,66 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
                             violations.append(
                                 f"{r}:{qname} passes unhydrated fold_issue_for_command result {tainted} to {self._call_name(node)}()"
                             )
+        self.assertEqual(violations, [], "\n".join(violations))
+
+    def test_readonly_skip_merged_prs_only_enabled_in_status_and_next(self) -> None:
+        """AC-3 static boundary guard: only `commands_query.py:cmd_status` and `cmd_next` may pass
+        `readonly_skip_merged_prs=True`, and every defining function defaults it to `False`."""
+        allowed_true_sites = {
+            ("commands_query.py", "cmd_status"),
+            ("commands_query.py", "cmd_next"),
+        }
+        guarded_defs = {
+            ("pr_hydration.py", "hydrate_issue_prs"),
+            ("action_recheck.py", "hydrate_and_fold_issue"),
+            ("action_recheck.py", "_hydrate_issue_pair"),
+            ("action_recheck.py", "collect_eval_inputs_with_faults"),
+            ("action_recheck.py", "collect_eval_inputs"),
+        }
+        pkg_root = SRC_DIR / "xxn_lite_loop"
+        violations: list[str] = []
+        seen_defs: set[tuple[str, str]] = set()
+        seen_true_sites: set[tuple[str, str]] = set()
+
+        for path in sorted(pkg_root.rglob("*.py")):
+            rel = path.relative_to(pkg_root).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for r, qname, fn in self._walk_functions_in_tree(rel, tree):
+                if (r, qname) in guarded_defs:
+                    seen_defs.add((r, qname))
+                    kw_defaults = dict(zip(fn.args.kwonlyargs, fn.args.kw_defaults))
+                    param_node = next((a for a in fn.args.kwonlyargs if a.arg == "readonly_skip_merged_prs"), None)
+                    if param_node is None:
+                        violations.append(f"{r}:{qname} missing kw-only parameter readonly_skip_merged_prs")
+                    else:
+                        dflt = kw_defaults.get(param_node)
+                        if not (isinstance(dflt, ast.Constant) and dflt.value is False):
+                            violations.append(f"{r}:{qname} readonly_skip_merged_prs default must be False")
+
+                for node in ast.walk(fn):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    for kw in node.keywords:
+                        if kw.arg != "readonly_skip_merged_prs":
+                            continue
+                        if isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                            if (r, qname) not in allowed_true_sites:
+                                violations.append(
+                                    f"{r}:{qname} (line {node.lineno}) sets readonly_skip_merged_prs=True outside cmd_status/cmd_next"
+                                )
+                            else:
+                                seen_true_sites.add((r, qname))
+                        elif isinstance(kw.value, ast.Name) and kw.value.id == "readonly_skip_merged_prs":
+                            continue
+                        elif isinstance(kw.value, ast.Constant) and kw.value.value is False:
+                            continue
+                        else:
+                            violations.append(
+                                f"{r}:{qname} (line {node.lineno}) passes dynamic readonly_skip_merged_prs={ast.unparse(kw.value)}"
+                            )
+
+        self.assertEqual(seen_defs, guarded_defs)
+        self.assertEqual(seen_true_sites, allowed_true_sites)
         self.assertEqual(violations, [], "\n".join(violations))
 
 

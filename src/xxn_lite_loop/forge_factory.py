@@ -20,7 +20,12 @@ from .forge import (
 )
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
-from .forge_http import DEFAULT_HTTP_TIMEOUT_SECONDS, SubprocessRunner, validate_repo_slug
+from .forge_http import (
+    DEFAULT_HTTP_TIMEOUT_SECONDS,
+    SubprocessRunner,
+    run_readonly_bounded,
+    validate_repo_slug,
+)
 from .forge_merge import normalize_merge_method
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url
 from .paths import active_loop_home
@@ -251,14 +256,16 @@ class MultiRepoForge:
         include_ended: bool = False,
         include_comments: bool = True,
     ) -> list[dict[str, Any]]:
+        chunks = run_readonly_bounded(
+            list(repos),
+            lambda repo: self.adapter_for_repo(repo).list_loop_issues(
+                [repo], owner, include_ended=include_ended, include_comments=include_comments
+            ),
+            enabled=not getattr(self, "self_hydrated_prs", False),
+        )
         results: list[dict[str, Any]] = []
-        for repo in repos:
-            # B4: Scan strictly under the caller's issue owner so bulk status/next matches fold_issue visibility
-            results.extend(
-                self.adapter_for_repo(repo).list_loop_issues(
-                    [repo], owner, include_ended=include_ended, include_comments=include_comments
-                )
-            )
+        for chunk in chunks:
+            results.extend(chunk)
         return results
 
     def add_comment(

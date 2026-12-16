@@ -16,6 +16,7 @@ from .engine import (
 )
 from .follow import deterministic_follow_key
 from .forge import ForgeError, is_owned_loop_issue, issue_visible_to_owner, parse_fq_key
+from .forge_http import run_readonly_bounded
 from .pr_hydration import hydrate_issue_prs
 from .schema import ValidationError
 from .write_log import (
@@ -119,6 +120,7 @@ def hydrate_and_fold_issue(
     untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
     force_mainline_check: bool = False,
+    readonly_skip_merged_prs: bool = False,
 ) -> tuple[dict[str, Any], FoldedIssue]:
     entries: list[dict[str, Any]] | None = write_log_entries
     if verified_dup_cids is None or untrusted_void_cids is None:
@@ -153,6 +155,7 @@ def hydrate_and_fold_issue(
         untrusted_void_cids=untrusted_voids,
         ignore_corrupt_log=ignore_corrupt_log,
         force_mainline_check=force_mainline_check,
+        readonly_skip_merged_prs=readonly_skip_merged_prs,
     )
     folded = fold_issue_for_command(
         hydrated,
@@ -193,6 +196,7 @@ def _hydrate_issue_pair(
     wl_store: WriteLogStore | None,
     wl_entries: list[dict[str, Any]],
     ignore_corrupt_log: bool,
+    readonly_skip_merged_prs: bool = False,
 ) -> tuple[dict[str, Any], set[int], set[int]]:
     dup_i = find_verified_duplicate_cids(raw_issue, owner, wl_entries)
     untrusted_i = _untrusted_void_cids_if_logged(raw_issue, owner, wl_entries)
@@ -204,6 +208,7 @@ def _hydrate_issue_pair(
         verified_dup_cids=dup_i,
         untrusted_void_cids=untrusted_i,
         ignore_corrupt_log=ignore_corrupt_log,
+        readonly_skip_merged_prs=readonly_skip_merged_prs,
     )
     return hydrated_i, dup_i, untrusted_i
 
@@ -220,6 +225,7 @@ def collect_eval_inputs_with_faults(
     host_store: Any | None = None,
     ignore_corrupt_log: bool = False,
     prefetched_issue: tuple[dict[str, Any], set[int]] | None = None,
+    readonly_skip_merged_prs: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None, set[str]]:
     """Read-only collection of hydrated issues, trusted in-flight info, H6 host sessions, and faulted repos."""
     owner = config["owner"]
@@ -233,9 +239,21 @@ def collect_eval_inputs_with_faults(
     max_mainline = parse_session_limit(config, "max_mainline_sessions")
     max_follow = parse_session_limit(config, "max_follow_sessions")
     has_session_limit = (max_mainline is not None) or (max_follow is not None)
+    concurrent = not getattr(forge, "self_hydrated_prs", False)
 
     issue_pairs: list[tuple[dict[str, Any], set[int], set[int]]] = []
     incomplete_repos: set[str] = set()
+
+    def _hydrate_one(raw_iss: dict[str, Any]) -> tuple[dict[str, Any], set[int], set[int]]:
+        return _hydrate_issue_pair(
+            forge,
+            raw_iss,
+            owner,
+            wl_store=wl_store,
+            wl_entries=wl_entries,
+            ignore_corrupt_log=ignore_corrupt_log,
+            readonly_skip_merged_prs=readonly_skip_merged_prs,
+        )
 
     def _append_target_issue(raw_iss: dict[str, Any] | None = None) -> None:
         if prefetched_issue is not None:
@@ -248,47 +266,69 @@ def collect_eval_inputs_with_faults(
             assert issue_ref is not None
             raw_iss = forge.get_issue(issue_ref)
         if _is_target_issue_eligible(raw_iss, owner, allow_ended_explicit=allow_ended_explicit):
-            issue_pairs.append(
-                _hydrate_issue_pair(
-                    forge,
-                    raw_iss,
-                    owner,
-                    wl_store=wl_store,
-                    wl_entries=wl_entries,
-                    ignore_corrupt_log=ignore_corrupt_log,
-                )
-            )
+            issue_pairs.append(_hydrate_one(raw_iss))
 
     if issue_ref and not has_session_limit:
         _append_target_issue()
     elif issue_ref and has_session_limit:
         canon_target = canonicalize_issue_ref(issue_ref)
-        target_seen = False
-        for repo in dict.fromkeys(config.get("repos", [])):
+        repos = list(dict.fromkeys(config.get("repos", [])))
+
+        def _list_repo(repo_slug: str) -> tuple[bool, Any]:
             try:
-                repo_issues = list(forge.list_loop_issues([repo], owner, include_ended=False))
+                return True, list(forge.list_loop_issues([repo_slug], owner, include_ended=False))
             except ForgeError:
-                incomplete_repos.add(str(repo))
+                return False, str(repo_slug)
+
+        repo_outcomes = run_readonly_bounded(repos, _list_repo, enabled=concurrent)
+        listed_items: list[tuple[str, dict[str, Any], bool]] = []
+        target_seen = False
+        for repo, (ok, payload) in zip(repos, repo_outcomes):
+            if not ok:
+                incomplete_repos.add(str(payload))
                 continue
-            for raw_i in repo_issues:
+            for raw_i in payload:
                 raw_ref = _issue_ref_of(raw_i)
-                if raw_ref == issue_ref or canonicalize_issue_ref(raw_ref) == canon_target:
+                is_target = raw_ref == issue_ref or canonicalize_issue_ref(raw_ref) == canon_target
+                if is_target:
                     target_seen = True
-                    _append_target_issue(raw_i)
-                else:
-                    try:
-                        issue_pairs.append(
-                            _hydrate_issue_pair(
-                                forge,
-                                raw_i,
-                                owner,
-                                wl_store=wl_store,
-                                wl_entries=wl_entries,
-                                ignore_corrupt_log=ignore_corrupt_log,
-                            )
-                        )
-                    except (ForgeError, ValidationError):
-                        incomplete_repos.add(str(raw_i.get("repo") or repo))
+                listed_items.append((str(repo), raw_i, is_target))
+
+        remote_indices: list[int] = []
+        remote_tasks: list[tuple[str, dict[str, Any], bool]] = []
+        for idx, (repo, raw_i, is_target) in enumerate(listed_items):
+            if is_target:
+                if prefetched_issue is not None:
+                    continue
+                if not _is_target_issue_eligible(raw_i, owner, allow_ended_explicit=allow_ended_explicit):
+                    continue
+            remote_indices.append(idx)
+            remote_tasks.append((repo, raw_i, is_target))
+
+        def _hydrate_listed_item(task: tuple[str, dict[str, Any], bool]) -> tuple[str, Any]:
+            repo_slug, raw_i, is_target = task
+            if is_target:
+                return "ok", _hydrate_one(raw_i)
+            try:
+                return "ok", _hydrate_one(raw_i)
+            except (ForgeError, ValidationError):
+                return "fault", str(raw_i.get("repo") or repo_slug)
+
+        remote_results = run_readonly_bounded(remote_tasks, _hydrate_listed_item, enabled=concurrent)
+        result_by_idx = {idx: res for idx, res in zip(remote_indices, remote_results)}
+
+        for idx, (_, raw_i, is_target) in enumerate(listed_items):
+            if is_target and prefetched_issue is not None:
+                _append_target_issue(raw_i)
+                continue
+            outcome = result_by_idx.get(idx)
+            if outcome is None:
+                continue
+            kind, value = outcome
+            if kind == "ok":
+                issue_pairs.append(value)
+            else:
+                incomplete_repos.add(str(value))
         if not target_seen:
             _append_target_issue()
     else:
@@ -299,17 +339,7 @@ def collect_eval_inputs_with_faults(
                 include_ended=include_ended,
             )
         )
-        for raw_i in raw_issues:
-            issue_pairs.append(
-                _hydrate_issue_pair(
-                    forge,
-                    raw_i,
-                    owner,
-                    wl_store=wl_store,
-                    wl_entries=wl_entries,
-                    ignore_corrupt_log=ignore_corrupt_log,
-                )
-            )
+        issue_pairs.extend(run_readonly_bounded(raw_issues, _hydrate_one, enabled=concurrent))
 
     issues = [i for i, _, _ in issue_pairs]
     inflight_by_issue: dict[str, dict[str, Any]] = {}
@@ -339,6 +369,7 @@ def collect_eval_inputs(
     host_store: Any | None = None,
     ignore_corrupt_log: bool = False,
     prefetched_issue: tuple[dict[str, Any], set[int]] | None = None,
+    readonly_skip_merged_prs: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None]:
     """Backward-compatible 3-tuple wrapper over `collect_eval_inputs_with_faults`."""
     issues, inflight_by_issue, host_sessions, _ = collect_eval_inputs_with_faults(
@@ -352,6 +383,7 @@ def collect_eval_inputs(
         host_store=host_store,
         ignore_corrupt_log=ignore_corrupt_log,
         prefetched_issue=prefetched_issue,
+        readonly_skip_merged_prs=readonly_skip_merged_prs,
     )
     return issues, inflight_by_issue, host_sessions
 

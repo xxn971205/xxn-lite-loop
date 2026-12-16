@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ from .engine import (
 )
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
 from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, now_iso, pr_identity
+from .forge_http import run_readonly_bounded
 from .pr_ownership import provenance_line, resolve_unit_target_repo, verify_pr_ownership
 from .schema import ValidationError, is_fix_batch_unit, parse_comment_record
 from .write_log import (
@@ -166,11 +168,11 @@ def _timestamps_same_second_ambiguous(
     return True
 
 
-def _latest_bound_merge_confirm(
+def _latest_bound_merge_confirm_with_cid(
     folded: FoldedIssue,
     att: UnitAttempt,
-) -> tuple[str | None, str | None]:
-    """Return `(pr_id, head)` from the latest approved merge confirmation for `att`, if any."""
+) -> tuple[int, str | None, str | None]:
+    """Return `(confirm_cid, pr_id, head)` from the latest approved merge confirmation for `att`."""
     candidates: list[tuple[int, str, str]] = []
     for ac in att.merge_auto_confirms.values():
         if ac.get("decision") == "同意" and ac.get("pr") and ac.get("head"):
@@ -182,9 +184,18 @@ def _latest_bound_merge_confirm(
             cid = folded.comment_id_by_key.get(conf["key"], -1)
             candidates.append((cid, str(conf["pr"]), str(conf["head"])))
     if not candidates:
-        return None, None
+        return -1, None, None
     candidates.sort(key=lambda item: item[0])
-    _, pr_id, head = candidates[-1]
+    cid, pr_id, head = candidates[-1]
+    return cid, pr_id, head
+
+
+def _latest_bound_merge_confirm(
+    folded: FoldedIssue,
+    att: UnitAttempt,
+) -> tuple[str | None, str | None]:
+    """Return `(pr_id, head)` from the latest approved merge confirmation for `att`, if any."""
+    _, pr_id, head = _latest_bound_merge_confirm_with_cid(folded, att)
     return pr_id, head
 
 
@@ -374,7 +385,7 @@ def _apply_pending_merge_guards(
     """Ensure unresolved local pending merge drift blocks next/close identically to cmd_merge (B2)."""
     store = pending_store
     if store is None:
-        store = MergePendingStore(fallback_dir=resolve_compat_fallback_dir(forge=forge))
+        store = MergePendingStore(fallback_dir=resolve_compat_fallback_dir(forge=forge, write_log=write_log))
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     if base_folded is None:
@@ -954,6 +965,7 @@ def _hydrate_mainline_landing(
     live_targets_by_repo: dict[str, dict[str, str]] = {}
     errors: list[str] = []
 
+    repo_specs: list[tuple[str, list[str], str | None, str | None, bool]] = []
     for repo in probe_repos:
         infos = participants.get(repo, [])
         req_commits: list[str] = []
@@ -983,8 +995,11 @@ def _hydrate_mainline_landing(
 
         latest_stage_merged_at = max(stage_dts, key=lambda pair: pair[0])[1] if stage_dts else None
         expected_baseline_tip = latest_tip_entry[1] if latest_tip_entry is not None else None
+        repo_specs.append((repo, req_commits, latest_stage_merged_at, expected_baseline_tip, missing_landed_sha))
 
-        res = forge.inspect_mainline_landing(
+    def _probe_mainline_repo(spec: tuple[str, list[str], str | None, str | None, bool]) -> Any:
+        repo, req_commits, latest_stage_merged_at, expected_baseline_tip, _ = spec
+        return forge.inspect_mainline_landing(
             repo,
             baseline_branch,
             anchor_sha=anchors.get(repo),
@@ -992,6 +1007,16 @@ def _hydrate_mainline_landing(
             latest_stage_merged_at=latest_stage_merged_at,
             expected_baseline_tip=expected_baseline_tip,
         )
+
+    probe_results = run_readonly_bounded(
+        repo_specs,
+        _probe_mainline_repo,
+        enabled=not getattr(forge, "self_hydrated_prs", False),
+    )
+
+    for (repo, req_commits, latest_stage_merged_at, expected_baseline_tip, missing_landed_sha), res in zip(
+        repo_specs, probe_results
+    ):
         if isinstance(res, dict) and res.get("legacy_exempt") is True:
             status_by_repo[repo] = {"verified": True, "method": "legacy_exempt", "legacy_exempt": True}
             continue
@@ -1118,6 +1143,230 @@ def _hydrate_mainline_landing(
     return out
 
 
+@dataclass(frozen=True)
+class _AttemptHydrationSpec:
+    unit_id: str
+    attempt: int
+    ua_key: str
+    is_active_latest: bool
+    target_repo: str
+    work_branch: str
+    bound_cid: int
+    bound_pr_id: str | None
+    bound_head: str | None
+
+
+def _try_readonly_merged_pr_shortcut(
+    forge: Any,
+    issue: dict[str, Any],
+    owner: str,
+    *,
+    issue_ref: str,
+    expected_base: str,
+    base_folded: FoldedIssue,
+    excluded_cids: set[int],
+    spec: _AttemptHydrationSpec,
+    p_store: MergePendingStore,
+    w_store: MergeWitnessStore,
+    readonly_skip_merged_prs: bool,
+) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
+    """Return `(prs_entry, merged_prs_entry)` without calling `forge.get_pr` iff all 6 AC-3 guards pass."""
+    if readonly_skip_merged_prs is not True or getattr(forge, "self_hydrated_prs", False) is not False:
+        return None
+
+    bound_cid = spec.bound_cid
+    bound_pr_id = spec.bound_pr_id
+    bound_head = spec.bound_head
+    target_repo = spec.target_repo
+    if (
+        isinstance(bound_cid, bool)
+        or not isinstance(bound_cid, int)
+        or bound_cid <= 0
+        or not isinstance(bound_pr_id, str)
+        or not bound_pr_id.strip()
+        or bound_pr_id != bound_pr_id.strip()
+        or not isinstance(bound_head, str)
+        or bound_head != bound_head.strip()
+        or not _is_full_sha40(bound_head)
+        or not target_repo
+    ):
+        return None
+    pr_repo_prefix = extract_pr_repo(bound_pr_id)
+    if pr_repo_prefix and pr_repo_prefix != target_repo:
+        return None
+
+    try:
+        if p_store.load(issue_ref, spec.ua_key) is not None:
+            return None
+    except ValidationError:
+        return None
+
+    raw_merged_map = issue.get("merged_prs")
+    raw_prefilled = raw_merged_map.get(spec.ua_key) if isinstance(raw_merged_map, Mapping) else None
+    if raw_prefilled is not None and not isinstance(raw_prefilled, Mapping):
+        return None
+    witness_rec = w_store.load(issue_ref, spec.ua_key)
+    if raw_prefilled is None and witness_rec is None:
+        return None
+
+    if witness_rec is not None:
+        w_base = str(witness_rec.get("base_branch") or "")
+        if (
+            witness_rec.get("pr_id") != bound_pr_id
+            or witness_rec.get("repo") != target_repo
+            or witness_rec.get("head") != bound_head
+            or w_base != expected_base
+            or not is_valid_issue_baseline_branch(issue, w_base)
+            or witness_rec.get("confirm_cid") != bound_cid
+        ):
+            return None
+        w_exp_head = witness_rec.get("expected_head")
+        if w_exp_head is not None and w_exp_head != bound_head:
+            return None
+        w_exp_base = witness_rec.get("expected_base_branch")
+        if w_exp_base is not None and w_exp_base != expected_base:
+            return None
+
+    if raw_prefilled is not None:
+        if (
+            raw_prefilled.get("error")
+            or raw_prefilled.get("merge_order_unknown") is True
+            or (raw_prefilled.get("merged_by") and raw_prefilled.get("merged_by") != spec.ua_key)
+        ):
+            return None
+        pref_pr = raw_prefilled.get("pr") if raw_prefilled.get("pr") is not None else raw_prefilled.get("pr_id")
+        pref_repo = raw_prefilled.get("repo")
+        pref_head = raw_prefilled.get("head")
+        pref_base = raw_prefilled.get("base_branch")
+        if (
+            not isinstance(pref_pr, str)
+            or pref_pr != bound_pr_id
+            or not isinstance(pref_repo, str)
+            or pref_repo != target_repo
+            or not isinstance(pref_head, str)
+            or pref_head != bound_head
+            or not isinstance(pref_base, str)
+            or pref_base != expected_base
+            or not is_valid_issue_baseline_branch(issue, pref_base)
+        ):
+            return None
+        if "confirm_cid" in raw_prefilled and raw_prefilled.get("confirm_cid") is not None:
+            p_cid = raw_prefilled.get("confirm_cid")
+            if isinstance(p_cid, bool) or not isinstance(p_cid, int) or p_cid != bound_cid:
+                return None
+
+    def _pick_consistent_str(field: str) -> tuple[bool, str | None]:
+        p_val = raw_prefilled.get(field) if raw_prefilled is not None else None
+        w_val = witness_rec.get(field) if witness_rec is not None else None
+        if p_val is not None and not isinstance(p_val, str):
+            return False, None
+        if w_val is not None and not isinstance(w_val, str):
+            return False, None
+        p_clean = p_val.strip() if isinstance(p_val, str) else ""
+        w_clean = w_val.strip() if isinstance(w_val, str) else ""
+        if p_clean and w_clean and p_clean != w_clean:
+            return False, None
+        return True, (p_clean or w_clean or None)
+
+    ok_m, merged_at = _pick_consistent_str("merged_at")
+    ok_l, raw_landed = _pick_consistent_str("landed_sha")
+    ok_t, raw_tip = _pick_consistent_str("baseline_tip_sha")
+    if not (ok_m and ok_l and ok_t):
+        return None
+    if not merged_at or _parse_iso_with_precision(merged_at) is None:
+        return None
+    if not raw_landed or not _is_full_sha40(raw_landed):
+        return None
+    if raw_tip is not None and not _is_full_sha40(raw_tip):
+        return None
+
+    candidate_pr: dict[str, Any] = {
+        "pr": bound_pr_id,
+        "repo": target_repo,
+        "state": "merged",
+        "merged": True,
+        "head": bound_head,
+        "base_branch": expected_base,
+        "merged_at": merged_at,
+        "landed_sha": raw_landed,
+    }
+    if raw_tip:
+        candidate_pr["baseline_tip_sha"] = raw_tip
+    if raw_prefilled is not None:
+        for opt_key in (
+            "head_branch",
+            "merge_commit_sha",
+            "squash_commit_sha",
+            "is_fork",
+            "from_fork",
+            "cross_repository",
+            "head_repo",
+            "source_project_id",
+            "target_project_id",
+        ):
+            if raw_prefilled.get(opt_key) is not None:
+                candidate_pr[opt_key] = raw_prefilled[opt_key]
+        if isinstance(raw_prefilled.get("squash"), bool):
+            candidate_pr["squash"] = raw_prefilled["squash"]
+
+    own = verify_pr_ownership(
+        candidate_pr,
+        issue=issue,
+        issue_ref=issue_ref,
+        folded=base_folded,
+        unit_id=spec.unit_id,
+        attempt=spec.attempt,
+        expected_repo=target_repo,
+        expected_head_branch=spec.work_branch or None,
+        expected_base_branch=expected_base,
+        require_exact_head=True,
+        expected_head=bound_head,
+    )
+    if not own.ok:
+        return None
+
+    after_cid, unknown_reason = _derive_merge_order(
+        issue,
+        owner,
+        spec.unit_id,
+        spec.attempt,
+        spec.ua_key,
+        candidate_pr,
+        expected_base,
+        voided_ids=base_folded.voided_comment_ids | excluded_cids,
+        witness=witness_rec,
+        expected_repo=target_repo,
+    )
+    if unknown_reason is not None or after_cid is None:
+        return None
+
+    resolved_landed, resolved_tip = _resolve_stage_landed_and_tip(candidate_pr, witness_rec)
+    if not _is_full_sha40(resolved_landed) or not _is_full_sha40(resolved_tip):
+        return None
+    candidate_pr["landed_sha"] = resolved_landed
+    candidate_pr["baseline_tip_sha"] = resolved_tip
+
+    merged_entry: dict[str, Any] | None = None
+    if spec.is_active_latest:
+        merged_entry = {
+            "pr": bound_pr_id,
+            "repo": target_repo,
+            "head": bound_head,
+            "base_branch": expected_base,
+            "merged_at": merged_at,
+            "after_comment_id": after_cid,
+            "landed_sha": resolved_landed,
+            "baseline_tip_sha": resolved_tip,
+        }
+        if candidate_pr.get("merge_commit_sha"):
+            merged_entry["merge_commit_sha"] = str(candidate_pr["merge_commit_sha"])
+        if candidate_pr.get("squash_commit_sha"):
+            merged_entry["squash_commit_sha"] = str(candidate_pr["squash_commit_sha"])
+        if isinstance(candidate_pr.get("squash"), bool):
+            merged_entry["squash"] = candidate_pr["squash"]
+    return candidate_pr, merged_entry
+
+
 def hydrate_issue_prs(
     forge: Any,
     issue: dict[str, Any],
@@ -1130,6 +1379,7 @@ def hydrate_issue_prs(
     untrusted_void_cids: Iterable[int] | None = None,
     ignore_corrupt_log: bool = False,
     force_mainline_check: bool = False,
+    readonly_skip_merged_prs: bool = False,
 ) -> dict[str, Any]:
     """B1/B2/D1-A: Assemble `prs`, `merged_prs`, and (when gated) mainline landing snapshots at command boundary."""
     base_folded, excluded_cids = _resolve_hydration_fold(
@@ -1160,6 +1410,11 @@ def hydrate_issue_prs(
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
     expected_base = resolve_expected_base_branch(issue)
+    p_store = (
+        pending_store
+        if pending_store is not None
+        else MergePendingStore(fallback_dir=resolve_compat_fallback_dir(forge=forge, write_log=write_log))
+    )
 
     hydrated = dict(issue)
     prs: dict[str, dict[str, Any]] = {}
@@ -1170,6 +1425,10 @@ def hydrate_issue_prs(
         hydrated["merged_prs"] = merged_prs
         return hydrated
 
+    attempt_specs: list[_AttemptHydrationSpec] = []
+    shortcut_hits: dict[str, tuple[dict[str, Any], dict[str, Any] | None]] = {}
+    remote_specs: list[_AttemptHydrationSpec] = []
+
     for unit_id in sorted(base_folded.unit_attempts.keys()):
         if not is_merge_unit(unit_id):
             continue
@@ -1178,115 +1437,168 @@ def hydrate_issue_prs(
             ua_key = f"{unit_id}#{attempt}"
             is_active_latest = latest_att is not None and att.attempt == latest_att.attempt and att.merge_failure is None
             target_repo = resolve_target_repo(base_folded, unit_id, att)
-            work_branch = (att.brief or {}).get("branch")
+            work_branch = str((att.brief or {}).get("branch") or "")
             if not work_branch:
                 lineage_round, _, _ = compute_branch_lineage(base_folded, unit_id, attempt)
-                work_branch = default_work_branch(issue, unit_id, lineage_round)
-            bound_pr_id, bound_head = _latest_bound_merge_confirm(base_folded, att)
-
-            pr_entry: dict[str, Any] | None = None
-            if bound_pr_id:
-                lookup_repo = extract_pr_repo(bound_pr_id) or target_repo
-                pr_entry = forge.get_pr(issue_ref, ua_key, repo=lookup_repo, pr_id=bound_pr_id)
-                if pr_entry is None and work_branch:
-                    # Bound PR disappeared/replaced: fall back to branch lookup so cmd_merge detects replacement
-                    pr_entry = forge.get_pr(
-                        issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base
-                    )
-            else:
-                pr_entry = forge.get_pr(issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base)
-                if (
-                    isinstance(pr_entry, dict) and not pr_entry.get("error") and work_branch
-                    and hasattr(forge, "find_prs") and not getattr(forge, "_get_pr_checks_ambiguity", False)
-                ):
-                    all_cands = forge.find_prs(target_repo, head_branch=work_branch, base_branch=expected_base, state="all")
-                    if len(all_cands) > 1:
-                        pr_entry = {"error": AMBIGUOUS_PR_ERROR, "candidates": list(all_cands)}
-
-            if not isinstance(pr_entry, dict):
-                continue
-
-            entry_copy = dict(pr_entry)
-            merged_by_other = bool(entry_copy.get("merged_by")) and entry_copy.get("merged_by") != ua_key
-            is_merged = (
-                not entry_copy.get("error")
-                and entry_copy.get("state") == "merged"
-                and bool(entry_copy.get("merged"))
-                and not merged_by_other
+                work_branch = str(default_work_branch(issue, unit_id, lineage_round) or "")
+            bound_cid, bound_pr_id, bound_head = _latest_bound_merge_confirm_with_cid(base_folded, att)
+            spec = _AttemptHydrationSpec(
+                unit_id=unit_id,
+                attempt=attempt,
+                ua_key=ua_key,
+                is_active_latest=is_active_latest,
+                target_repo=target_repo,
+                work_branch=work_branch,
+                bound_cid=bound_cid,
+                bound_pr_id=bound_pr_id,
+                bound_head=bound_head,
             )
-            if not entry_copy.get("error") and not merged_by_other:
-                own = verify_pr_ownership(
-                    entry_copy,
-                    issue=issue,
-                    issue_ref=issue_ref,
-                    folded=base_folded,
-                    unit_id=unit_id,
-                    attempt=attempt,
-                    expected_repo=target_repo,
-                    expected_head_branch=work_branch,
-                    expected_base_branch=expected_base,
-                    require_exact_head=is_merged,
-                    expected_head=bound_head if is_merged else None,
+            attempt_specs.append(spec)
+            hit = _try_readonly_merged_pr_shortcut(
+                forge,
+                issue,
+                owner,
+                issue_ref=issue_ref,
+                expected_base=expected_base,
+                base_folded=base_folded,
+                excluded_cids=excluded_cids,
+                spec=spec,
+                p_store=p_store,
+                w_store=w_store,
+                readonly_skip_merged_prs=readonly_skip_merged_prs,
+            )
+            if hit is not None:
+                shortcut_hits[ua_key] = hit
+            else:
+                remote_specs.append(spec)
+
+    def _fetch_attempt_pr(spec: _AttemptHydrationSpec) -> dict[str, Any] | None:
+        if spec.bound_pr_id:
+            lookup_repo = extract_pr_repo(spec.bound_pr_id) or spec.target_repo
+            pr_entry = forge.get_pr(issue_ref, spec.ua_key, repo=lookup_repo, pr_id=spec.bound_pr_id)
+            if pr_entry is None and spec.work_branch:
+                # Bound PR disappeared/replaced: fall back to branch lookup so cmd_merge detects replacement
+                pr_entry = forge.get_pr(
+                    issue_ref, spec.ua_key, repo=spec.target_repo, branch=spec.work_branch, base_branch=expected_base
                 )
-                if not own.ok:
-                    entry_copy["error"] = own.reason
-                    entry_copy["ownership_error"] = own.reason
-                    if is_merged:
-                        entry_copy["merge_order_unknown"] = True
-                        entry_copy["detail"] = own.reason
-            if (
-                not entry_copy.get("error")
-                and entry_copy.get("state") == "merged"
-                and bool(entry_copy.get("merged"))
-                and not merged_by_other
-                and is_active_latest
-            ):
-                if bound_pr_id and bound_head and str(entry_copy.get("pr") or "") == bound_pr_id:
-                    if str(entry_copy.get("head") or "") != bound_head:
-                        entry_copy["merge_order_unknown"] = True
-                        entry_copy["detail"] = (
-                            f"{ua_key} 已合并 PR {bound_pr_id} 的 head {entry_copy.get('head')!r} "
-                            f"与绑定确认 {bound_head!r} 不符，拿不准就停"
-                        )
-                if not entry_copy.get("merge_order_unknown"):
-                    witness_rec = w_store.load(issue_ref, ua_key)
-                    after_cid, unknown_reason = _derive_merge_order(
-                        issue,
-                        owner,
-                        unit_id,
-                        attempt,
-                        ua_key,
-                        entry_copy,
-                        expected_base,
-                        voided_ids=base_folded.voided_comment_ids | excluded_cids,
-                        witness=witness_rec,
-                        expected_repo=target_repo,
+            return pr_entry
+        pr_entry = forge.get_pr(
+            issue_ref, spec.ua_key, repo=spec.target_repo, branch=spec.work_branch or None, base_branch=expected_base
+        )
+        if (
+            isinstance(pr_entry, dict) and not pr_entry.get("error") and spec.work_branch
+            and hasattr(forge, "find_prs") and not getattr(forge, "_get_pr_checks_ambiguity", False)
+        ):
+            all_cands = forge.find_prs(
+                spec.target_repo, head_branch=spec.work_branch, base_branch=expected_base, state="all"
+            )
+            if len(all_cands) > 1:
+                return {"error": AMBIGUOUS_PR_ERROR, "candidates": list(all_cands)}
+        return pr_entry
+
+    fetched_list = run_readonly_bounded(
+        remote_specs,
+        _fetch_attempt_pr,
+        enabled=not getattr(forge, "self_hydrated_prs", False),
+    )
+    fetched_by_ua: dict[str, dict[str, Any] | None] = {
+        spec.ua_key: entry for spec, entry in zip(remote_specs, fetched_list)
+    }
+
+    for spec in attempt_specs:
+        ua_key = spec.ua_key
+        if ua_key in shortcut_hits:
+            shortcut_pr, shortcut_merged = shortcut_hits[ua_key]
+            prs[ua_key] = shortcut_pr
+            if spec.is_active_latest and shortcut_merged is not None:
+                merged_prs[ua_key] = shortcut_merged
+            continue
+
+        pr_entry = fetched_by_ua.get(ua_key)
+        if not isinstance(pr_entry, dict):
+            continue
+
+        entry_copy = dict(pr_entry)
+        merged_by_other = bool(entry_copy.get("merged_by")) and entry_copy.get("merged_by") != ua_key
+        is_merged = (
+            not entry_copy.get("error")
+            and entry_copy.get("state") == "merged"
+            and bool(entry_copy.get("merged"))
+            and not merged_by_other
+        )
+        if not entry_copy.get("error") and not merged_by_other:
+            own = verify_pr_ownership(
+                entry_copy,
+                issue=issue,
+                issue_ref=issue_ref,
+                folded=base_folded,
+                unit_id=spec.unit_id,
+                attempt=spec.attempt,
+                expected_repo=spec.target_repo,
+                expected_head_branch=spec.work_branch or None,
+                expected_base_branch=expected_base,
+                require_exact_head=is_merged,
+                expected_head=spec.bound_head if is_merged else None,
+            )
+            if not own.ok:
+                entry_copy["error"] = own.reason
+                entry_copy["ownership_error"] = own.reason
+                if is_merged:
+                    entry_copy["merge_order_unknown"] = True
+                    entry_copy["detail"] = own.reason
+        if (
+            not entry_copy.get("error")
+            and entry_copy.get("state") == "merged"
+            and bool(entry_copy.get("merged"))
+            and not merged_by_other
+            and spec.is_active_latest
+        ):
+            if spec.bound_pr_id and spec.bound_head and str(entry_copy.get("pr") or "") == spec.bound_pr_id:
+                if str(entry_copy.get("head") or "") != spec.bound_head:
+                    entry_copy["merge_order_unknown"] = True
+                    entry_copy["detail"] = (
+                        f"{ua_key} 已合并 PR {spec.bound_pr_id} 的 head {entry_copy.get('head')!r} "
+                        f"与绑定确认 {spec.bound_head!r} 不符，拿不准就停"
                     )
-                    if unknown_reason is not None or after_cid is None:
-                        entry_copy["merge_order_unknown"] = True
-                        entry_copy["detail"] = unknown_reason or f"{ua_key} 缺少可信合并顺序证据"
-                    else:
-                        landed_sha, baseline_tip_sha = _resolve_stage_landed_and_tip(entry_copy, witness_rec)
-                        merged_entry: dict[str, Any] = {
-                            "pr": str(entry_copy.get("pr") or ""),
-                            "repo": str(entry_copy.get("repo") or target_repo),
-                            "head": str(entry_copy.get("head") or ""),
-                            "base_branch": str(entry_copy.get("base_branch") or expected_base),
-                            "merged_at": entry_copy.get("merged_at"),
-                            "after_comment_id": after_cid,
-                        }
-                        if landed_sha:
-                            merged_entry["landed_sha"] = landed_sha
-                        if baseline_tip_sha:
-                            merged_entry["baseline_tip_sha"] = baseline_tip_sha
-                        if entry_copy.get("merge_commit_sha"):
-                            merged_entry["merge_commit_sha"] = str(entry_copy["merge_commit_sha"])
-                        if entry_copy.get("squash_commit_sha"):
-                            merged_entry["squash_commit_sha"] = str(entry_copy["squash_commit_sha"])
-                        if isinstance(entry_copy.get("squash"), bool):
-                            merged_entry["squash"] = entry_copy["squash"]
-                        merged_prs[ua_key] = merged_entry
-            prs[ua_key] = entry_copy
+            if not entry_copy.get("merge_order_unknown"):
+                witness_rec = w_store.load(issue_ref, ua_key)
+                after_cid, unknown_reason = _derive_merge_order(
+                    issue,
+                    owner,
+                    spec.unit_id,
+                    spec.attempt,
+                    ua_key,
+                    entry_copy,
+                    expected_base,
+                    voided_ids=base_folded.voided_comment_ids | excluded_cids,
+                    witness=witness_rec,
+                    expected_repo=spec.target_repo,
+                )
+                if unknown_reason is not None or after_cid is None:
+                    entry_copy["merge_order_unknown"] = True
+                    entry_copy["detail"] = unknown_reason or f"{ua_key} 缺少可信合并顺序证据"
+                else:
+                    landed_sha, baseline_tip_sha = _resolve_stage_landed_and_tip(entry_copy, witness_rec)
+                    merged_entry: dict[str, Any] = {
+                        "pr": str(entry_copy.get("pr") or ""),
+                        "repo": str(entry_copy.get("repo") or spec.target_repo),
+                        "head": str(entry_copy.get("head") or ""),
+                        "base_branch": str(entry_copy.get("base_branch") or expected_base),
+                        "merged_at": entry_copy.get("merged_at"),
+                        "after_comment_id": after_cid,
+                    }
+                    if landed_sha:
+                        merged_entry["landed_sha"] = landed_sha
+                    if baseline_tip_sha:
+                        merged_entry["baseline_tip_sha"] = baseline_tip_sha
+                    if entry_copy.get("merge_commit_sha"):
+                        merged_entry["merge_commit_sha"] = str(entry_copy["merge_commit_sha"])
+                    if entry_copy.get("squash_commit_sha"):
+                        merged_entry["squash_commit_sha"] = str(entry_copy["squash_commit_sha"])
+                    if isinstance(entry_copy.get("squash"), bool):
+                        merged_entry["squash"] = entry_copy["squash"]
+                    merged_prs[ua_key] = merged_entry
+        prs[ua_key] = entry_copy
 
     hydrated["prs"] = prs
     hydrated["merged_prs"] = merged_prs
@@ -1294,7 +1606,7 @@ def hydrate_issue_prs(
         forge,
         hydrated,
         owner,
-        pending_store=pending_store,
+        pending_store=p_store,
         write_log=write_log,
         base_folded=base_folded,
     )
