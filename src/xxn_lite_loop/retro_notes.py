@@ -359,8 +359,56 @@ def _normalize_bare_refs_in_add_text(text: str, *, default_repo: str | None) -> 
                 out_parts.append(line)
                 continue
         plain_buf.append(line)
+    if fence_char is not None:
+        raise ValidationError("--add 便签内容包含未闭合的代码围栏，请补齐闭合围栏后再追加")
     _flush_plain()
     return "\n".join(out_parts)
+
+
+def _opens_fence(line: str) -> tuple[str, int] | None:
+    m_fence = _FENCE_OPEN_RE.match(line) or _INDENTED_FENCE_OPEN_RE.match(line)
+    if not m_fence:
+        return None
+    marker, info = m_fence.group(1), m_fence.group(2)
+    if marker[0] == "`" and "`" in info:
+        return None
+    return marker[0], len(marker)
+
+
+def _format_add_note_lines(norm_text: str, *, eff_date: str, norm_issue: str | None) -> tuple[str, ...]:
+    """Render normalized `--add` content into a single list item that round-trips cleanly."""
+    src_lines = norm_text.split("\n")
+    if _opens_fence(src_lines[0]) is not None:
+        first_summary = "代码片段"
+        tail_lines = src_lines
+    else:
+        first_summary = src_lines[0].strip()
+        tail_lines = src_lines[1:]
+
+    head = f"- [{eff_date}] `{norm_issue}` | {first_summary}" if norm_issue else f"- [{eff_date}] {first_summary}"
+    cont_lines: list[str] = []
+    fchar: str | None = None
+    flen = 0
+    for ln in tail_lines:
+        if fchar is not None:
+            if re.match(rf"^[ \t]*{re.escape(fchar)}{{{flen},}}\s*$", ln):
+                cont_lines.append(f"  {ln.strip()}")
+                fchar = None
+                flen = 0
+            elif ln.strip():
+                cont_lines.append(f"  {ln}")
+            else:
+                cont_lines.append("")
+            continue
+        if not ln.strip():
+            continue
+        opened = _opens_fence(ln)
+        if opened is not None:
+            fchar, flen = opened
+            cont_lines.append(f"  {ln.lstrip()}")
+            continue
+        cont_lines.append(f"  {ln.strip()}")
+    return tuple([head, *cont_lines])
 
 
 def _strip_issue_ref_segments(text: str) -> str:
@@ -948,16 +996,20 @@ def add_retro_note(
     norm_text = _normalize_bare_refs_in_add_text(raw_text, default_repo=default_repo)
 
     eff_date = (date_str or datetime.now().strftime("%Y-%m-%d")).strip()
-    lines = norm_text.split("\n")
-    first_line = lines[0].strip()
-    cont_lines = [f"  {ln}" if ln.strip() else "" for ln in lines[1:]]
-    if norm_issue:
-        head = f"- [{eff_date}] `{norm_issue}` | {first_line}"
-    else:
-        head = f"- [{eff_date}] {first_line}"
-    item_lines = tuple([head, *cont_lines])
+    item_lines = _format_add_note_lines(norm_text, eff_date=eff_date, norm_issue=norm_issue)
     item_text = "\n".join(item_lines)
-    parsed_added = _parse_single_note(item_lines)
+    reparsed_blocks = parse_retro_notes_text(item_text + "\n")
+    if len(reparsed_blocks) != 1 or not isinstance(reparsed_blocks[0], ParsedNote):
+        raise ValidationError("新增复盘笔记格式无法作为单条完整便签回读，请检查代码围栏长度或换行格式")
+    parsed_added = reparsed_blocks[0]
+    if parsed_added.disposition != "open":
+        raise ValidationError(
+            "新增复盘笔记包含未转义的闭环标记（如 [已处理]、[不处理]、[已转单: ...]），"
+            "会导致下次 --apply 被自动移除；如需引用字面量请用反引号包裹"
+        )
+    if parsed_added.bare_issue_nums:
+        bare_list = ", ".join(f"#{n}" for n in parsed_added.bare_issue_nums)
+        raise ValidationError(f"新增复盘笔记回读检测到未规范化的裸需求号：{bare_list}")
 
     target_path = Path(file_path) if file_path is not None else default_retro_notes_path(loop_home)
     lock_path = retro_notes_lock_path(target_path)
@@ -984,6 +1036,15 @@ def add_retro_note(
             stage="B",
             issue_ref=str(target_path),
             recovery="请稍后重试 loop retro notes --add",
+            cause=exc,
+        ) from exc
+    except OSError as exc:
+        raise CommitStageError(
+            f"写入复盘笔记失败（{target_path}）：{exc}",
+            exit_code=3,
+            stage="B",
+            issue_ref=str(target_path),
+            recovery="请排查磁盘空间或文件占用后重试 loop retro notes --add",
             cause=exc,
         ) from exc
 
@@ -1097,6 +1158,15 @@ def process_retro_notes(
                 stage="B",
                 issue_ref=str(target_path),
                 recovery="请稍后重试 loop retro notes --apply",
+                cause=exc,
+            ) from exc
+        except OSError as exc:
+            raise CommitStageError(
+                f"写入复盘笔记失败（{target_path}）：{exc}",
+                exit_code=3,
+                stage="B",
+                issue_ref=str(target_path),
+                recovery="请排查磁盘空间或文件占用后重试 loop retro notes --apply",
                 cause=exc,
             ) from exc
 

@@ -88,9 +88,8 @@ def _split_repo_dir_arg(raw: str, *, cwd: Path, allow_mapping: bool) -> tuple[st
     return None, cand_bare
 
 
-def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
-    if not repo_dir.is_dir():
-        raise ValidationError(f"--repo-dir 目录不存在或不是目录：{repo_dir}")
+def _read_git_remote_slugs(repo_dir: Path, *, fallback_path_segments: bool = False) -> tuple[list[str], str | None]:
+    """Read unique `owner/repo` slugs from `git config remote.*.url`, returning `(slugs, error_reason)`."""
     try:
         proc = subprocess.run(
             ["git", "-C", str(repo_dir), "config", "--get-regexp", r"^remote\..*\.url$"],
@@ -102,14 +101,11 @@ def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
             timeout=5.0,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
-        raise ValidationError(
-            f"读取 --repo-dir {repo_dir} 的 Git remote 失败：{exc}，请使用 --repo-dir <仓名>=<路径>"
-        ) from exc
+        return [], f"exec_error:{exc}"
     if proc.returncode != 0 or not proc.stdout.strip():
-        raise ValidationError(
-            f"无法从 --repo-dir {repo_dir} 推断仓库名（未检测到 Git remote），请使用 --repo-dir <仓名>=<路径>"
-        )
+        return [], "no_remote"
     slugs: list[str] = []
+    seen_low: set[str] = set()
     for line in proc.stdout.splitlines():
         parts = line.strip().split(None, 1)
         if len(parts) < 2:
@@ -117,17 +113,37 @@ def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
         url = parts[1].strip()
         parsed = forge_factory.parse_git_remote_url(url)
         if parsed is not None and parsed.repo:
-            if parsed.repo not in slugs:
+            low = parsed.repo.lower()
+            if low not in seen_low:
+                seen_low.add(low)
                 slugs.append(parsed.repo)
             continue
-        norm_u = url.replace("\\", "/").rstrip("/")
-        if norm_u.endswith(".git"):
-            norm_u = norm_u[:-4]
-        segs = [seg for seg in norm_u.split("/") if seg]
-        if len(segs) >= 2:
-            cand = f"{segs[-2]}/{segs[-1]}"
-            if cand not in slugs:
-                slugs.append(cand)
+        if fallback_path_segments:
+            norm_u = url.replace("\\", "/").rstrip("/")
+            if norm_u.endswith(".git"):
+                norm_u = norm_u[:-4]
+            segs = [seg for seg in norm_u.split("/") if seg]
+            if len(segs) >= 2:
+                cand = f"{segs[-2]}/{segs[-1]}"
+                low = cand.lower()
+                if low not in seen_low:
+                    seen_low.add(low)
+                    slugs.append(cand)
+    return slugs, None
+
+
+def _infer_repo_slugs_from_git_dir(repo_dir: Path) -> list[str]:
+    if not repo_dir.is_dir():
+        raise ValidationError(f"--repo-dir 目录不存在或不是目录：{repo_dir}")
+    slugs, err = _read_git_remote_slugs(repo_dir, fallback_path_segments=True)
+    if err is not None:
+        if err.startswith("exec_error:"):
+            raise ValidationError(
+                f"读取 --repo-dir {repo_dir} 的 Git remote 失败：{err.removeprefix('exec_error:')}，请使用 --repo-dir <仓名>=<路径>"
+            )
+        raise ValidationError(
+            f"无法从 --repo-dir {repo_dir} 推断仓库名（未检测到 Git remote），请使用 --repo-dir <仓名>=<路径>"
+        )
     if not slugs:
         raise ValidationError(f"无法从 --repo-dir {repo_dir} 的 Git remote 解析仓库名，请显式传 --repo-dir <仓名>=<路径>")
     return slugs
@@ -547,32 +563,9 @@ def _resolve_retro_notes_default_repo(config: dict[str, Any] | None, *, cwd: Pat
         if len(cfg_repos) > 1:
             return None
 
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(cwd), "config", "--get-regexp", r"^remote\..*\.url$"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=5.0,
-        )
-    except (subprocess.TimeoutExpired, OSError):
+    slugs, err = _read_git_remote_slugs(cwd, fallback_path_segments=False)
+    if err is not None:
         return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    slugs: list[str] = []
-    seen_slugs: set[str] = set()
-    for line in proc.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) < 2:
-            continue
-        parsed = forge_factory.parse_git_remote_url(parts[1].strip())
-        if parsed is not None and parsed.repo:
-            low = parsed.repo.lower()
-            if low not in seen_slugs:
-                seen_slugs.add(low)
-                slugs.append(parsed.repo)
     return slugs[0] if len(slugs) == 1 else None
 
 

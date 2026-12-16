@@ -298,9 +298,19 @@ def resolve_design_hashes(
 
 def _is_placeholder(text: str, *, allow_template_placeholders: bool = False) -> bool:
     cleaned = re.sub(r"^[>\s*-+•·]+", "", text or "").strip()
-    if not cleaned or _PLACEHOLDER_RE.fullmatch(cleaned):
+    if not cleaned:
         return True
-    return not allow_template_placeholders and cleaned in _TEMPLATE_PLACEHOLDER_SENTENCES
+    plain = re.sub(r"[*_`~]+", "", cleaned).strip()
+    if not plain or _PLACEHOLDER_RE.fullmatch(cleaned) or _PLACEHOLDER_RE.fullmatch(plain):
+        return True
+    if not allow_template_placeholders and (
+        cleaned in _TEMPLATE_PLACEHOLDER_SENTENCES or plain in _TEMPLATE_PLACEHOLDER_SENTENCES
+    ):
+        return True
+    return False
+
+
+_FINALIZED_QUOTE_MARKER_RE = re.compile(r"^[>\s]*[（(]已定稿原样引用[）)]\s*$")
 
 
 def _map_pipe_columns(
@@ -309,10 +319,11 @@ def _map_pipe_columns(
     default_map = {name: i for i, name in enumerate(default_order)}
     if len(cells) != len(default_order):
         return default_map, f"「{section_name}」表头必须为 {len(default_order)} 列（{'/'.join(default_order)}），收到 {len(cells)} 列"
+    allowed_roles = set(default_order)
     matched: dict[str, int] = {}
     for idx, raw in enumerate(cells):
         norm = re.sub(r"[\s*_`~：:]+", "", raw).lower()
-        role = next((r for r, keys in aliases.items() if norm in keys), None)
+        role = next((r for r, keys in aliases.items() if r in allowed_roles and norm in keys), None)
         if role is None:
             continue
         if role in matched:
@@ -320,8 +331,8 @@ def _map_pipe_columns(
         matched[role] = idx
     if not matched:
         return default_map, None
-    if len(matched) < len(default_order):
-        miss = [r for r in default_order if r not in matched]
+    miss = [r for r in default_order if r not in matched]
+    if miss:
         return default_map, f"「{section_name}」表头缺少或无法识别必需列：{miss}"
     return matched, None
 
@@ -351,21 +362,67 @@ def _is_pipe_separator(cells: list[str]) -> bool:
     return bool(cells) and all(bool(_PIPE_SEP_CELL_RE.fullmatch(c.strip())) for c in cells)
 
 
-def _structured_label_pattern(labels: Sequence[str]) -> re.Pattern[str]:
+def _find_structured_label_spans(text: str, labels: Sequence[str]) -> list[tuple[int, int, str, str]]:
+    """Find ordered `(start, end, label, value)` spans, respecting `(...)`/`（...）` when scanning terminators."""
     ordered = sorted(labels, key=len, reverse=True)
     joined = "|".join(re.escape(lb) for lb in ordered)
-    return re.compile(rf"({joined})\s*[:：]\s*(.*?)(?=(?:[。；;\n]|(?:{joined})\s*[:：]|\Z))")
+    start_re = re.compile(rf"({joined})\s*[:：]\s*")
+    spans: list[tuple[int, int, str, str]] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        m = start_re.search(text, pos)
+        if not m:
+            break
+        label = m.group(1)
+        val_start = m.end()
+        i = val_start
+        paren_depth = 0
+        while i < n:
+            ch = text[i]
+            if ch == "\n":
+                break
+            if ch in "（(":
+                paren_depth += 1
+                i += 1
+                continue
+            if ch in "）)":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                i += 1
+                continue
+            if paren_depth == 0:
+                if ch in "。；;":
+                    break
+                if start_re.match(text, i) is not None:
+                    break
+            i += 1
+        val = text[val_start:i].strip(" ，,。；;")
+        spans.append((m.start(), i, label, val))
+        pos = i
+    return spans
 
 
 def _extract_structured_labels(text: str, labels: Sequence[str]) -> list[tuple[str, str]]:
     """Extract ordered `(label, value)` pairs for `标签：值` patterns in a list item."""
-    pat = _structured_label_pattern(labels)
-    return [(m.group(1), m.group(2).strip(" ，,。；;")) for m in pat.finditer(text)]
+    return [(label, val) for _, _, label, val in _find_structured_label_spans(text, labels)]
 
 
 def _strip_structured_labels(text: str, labels: Sequence[str]) -> str:
     """Remove all matched `标签：值` spans (including empty/placeholder ones) so fallback checks only inspect unlabeled clauses."""
-    return _structured_label_pattern(labels).sub(" ", text)
+    spans = _find_structured_label_spans(text, labels)
+    if not spans:
+        return text
+    parts: list[str] = []
+    pos = 0
+    for start, end, _, _ in spans:
+        if start > pos:
+            parts.append(text[pos:start])
+        parts.append(" ")
+        pos = max(pos, end)
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts)
 
 
 def _check_structured_labels(text: str, labels: Sequence[str], item_tag: str, errors: list[str]) -> tuple[bool, dict[str, str]]:
@@ -485,7 +542,11 @@ def validate_design_doc(
 
     # 1. 需求目标
     goal = sections.get("需求目标", "").strip()
-    goal_lines = [ln.strip() for ln, inf in _iter_fenced_lines(goal) if not inf and ln.strip()]
+    goal_lines = [
+        ln.strip()
+        for ln, inf in _iter_fenced_lines(goal)
+        if not inf and ln.strip() and not _FINALIZED_QUOTE_MARKER_RE.fullmatch(ln.strip())
+    ]
     if not goal_lines or all(_is_ph(ln) for ln in goal_lines):
         missing.append("需求目标")
         errors.append("缺少有效的「需求目标」（不能为空或纯占位符）")
@@ -518,7 +579,7 @@ def validate_design_doc(
     trust_items: list[str] = []
     if has_trust_boundary:
         for ln, inf in sub_blocks["信任边界与明确不防"]:
-            if inf or not ln.strip():
+            if inf or not ln.strip() or _FINALIZED_QUOTE_MARKER_RE.fullmatch(ln.strip()):
                 continue
             lm = _LIST_ITEM_RE.match(ln)
             candidate = lm.group(1).strip() if lm else ln.strip()
@@ -852,14 +913,19 @@ def validate_design_doc(
                 if not has_done_when or not has_repo:
                     stage_ok = False
                     errors.append(f"阶段拆分 {sid} 列表项必须写明完成判定及涉及仓库")
-                if "评审深度" in valid_labels:
-                    rd_err = _validate_review_depth(
-                        valid_labels["评审深度"],
-                        allow_template_placeholders=allow_template_placeholders,
-                    )
-                    if rd_err:
-                        stage_ok = False
-                        errors.append(f"阶段拆分 {sid} {rd_err}")
+                review_depth_vals = [
+                    val for lbl, val in _extract_structured_labels(rest, _STAGE_LABELS)
+                    if lbl == "评审深度" and val and not _is_placeholder(val)
+                ]
+                if review_depth_vals:
+                    for rd_val in review_depth_vals:
+                        rd_err = _validate_review_depth(
+                            rd_val,
+                            allow_template_placeholders=allow_template_placeholders,
+                        )
+                        if rd_err:
+                            stage_ok = False
+                            errors.append(f"阶段拆分 {sid} {rd_err}")
                 elif strict_tier and not re.search(r"评审深度\s*[:：]", rest):
                     stage_ok = False
                     errors.append(f"阶段拆分 {sid} 列表项缺少「评审深度」（定型/实证档必填）")

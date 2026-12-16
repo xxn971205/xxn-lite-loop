@@ -1397,6 +1397,96 @@ class TestTE2DesignTierAndTrustBoundaryValidation(unittest.TestCase):
             self.assertEqual(folded.design["version"], 1)
             self.assertEqual(folded.design["missing"], [])
 
+    def test_r1_review_regressions_4col_missing_repo_list_semicolon_dup_label_and_formatted_placeholders(self) -> None:
+        # B5: 4-column stage header replacing `仓库` with `评审深度` must return structured error, never KeyError
+        bad_4col = VALID_DESIGN_PIPE_WITH_SEP.replace(
+            "| 编号 | 任务 | 完成判定 | 仓库 |\n| --- | --- | --- | --- |\n"
+            "| S-1 | 实现导出接口与脱敏 | 单测与独立评审无阻塞 | org/group/orders |",
+            "| 编号 | 任务 | 完成判定 | 评审深度 |\n| --- | --- | --- | --- |\n"
+            "| S-1 | 实现导出接口与脱敏 | 单测与独立评审无阻塞 | 标准独立实证 |",
+        )
+        for loose_tier in (None, "直行"):
+            rep_b5 = design_doc.validate_design_doc(bad_4col, tier=loose_tier)
+            self.assertFalse(rep_b5.ok)
+            self.assertIn("阶段拆分", rep_b5.missing)
+            self.assertTrue(any("仓库" in e for e in rep_b5.errors), rep_b5.errors)
+        with tempfile.TemporaryDirectory() as td:
+            f_b5 = Path(td) / "b5.md"
+            f_b5.write_text(bad_4col, encoding="utf-8")
+            buf_b5 = io.StringIO()
+            with redirect_stdout(buf_b5):
+                rc_b5 = cli.main(["design-check", "--file", str(f_b5), "--tier", "直行", "--json"])
+            self.assertEqual(rc_b5, 1)
+            self.assertFalse(json.loads(buf_b5.getvalue())["ok"])
+
+        # B6: list-item 评审深度 with semicolon inside parens succeeds; duplicate invalid+valid fails
+        list_semi = (
+            EXPLORE_STYLE_DESIGN
+            .replace("### 不做\n- 生产部署。", "### 不做\n- 生产部署。\n### 信任边界与明确不防\n- 校验外部参数，不防本机内存。")
+            .replace("仓库：xiet0104/demo。", "仓库：xiet0104/demo。评审深度：高危追加深审（#1 守门；#2 写权限）。")
+        )
+        rep_semi = design_doc.validate_design_doc(list_semi, tier="定型")
+        self.assertTrue(rep_semi.ok, rep_semi.errors)
+
+        list_dup = list_semi.replace(
+            "评审深度：高危追加深审（#1 守门；#2 写权限）。",
+            "评审深度：无效；评审深度：标准独立实证。",
+            1,
+        )
+        rep_dup = design_doc.validate_design_doc(list_dup, tier="定型")
+        self.assertFalse(rep_dup.ok)
+        self.assertIn("阶段拆分", rep_dup.missing)
+        self.assertFalse(design_doc.validate_design_doc(list_dup, tier="直行").ok)
+
+        # B7: formatted placeholders (`**待定**`, `` `TBD` ``) and finalized quote marker over `- TBD` fail strict tier
+        for formatted_ph in ("- **待定**", "- `TBD`", "- ~~todo~~"):
+            doc_ph = self._STRICT_VALID_5COL.replace(
+                "- 外部不可信输入：校验门店编码、日期范围与导出行数上限\n- 受信任本地环境：单用户本机运行目录权限不防",
+                formatted_ph,
+            )
+            rep_ph = design_doc.validate_design_doc(doc_ph, tier="定型")
+            self.assertFalse(rep_ph.ok, f"expected reject for {formatted_ph!r}")
+            self.assertEqual(rep_ph.missing, ["范围"])
+
+        raw_finalized_tbd = """# 已定稿占位安全边界
+
+## 需求目标
+实现导出。
+
+## 范围
+### 做
+- 导出功能
+### 不做
+- 暂不跨月
+
+## 安全边界
+- TBD
+
+## 验收标准
+- AC-1 正常导出
+
+## 测试期望
+| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 AC |
+| --- | --- | --- | --- | --- | --- |
+| TE-1 | 导出 | 运行导出 | 输出文件 | 单测 | AC-1 |
+
+## 阶段拆分
+| 编号 | 任务 | 完成判定 | 仓库 | 评审深度 |
+| --- | --- | --- | --- | --- |
+| S-1 | 实现导出 | 单测通过 | org/api | 标准独立实证 |
+
+## 涉及仓库
+- 主仓：org/api
+"""
+        conv_tbd = design_doc.convert_existing_design_doc(
+            raw_finalized_tbd,
+            source_link="https://wiki.example.test/tbd",
+            finalized_sections=["安全边界"],
+            tier="定型",
+        )
+        self.assertFalse(conv_tbd.validation.ok)
+        self.assertIn("范围", conv_tbd.validation.missing)
+
 
 if __name__ == "__main__":
     unittest.main()
