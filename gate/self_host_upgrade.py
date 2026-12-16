@@ -40,6 +40,9 @@ _IGNORED_BYTECODE_SUFFIXES = (".pyc", ".pyo")
 _WINDOWS_EMBEDDED_SHEBANG_RE = re.compile(rb"#!([^\r\n\x00]+?pythonw?\.exe)", re.IGNORECASE)
 _LOCK_POLL_SECONDS = 0.02
 _LOCK_TIMEOUT_SECONDS = 30.0
+_SAFE_BARE_ARG_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+_PS_SMART_SINGLE_QUOTES = ("\u2018", "\u2019", "\u201a", "\u201b")
+_PS_SMART_DOUBLE_QUOTES = ("\u201c", "\u201d", "\u201e", "\u201f")
 
 
 @dataclass(frozen=True)
@@ -1156,6 +1159,52 @@ def append_upgrade_history(
     return entry
 
 
+def _format_recovery_arg(value: str, *, platform_nt: bool | None = None) -> str:
+    if not value:
+        return "''"
+    if _SAFE_BARE_ARG_RE.fullmatch(value) and not value.startswith("-"):
+        return value
+    if not any(ch in value for ch in ("'", "\r", "\n", *_PS_SMART_SINGLE_QUOTES)):
+        return f"'{value}'"
+    if not any(ch in value for ch in ('"', "$", "`", "\\", "!", "\r", "\n", *_PS_SMART_DOUBLE_QUOTES)):
+        return f'"{value}"'
+    is_nt = (os.name == "nt") if platform_nt is None else platform_nt
+    if is_nt:
+        escaped = value
+        for quote_ch in ("'", *_PS_SMART_SINGLE_QUOTES):
+            if quote_ch in escaped:
+                escaped = escaped.replace(quote_ch, quote_ch + quote_ch)
+        return f"'{escaped}'"
+    return shlex.quote(value)
+
+
+def build_recovery_command(
+    history_path: Path | str,
+    *,
+    upgraded_at: str,
+    from_sha: str,
+    to_sha: str,
+    platform_nt: bool | None = None,
+) -> str:
+    parts = (
+        "uv",
+        "run",
+        "--locked",
+        "python",
+        "gate/self_host_upgrade.py",
+        "record-history",
+        "--history-path",
+        _format_recovery_arg(str(history_path), platform_nt=platform_nt),
+        "--upgraded-at",
+        _format_recovery_arg(upgraded_at, platform_nt=platform_nt),
+        "--from-sha",
+        _format_recovery_arg(from_sha, platform_nt=platform_nt),
+        "--to-sha",
+        _format_recovery_arg(to_sha, platform_nt=platform_nt),
+    )
+    return " ".join(parts)
+
+
 def _extract_tar_archive(archive_bytes: bytes, dest_dir: Path) -> None:
     with tarfile.open(fileobj=io.BytesIO(archive_bytes), mode="r:") as tf:
         extract_params = inspect.signature(tf.extractall).parameters
@@ -1411,13 +1460,12 @@ def run_upgrade(
             to_sha=main_sha,
         )
     except (OSError, TimeoutError) as exc:
-        py_snippet = (
-            "from pathlib import Path; "
-            "from gate.self_host_upgrade import append_upgrade_history; "
-            f"append_upgrade_history(Path({str(history_path)!r}), "
-            f"upgraded_at={timestamp!r}, from_sha={from_sha!r}, to_sha={main_sha!r})"
+        recovery_cmd = build_recovery_command(
+            history_path,
+            upgraded_at=timestamp,
+            from_sha=from_sha,
+            to_sha=main_sha,
         )
-        recovery_cmd = f"uv run --locked python -c {shlex.quote(py_snippet)}"
         return UpgradeReport(
             ok=False,
             blocked=False,
@@ -1511,6 +1559,22 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--loop-bin", default=None, help="显式指定已安装的 loop 可执行文件路径")
         p.add_argument("--package-dir", default=None, help="显式指定已安装的 xxn_lite_loop 包目录")
         p.add_argument("--loop-home", default=None, help="显式指定 Loop 根目录（默认读取 XXN_LOOP_HOME 或 ~/.xxn-loop）")
+    rec = sub.add_parser(
+        "record-history",
+        help="在升级后历史追记失败（rc=4）时，加锁原子补记单条升级 SHA 历史记录",
+        allow_abbrev=False,
+    )
+    rec.add_argument("--json", action="store_true", help="以 JSON 格式输出结果")
+    target_group = rec.add_mutually_exclusive_group()
+    target_group.add_argument("--history-path", default=None, help="显式指定 cli-upgrade-history.jsonl 路径")
+    target_group.add_argument(
+        "--loop-home",
+        default=None,
+        help="显式指定 Loop 根目录（默认读取 XXN_LOOP_HOME 或 ~/.xxn-loop）",
+    )
+    rec.add_argument("--upgraded-at", required=True, help="原升级完成时间（ISO-8601 字符串）")
+    rec.add_argument("--from-sha", required=True, help="原升级前提交 SHA（或 unknown）")
+    rec.add_argument("--to-sha", required=True, help="原升级后目标提交 SHA")
     return parser
 
 
@@ -1526,9 +1590,9 @@ def main(
     _configure_utf8_stdio()
     parser = build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
-    repo_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
 
     if args.command == "status":
+        repo_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
         report = inspect_status(
             repo_root=repo_root,
             ref=args.ref,
@@ -1547,6 +1611,7 @@ def main(
         return 0 if report.aligned else 1
 
     if args.command == "upgrade":
+        repo_root = Path(args.repo_root).resolve() if args.repo_root else REPO_ROOT
         report = run_upgrade(
             repo_root=repo_root,
             ref=args.ref,
@@ -1565,6 +1630,60 @@ def main(
             stream = sys.stdout if report.ok else sys.stderr
             print(_format_upgrade_text(report), file=stream)
         return report.exit_code
+
+    if args.command == "record-history":
+        env_map = os.environ if env is None else env
+        error: str | None = None
+        entry: dict[str, str] | None = None
+        history_path_str = ""
+        try:
+            if args.history_path is not None:
+                raw_hp = str(args.history_path)
+                if not raw_hp.strip():
+                    raise ValueError("--history-path 不能为空")
+                target_history = _expand_user_with_env(raw_hp, env_map)
+            else:
+                resolved_home = resolve_loop_home(args.loop_home, env=env)
+                target_history = resolve_history_path(resolved_home)
+            history_path_str = str(target_history)
+            upgraded_at = args.upgraded_at.strip()
+            from_sha = args.from_sha.strip()
+            to_sha = args.to_sha.strip()
+            if not upgraded_at or not from_sha or not to_sha:
+                raise ValueError("--upgraded-at、--from-sha 与 --to-sha 均不能为空")
+            entry = append_upgrade_history(
+                target_history,
+                upgraded_at=upgraded_at,
+                from_sha=from_sha,
+                to_sha=to_sha,
+            )
+        except (OSError, TimeoutError, ValueError) as exc:
+            error = str(exc)
+
+        ok = error is None and entry is not None
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "ok": ok,
+                        "mode": "record-history",
+                        "history_path": history_path_str,
+                        "history_entry": entry,
+                        "error": error,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        elif ok:
+            assert entry is not None
+            print(
+                f"已补记升级历史：{history_path_str}"
+                f"（{entry['from_sha']} -> {entry['to_sha']} @ {entry['upgraded_at']}）"
+            )
+        else:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 0 if ok else 1
 
     parser.error(f"未知子命令: {args.command}")
     return 1

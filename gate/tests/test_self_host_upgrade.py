@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -156,6 +157,130 @@ def _run_main_captured(argv: list[str], **kwargs: object) -> tuple[int, str, str
     with redirect_stdout(out_buf), redirect_stderr(err_buf):
         rc = shu.main(argv, **kwargs)  # type: ignore[arg-type]
     return rc, out_buf.getvalue(), err_buf.getvalue()
+
+
+_PS_SINGLE_QUOTES = frozenset({"'", "\u2018", "\u2019", "\u201a", "\u201b"})
+_PS_DOUBLE_QUOTES = frozenset({'"', "\u201c", "\u201d", "\u201e", "\u201f"})
+_PS_UNQUOTED_META = frozenset({";", "|", "&", "(", ")", "{", "}", "<", ">", ",", "$", "`", "#", "@"})
+
+
+def _parse_powershell_native_command(command: str) -> list[str]:
+    """Tokenize a single-line command using PowerShell native argument quoting rules."""
+    tokens: list[str] = []
+    i = 0
+    n = len(command)
+    while i < n:
+        while i < n and command[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        ch = command[i]
+        if ch in _PS_SINGLE_QUOTES:
+            i += 1
+            buf: list[str] = []
+            closed = False
+            while i < n:
+                if command[i] in _PS_SINGLE_QUOTES:
+                    if i + 1 < n and command[i + 1] in _PS_SINGLE_QUOTES:
+                        buf.append(command[i])
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(command[i])
+                i += 1
+            if not closed:
+                raise ValueError(f"unterminated PowerShell single-quoted string: {command!r}")
+            tokens.append("".join(buf))
+        elif ch in _PS_DOUBLE_QUOTES:
+            i += 1
+            buf = []
+            closed = False
+            while i < n:
+                cur = command[i]
+                if cur in ("$", "`"):
+                    raise ValueError(f"unexpected expandable PowerShell char {cur!r} in double quotes: {command!r}")
+                if cur in _PS_DOUBLE_QUOTES:
+                    if i + 1 < n and command[i + 1] in _PS_DOUBLE_QUOTES:
+                        buf.append(cur)
+                        i += 2
+                        continue
+                    i += 1
+                    closed = True
+                    break
+                buf.append(cur)
+                i += 1
+            if not closed:
+                raise ValueError(f"unterminated PowerShell double-quoted string: {command!r}")
+            tokens.append("".join(buf))
+        else:
+            start = i
+            while i < n and not command[i].isspace():
+                if command[i] in _PS_SINGLE_QUOTES or command[i] in _PS_DOUBLE_QUOTES:
+                    raise ValueError(f"unexpected embedded quote in bareword token: {command[start:]!r}")
+                if command[i] in _PS_UNQUOTED_META:
+                    raise ValueError(f"unexpected unquoted PowerShell metacharacter {command[i]!r}: {command!r}")
+                i += 1
+            tokens.append(command[start:i])
+    return tokens
+
+
+def _run_recovery_in_host_shells(recovery_cmd: str) -> list[tuple[str, subprocess.CompletedProcess[str]]]:
+    results: list[tuple[str, subprocess.CompletedProcess[str]]] = []
+    run_env = dict(os.environ)
+    run_env["PYTHONUTF8"] = "1"
+    run_env["PYTHONIOENCODING"] = "utf-8"
+    if os.name == "nt":
+        seen: set[str] = set()
+        for name in ("pwsh", "powershell"):
+            ps_bin = shutil.which(name)
+            if not ps_bin:
+                continue
+            key = str(Path(ps_bin).resolve()).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            proc = subprocess.run(
+                [ps_bin, "-NoProfile", "-NonInteractive", "-Command", recovery_cmd],
+                cwd=str(REPO_ROOT),
+                env=run_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            results.append((name, proc))
+        if not results:
+            raise AssertionError("PowerShell executable (pwsh/powershell) not found on Windows")
+        return results
+
+    sh_proc = subprocess.run(
+        ["/bin/sh", "-c", recovery_cmd],
+        cwd=str(REPO_ROOT),
+        env=run_env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    results.append(("/bin/sh", sh_proc))
+    pwsh_bin = shutil.which("pwsh")
+    if pwsh_bin:
+        pwsh_proc = subprocess.run(
+            [pwsh_bin, "-NoProfile", "-NonInteractive", "-Command", recovery_cmd],
+            cwd=str(REPO_ROOT),
+            env=run_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        results.append(("pwsh", pwsh_proc))
+    return results
 
 
 class TestSelfHostUpgrade(unittest.TestCase):
@@ -790,68 +915,254 @@ class TestSelfHostUpgrade(unittest.TestCase):
             self.assertEqual(rc_a, 1, out_a)
             self.assertEqual(stage_a_calls, [])
 
-            loop_home_b = root / "home-stage-b"
+            loop_home_b = root / "home stage b"
             history_b = shu.resolve_history_path(loop_home_b)
-            shu.append_upgrade_history(
+            initial_entry = shu.append_upgrade_history(
                 history_b,
                 upgraded_at="2026-12-16T10:00:00+08:00",
                 from_sha="0" * 40,
                 to_sha=sha1,
             )
+            initial_bytes = history_b.read_bytes()
 
-            def _install_then_break_history(r: Path, target_sha: str) -> None:
-                _materialize_manifest(r, target_sha, pkg_dir)
-                history_b.unlink()
-                history_b.mkdir()
-
-            rc_b, out_b, _ = _run_main_captured(
-                [
-                    "upgrade",
-                    "--json",
-                    "--repo-root",
-                    str(repo),
-                    "--loop-bin",
-                    str(fake_loop),
-                    "--package-dir",
-                    str(pkg_dir),
-                    "--loop-home",
-                    str(loop_home_b),
-                ],
-                runner=_make_status_runner(returncode=0),
-                install_fn=_install_then_break_history,
-                now_fn=lambda: "2026-12-17T04:55:00+08:00",
-            )
+            lock_path = history_b.parent / shu.HISTORY_LOCK_NAME
+            with shu._exclusive_lock(lock_path):
+                with mock.patch.dict(shu._acquire_file_lock.__kwdefaults__, {"timeout_seconds": 0.15}):
+                    rc_b, out_b, _ = _run_main_captured(
+                        [
+                            "upgrade",
+                            "--json",
+                            "--repo-root",
+                            str(repo),
+                            "--loop-bin",
+                            str(fake_loop),
+                            "--package-dir",
+                            str(pkg_dir),
+                            "--loop-home",
+                            str(loop_home_b),
+                        ],
+                        runner=_make_status_runner(returncode=0),
+                        install_fn=lambda r, target_sha: _materialize_manifest(r, target_sha, pkg_dir),
+                        now_fn=lambda: "2026-12-17T04:55:00+08:00",
+                    )
             self.assertEqual(rc_b, 4, out_b)
+            self.assertEqual(history_b.read_bytes(), initial_bytes)
             payload_b = json.loads(out_b)
             self.assertFalse(payload_b["ok"])
             self.assertFalse(payload_b["blocked"])
             self.assertEqual(payload_b["exit_code"], 4)
+            self.assertEqual(payload_b["from_sha"], sha1)
+            self.assertEqual(payload_b["to_sha"], sha2)
             self.assertTrue(payload_b["status_after"]["aligned"])
             recovery_cmd = payload_b["recovery_command"]
             self.assertIsInstance(recovery_cmd, str)
-            self.assertIn("append_upgrade_history", recovery_cmd)
             self.assertEqual(check_no_host_or_model_binding(out_b, label="upgrade rc4 json"), [])
 
-            history_b.rmdir()
-            tokens = shlex.split(recovery_cmd)
-            self.assertEqual(tokens[:4], ["uv", "run", "--locked", "python"])
-            rec_proc = subprocess.run(
-                [sys.executable, *tokens[4:]],
+            ps_tokens = _parse_powershell_native_command(recovery_cmd)
+            self.assertEqual(ps_tokens[:4], ["uv", "run", "--locked", "python"])
+            ps_proc = subprocess.run(
+                [sys.executable, *ps_tokens[4:]],
                 cwd=str(REPO_ROOT),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 check=False,
             )
-            self.assertEqual(rec_proc.returncode, 0, f"stderr={rec_proc.stderr!r}")
-            recovered = json.loads(history_b.read_text(encoding="utf-8").strip())
             self.assertEqual(
-                recovered,
-                {
-                    "upgraded_at": "2026-12-17T04:55:00+08:00",
-                    "from_sha": sha1,
-                    "to_sha": sha2,
-                },
+                ps_proc.returncode,
+                0,
+                f"PowerShell-parsed recovery failed: stderr={ps_proc.stderr!r}\nstdout={ps_proc.stdout!r}\ncmd={recovery_cmd}",
+            )
+            self.assertNotIn(" -c ", recovery_cmd)
+            self.assertNotIn("'\"'\"'", recovery_cmd)
+            recovered_lines = [json.loads(line) for line in history_b.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(
+                recovered_lines,
+                [
+                    initial_entry,
+                    {
+                        "upgraded_at": "2026-12-17T04:55:00+08:00",
+                        "from_sha": sha1,
+                        "to_sha": sha2,
+                    },
+                ],
+            )
+
+            history_b.write_bytes(initial_bytes)
+            for shell_name, shell_proc in _run_recovery_in_host_shells(recovery_cmd):
+                with self.subTest(shell=shell_name):
+                    self.assertEqual(
+                        shell_proc.returncode,
+                        0,
+                        f"{shell_name} failed: stderr={shell_proc.stderr!r}\nstdout={shell_proc.stdout!r}\ncmd={recovery_cmd}",
+                    )
+                    lines = [json.loads(line) for line in history_b.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(lines[0], initial_entry)
+                    self.assertEqual(
+                        lines[-1],
+                        {
+                            "upgraded_at": "2026-12-17T04:55:00+08:00",
+                            "from_sha": sha1,
+                            "to_sha": sha2,
+                        },
+                    )
+                    self.assertEqual(len(lines), 2)
+                    history_b.write_bytes(initial_bytes)
+
+    def test_recovery_command_cross_platform_quoting_and_record_history_subcommand(self) -> None:
+        sha1 = "a" * 40
+        sha2 = "b" * 40
+        ts = "2026-12-17T05:30:00+08:00"
+
+        cross_cases = [
+            ("posix_simple", "/tmp/loop-home/state/cli-upgrade-history.jsonl", False, True),
+            ("posix_space_and_meta", "/tmp/home with space & $VAR (1)/state/cli-upgrade-history.jsonl", False, True),
+            ("posix_apostrophe", "/tmp/o'brien/state/cli-upgrade-history.jsonl", False, True),
+            ("win_space", r"C:\Users\Alice Smith\.xxn-loop\state\cli-upgrade-history.jsonl", True, True),
+            ("win_apostrophe", r"C:\Users\O'Brien\.xxn-loop\state\cli-upgrade-history.jsonl", True, False),
+        ]
+        for label, raw_path, is_nt, check_posix in cross_cases:
+            with self.subTest(case=label):
+                cmd = shu.build_recovery_command(
+                    Path(raw_path),
+                    upgraded_at=ts,
+                    from_sha=sha1,
+                    to_sha=sha2,
+                    platform_nt=is_nt,
+                )
+                self.assertNotIn(" -c ", cmd)
+                self.assertNotIn("'\"'\"'", cmd)
+                expected_tokens = [
+                    "uv",
+                    "run",
+                    "--locked",
+                    "python",
+                    "gate/self_host_upgrade.py",
+                    "record-history",
+                    "--history-path",
+                    raw_path,
+                    "--upgraded-at",
+                    ts,
+                    "--from-sha",
+                    sha1,
+                    "--to-sha",
+                    sha2,
+                ]
+                self.assertEqual(_parse_powershell_native_command(cmd), expected_tokens)
+                if check_posix:
+                    self.assertEqual(shlex.split(cmd), expected_tokens)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apos_dir = root / "o'brien home" / "state"
+            apos_history = apos_dir / "cli-upgrade-history.jsonl"
+            first_entry = shu.append_upgrade_history(
+                apos_history,
+                upgraded_at="2026-12-16T10:00:00+08:00",
+                from_sha="unknown",
+                to_sha=sha1,
+            )
+            apos_cmd = shu.build_recovery_command(
+                apos_history,
+                upgraded_at=ts,
+                from_sha=sha1,
+                to_sha=sha2,
+            )
+            for shell_name, shell_proc in _run_recovery_in_host_shells(apos_cmd):
+                with self.subTest(shell=shell_name):
+                    self.assertEqual(
+                        shell_proc.returncode,
+                        0,
+                        f"{shell_name} apostrophe path failed: stderr={shell_proc.stderr!r}\ncmd={apos_cmd}",
+                    )
+                    lines = [json.loads(line) for line in apos_history.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual(
+                        lines,
+                        [
+                            first_entry,
+                            {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2},
+                        ],
+                    )
+                    apos_history.write_text(json.dumps(first_entry) + "\n", encoding="utf-8")
+
+            rc_blank, out_blank, _ = _run_main_captured(
+                [
+                    "record-history",
+                    "--json",
+                    "--history-path",
+                    str(apos_history),
+                    "--upgraded-at",
+                    "   ",
+                    "--from-sha",
+                    sha1,
+                    "--to-sha",
+                    sha2,
+                ]
+            )
+            self.assertEqual(rc_blank, 1, out_blank)
+            self.assertFalse(json.loads(out_blank)["ok"])
+
+            lock_path = apos_history.parent / shu.HISTORY_LOCK_NAME
+            with shu._exclusive_lock(lock_path):
+                with mock.patch.dict(shu._acquire_file_lock.__kwdefaults__, {"timeout_seconds": 0.1}):
+                    rc_locked, out_locked, _ = _run_main_captured(
+                        [
+                            "record-history",
+                            "--json",
+                            "--history-path",
+                            str(apos_history),
+                            "--upgraded-at",
+                            ts,
+                            "--from-sha",
+                            sha1,
+                            "--to-sha",
+                            sha2,
+                        ]
+                    )
+            self.assertEqual(rc_locked, 1, out_locked)
+            self.assertFalse(json.loads(out_locked)["ok"])
+            self.assertEqual(len(apos_history.read_text(encoding="utf-8").splitlines()), 1)
+
+            rc_ok, out_ok, _ = _run_main_captured(
+                [
+                    "record-history",
+                    "--json",
+                    "--history-path",
+                    str(apos_history),
+                    "--upgraded-at",
+                    ts,
+                    "--from-sha",
+                    sha1,
+                    "--to-sha",
+                    sha2,
+                ]
+            )
+            self.assertEqual(rc_ok, 0, out_ok)
+            ok_payload = json.loads(out_ok)
+            self.assertTrue(ok_payload["ok"])
+            self.assertEqual(ok_payload["mode"], "record-history")
+            self.assertEqual(ok_payload["history_entry"], {"upgraded_at": ts, "from_sha": sha1, "to_sha": sha2})
+            self.assertEqual(check_no_host_or_model_binding(out_ok, label="record-history json"), [])
+
+            home_for_flag = root / "loop-home-flag"
+            rc_lh, out_lh, _ = _run_main_captured(
+                [
+                    "record-history",
+                    "--json",
+                    "--loop-home",
+                    str(home_for_flag),
+                    "--upgraded-at",
+                    ts,
+                    "--from-sha",
+                    "unknown",
+                    "--to-sha",
+                    sha2,
+                ]
+            )
+            self.assertEqual(rc_lh, 0, out_lh)
+            self.assertEqual(
+                json.loads(shu.resolve_history_path(home_for_flag).read_text(encoding="utf-8").strip()),
+                {"upgraded_at": ts, "from_sha": "unknown", "to_sha": sha2},
             )
 
     def test_unverified_or_mismatched_history_sha_never_claimed_as_installed_or_from_sha(self) -> None:
