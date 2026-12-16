@@ -136,6 +136,7 @@ class UpgradeReport:
     active_claims: tuple[ClaimFinding, ...] = ()
     corrupt_claims: tuple[ClaimFinding, ...] = ()
     status_after: StatusReport | None = None
+    recovery_command: str | None = None
     error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -157,6 +158,7 @@ class UpgradeReport:
             "history_path": self.history_path,
             "history_entry": self.history_entry,
             "status_after": self.status_after.to_dict() if self.status_after is not None else None,
+            "recovery_command": self.recovery_command,
             "error": self.error,
         }
 
@@ -775,7 +777,7 @@ def _resolve_installed_sha_from_history(
     try:
         resolved_sha, hist_manifest = load_expected_manifest(repo_root, candidate_sha, runner=runner)
     except RuntimeError:
-        return candidate_sha
+        return None
     if diff_manifests(hist_manifest, actual).aligned:
         return resolved_sha
     return None
@@ -982,7 +984,11 @@ def check_claims_window(
     reasons: list[str] = []
 
     try:
-        claim_files = sorted(claims_dir.glob("*.json"))
+        with os.scandir(claims_dir) as it:
+            claim_files = sorted(
+                (Path(entry.path) for entry in it if entry.name.endswith(".json")),
+                key=lambda p: p.name,
+            )
     except OSError as exc:
         msg = f"无法遍历认领目录 {claims_dir}: {exc}"
         finding = ClaimFinding(path=str(claims_dir), kind="corrupt", reason=msg)
@@ -1087,6 +1093,17 @@ def _exclusive_lock(lock_path: Path) -> Iterator[None]:
             os.close(fd)
 
 
+def _validate_history_target(history_path: Path) -> None:
+    parent = history_path.parent
+    if os.path.lexists(parent) and (parent.is_symlink() or not parent.is_dir()):
+        raise OSError(f"拒绝写入符号链接或非目录状态路径: {parent}")
+    if os.path.lexists(history_path) and (history_path.is_symlink() or not history_path.is_file()):
+        raise OSError(f"拒绝写入符号链接或非常规历史文件: {history_path}")
+    lock_path = parent / HISTORY_LOCK_NAME
+    if os.path.lexists(lock_path) and (lock_path.is_symlink() or not lock_path.is_file()):
+        raise OSError(f"拒绝使用符号链接或非常规锁文件: {lock_path}")
+
+
 def append_upgrade_history(
     history_path: Path,
     *,
@@ -1094,11 +1111,8 @@ def append_upgrade_history(
     from_sha: str,
     to_sha: str,
 ) -> dict[str, str]:
+    _validate_history_target(history_path)
     parent = history_path.parent
-    if os.path.lexists(parent) and parent.is_symlink():
-        raise OSError(f"拒绝写入符号链接状态目录: {parent}")
-    if os.path.lexists(history_path) and (history_path.is_symlink() or not history_path.is_file()):
-        raise OSError(f"拒绝写入符号链接或非常规历史文件: {history_path}")
 
     parent.mkdir(parents=True, exist_ok=True)
     entry = {
@@ -1319,7 +1333,24 @@ def run_upgrade(
             error=str(exc),
         )
 
-    from_sha = before_status.installed_sha or read_latest_history_sha(history_path) or "unknown"
+    from_sha = before_status.installed_sha or "unknown"
+
+    try:
+        _validate_history_target(history_path)
+    except OSError as exc:
+        return UpgradeReport(
+            ok=False,
+            blocked=False,
+            exit_code=1,
+            ref=ref,
+            main_sha=main_sha,
+            from_sha=from_sha,
+            to_sha=None,
+            loop_bin=str(loop_exe),
+            package_dir=before_status.package_dir,
+            history_path=str(history_path),
+            error=f"Stage A 前置校验失败（尚未执行重装）: {exc}",
+        )
 
     try:
         if install_fn is not None:
@@ -1380,10 +1411,17 @@ def run_upgrade(
             to_sha=main_sha,
         )
     except (OSError, TimeoutError) as exc:
+        py_snippet = (
+            "from pathlib import Path; "
+            "from gate.self_host_upgrade import append_upgrade_history; "
+            f"append_upgrade_history(Path({str(history_path)!r}), "
+            f"upgraded_at={timestamp!r}, from_sha={from_sha!r}, to_sha={main_sha!r})"
+        )
+        recovery_cmd = f"uv run --locked python -c {shlex.quote(py_snippet)}"
         return UpgradeReport(
             ok=False,
             blocked=False,
-            exit_code=1,
+            exit_code=4,
             ref=ref,
             main_sha=main_sha,
             from_sha=from_sha,
@@ -1392,7 +1430,8 @@ def run_upgrade(
             package_dir=after_status.package_dir,
             history_path=str(history_path),
             status_after=after_status,
-            error=f"CLI 升级并核验成功，但追记升级历史失败: {exc}",
+            recovery_command=recovery_cmd,
+            error=f"CLI 已重装并与 {ref} ({main_sha[:12]}) 逐字节对齐，但追记升级历史失败（请先修复历史路径后执行恢复命令，rc=4）: {exc}",
         )
 
     return UpgradeReport(
@@ -1440,7 +1479,10 @@ def _format_upgrade_text(report: UpgradeReport) -> str:
         lines.extend(f"  - {reason}" for reason in report.reasons)
         return "\n".join(lines)
     if not report.ok:
-        return f"ERROR: {report.error or '升级失败'}"
+        lines = [f"ERROR: {report.error or '升级失败'}"]
+        if report.recovery_command:
+            lines.append(f"恢复命令：{report.recovery_command}")
+        return "\n".join(lines)
     return "\n".join(
         (
             "自举 CLI 升级并逐字节核验完成（0 差异）。",

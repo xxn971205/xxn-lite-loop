@@ -8,10 +8,12 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -687,6 +689,251 @@ class TestSelfHostUpgrade(unittest.TestCase):
             self.assertEqual(observed_has_skill, [True])
             self.assertEqual((repo / "src" / "xxn_lite_loop" / "cli.py").read_bytes(), b"# DIRTY WORKTREE\n")
             self.assertTrue((repo / "UNTRACKED.txt").is_file())
+
+    def test_upgrade_blocks_fail_closed_when_claims_dir_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, sha1, _ = _init_fixture_repo(root)
+            pkg_dir = root / "installed" / "xxn_lite_loop"
+            _materialize_manifest(repo, sha1, pkg_dir)
+            fake_loop = root / "fake-loop"
+            fake_loop.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            loop_home = root / "loop-home"
+            claims_dir = loop_home / "claims"
+            claims_dir.mkdir(parents=True)
+            (claims_dir / "active.json").write_text(
+                json.dumps({"v": 1, "released_at": None}),
+                encoding="utf-8",
+            )
+
+            install_calls: list[tuple[Path, str]] = []
+            with mock.patch("gate.self_host_upgrade.os.scandir", side_effect=PermissionError("denied")):
+                rc, out, _ = _run_main_captured(
+                    [
+                        "upgrade",
+                        "--json",
+                        "--repo-root",
+                        str(repo),
+                        "--loop-bin",
+                        str(fake_loop),
+                        "--package-dir",
+                        str(pkg_dir),
+                        "--loop-home",
+                        str(loop_home),
+                    ],
+                    runner=_make_status_runner(returncode=0),
+                    install_fn=lambda r, sha: install_calls.append((r, sha)),
+                )
+            self.assertEqual(rc, 2, out)
+            payload = json.loads(out)
+            self.assertTrue(payload["blocked"])
+            self.assertEqual(payload["block_stage"], "claims")
+            self.assertEqual(install_calls, [])
+
+            if os.name != "nt" and hasattr(os, "geteuid") and os.geteuid() != 0:
+                try:
+                    claims_dir.chmod(0o000)
+                    rc_perm, out_perm, _ = _run_main_captured(
+                        [
+                            "upgrade",
+                            "--json",
+                            "--repo-root",
+                            str(repo),
+                            "--loop-bin",
+                            str(fake_loop),
+                            "--package-dir",
+                            str(pkg_dir),
+                            "--loop-home",
+                            str(loop_home),
+                        ],
+                        runner=_make_status_runner(returncode=0),
+                        install_fn=lambda r, sha: install_calls.append((r, sha)),
+                    )
+                finally:
+                    claims_dir.chmod(0o700)
+                self.assertEqual(rc_perm, 2, out_perm)
+                self.assertEqual(json.loads(out_perm)["block_stage"], "claims")
+                self.assertEqual(install_calls, [])
+
+    def test_upgrade_history_failure_stage_a_rejects_and_stage_b_returns_rc4_with_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, sha1, sha2 = _init_fixture_repo(root)
+            pkg_dir = root / "installed" / "xxn_lite_loop"
+            _materialize_manifest(repo, sha1, pkg_dir)
+            fake_loop = root / "fake-loop"
+            fake_loop.write_text("#!/bin/sh\n", encoding="utf-8")
+
+            loop_home_a = root / "home-stage-a"
+            history_a = shu.resolve_history_path(loop_home_a)
+            history_a.parent.mkdir(parents=True)
+            history_a.mkdir()
+
+            stage_a_calls: list[tuple[Path, str]] = []
+            rc_a, out_a, _ = _run_main_captured(
+                [
+                    "upgrade",
+                    "--json",
+                    "--repo-root",
+                    str(repo),
+                    "--loop-bin",
+                    str(fake_loop),
+                    "--package-dir",
+                    str(pkg_dir),
+                    "--loop-home",
+                    str(loop_home_a),
+                ],
+                runner=_make_status_runner(returncode=0),
+                install_fn=lambda r, sha: stage_a_calls.append((r, sha)),
+            )
+            self.assertEqual(rc_a, 1, out_a)
+            self.assertEqual(stage_a_calls, [])
+
+            loop_home_b = root / "home-stage-b"
+            history_b = shu.resolve_history_path(loop_home_b)
+            shu.append_upgrade_history(
+                history_b,
+                upgraded_at="2026-12-16T10:00:00+08:00",
+                from_sha="0" * 40,
+                to_sha=sha1,
+            )
+
+            def _install_then_break_history(r: Path, target_sha: str) -> None:
+                _materialize_manifest(r, target_sha, pkg_dir)
+                history_b.unlink()
+                history_b.mkdir()
+
+            rc_b, out_b, _ = _run_main_captured(
+                [
+                    "upgrade",
+                    "--json",
+                    "--repo-root",
+                    str(repo),
+                    "--loop-bin",
+                    str(fake_loop),
+                    "--package-dir",
+                    str(pkg_dir),
+                    "--loop-home",
+                    str(loop_home_b),
+                ],
+                runner=_make_status_runner(returncode=0),
+                install_fn=_install_then_break_history,
+                now_fn=lambda: "2026-12-17T04:55:00+08:00",
+            )
+            self.assertEqual(rc_b, 4, out_b)
+            payload_b = json.loads(out_b)
+            self.assertFalse(payload_b["ok"])
+            self.assertFalse(payload_b["blocked"])
+            self.assertEqual(payload_b["exit_code"], 4)
+            self.assertTrue(payload_b["status_after"]["aligned"])
+            recovery_cmd = payload_b["recovery_command"]
+            self.assertIsInstance(recovery_cmd, str)
+            self.assertIn("append_upgrade_history", recovery_cmd)
+            self.assertEqual(check_no_host_or_model_binding(out_b, label="upgrade rc4 json"), [])
+
+            history_b.rmdir()
+            tokens = shlex.split(recovery_cmd)
+            self.assertEqual(tokens[:4], ["uv", "run", "--locked", "python"])
+            rec_proc = subprocess.run(
+                [sys.executable, *tokens[4:]],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(rec_proc.returncode, 0, f"stderr={rec_proc.stderr!r}")
+            recovered = json.loads(history_b.read_text(encoding="utf-8").strip())
+            self.assertEqual(
+                recovered,
+                {
+                    "upgraded_at": "2026-12-17T04:55:00+08:00",
+                    "from_sha": sha1,
+                    "to_sha": sha2,
+                },
+            )
+
+    def test_unverified_or_mismatched_history_sha_never_claimed_as_installed_or_from_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, sha1, sha2 = _init_fixture_repo(root)
+            pkg_dir = root / "installed" / "xxn_lite_loop"
+            loop_home = root / "loop-home"
+            _materialize_manifest(repo, sha1, pkg_dir)
+            history_path = shu.resolve_history_path(loop_home)
+            shu.append_upgrade_history(
+                history_path,
+                upgraded_at="2026-12-16T10:00:00+08:00",
+                from_sha="unknown",
+                to_sha="not-a-commit",
+            )
+
+            rc_bad, out_bad, _ = _run_main_captured(
+                [
+                    "status",
+                    "--json",
+                    "--repo-root",
+                    str(repo),
+                    "--package-dir",
+                    str(pkg_dir),
+                    "--loop-home",
+                    str(loop_home),
+                ]
+            )
+            self.assertEqual(rc_bad, 1, out_bad)
+            self.assertIsNone(json.loads(out_bad)["installed_sha"])
+
+            history_path.unlink()
+            shu.append_upgrade_history(
+                history_path,
+                upgraded_at="2026-12-16T10:00:00+08:00",
+                from_sha="unknown",
+                to_sha=sha1,
+            )
+            (pkg_dir / "cli.py").write_bytes(b"# tampered beyond sha1 and sha2\n")
+
+            rc_tamper, out_tamper, _ = _run_main_captured(
+                [
+                    "status",
+                    "--json",
+                    "--repo-root",
+                    str(repo),
+                    "--package-dir",
+                    str(pkg_dir),
+                    "--loop-home",
+                    str(loop_home),
+                ]
+            )
+            self.assertEqual(rc_tamper, 1, out_tamper)
+            self.assertIsNone(json.loads(out_tamper)["installed_sha"])
+
+            fake_loop = root / "fake-loop"
+            fake_loop.write_text("#!/bin/sh\n", encoding="utf-8")
+            rc_up, out_up, _ = _run_main_captured(
+                [
+                    "upgrade",
+                    "--json",
+                    "--repo-root",
+                    str(repo),
+                    "--loop-bin",
+                    str(fake_loop),
+                    "--package-dir",
+                    str(pkg_dir),
+                    "--loop-home",
+                    str(loop_home),
+                ],
+                runner=_make_status_runner(returncode=0),
+                install_fn=lambda r, target_sha: _materialize_manifest(r, target_sha, pkg_dir),
+                now_fn=lambda: "2026-12-17T04:56:00+08:00",
+            )
+            self.assertEqual(rc_up, 0, out_up)
+            up_payload = json.loads(out_up)
+            self.assertEqual(up_payload["from_sha"], "unknown")
+            self.assertEqual(up_payload["to_sha"], sha2)
+            lines = history_path.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(json.loads(lines[-1])["from_sha"], "unknown")
+            self.assertEqual(json.loads(lines[-1])["to_sha"], sha2)
 
 
 if __name__ == "__main__":
