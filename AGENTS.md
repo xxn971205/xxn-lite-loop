@@ -51,3 +51,9 @@
 ## 7. v2 遗留资产退场边界
 
 - v2 旧目录（`hooks/`、`scripts/`、`tests/` 下 `.mjs` 及 `references/`）已退场并归档于远端标签 `archive/v2-before-retirement`，禁止重新引入；由 `gate/tests/test_repo_bootstrap_and_retirement.py` 守护退场洁净态。
+
+## 8. 本仓自举 CLI 空窗升级护栏
+
+- 本仓或本机存在活跃在途需求或未释放认领（`<loop_home>/claims/*.json` 中 `released_at` 为空）时，禁止原地刷新本机 `~/.local/bin/loop`，避免在途会话与已装 CLI 漂移。
+- 日常核验本机已装 `loop` 与 `main` 预期安装包清单是否对齐，运行 `uv run --locked python gate/self_host_upgrade.py status`（对齐返回 `0`，漂移返回 `1`）。
+- 仅在自然空窗期通过 `uv run --locked python gate/self_host_upgrade.py upgrade` 升级：先 fail-closed 校验无在途需求与无未释放认领（否则返回 `2` 阻断），重装后逐字节核验 0 差异，并将 `{upgraded_at, from_sha, to_sha}` 原子追记至 `<loop_home>/state/cli-upgrade-history.jsonl`（不写入仓库工作树）。
