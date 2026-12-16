@@ -465,6 +465,19 @@ def _wait_for_path(path: Path, *, timeout_s: float = 10.0) -> bool:
     return path.exists()
 
 
+def _wait_for_text(path: Path, needle: str, *, timeout_s: float = 15.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if path.exists():
+            try:
+                if needle in path.read_text(encoding="utf-8", errors="replace"):
+                    return True
+            except OSError:
+                pass
+        time.sleep(0.01)
+    return path.exists() and needle in path.read_text(encoding="utf-8", errors="replace")
+
+
 def _base_child_env(target: Path, *, held_lock: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
@@ -516,7 +529,7 @@ class TestGateRunWorktreeLock(unittest.TestCase):
                 gate_run.REPO_ROOT,
             )
 
-    def test_same_worktree_concurrent_processes_serialize_with_zero_worktree_residue(self) -> None:
+    def _run_serialized_pair_and_assert(self, target_1: Path, target_2: Path, worktree: Path) -> None:
         worker_code = """
 import json, os, sys, time
 from pathlib import Path
@@ -526,8 +539,8 @@ from gate import run as gate_run
 out_file = Path(sys.argv[1])
 entered_file = Path(sys.argv[2])
 exited_file = Path(sys.argv[3])
-peer_exited_file = Path(sys.argv[4]) if sys.argv[4] else None
-hold_seconds = float(sys.argv[5])
+release_file = Path(sys.argv[4]) if sys.argv[4] else None
+peer_exited_file = Path(sys.argv[5]) if sys.argv[5] else None
 record = {}
 
 def _fake_lane(lane, **_kwargs):
@@ -535,8 +548,10 @@ def _fake_lane(lane, **_kwargs):
     record["held_lock_env"] = os.environ.get(gate_run.HELD_LOCK_ENV)
     record["enter"] = time.monotonic()
     entered_file.write_text("entered", encoding="utf-8")
-    if hold_seconds > 0:
-        time.sleep(hold_seconds)
+    if release_file is not None:
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline and not release_file.exists():
+            time.sleep(0.01)
     record["exit"] = time.monotonic()
     exited_file.write_text("exited", encoding="utf-8")
     return gate_run.LaneResult(lane=lane, passed=True, elapsed_s=0.01, detail="ok")
@@ -547,33 +562,39 @@ record["rc"] = rc
 out_file.write_text(json.dumps(record), encoding="utf-8")
 raise SystemExit(rc)
 """
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            worktree = root / "worktree"
-            sub = worktree / "sub"
-            sub.mkdir(parents=True)
-            coord = root / "coord"
-            coord.mkdir()
-
+        with tempfile.TemporaryDirectory() as coord_tmp:
+            coord = Path(coord_tmp)
             expected_hash = gate_run._worktree_lock_hash(gate_run._canonical_worktree_path(worktree))
             lock_path = gate_run._worktree_lock_path(expected_hash)
             out1 = coord / "p1.json"
             out2 = coord / "p2.json"
             p1_entered = coord / "p1.entered"
             p1_exited = coord / "p1.exited"
+            p1_release = coord / "p1.release"
             p2_entered = coord / "p2.entered"
             p2_exited = coord / "p2.exited"
+            p2_stderr_path = coord / "p2.stderr"
 
             p1 = subprocess.Popen(
-                [sys.executable, "-c", worker_code, str(out1), str(p1_entered), str(p1_exited), "", "0.35"],
+                [
+                    sys.executable,
+                    "-c",
+                    worker_code,
+                    str(out1),
+                    str(p1_entered),
+                    str(p1_exited),
+                    str(p1_release),
+                    "",
+                ],
                 cwd=str(gate_run.REPO_ROOT),
-                env=_base_child_env(worktree),
+                env=_base_child_env(target_1),
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
             )
             p2: subprocess.Popen[str] | None = None
+            p2_stderr_fh = open(p2_stderr_path, "w", encoding="utf-8")
             try:
                 self.assertTrue(_wait_for_path(p1_entered), "first process never entered critical section")
                 p2 = subprocess.Popen(
@@ -584,28 +605,38 @@ raise SystemExit(rc)
                         str(out2),
                         str(p2_entered),
                         str(p2_exited),
+                        "",
                         str(p1_exited),
-                        "0.05",
                     ],
                     cwd=str(gate_run.REPO_ROOT),
-                    env=_base_child_env(sub / ".."),
+                    env=_base_child_env(target_2),
                     stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
+                    stderr=p2_stderr_fh,
                     text=True,
                     encoding="utf-8",
                 )
+                self.assertTrue(
+                    _wait_for_text(p2_stderr_path, "waiting for worktree lock"),
+                    "second process did not enter wait state while first process held lock",
+                )
+                self.assertIsNone(p2.poll(), "second process exited before first process released lock")
+                self.assertFalse(p2_entered.exists(), "second process entered critical section while lock was held")
+                p1_release.write_text("release", encoding="utf-8")
                 _, err1 = p1.communicate(timeout=15)
-                _, err2 = p2.communicate(timeout=15)
+                p2.communicate(timeout=15)
             finally:
+                p1_release.write_text("release", encoding="utf-8")
                 for proc in (p1, p2):
                     if proc is not None and proc.poll() is None:
                         proc.kill()
                         proc.wait(timeout=5)
+                p2_stderr_fh.close()
                 try:
                     lock_path.unlink(missing_ok=True)
                 except OSError:
                     pass
 
+            err2 = p2_stderr_path.read_text(encoding="utf-8", errors="replace")
             self.assertEqual(p1.returncode, 0, err1)
             self.assertEqual(p2.returncode, 0, err2)
             r1 = json.loads(out1.read_text(encoding="utf-8"))
@@ -615,8 +646,36 @@ raise SystemExit(rc)
             self.assertTrue(r2["peer_exited_before_enter"])
             self.assertGreaterEqual(r2["enter"], r1["exit"])
             self.assertIn("waiting for worktree lock", err2)
+
+    def test_same_worktree_concurrent_processes_serialize_with_zero_worktree_residue(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            worktree = Path(tmp) / "worktree"
+            sub = worktree / "sub"
+            sub.mkdir(parents=True)
+            self._run_serialized_pair_and_assert(worktree, sub / "..", worktree)
             self.assertEqual([p.name for p in worktree.iterdir()], ["sub"])
             self.assertEqual(list(sub.iterdir()), [])
+
+    def test_case_alias_worktree_paths_share_lock_on_case_insensitive_fs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worktree = root / "MixedCaseWorktree"
+            worktree.mkdir()
+            alias = root / "MIXEDCASEWORKTREE"
+
+            if alias.exists() and os.path.samefile(worktree, alias):
+                self.assertEqual(
+                    gate_run._canonical_worktree_path(worktree),
+                    gate_run._canonical_worktree_path(alias),
+                )
+                self._run_serialized_pair_and_assert(worktree, alias, worktree)
+                self.assertEqual(list(worktree.iterdir()), [])
+            else:
+                alias.mkdir()
+                self.assertNotEqual(
+                    gate_run._worktree_lock_hash(gate_run._canonical_worktree_path(worktree)),
+                    gate_run._worktree_lock_hash(gate_run._canonical_worktree_path(alias)),
+                )
 
     def test_top_level_cli_runs_concurrently_on_same_worktree_without_residue(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

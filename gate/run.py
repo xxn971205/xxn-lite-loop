@@ -93,8 +93,41 @@ def _resolve_lock_target(
     return REPO_ROOT
 
 
+def _darwin_canonical_path(real_path: str) -> str:
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if f_getpath is None:
+        return real_path
+    probe = Path(real_path)
+    tail: list[str] = []
+    while True:
+        try:
+            fd = os.open(os.fspath(probe), os.O_RDONLY)
+        except OSError:
+            parent = probe.parent
+            if parent == probe:
+                return real_path
+            tail.append(probe.name)
+            probe = parent
+            continue
+        try:
+            raw = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024).split(b"\x00", 1)[0]
+            canonical = os.fsdecode(raw)
+        except OSError:
+            return real_path
+        finally:
+            os.close(fd)
+        if not canonical:
+            return real_path
+        if tail:
+            return os.fspath(Path(canonical).joinpath(*reversed(tail)))
+        return canonical
+
+
 def _canonical_worktree_path(target: Path) -> str:
-    return os.path.normcase(os.path.realpath(os.fspath(target)))
+    real = os.path.realpath(os.fspath(target))
+    if os.name != "nt" and sys.platform == "darwin":
+        real = _darwin_canonical_path(real)
+    return os.path.normcase(real)
 
 
 def _worktree_lock_hash(canonical_path: str) -> str:
