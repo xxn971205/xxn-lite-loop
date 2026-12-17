@@ -741,12 +741,23 @@ def _latest_valid_mainline_confirm(state, until):
         return None
     return None
 
-def _latest_user_answer(state, ask, until=None):
+_FORMAL_REJECT_CHOICES = frozenset({
+    "拒绝", "不同意", "不通过", "驳回", "打回", "否决", "反对", "不接受", "退回", "返工", "重做", "按原计划返工",
+})
+
+
+def _ua_compatible(ua, unit, attempt):
+    return ua == (unit, attempt) or (ua[1] == 0 and ua[0] in {"", unit})
+
+
+def _latest_user_answer(state, ask, unit, attempt, until=None):
     local_ask = _local(ask["key"], state.ref)
     for c in reversed(state.records_of("confirm", until)):
         if c["_id"] <= ask["_id"]:
             break
         if c.get("by") not in {"用户", "模拟用户"}:
+            continue
+        if not _ua_compatible(_unit_attempt(c), unit, attempt):
             continue
         if c.get("key") == "confirm:" + local_ask or any(
             _same_ref(x, local_ask, state.ref) for x in _refs(c)
@@ -762,8 +773,7 @@ def _is_formal_rejection(answer):
     return (
         not answer.get("decision")
         and isinstance(choice, str)
-        and bool(choice.strip())
-        and choice not in {"同意", "通过"}
+        and choice.strip() in _FORMAL_REJECT_CHOICES
     )
 
 
@@ -775,7 +785,7 @@ def _ask_matches_confirm_node(ask, node, unit, attempt):
     exact = f"ask:{node}:{unit}#{attempt}"
     return (
         (ask_key == exact or ask_key.startswith(exact + ":"))
-        and (ask_ua == (unit, attempt) or (ask_ua[1] == 0 and ask_ua[0] in {"", unit}))
+        and _ua_compatible(ask_ua, unit, attempt)
     )
 
 
@@ -785,7 +795,7 @@ def _confirm_node(state, node, unit, attempt, evidence, until=None):
             break
         if not _ask_matches_confirm_node(ask, node, unit, attempt):
             continue
-        answer = _latest_user_answer(state, ask, until)
+        answer = _latest_user_answer(state, ask, unit, attempt, until)
         if answer and _is_formal_rejection(answer):
             return None
     default = "关" if node == "合并进基线" else "开"

@@ -8799,6 +8799,56 @@ class ConfirmNodeWriteTimeAndFormalRejectContract(unittest.TestCase):
             ev_rej = checker._completion_evidence(state_rej, state_rej.session_for("2", 1))
             self.assertIsNone(checker._confirm_node(state_rej, "需求设计", "2", 1, ev_rej))
 
+        with self.subTest(kind="custom_affirmative_and_neutral_choice_do_not_falsely_reject"):
+            for options, picked in (
+                (["同意按当前方案执行", "不通过"], "同意按当前方案执行"),
+                (["暂缓讨论", "拒绝"], "暂缓讨论"),
+            ):
+                f = self._stage2_fixture("开")
+                direct = f.confirm("需求设计", "2", by="用户")
+                ask = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计", options=options)
+                f.add("confirm", "confirm:" + ask["key"], "2", 1, by="用户", choice=picked, refs=[ask["key"]])
+                f.confirm("确认开工", "3.1")
+                state = _Issue(f.ref, f.issue, OWNER)
+                ev = checker._completion_evidence(state, state.session_for("2", 1))
+                matched = checker._confirm_node(state, "需求设计", "2", 1, ev)
+                self.assertIsNotNone(matched, picked)
+                self.assertEqual(matched["key"], direct["key"])
+                self.assertTrue(checker._unit_done(state, "2")[0])
+                f.next(f.out([f.action("3.1")]))
+
+        with self.subTest(kind="multi_answer_void_recovery_and_mismatched_attempt_answer_guard"):
+            f = self._stage2_fixture("开")
+            f.confirm("需求设计", "2", by="用户")
+            ask = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+            first_agree = f.add("confirm", "confirm:" + ask["key"], "2", 1, by="用户", decision="同意", refs=[ask["key"]])
+            f.add("confirm", "confirm:reanswer:reject", "2", 1, by="用户", decision="拒绝", refs=[ask["key"]])
+            rej_cid = f.i
+            state_rej = _Issue(f.ref, f.issue, OWNER)
+            ev_rej = checker._completion_evidence(state_rej, state_rej.session_for("2", 1))
+            self.assertIsNone(checker._confirm_node(state_rej, "需求设计", "2", 1, ev_rej))
+
+            f.add("confirm", "confirm:foreign-attempt", "2", 2, by="用户", decision="同意", refs=[ask["key"]])
+            state_foreign = _Issue(f.ref, f.issue, OWNER)
+            ev_foreign = checker._completion_evidence(state_foreign, state_foreign.session_for("2", 1))
+            self.assertIsNone(checker._confirm_node(state_foreign, "需求设计", "2", 1, ev_foreign))
+
+            f.add("void", "void:reject", comment=rej_cid)
+            state_voided = _Issue(f.ref, f.issue, OWNER)
+            ev_voided = checker._completion_evidence(state_voided, state_voided.session_for("2", 1))
+            restored = checker._confirm_node(state_voided, "需求设计", "2", 1, ev_voided)
+            self.assertIsNotNone(restored)
+            self.assertEqual(restored["key"], first_agree["key"])
+
+            g = self._stage2_fixture("开")
+            g.confirm("需求设计", "2", by="用户")
+            g_ask = g.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+            g.add("confirm", "confirm:" + g_ask["key"], "2", 1, by="用户", decision="拒绝", refs=[g_ask["key"]])
+            override = g.add("confirm", "confirm:reanswer:agree", "2", 1, by="用户", decision="同意", refs=[g_ask["key"]])
+            g_state = _Issue(g.ref, g.issue, OWNER)
+            g_ev = checker._completion_evidence(g_state, g_state.session_for("2", 1))
+            self.assertEqual(checker._confirm_node(g_state, "需求设计", "2", 1, g_ev)["key"], override["key"])
+
     def test_recovery_key_auto_confirm_after_receipt_question_evidence(self):
         f = self.fixture()
         f.plan(["2", "3.1"], confirm={"需求设计": "关", "合并进基线": "关"})
