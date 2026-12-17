@@ -370,7 +370,16 @@ def scenario_r2_a_nb1_review_limit_ruling(h: Harness) -> None:
     iss, b1 = _auto_open_31(h, "R2-NB1-评审上限裁决授权", review_limit=1, confirm={"合并进基线": "开"}, retro=False)
     h.submit_receipt(
         b1["fq_key"],
-        _receipt_stuck_md("卡住", reviews=[{"round": 1, "pass": False, "blocking": 1, "summary": "阻塞"}]),
+        _receipt_stuck_md(
+            "卡住",
+            reviews=[{
+                "round": 1,
+                "pass": False,
+                "blocking": 1,
+                "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+                "summary": "阻塞",
+            }],
+        ),
         workdir=b1["workdir"],
     )
 
@@ -603,12 +612,16 @@ def scenario_n3c(h: Harness) -> None:
     # Direct loop record review forbidden by R5-S1
     h.record("review", iss, "---\nround: 1\npass: false\nblocking: 2\n---\n阻塞", stage="3.1", attempt=1, cwd_role=b1["workdir"], expect_ok=False)
 
+    b2_items = [
+        {"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"},
+        {"anchor": "AC-2", "trigger_surface": "normal_repo_workflow", "scope_origin": "r1_initial"},
+    ]
     # Bundling round 2/3 (> review_limit=1) in receipt -> rejected (zero writes)
     h.submit_receipt(
         b1["fq_key"],
         _receipt_done_md(
             reviews=[
-                {"round": 1, "pass": False, "blocking": 2, "summary": "阻塞"},
+                {"round": 1, "pass": False, "blocking": 2, "blocking_items": b2_items, "summary": "阻塞"},
                 {"round": 2, "pass": True, "blocking": 0, "summary": "越限强过"},
             ]
         ),
@@ -618,7 +631,7 @@ def scenario_n3c(h: Harness) -> None:
     # Bundling round 1 blocking with status=完成 -> rejected
     h.submit_receipt(
         b1["fq_key"],
-        _receipt_done_md(reviews=[{"round": 1, "pass": False, "blocking": 2, "summary": "阻塞"}]),
+        _receipt_done_md(reviews=[{"round": 1, "pass": False, "blocking": 2, "blocking_items": b2_items, "summary": "阻塞"}]),
         workdir=b1["workdir"],
         expect_ok=False,
     )
@@ -626,7 +639,7 @@ def scenario_n3c(h: Harness) -> None:
     # Valid stuck receipt with round 1 blocking (hits review_limit=1, locks attempt!)
     h.submit_receipt(
         b1["fq_key"],
-        _receipt_stuck_md("卡住", reviews=[{"round": 1, "pass": False, "blocking": 2, "summary": "阻塞"}]),
+        _receipt_stuck_md("卡住", reviews=[{"round": 1, "pass": False, "blocking": 2, "blocking_items": b2_items, "summary": "阻塞"}]),
         workdir=b1["workdir"],
         auto_stop=False,
     )

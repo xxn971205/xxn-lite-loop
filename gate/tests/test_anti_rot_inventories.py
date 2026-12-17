@@ -1260,6 +1260,7 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
             self.assertIn(field_name, allowed_fields, f"ENUM_RULES({kind_name}, {field_name}) not in KIND_SCHEMAS")
 
         self.assertIn("mainline_merge", schema.KIND_SCHEMAS["plan"]["optional"])
+        self.assertIn("blocking_items", schema.KIND_SCHEMAS["review"]["optional"])
 
         validate_tree = _parse_module("record_validate.py")
         auth_fn = _find_func(validate_tree, "check_record_role_authorization")

@@ -329,7 +329,9 @@ class TestWriteLogCacheAndR1R2Regressions(unittest.TestCase):
         receipt_md = self.root / "receipt_3.md"
         receipt_md.write_text(
             "---\nstatus: 完成\nchecks:\n  - id: C1\n    ok: true\n    evidence: ok\n"
-            "reviews:\n  - round: 1\n    pass: false\n    blocking: 1\n    summary: 首轮返修\n"
+            "reviews:\n  - round: 1\n    pass: false\n    blocking: 1\n"
+            "    blocking_items:\n      - {anchor: AC-1, trigger_surface: public_cli_or_api, scope_origin: r1_initial}\n"
+            "    summary: 首轮返修\n"
             "  - round: 2\n    pass: true\n    blocking: 0\n    summary: 二轮通过\n---\n三评论回执交付\n",
             encoding="utf-8",
         )

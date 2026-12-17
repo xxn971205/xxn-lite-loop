@@ -91,6 +91,24 @@ def pr_token(pr_id: str) -> str:
 VALID_CLAIM_MODES = {"worktree", "light"}
 CLAIM_KEY_RE = re.compile(r"^claim:(.+)#([1-9]\d*):([1-9]\d*)$")
 PID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+REVIEW_BLOCKING_ANCHOR_RE = re.compile(
+    r"^(?:AC-[1-9]\d*|TE-[1-9]\d*|C[1-9]\d*|HR-[1-5]|高危面#[1-5]|I[1-8])$"
+)
+VALID_REVIEW_TRIGGER_SURFACES: frozenset[str] = frozenset(
+    {"public_cli_or_api", "external_untrusted_payload", "normal_repo_workflow"}
+)
+VALID_REVIEW_SCOPE_ORIGINS: frozenset[str] = frozenset(
+    {"r1_initial", "r1_unfixed", "r1_fix_regression", "normal_entry_contract_miss"}
+)
+RESTRICTED_REVIEW_SCOPE_ORIGINS: frozenset[str] = frozenset(
+    {"r1_unfixed", "r1_fix_regression", "normal_entry_contract_miss"}
+)
+_REVIEW_BLOCKING_ITEM_REQUIRED_KEYS: frozenset[str] = frozenset(
+    {"anchor", "trigger_surface", "scope_origin"}
+)
+_REVIEW_BLOCKING_ITEM_ALLOWED_KEYS: frozenset[str] = frozenset(
+    {"anchor", "trigger_surface", "scope_origin", "summary"}
+)
 
 KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     "intake": {
@@ -140,7 +158,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "review": {
         "required": {"round", "pass", "blocking"},
-        "optional": set(),
+        "optional": {"blocking_items"},
     },
     "problem": {
         "required": {"pid", "triage", "state", "baseline"},
@@ -436,6 +454,85 @@ def _is_str_list(val: Any) -> bool:
     return isinstance(val, list) and all(isinstance(x, str) for x in val)
 
 
+def validate_review_blocking_items(
+    blocking_items: Any,
+    *,
+    blocking: int,
+    round_num: int,
+    carry_over_rework: bool = False,
+    require_when_blocking: bool = True,
+) -> str | None:
+    """Validate structured 3-element `review.blocking_items` and scope-origin lock."""
+    if not _is_strict_int(blocking) or blocking < 0:
+        return f"review.blocking 必须为非负整数，收到 {blocking!r}"
+    if not _is_strict_int(round_num) or round_num < 1:
+        return f"review.round 必须为正整数，收到 {round_num!r}"
+    if blocking_items is None:
+        if blocking > 0 and require_when_blocking:
+            return (
+                f"review.blocking={blocking} 时必须提供 blocking_items 列表"
+                "（每项须含 anchor、trigger_surface、scope_origin）"
+            )
+        return None
+    if not isinstance(blocking_items, list):
+        return f"review.blocking_items 必须为列表，收到 {type(blocking_items).__name__}"
+    if blocking == 0:
+        if blocking_items:
+            return f"review.blocking=0 时 blocking_items 必须为空列表 []，收到 {len(blocking_items)} 项"
+        return None
+    if len(blocking_items) != blocking:
+        return f"review.blocking_items 长度（{len(blocking_items)}）必须等于 blocking（{blocking}）"
+
+    restricted = round_num >= 2 or bool(carry_over_rework)
+    for idx, item in enumerate(blocking_items):
+        if not isinstance(item, dict):
+            return f"review.blocking_items[{idx}] 必须为对象"
+        unknown = set(item.keys()) - _REVIEW_BLOCKING_ITEM_ALLOWED_KEYS
+        if unknown:
+            return f"review.blocking_items[{idx}] 包含未知字段：{sorted(unknown)}"
+        missing = _REVIEW_BLOCKING_ITEM_REQUIRED_KEYS - set(item.keys())
+        if missing:
+            return f"review.blocking_items[{idx}] 缺少必填字段：{sorted(missing)}"
+
+        anchor = item.get("anchor")
+        if (
+            not isinstance(anchor, str)
+            or "\n" in anchor
+            or "\r" in anchor
+            or not REVIEW_BLOCKING_ANCHOR_RE.fullmatch(anchor)
+        ):
+            return (
+                f"review.blocking_items[{idx}].anchor={anchor!r} 非法，"
+                "须绑定合法契约或高危面标识（AC-N / TE-N / CN / HR-1..5 / 高危面#1..5 / I1..I8）"
+            )
+
+        trigger_surface = item.get("trigger_surface")
+        if not isinstance(trigger_surface, str) or trigger_surface not in VALID_REVIEW_TRIGGER_SURFACES:
+            return (
+                f"review.blocking_items[{idx}].trigger_surface={trigger_surface!r} 非法，"
+                f"仅允许 {sorted(VALID_REVIEW_TRIGGER_SURFACES)}（排除面禁入 blocking）"
+            )
+
+        scope_origin = item.get("scope_origin")
+        if not isinstance(scope_origin, str) or scope_origin not in VALID_REVIEW_SCOPE_ORIGINS:
+            return (
+                f"review.blocking_items[{idx}].scope_origin={scope_origin!r} 非法，"
+                f"允许值：{sorted(VALID_REVIEW_SCOPE_ORIGINS)}"
+            )
+        if restricted and scope_origin not in RESTRICTED_REVIEW_SCOPE_ORIGINS:
+            lock_reason = "round>=2" if round_num >= 2 else "沿用原分支返工（attempt>=2）"
+            return (
+                f"review.blocking_items[{idx}].scope_origin={scope_origin!r} "
+                f"在{lock_reason}限域锁下被禁止，仅允许 {sorted(RESTRICTED_REVIEW_SCOPE_ORIGINS)}"
+            )
+
+        if "summary" in item:
+            summary = item["summary"]
+            if not isinstance(summary, str) or not summary.strip() or "\n" in summary or "\r" in summary:
+                return f"review.blocking_items[{idx}].summary 必须为非空单行字符串，收到 {summary!r}"
+    return None
+
+
 def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = False) -> str | None:
     """Validate structural load-bearing fields and types without raising on any JSON input.
 
@@ -584,6 +681,18 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
             or not _is_strict_int(record.get("blocking"))
         ):
             return "review 必填字段 round/pass/blocking 缺失或类型非法"
+        if "blocking_items" in record:
+            if record["blocking_items"] is None:
+                return "review.blocking_items 必须为列表，收到 None"
+            bi_err = validate_review_blocking_items(
+                record["blocking_items"],
+                blocking=record["blocking"],
+                round_num=record["round"],
+                carry_over_rework=False,
+                require_when_blocking=False,
+            )
+            if bi_err:
+                return bi_err
     elif kind == "problem":
         if not is_valid_pid(record.get("pid")):
             return f"problem.pid 非法：{record.get('pid')!r}"

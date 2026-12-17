@@ -26,6 +26,7 @@ from .commit_errors import (
     raise_stage_b_write_log_error,
 )
 from .engine import (
+    is_carry_over_rework_attempt,
     latest_valid_mainline_ask,
     plan_supports_back_to_planning,
     review_limit_exceeded,
@@ -807,7 +808,12 @@ def record_entry(
         rec["options"] = []
 
     # Schema + I5 role validation
-    validate_record(rec, body)
+    carry_over_locked = (
+        is_carry_over_rework_attempt(owner_folded, rec.get("stage") or "", rec.get("attempt"))
+        if kind == "review"
+        else False
+    )
+    validate_record(rec, body, carry_over_rework=carry_over_locked)
 
     # Contextual validation (I3 & 5.1/5.3)
     if kind == "confirm":

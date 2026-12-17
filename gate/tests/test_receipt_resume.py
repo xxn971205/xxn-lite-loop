@@ -449,7 +449,9 @@ class TestReceiptResumeD4A(unittest.TestCase):
         ref, binfo, wd = self._setup_session(title="InputChange", stages=[("3.1", "交付")], with_initial_design=True)
         rf = wd / "receipt.md"
         rf.write_text(
-            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: false\n    blocking: 1\n    summary: 第一轮\n"
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: false\n    blocking: 1\n"
+            "    blocking_items:\n      - {anchor: AC-1, trigger_surface: public_cli_or_api, scope_origin: r1_initial}\n"
+            "    summary: 第一轮\n"
             "  - round: 2\n    pass: true\n    blocking: 0\n    summary: 第二轮\n"
             "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
             encoding="utf-8",
@@ -602,7 +604,9 @@ class TestReceiptResumeD4A(unittest.TestCase):
         ref1, b1, wd1 = self._setup_session(title="DeletedReviewE2E", stages=[("3.1", "交付")], with_initial_design=True)
         rf1 = wd1 / "receipt.md"
         rf1.write_text(
-            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: false\n    blocking: 1\n    summary: r1\n"
+            "---\nstatus: 完成\nreviews:\n  - round: 1\n    pass: false\n    blocking: 1\n"
+            "    blocking_items:\n      - {anchor: AC-1, trigger_surface: public_cli_or_api, scope_origin: r1_initial}\n"
+            "    summary: r1\n"
             "  - round: 2\n    pass: true\n    blocking: 0\n    summary: r2\n"
             "checks:\n  - id: C1\n    ok: true\n    evidence: ok\n---\n完成\n",
             encoding="utf-8",

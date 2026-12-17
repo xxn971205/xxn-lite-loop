@@ -93,7 +93,13 @@ def scenario_r5_s1_single_delivery_and_fold_pass2b(h: Harness) -> None:
         b31_fq,
         _receipt_done_md(
             reviews=[
-                {"round": 1, "pass": False, "blocking": 1, "summary": "首轮阻塞"},
+                {
+                    "round": 1,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+                    "summary": "首轮阻塞",
+                },
                 {"round": 2, "pass": True, "blocking": 0, "summary": "二轮清零"},
             ]
         ),
@@ -509,7 +515,13 @@ def scenario_r5_r3_review_limit_permanent_lock(h: Harness) -> None:
             "卡住",
             reviews=[
                 {"round": 1, "pass": True, "blocking": 0, "summary": "r1过"},
-                {"round": 2, "pass": False, "blocking": 1, "summary": "r2阻塞达上限"},
+                {
+                    "round": 2,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+                    "summary": "r2阻塞达上限",
+                },
             ],
         ),
         workdir=b1["workdir"],
@@ -536,7 +548,13 @@ def scenario_r5_r3_review_limit_permanent_lock(h: Harness) -> None:
         b2["fq_key"],
         _receipt_stuck_md(
             "卡住",
-            reviews=[{"round": 1, "pass": False, "blocking": 1, "summary": "返工再次达上限"}],
+            reviews=[{
+                "round": 1,
+                "pass": False,
+                "blocking": 1,
+                "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+                "summary": "返工再次达上限",
+            }],
         ),
         workdir=b2["workdir"],
     )
@@ -1740,9 +1758,30 @@ def scenario_r5_patch_p6_review_limit_stuck_history_and_anchor(h: Harness) -> No
     # Part 1: review_limit=2 with 3 failing rounds -> reject 完成 & 待确认, accept 卡住 with full 3 rounds -> lock & ruling
     iss1, b1 = _open_stage31(h, "P6-超上限交卡住保留全量评审", review_limit=2, retro=False)
     three_reviews = [
-        {"round": 1, "pass": False, "blocking": 2, "summary": "第1轮阻塞"},
-        {"round": 2, "pass": False, "blocking": 1, "summary": "第2轮阻塞"},
-        {"round": 3, "pass": False, "blocking": 1, "summary": "第3轮仍阻塞"},
+        {
+            "round": 1,
+            "pass": False,
+            "blocking": 2,
+            "blocking_items": [
+                {"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"},
+                {"anchor": "AC-2", "trigger_surface": "normal_repo_workflow", "scope_origin": "r1_initial"},
+            ],
+            "summary": "第1轮阻塞",
+        },
+        {
+            "round": 2,
+            "pass": False,
+            "blocking": 1,
+            "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+            "summary": "第2轮阻塞",
+        },
+        {
+            "round": 3,
+            "pass": False,
+            "blocking": 1,
+            "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+            "summary": "第3轮仍阻塞",
+        },
     ]
     pre_c = len(h.issue_data(iss1)["comments"])
     # Status=完成 rejected (0 writes)
@@ -1773,7 +1812,13 @@ def scenario_r5_patch_p6_review_limit_stuck_history_and_anchor(h: Harness) -> No
         b2["fq_key"],
         _receipt_done_md(
             reviews=[
-                {"round": 1, "pass": False, "blocking": 1, "summary": "r1阻塞"},
+                {
+                    "round": 1,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+                    "summary": "r1阻塞",
+                },
                 {"round": 2, "pass": True, "blocking": 0, "summary": "r2通过"},
             ]
         ),

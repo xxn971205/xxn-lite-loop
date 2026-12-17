@@ -57,8 +57,42 @@ from xxn_lite_loop.pr_hydration import (  # noqa: E402
     _is_approved_merge_confirm_for_attempt,
     _is_order_critical_comment_for_attempt,
 )
-from xxn_lite_loop.schema import pr_token, render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import parse_comment_record, pr_token, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge, now_iso  # noqa: E402
+
+
+def _build_write_result(
+    forge: FakeForge,
+    issue_ref: str,
+    *,
+    pre_cids: set[int],
+    rc: int,
+    stdout: str,
+    stderr: str = "",
+) -> dict[str, Any]:
+    written_records: list[dict[str, Any]] = []
+    for comment in forge.get_issue(issue_ref).get("comments", []):
+        cid = comment.get("id")
+        if cid in pre_cids:
+            continue
+        parsed = parse_comment_record(comment)
+        if isinstance(parsed, dict) and parsed.get("kind") == "ledger":
+            continue
+        written_records.append(
+            {
+                "issue": issue_ref,
+                "comment_id": cid,
+                "author": comment.get("author"),
+                "record": parsed if isinstance(parsed, dict) else None,
+            }
+        )
+    return {
+        "rc": rc,
+        "stdout": stdout,
+        "stderr": stderr,
+        "written_records": written_records,
+        "body_changed": False,
+    }
 
 OWNER = "alice"
 REPO = "org/app"
@@ -982,6 +1016,7 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             home, sched_dir, _, store_path, cfg_path, cfg = _init_fake_forge_env(td, b_on_off.issue)
+            pre_cids = {c["id"] for c in FakeForge(store_path).get_issue(b_on_off.ref).get("comments", [])}
             act_key = acts_on_off[0]["key"]
             argv = ["record", "confirm", "--action", act_key, "--json"]
             rc, out, err = _run_cli_with_store(argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
@@ -989,7 +1024,8 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
             res = json.loads(out)
             self.assertEqual(res["status"], "新记")
             forge = FakeForge(store_path)
-            checker.check_after_write(forge, home, OWNER, ["loop", *argv], str(sched_dir), res, "b1:open->off:write", config=cfg)
+            write_res = _build_write_result(forge, b_on_off.ref, pre_cids=pre_cids, rc=rc, stdout=out, stderr=err)
+            checker.check_after_write(forge, home, OWNER, ["loop", *argv], str(sched_dir), write_res, "b1:open->off:write", config=cfg)
             iss_after = forge.get_issue(b_on_off.ref)
             nxt_after = loop_next([iss_after], cfg, issue_filter=b_on_off.ref)
             checker.check_after_next(forge, home, OWNER, b_on_off.ref, nxt_after, "b1:open->off:after-write", config=cfg)
@@ -1097,6 +1133,7 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
         # Write recovery key via CLI -> check_after_write, fold.auto_confirms, done order, check_after_next, same-key replay!
         with tempfile.TemporaryDirectory() as td:
             home, sched_dir, _, store_path, cfg_path, cfg = _init_fake_forge_env(td, b2.issue)
+            pre_cids = {c["id"] for c in FakeForge(store_path).get_issue(b2.ref).get("comments", [])}
             act_key = acts_rec[0]["key"]
             argv = ["record", "confirm", "--action", act_key, "--json"]
             rc1, out1, err1 = _run_cli_with_store(argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
@@ -1104,7 +1141,8 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
             res1 = json.loads(out1)
             self.assertEqual(res1["status"], "新记")
             forge = FakeForge(store_path)
-            checker.check_after_write(forge, home, OWNER, ["loop", *argv], str(sched_dir), res1, "f1:stage2:write", config=cfg)
+            write_res1 = _build_write_result(forge, b2.ref, pre_cids=pre_cids, rc=rc1, stdout=out1, stderr=err1)
+            checker.check_after_write(forge, home, OWNER, ["loop", *argv], str(sched_dir), write_res1, "f1:stage2:write", config=cfg)
 
             iss_after = forge.get_issue(b2.ref)
             folded_after = fold_issue(iss_after, OWNER)
@@ -1178,6 +1216,7 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             home, sched_dir, _, store_path, cfg_path, cfg = _init_fake_forge_env(td, bm.issue)
+            pre_cids = {c["id"] for c in FakeForge(store_path).get_issue(bm.ref).get("comments", [])}
             act_key = acts_m_rec[0]["key"]
             argv = ["record", "confirm", "--action", act_key, "--json"]
             rc1, out1, err1 = _run_cli_with_store(argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
@@ -1186,7 +1225,8 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
             self.assertEqual(res1["status"], "新记")
             forge = FakeForge(store_path)
             # Validates BOTH I5 and _check_i3 merge confirm regex!
-            checker.check_after_write(forge, home, OWNER, ["loop", *argv], str(sched_dir), res1, "f1:merge:write", config=cfg)
+            write_res_m = _build_write_result(forge, bm.ref, pre_cids=pre_cids, rc=rc1, stdout=out1, stderr=err1)
+            checker.check_after_write(forge, home, OWNER, ["loop", *argv], str(sched_dir), write_res_m, "f1:merge:write", config=cfg)
 
             iss_m = forge.get_issue(bm.ref)
             folded_m = fold_issue(iss_m, OWNER)
@@ -1271,6 +1311,7 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             home, sched_dir, _, store_path, cfg_path, cfg = _init_fake_forge_env(td, b.issue)
+            pre_cids = {c["id"] for c in FakeForge(store_path).get_issue(b.ref).get("comments", [])}
             act_key = acts_f2[0]["key"]
             argv = ["record", "confirm", "--action", act_key, "--json"]
             rc1, out1, err1 = _run_cli_with_store(argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
@@ -1278,7 +1319,8 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
             res1 = json.loads(out1)
             self.assertEqual(res1["status"], "新记")
             forge = FakeForge(store_path)
-            checker.check_after_write(forge, home, OWNER, ["loop", *argv], str(sched_dir), res1, "f2:write", config=cfg)
+            write_res_f2 = _build_write_result(forge, b.ref, pre_cids=pre_cids, rc=rc1, stdout=out1, stderr=err1)
+            checker.check_after_write(forge, home, OWNER, ["loop", *argv], str(sched_dir), write_res_f2, "f2:write", config=cfg)
 
             iss_after = forge.get_issue(b.ref)
             folded_after = fold_issue(iss_after, OWNER)
@@ -1319,13 +1361,15 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
                 [(a["type"], a.get("local_ask_key")) for a in acts_recover_ask],
                 [("记待您确认并敲搭档", expected_reask_key)],
             )
+            pre_cids_ask = {c["id"] for c in FakeForge(store_path).get_issue(b_inv.ref).get("comments", [])}
             ask_argv = ["record", "ask", "--action", acts_recover_ask[0]["key"], "--json"]
             rc_ask, out_ask, err_ask = _run_cli_with_store(ask_argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
             self.assertEqual(rc_ask, 0, err_ask)
             res_ask = json.loads(out_ask)
             self.assertEqual(res_ask["status"], "新记")
             forge = FakeForge(store_path)
-            checker.check_after_write(forge, home, OWNER, ["loop", *ask_argv], str(sched_dir), res_ask, "f2:recovery-ask:write", config=cfg)
+            write_res_ask = _build_write_result(forge, b_inv.ref, pre_cids=pre_cids_ask, rc=rc_ask, stdout=out_ask, stderr=err_ask)
+            checker.check_after_write(forge, home, OWNER, ["loop", *ask_argv], str(sched_dir), write_res_ask, "f2:recovery-ask:write", config=cfg)
 
             # While unanswered, next waits on user for the recovery ask (no duplicate ask, no 裁决:认不出)
             iss_wait = forge.get_issue(b_inv.ref)
@@ -1437,13 +1481,15 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
         self.assertEqual([(a["type"], a.get("local_ask_key")) for a in acts_mr], [("记待您确认并敲搭档", expected_merge_reask)])
         with tempfile.TemporaryDirectory() as td:
             home, sched_dir, _, store_path, cfg_path, cfg = _init_fake_forge_env(td, bmr.issue)
+            pre_cids_ma = {c["id"] for c in FakeForge(store_path).get_issue(bmr.ref).get("comments", [])}
             ask_argv = ["record", "ask", "--action", acts_mr[0]["key"], "--json"]
             rc_ma, out_ma, err_ma = _run_cli_with_store(ask_argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
             self.assertEqual(rc_ma, 0, err_ma)
             res_ma = json.loads(out_ma)
             self.assertEqual(res_ma["status"], "新记")
             forge = FakeForge(store_path)
-            checker.check_after_write(forge, home, OWNER, ["loop", *ask_argv], str(sched_dir), res_ma, "zhangfang-p2:merge-recovery-ask:write", config=cfg)
+            write_res_ma = _build_write_result(forge, bmr.ref, pre_cids=pre_cids_ma, rc=rc_ma, stdout=out_ma, stderr=err_ma)
+            checker.check_after_write(forge, home, OWNER, ["loop", *ask_argv], str(sched_dir), write_res_ma, "zhangfang-p2:merge-recovery-ask:write", config=cfg)
 
 
 if __name__ == "__main__":

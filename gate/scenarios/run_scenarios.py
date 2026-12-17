@@ -1755,7 +1755,20 @@ def scenario_s2(h: Harness) -> None:
 
     h.submit_receipt(
         b1["fq_key"],
-        _receipt_stuck_md("争议", num_checks=2, reviews=[{"round": 1, "pass": False, "blocking": 2, "summary": "评审阻塞"}]),
+        _receipt_stuck_md(
+            "争议",
+            num_checks=2,
+            reviews=[{
+                "round": 1,
+                "pass": False,
+                "blocking": 2,
+                "blocking_items": [
+                    {"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"},
+                    {"anchor": "AC-2", "trigger_surface": "normal_repo_workflow", "scope_origin": "r1_initial"},
+                ],
+                "summary": "评审阻塞",
+            }],
+        ),
         workdir=b1["workdir"],
     )
 
@@ -3302,24 +3315,29 @@ def scenario_b3b_2(h: Harness) -> None:
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b1 = h.drain_auto_open(iss)
 
+    b3_items = [
+        {"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"},
+        {"anchor": "AC-2", "trigger_surface": "normal_repo_workflow", "scope_origin": "r1_initial"},
+        {"anchor": "C1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"},
+    ]
     # Partial checks -> rejected (zero writes)
     h.submit_receipt(
         b1["fq_key"],
-        _receipt_done_md(num_checks=1, reviews=[{"round": 1, "pass": False, "blocking": 3, "summary": "阻塞"}]),
+        _receipt_done_md(num_checks=1, reviews=[{"round": 1, "pass": False, "blocking": 3, "blocking_items": b3_items, "summary": "阻塞"}]),
         workdir=b1["workdir"],
         expect_ok=False,
     )
     # R4-N5 / R5-S1: Full checks ok=true with bundled blocking review hitting review_limit -> REJECTED at write time (zero writes)!
     h.submit_receipt(
         b1["fq_key"],
-        _receipt_done_md(num_checks=3, reviews=[{"round": 1, "pass": False, "blocking": 3, "summary": "阻塞"}]),
+        _receipt_done_md(num_checks=3, reviews=[{"round": 1, "pass": False, "blocking": 3, "blocking_items": b3_items, "summary": "阻塞"}]),
         workdir=b1["workdir"],
         expect_ok=False,
     )
     # Submitting status=卡住 with bundled blocking review hitting review_limit -> accepted, stopped, opens ruling
     h.submit_receipt(
         b1["fq_key"],
-        _receipt_stuck_md("卡住", num_checks=3, reviews=[{"round": 1, "pass": False, "blocking": 3, "summary": "阻塞"}]),
+        _receipt_stuck_md("卡住", num_checks=3, reviews=[{"round": 1, "pass": False, "blocking": 3, "blocking_items": b3_items, "summary": "阻塞"}]),
         workdir=b1["workdir"],
     )
     out = h.next(iss)
