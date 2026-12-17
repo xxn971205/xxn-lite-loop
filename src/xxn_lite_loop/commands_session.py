@@ -5,15 +5,17 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from .action_recheck import (
     _is_late_before_delivery, _recheck_action, _resolve_action_or_issue_ref,
     _resolve_fq_record, recheck_close_all_steps_state,
 )
+from .baseline_integrity import evaluate_issue_baseline_integrity
 from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
 from .claim_store import (
     find_claim_indices_for_brief,
@@ -27,7 +29,7 @@ from .engine import (
     compute_branch_lineage, current_stage_obj, default_work_branch,
     is_merge_unit, render_brief_body,
 )
-from .engine.state import resolve_brief_repos
+from .engine.state import is_valid_issue_baseline_branch, resolve_brief_repos
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
@@ -36,12 +38,19 @@ from .pr_hydration import (
     resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
 )
 from .reconcile import commit_pending_duplicates, reconcile_issue
-from .schema import ValidationError, is_fix_batch_unit, parse_markdown_frontmatter, unit_to_session_role
+from .schema import (
+    ValidationError,
+    evaluate_void_chain,
+    is_fix_batch_unit,
+    parse_comment_record,
+    parse_markdown_frontmatter,
+    unit_to_session_role,
+)
 from .wakeup import build_wakeup_signals
 from .forge import parse_fq_key
-from .write_log import WriteLogStore, canonicalize_issue_ref
+from .write_log import WriteLogStore, canonicalize_issue_ref, content_digest
 from .write_ops import (
-    CommitStageError, _issue_lock_for, _record_reconcile_mismatch_bell,
+    CommitStageError, _append_write_log, _issue_lock_for, _record_reconcile_mismatch_bell,
     _require_management_ctx, _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
     _try_nonfatal_sync, hydrate_and_fold_issue, record_entry,
     require_issue_has_intake, require_issue_not_takeover_pending,
@@ -607,6 +616,790 @@ def _close_retry_command(args: argparse.Namespace, issue_ref: str) -> str:
     return _format_cli_command(command)
 
 
+_STOPLOSS_CLOSE_RESULTS = frozenset({"暂停", "放弃"})
+_NON_BASELINE_RECONCILE_TAG_EXACT = frozenset(
+    {"body", "host", "receipt-intents", "issue", "view", "write_log"}
+)
+_NON_BASELINE_RECONCILE_TAG_PREFIXES = ("brief_", "worktree_", "claim_", "patrol_")
+_BASELINE_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_BASELINE_UNIT_ATTEMPT_RE = re.compile(r"^(?:\d+(?:\.\d+)?|fix-[1-9]\d*)#[1-9]\d*$")
+
+
+def _is_stoploss_result(result_val: str | None) -> bool:
+    return str(result_val or "") in _STOPLOSS_CLOSE_RESULTS
+
+
+def _collect_stoploss_baseline_warnings(
+    issue: dict[str, Any],
+    folded: Any,
+    *,
+    forge: Any,
+    wl_store: WriteLogStore,
+) -> list[dict[str, Any]]:
+    """Run read-only Check #2 baseline probe as a non-blocking warning snapshot for stoploss close."""
+    try:
+        bl_status, bl_mismatches = evaluate_issue_baseline_integrity(
+            issue,
+            folded,
+            forge=forge,
+            fallback_dir=_resolve_fallback_dir(wl_store, forge=forge),
+        )
+    except ForgeError as exc:
+        bl_status = "unavailable"
+        bl_mismatches = [
+            {
+                "category": "baseline_commits",
+                "target": "baseline",
+                "reason": f"止损收尾旁路基线完整性核验失败（已降级告警）：{exc}",
+            }
+        ]
+    if bl_status == "pass" and not bl_mismatches:
+        return []
+    raw_items = bl_mismatches or [
+        {
+            "category": "baseline_commits",
+            "target": "baseline",
+            "reason": f"基线完整性旁路核验状态为 {bl_status}",
+        }
+    ]
+    warnings: list[dict[str, Any]] = []
+    for item in raw_items:
+        entry = dict(item)
+        entry.setdefault("category", "baseline_commits")
+        entry["status"] = bl_status
+        warnings.append(entry)
+    return warnings
+
+
+def _emit_stoploss_baseline_warnings(
+    issue_ref: str,
+    result_val: str,
+    warnings: list[dict[str, Any]],
+    *,
+    seen: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    added: list[dict[str, Any]] = []
+    for item in warnings:
+        sig = json.dumps(item, ensure_ascii=False, sort_keys=True)
+        if seen is not None:
+            if sig in seen:
+                continue
+            seen.add(sig)
+        added.append(item)
+        target = str(item.get("target") or "baseline")
+        reason = str(item.get("reason") or "")
+        print(
+            f"WARNING: 需求 {issue_ref} 止损收尾（{result_val}）已降级基线完整性告警（{target}）：{reason}",
+            file=sys.stderr,
+        )
+    return added
+
+
+def _is_pure_baseline_reconcile_patrol(rec: dict[str, Any]) -> bool:
+    if rec.get("kind") != "patrol" or rec.get("finding") != "对账不符":
+        return False
+    evidence = rec.get("evidence")
+    if not isinstance(evidence, list) or not evidence:
+        return False
+    return all(isinstance(item, dict) and item.get("category") == "baseline_commits" for item in evidence)
+
+
+def _participating_repos_for_reconcile_match(issue: dict[str, Any], folded: Any) -> tuple[str, ...]:
+    repos: list[str] = []
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            clean = val.strip().replace(":", "_")
+            if clean and clean not in repos:
+                repos.append(clean)
+
+    _add(issue.get("repo"))
+    for r in resolve_brief_repos(folded):
+        _add(r)
+    for r in (folded.intake or {}).get("repos") or []:
+        _add(r)
+    for st in (folded.plan or {}).get("stages") or []:
+        if isinstance(st, dict):
+            _add(st.get("repo"))
+    return tuple(repos)
+
+
+def _is_valid_direct_reconcile_scope(scope: str) -> bool:
+    if scope == "close":
+        return True
+    if scope.startswith("close-step:"):
+        step = scope[len("close-step:") :]
+        return bool(step) and ":" not in step
+    if scope.startswith("merge:"):
+        ua = scope[len("merge:") :]
+        return bool(ua) and ":" not in ua
+    return False
+
+
+def _is_pure_baseline_repo_target_suffix(
+    issue: dict[str, Any],
+    repo: str,
+    suffix: str,
+    expected_baseline: str,
+) -> bool:
+    if not suffix:
+        return False
+    if suffix == expected_baseline or (suffix.startswith("loop/") and is_valid_issue_baseline_branch(issue, suffix)):
+        return True
+    if _BASELINE_HEX_SHA_RE.fullmatch(suffix):
+        return True
+    if _BASELINE_UNIT_ATTEMPT_RE.fullmatch(suffix):
+        return True
+    if suffix == f"mainline_{repo}":
+        return True
+    for sep in ("#", "!"):
+        prefix = f"{repo}{sep}"
+        if suffix.startswith(prefix):
+            num = suffix[len(prefix) :]
+            if num.isdigit() and int(num) > 0:
+                return True
+    return False
+
+
+def _is_pure_baseline_cids_tag(
+    issue: dict[str, Any],
+    cids_tag: str,
+    participating_repos: tuple[str, ...],
+) -> bool:
+    if not cids_tag:
+        return False
+    expected_baseline = resolve_expected_base_branch(issue)
+    for tok in cids_tag.split(","):
+        if not tok or tok != tok.strip():
+            return False
+        if tok.isdigit():
+            return False
+        if tok in _NON_BASELINE_RECONCILE_TAG_EXACT:
+            return False
+        if tok.startswith(_NON_BASELINE_RECONCILE_TAG_PREFIXES):
+            return False
+        if tok == "baseline":
+            continue
+        matched_repo = False
+        for repo in participating_repos:
+            prefix = f"{repo}_"
+            if tok.startswith(prefix) and _is_pure_baseline_repo_target_suffix(
+                issue, repo, tok[len(prefix) :], expected_baseline
+            ):
+                matched_repo = True
+                break
+        if matched_repo:
+            continue
+        return False
+    return True
+
+
+def _resolve_patrol_for_bell(
+    issue: dict[str, Any],
+    owner: str,
+    patrol_key: str,
+    *,
+    bell_cid: int,
+    logged_entries: Mapping[int, Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """Resolve the unique active, write-log-verified patrol matching `patrol_key` strictly prior to `bell_cid`."""
+    owner_comments_by_cid: dict[int, dict[str, Any]] = {}
+    parsed_before_bell: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    trusted_void_pairs_all: list[tuple[int, int]] = []
+    trusted_void_pairs_before_bell: list[tuple[int, int]] = []
+    untrusted_voids_before_bell: list[tuple[int, int | None]] = []
+
+    def _digest_verified(
+        cid: int, comment: dict[str, Any], expected_kind: str, expected_key: str | None = None
+    ) -> bool:
+        entry = logged_entries.get(cid)
+        return (
+            isinstance(entry, Mapping)
+            and entry.get("kind") == expected_kind
+            and (expected_key is None or entry.get("key") == expected_key)
+            and entry.get("digest") == content_digest(str(comment.get("body", "")))
+        )
+
+    for comment in issue.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        cid = comment.get("id")
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or comment.get("author") != owner:
+            continue
+        owner_comments_by_cid[cid] = comment
+        parsed = parse_comment_record(comment)
+        if not isinstance(parsed, dict):
+            continue
+        if cid < bell_cid:
+            parsed_before_bell.append((cid, comment, parsed))
+        if parsed.get("kind") == "void" and parsed.get("by") == "搭档":
+            raw_target = parsed.get("comment")
+            target = (
+                raw_target
+                if (not isinstance(raw_target, bool) and isinstance(raw_target, int) and raw_target > 0)
+                else None
+            )
+            if target is not None and _digest_verified(cid, comment, "void"):
+                trusted_void_pairs_all.append((cid, target))
+                if cid < bell_cid:
+                    trusted_void_pairs_before_bell.append((cid, target))
+            elif cid < bell_cid:
+                untrusted_voids_before_bell.append((cid, target))
+
+    relevant_cids: set[int] = {
+        cid
+        for cid, _, parsed in parsed_before_bell
+        if parsed.get("kind") == "patrol" and parsed.get("key") == patrol_key
+    }
+    void_edges_before_bell: list[tuple[int, int]] = [
+        *trusted_void_pairs_before_bell,
+        *((cid, target) for cid, target in untrusted_voids_before_bell if target is not None),
+    ]
+    for cid, entry in logged_entries.items():
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or cid >= bell_cid or not isinstance(entry, Mapping):
+            continue
+        ekind, ekey = entry.get("kind"), entry.get("key")
+        if ekind == "patrol" and ekey == patrol_key:
+            relevant_cids.add(cid)
+        elif ekind == "void":
+            raw = ekey[5:] if isinstance(ekey, str) and ekey.startswith("void:") else ""
+            if raw.isascii() and raw.isdigit() and not raw.startswith("0"):
+                void_edges_before_bell.append((cid, int(raw)))
+            else:
+                relevant_cids.add(cid)
+
+    while True:
+        added = {
+            v_cid
+            for v_cid, target_cid in void_edges_before_bell
+            if target_cid in relevant_cids and v_cid not in relevant_cids
+        }
+        if not added:
+            break
+        relevant_cids.update(added)
+
+    for cid in relevant_cids:
+        entry = logged_entries.get(cid)
+        if isinstance(entry, Mapping):
+            comment = owner_comments_by_cid.get(cid)
+            if comment is None or entry.get("digest") != content_digest(str(comment.get("body", ""))):
+                return None
+
+    voided_before_bell, _ = evaluate_void_chain(trusted_void_pairs_before_bell)
+    voided_global, _ = evaluate_void_chain(trusted_void_pairs_all)
+    for v_cid, target in untrusted_voids_before_bell:
+        if v_cid in voided_global and (
+            v_cid in voided_before_bell or (target is not None and target not in relevant_cids)
+        ):
+            continue
+        return None
+
+    active_matches = [
+        (cid, comment, parsed)
+        for cid, comment, parsed in parsed_before_bell
+        if cid not in voided_before_bell
+        and parsed.get("kind") == "patrol"
+        and parsed.get("key") == patrol_key
+    ]
+    if len(active_matches) != 1:
+        return None
+    match_cid, match_comment, match_parsed = active_matches[0]
+    return match_parsed if _digest_verified(match_cid, match_comment, "patrol", patrol_key) else None
+
+
+def _find_pure_baseline_reconcile_void_targets(
+    issue: dict[str, Any],
+    folded: Any,
+    owner: str,
+    *,
+    wl_store: WriteLogStore,
+) -> list[tuple[int, str, str]]:
+    """Return ordered `(comment_id, record_key, kind)` targets strictly limited to pure `baseline_commits`
+    reconcile bells and patrols (bells ordered BEFORE patrols for crash-safe idempotent retry)."""
+    unvoided_patrols = list(getattr(folded, "reconcile_patrols", None) or [])
+    unvoided_bells = list(getattr(folded, "reconcile_bells", None) or [])
+    if not unvoided_patrols and not unvoided_bells:
+        return []
+
+    logged_entries = wl_store.load_issue_entries(folded.ref)
+    pure_patrol_keys = {
+        str(p["key"])
+        for p in unvoided_patrols
+        if p.get("key") and _is_pure_baseline_reconcile_patrol(p)
+    }
+    participating_repos = _participating_repos_for_reconcile_match(issue, folded)
+    prefix = f"reconcile-mismatch:{folded.ref}:"
+
+    def _bell_patrol_is_pure(pkey: str, *, bell_cid: int) -> bool:
+        resolved = _resolve_patrol_for_bell(
+            issue, owner, pkey, bell_cid=bell_cid, logged_entries=logged_entries
+        )
+        return resolved is not None and _is_pure_baseline_reconcile_patrol(resolved)
+
+    def _bell_is_pure_baseline(bell: dict[str, Any], *, bell_cid: int) -> bool:
+        for_val = str(bell.get("for") or "")
+        if not for_val.startswith(prefix):
+            return False
+        bell_refs = bell.get("refs")
+        if isinstance(bell_refs, list):
+            for ref_item in bell_refs:
+                if (
+                    isinstance(ref_item, str)
+                    and ref_item.startswith("patrol:")
+                    and not _bell_patrol_is_pure(ref_item, bell_cid=bell_cid)
+                ):
+                    return False
+        rest = for_val[len(prefix) :]
+        if rest.startswith("patrol:"):
+            return _bell_patrol_is_pure(rest, bell_cid=bell_cid)
+        if ":" not in rest:
+            return False
+        scope, cids_tag = rest.rsplit(":", 1)
+        if not _is_valid_direct_reconcile_scope(scope):
+            return False
+        return _is_pure_baseline_cids_tag(issue, cids_tag, participating_repos)
+
+    targets: list[tuple[int, str, str]] = []
+    seen_cids: set[int] = set()
+
+    for bell in unvoided_bells:
+        bkey = str(bell.get("key") or "")
+        if not bkey:
+            continue
+        cid = folded.comment_id_by_key.get(bkey)
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or cid in seen_cids:
+            continue
+        if not _bell_is_pure_baseline(bell, bell_cid=cid):
+            continue
+        seen_cids.add(cid)
+        targets.append((cid, bkey, "bell"))
+
+    for patrol in unvoided_patrols:
+        pkey = str(patrol.get("key") or "")
+        if not pkey or pkey not in pure_patrol_keys:
+            continue
+        cid = folded.comment_id_by_key.get(pkey)
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or cid in seen_cids:
+            continue
+        seen_cids.add(cid)
+        targets.append((cid, pkey, "patrol"))
+
+    return targets
+
+
+def _issue_max_comment_id(issue: dict[str, Any]) -> int:
+    return max(
+        (
+            int(c["id"])
+            for c in issue.get("comments", [])
+            if isinstance(c, dict) and isinstance(c.get("id"), int) and not isinstance(c.get("id"), bool)
+        ),
+        default=0,
+    )
+
+
+class _CaptureAddCommentForge:
+    """Transparent proxy that captures the exact rendered comment body sent to `add_comment`."""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.sent_body: str | None = None
+
+    def add_comment(self, issue_ref: str, body: str, *args: Any, **kwargs: Any) -> Any:
+        self.sent_body = body
+        return self._inner.add_comment(issue_ref, body, *args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _probe_and_reconcile_sent_comment(
+    forge: Any,
+    issue_ref: str,
+    owner: str,
+    wl_store: WriteLogStore,
+    *,
+    pre_max_cid: int,
+    sent_body: str | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """After a `sent != False` POST timeout, re-read remote comments to prove landed vs absent.
+
+    Compares the remote comment verbatim (modulo CRLF normalization) against the exact rendered
+    body sent to `add_comment`, binding send-time title, `at`, `refs`, `stage`, and visible body.
+
+    Returns:
+      - `("recovered", res_dict)` when the exact newly-landed comment was found and appended to `write_log`.
+      - `("absent", None)` when POST was never attempted or re-read confirmed zero new owner comments landed.
+      - `("uncertain", None)` when re-read failed or found unexpected/ambiguous new owner comments.
+    """
+    if sent_body is None:
+        return "absent", None
+
+    try:
+        forge.refresh()
+        fresh_issue = forge.get_issue(issue_ref)
+    except (ForgeError, OSError):
+        return "uncertain", None
+
+    new_owner_comments: list[tuple[int, dict[str, Any], dict[str, Any] | None]] = []
+    for comment in fresh_issue.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        cid = comment.get("id")
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= pre_max_cid:
+            continue
+        if comment.get("author") != owner:
+            continue
+        parsed = parse_comment_record(comment)
+        new_owner_comments.append((cid, comment, parsed if isinstance(parsed, dict) else None))
+
+    if not new_owner_comments:
+        return "absent", None
+
+    expected_norm = sent_body.replace("\r\n", "\n")
+    matched = [
+        (cid, c, p)
+        for cid, c, p in new_owner_comments
+        if p is not None
+        and isinstance(c.get("body"), str)
+        and c["body"].replace("\r\n", "\n") == expected_norm
+    ]
+    if len(matched) == 1 and len(new_owner_comments) == 1:
+        cid, comment, parsed = matched[0]
+        assert parsed is not None
+        try:
+            _append_write_log(issue_ref, comment, parsed, write_log=wl_store)
+        except OSError as exc:
+            raise CommitStageError(
+                f"阶段 B 远端评论 #{cid} 已落盘但补记本机写入日志失败（{issue_ref}）：{exc}",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=[cid],
+                recovery=f"请核对平台评论 #{cid} 并修复本机写入日志后执行 `loop reconcile --issue {issue_ref}`",
+                cause=exc,
+            ) from exc
+        return "recovered", {
+            "url": str(comment.get("url") or ""),
+            "key": str(parsed.get("key") or ""),
+            "status": "新记",
+            "dedup": False,
+            "record": parsed,
+            "comment_id": cid,
+        }
+    return "uncertain", None
+
+
+def _record_close_with_sent_recovery(
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    issue_ref: str,
+    owner: str,
+    fields: dict[str, Any],
+    close_body: str,
+    cwd: str,
+    wl_store: WriteLogStore,
+    close_mgmt_cmd: tuple[str, str | None],
+    pre_close_max_cid: int,
+    committed_duplicates: list[int],
+    retry_cmd: str,
+    all_steps: bool,
+    completed_steps: list[str] | None = None,
+    landed_comment_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Post a `close` record while capturing exact sent content for fail-closed timeout readback."""
+    capture_forge = _CaptureAddCommentForge(forge)
+    step_list = list(completed_steps) if completed_steps is not None else []
+    landed_ids = list(landed_comment_ids) if landed_comment_ids is not None else []
+    try:
+        return record_entry(
+            capture_forge,
+            config,
+            issue_ref,
+            "close",
+            fields,
+            close_body,
+            cwd=cwd,
+            skip_sync=True,
+            write_log=wl_store,
+            management_command=close_mgmt_cmd,
+        )
+    except CommitStageError as exc:
+        if all_steps:
+            exc.details.setdefault("completed_steps", step_list)
+            exc.details.setdefault("failed_step", "close_record")
+            exc.details.setdefault("retry_cmd", retry_cmd)
+            for cid in landed_ids:
+                if cid not in exc.landed_comment_ids:
+                    exc.landed_comment_ids.append(cid)
+        if committed_duplicates:
+            exc.details["committed_duplicate_ids"] = committed_duplicates
+        raise
+    except (ForgeNetworkError, ForgeRateLimitError) as exc:
+        if getattr(exc, "sent", None) is False:
+            if not all_steps:
+                raise
+            raise CommitStageError(
+                f"阶段 B 收尾写入因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": step_list, "failed_step": "close_record", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+        probe_state, recovered_close = _probe_and_reconcile_sent_comment(
+            forge,
+            issue_ref,
+            owner,
+            wl_store,
+            pre_max_cid=pre_close_max_cid,
+            sent_body=capture_forge.sent_body,
+        )
+        if probe_state == "recovered" and recovered_close is not None:
+            return recovered_close
+        if probe_state == "absent":
+            if not all_steps:
+                raise
+            raise CommitStageError(
+                f"阶段 B 收尾写入因网络/限流中断（已确认远端未落盘，{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
+                exit_code=3,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=landed_ids,
+                recovery=f"原样重跑 `{retry_cmd}`",
+                details={"completed_steps": step_list, "failed_step": "close_record", "retry_cmd": retry_cmd},
+                cause=exc,
+            ) from exc
+        uncertain_recovery = (
+            f"收尾记录远端写回状态未明（可能已落盘但未记本机写入日志），"
+            f"请先核对远端评论再执行 `loop reconcile --issue {issue_ref}` 后处理"
+        )
+        uncertain_details: dict[str, Any] = (
+            {"completed_steps": step_list, "failed_step": "close_record", "retry_cmd": retry_cmd}
+            if all_steps
+            else {"committed_duplicate_ids": committed_duplicates, "retry_cmd": retry_cmd}
+        )
+        raise CommitStageError(
+            f"阶段 B 收尾写入响应超时且状态未明（{issue_ref}）：{exc}。补救路径：{uncertain_recovery}",
+            exit_code=4,
+            stage="B",
+            issue_ref=issue_ref,
+            landed_comment_ids=landed_ids,
+            recovery=uncertain_recovery,
+            details=uncertain_details,
+            cause=exc,
+        ) from exc
+    except ForgeError as exc:
+        if not all_steps:
+            raise
+        recovery = f"修复异常后核对远端状态并原样重跑 `{retry_cmd}`"
+        raise CommitStageError(
+            f"阶段 B 收尾写入失败（{issue_ref}）：{exc}。补救路径：{recovery}",
+            exit_code=4,
+            stage="B",
+            issue_ref=issue_ref,
+            landed_comment_ids=landed_ids,
+            recovery=recovery,
+            details={
+                "completed_steps": step_list,
+                "failed_step": "close_record",
+                "retry_cmd": retry_cmd,
+                "committed_duplicate_ids": committed_duplicates,
+            },
+            cause=exc,
+        ) from exc
+    except OSError as exc:
+        recovery = (
+            f"修复异常后核对远端状态并原样重跑 `{retry_cmd}`"
+            if all_steps
+            else f"修复磁盘或权限后执行 `loop sync --issue {issue_ref}` 核对写入，再原样重试收尾"
+        )
+        err_details: dict[str, Any] = (
+            {
+                "completed_steps": step_list,
+                "failed_step": "close_record",
+                "retry_cmd": retry_cmd,
+                "committed_duplicate_ids": committed_duplicates,
+            }
+            if all_steps
+            else {"committed_duplicate_ids": committed_duplicates}
+        )
+        raise CommitStageError(
+            f"阶段 B 收尾写入失败（{issue_ref}）：{exc}。补救路径：{recovery}",
+            exit_code=4,
+            stage="B",
+            issue_ref=issue_ref,
+            landed_comment_ids=landed_ids,
+            recovery=recovery,
+            details=err_details,
+            cause=exc,
+        ) from exc
+
+
+def _void_pure_baseline_reconcile_comments(
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    caller_role: str,
+    issue_ref: str,
+    result_val: str,
+    targets: list[tuple[int, str, str]],
+    cwd: str,
+    wl_store: WriteLogStore,
+    landed_comment_ids: list[int],
+    initial_max_cid: int,
+    completed_steps: list[str] | None = None,
+    retry_cmd: str | None = None,
+    wrote_so_far: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Atomically record standard partner `void:<cid>` entries for pure-baseline reconcile alerts (I5 partner-only)."""
+    if caller_role != "搭档" or not targets:
+        return [], wrote_so_far
+    owner = config["owner"]
+    voided: list[dict[str, Any]] = []
+    wrote_any = wrote_so_far
+    pre_max_cid = max([initial_max_cid, *landed_comment_ids], default=0)
+    rec_hint = f"原样重跑 `{retry_cmd}`" if retry_cmd else f"核对远端评论后重试 `loop close --issue {issue_ref}`"
+    for target_cid, target_key, target_kind in targets:
+        void_key = f"void:{target_cid}"
+        void_reason = f"搭档止损收尾（{result_val}）自动消解历史纯基线对账异常记录（{target_key}）"
+        meta = {
+            "key": void_key,
+            "comment": target_cid,
+            "reason": void_reason,
+            "stage": "",
+            "refs": [],
+        }
+        body = f"经搭档止损收尾（{result_val}）自动作废历史纯基线对账异常评论 #{target_cid}（{target_key}）"
+        capture_forge = _CaptureAddCommentForge(forge)
+        try:
+            v_res = record_entry(
+                capture_forge,
+                config,
+                issue_ref,
+                "void",
+                meta,
+                body,
+                cwd=cwd,
+                skip_sync=True,
+                write_log=wl_store,
+                management_command=("void", None),
+            )
+        except CommitStageError as exc:
+            if completed_steps is not None:
+                exc.details.setdefault("completed_steps", list(completed_steps))
+            exc.details.setdefault("failed_step", "void_baseline_reconcile")
+            if retry_cmd:
+                exc.details.setdefault("retry_cmd", retry_cmd)
+            for lcid in landed_comment_ids:
+                if lcid not in exc.landed_comment_ids:
+                    exc.landed_comment_ids.append(lcid)
+            raise
+        except (ForgeNetworkError, ForgeRateLimitError) as exc:
+            details: dict[str, Any] = {"failed_step": "void_baseline_reconcile", "target_comment_id": target_cid}
+            if completed_steps is not None:
+                details["completed_steps"] = list(completed_steps)
+            if retry_cmd:
+                details["retry_cmd"] = retry_cmd
+            if getattr(exc, "sent", None) is False:
+                raise CommitStageError(
+                    f"阶段 B 自动作废历史纯基线对账记录 #{target_cid} 在发送前中断（{issue_ref}）：{exc}。补救路径：{rec_hint}",
+                    exit_code=3,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=list(landed_comment_ids),
+                    recovery=rec_hint,
+                    details=details,
+                    cause=exc,
+                ) from exc
+            try:
+                probe_state, recovered_res = _probe_and_reconcile_sent_comment(
+                    forge,
+                    issue_ref,
+                    owner,
+                    wl_store,
+                    pre_max_cid=pre_max_cid,
+                    sent_body=capture_forge.sent_body,
+                )
+            except CommitStageError as rec_exc:
+                if completed_steps is not None:
+                    rec_exc.details.setdefault("completed_steps", list(completed_steps))
+                rec_exc.details.setdefault("failed_step", "void_baseline_reconcile")
+                if retry_cmd:
+                    rec_exc.details.setdefault("retry_cmd", retry_cmd)
+                for lcid in landed_comment_ids:
+                    if lcid not in rec_exc.landed_comment_ids:
+                        rec_exc.landed_comment_ids.append(lcid)
+                raise
+            if probe_state == "recovered" and recovered_res is not None:
+                v_res = recovered_res
+            elif probe_state == "absent":
+                raise CommitStageError(
+                    f"阶段 B 自动作废历史纯基线对账记录 #{target_cid} 写回失败（已确认远端未落盘，{issue_ref}）：{exc}。补救路径：{rec_hint}",
+                    exit_code=3,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=list(landed_comment_ids),
+                    recovery=rec_hint,
+                    details=details,
+                    cause=exc,
+                ) from exc
+            else:
+                uncertain_recovery = (
+                    f"自动作废评论 #{target_cid} 的远端写回状态未明（可能已落盘但未记本机写入日志），"
+                    f"请先核对远端评论确认 `{void_key}` 是否已落盘，再执行 `loop reconcile --issue {issue_ref}` 核对后处理"
+                )
+                raise CommitStageError(
+                    f"阶段 B 自动作废历史纯基线对账记录 #{target_cid} 响应超时且状态未明（{issue_ref}）：{exc}。补救路径：{uncertain_recovery}",
+                    exit_code=4,
+                    stage="B",
+                    issue_ref=issue_ref,
+                    landed_comment_ids=list(landed_comment_ids),
+                    recovery=uncertain_recovery,
+                    details=details,
+                    cause=exc,
+                ) from exc
+        except (ForgeError, OSError) as exc:
+            exit_c = 4 if wrote_any else 3
+            details = {"failed_step": "void_baseline_reconcile", "target_comment_id": target_cid}
+            if completed_steps is not None:
+                details["completed_steps"] = list(completed_steps)
+            if retry_cmd:
+                details["retry_cmd"] = retry_cmd
+            raise CommitStageError(
+                f"阶段 B 自动作废历史纯基线对账记录 #{target_cid} 失败（{issue_ref}）：{exc}。补救路径：{rec_hint}",
+                exit_code=exit_c,
+                stage="B",
+                issue_ref=issue_ref,
+                landed_comment_ids=list(landed_comment_ids),
+                recovery=rec_hint,
+                details=details,
+                cause=exc,
+            ) from exc
+        if not v_res.get("dedup"):
+            wrote_any = True
+            if v_res.get("comment_id") is not None:
+                new_cid = int(v_res["comment_id"])
+                landed_comment_ids.append(new_cid)
+                pre_max_cid = max(pre_max_cid, new_cid)
+            if completed_steps is not None:
+                completed_steps.append(void_key)
+        voided.append(
+            {
+                "comment_id": target_cid,
+                "target_key": target_key,
+                "target_kind": target_kind,
+                "void_key": str(v_res["key"]),
+                "void_comment_id": v_res.get("comment_id"),
+                "status": str(v_res["status"]),
+            }
+        )
+    return voided, wrote_any
+
+
 def _cmd_close_all_steps(
     args: argparse.Namespace,
     forge: Any,
@@ -625,6 +1418,9 @@ def _cmd_close_all_steps(
     completed_steps: list[str] = []
     landed_comment_ids: list[int] = []
     all_worktree_warnings: list[Any] = []
+    all_baseline_warnings: list[dict[str, Any]] = []
+    seen_baseline_warn_sigs: set[str] = set()
+    voided_baseline_comments: list[dict[str, Any]] = []
     wrote_this_call = False
 
     pre_issue, pre_folded = hydrate_and_fold_issue(
@@ -710,6 +1506,7 @@ def _cmd_close_all_steps(
             need_write_close_record = True
 
     result_val = requested_result or ""
+    is_stoploss_close = _is_stoploss_result(result_val)
 
     if need_write_close_record:
         issue, folded = hydrate_and_fold_issue(
@@ -738,6 +1535,7 @@ def _cmd_close_all_steps(
                 config=config,
                 check_body=True,
                 check_host=False,
+                check_baseline=not is_stoploss_close,
             )
         except CommitStageError as exc:
             exc.details.setdefault("completed_steps", list(completed_steps))
@@ -795,6 +1593,21 @@ def _cmd_close_all_steps(
             pre_folded=(issue, folded),
             management_command=close_mgmt_cmd,
         )
+        void_targets = (
+            _find_pure_baseline_reconcile_void_targets(issue, folded, owner, wl_store=wl_store)
+            if (
+                ctx.role == "搭档"
+                and not args.action
+                and is_stoploss_close
+                and (folded.close is None or str(folded.close.get("result") or "") == result_val)
+            )
+            else []
+        )
+        if is_stoploss_close:
+            bl_warns = _collect_stoploss_baseline_warnings(issue, folded, forge=forge, wl_store=wl_store)
+            all_baseline_warnings.extend(
+                _emit_stoploss_baseline_warnings(issue_ref, result_val, bl_warns, seen=seen_baseline_warn_sigs)
+            )
         try:
             wl_store.verify_writable()
             committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
@@ -827,54 +1640,24 @@ def _cmd_close_all_steps(
                 details={"completed_steps": list(completed_steps), "failed_step": "close_record", "retry_cmd": retry_cmd},
                 cause=exc,
             ) from exc
-        try:
-            res = record_entry(
-                forge,
-                config,
-                issue_ref,
-                "close",
-                fields,
-                close_body,
-                cwd=cwd,
-                skip_sync=True,
-                write_log=wl_store,
-                management_command=close_mgmt_cmd,
-            )
-        except CommitStageError as exc:
-            exc.details.setdefault("completed_steps", list(completed_steps))
-            exc.details.setdefault("failed_step", "close_record")
-            exc.details.setdefault("retry_cmd", retry_cmd)
-            if committed_duplicates:
-                exc.details["committed_duplicate_ids"] = committed_duplicates
-            raise
-        except (ForgeNetworkError, ForgeRateLimitError) as exc:
-            raise CommitStageError(
-                f"阶段 B 收尾写入因网络/限流中断（{issue_ref}）：{exc}。补救路径：原样重跑 `{retry_cmd}`",
-                exit_code=3,
-                stage="B",
-                issue_ref=issue_ref,
-                landed_comment_ids=landed_comment_ids,
-                recovery=f"原样重跑 `{retry_cmd}`",
-                details={"completed_steps": list(completed_steps), "failed_step": "close_record", "retry_cmd": retry_cmd},
-                cause=exc,
-            ) from exc
-        except (ForgeError, OSError) as exc:
-            recovery = f"修复异常后核对远端状态并原样重跑 `{retry_cmd}`"
-            raise CommitStageError(
-                f"阶段 B 收尾写入失败（{issue_ref}）：{exc}。补救路径：{recovery}",
-                exit_code=4,
-                stage="B",
-                issue_ref=issue_ref,
-                landed_comment_ids=landed_comment_ids,
-                recovery=recovery,
-                details={
-                    "completed_steps": list(completed_steps),
-                    "failed_step": "close_record",
-                    "retry_cmd": retry_cmd,
-                    "committed_duplicate_ids": committed_duplicates,
-                },
-                cause=exc,
-            ) from exc
+        pre_close_max_cid = _issue_max_comment_id(issue)
+        res = _record_close_with_sent_recovery(
+            forge,
+            config,
+            issue_ref=issue_ref,
+            owner=owner,
+            fields=fields,
+            close_body=close_body,
+            cwd=cwd,
+            wl_store=wl_store,
+            close_mgmt_cmd=close_mgmt_cmd,
+            pre_close_max_cid=pre_close_max_cid,
+            committed_duplicates=committed_duplicates,
+            retry_cmd=retry_cmd,
+            all_steps=True,
+            completed_steps=completed_steps,
+            landed_comment_ids=landed_comment_ids,
+        )
         close_status = str(res["status"])
         close_key = str(res["key"])
         close_url = str(res["url"])
@@ -883,6 +1666,68 @@ def _cmd_close_all_steps(
             completed_steps.append("close_record")
             if res.get("comment_id") is not None:
                 landed_comment_ids.append(int(res["comment_id"]))
+        # Persist `close` before auto-voiding pure-baseline alerts so an interrupted void never reopens scheduling.
+        if void_targets:
+            voided_now, wrote_this_call = _void_pure_baseline_reconcile_comments(
+                forge,
+                config,
+                caller_role=ctx.role,
+                issue_ref=issue_ref,
+                result_val=result_val,
+                targets=void_targets,
+                cwd=cwd,
+                wl_store=wl_store,
+                landed_comment_ids=landed_comment_ids,
+                initial_max_cid=pre_close_max_cid,
+                completed_steps=completed_steps,
+                retry_cmd=retry_cmd,
+                wrote_so_far=wrote_this_call,
+            )
+            voided_baseline_comments.extend(voided_now)
+    elif ctx.role == "搭档" and not args.action and is_stoploss_close:
+        pre_void_targets = _find_pure_baseline_reconcile_void_targets(
+            pre_issue, pre_folded, owner, wl_store=wl_store
+        )
+        if pre_void_targets:
+            report_pre = reconcile_issue(
+                pre_issue,
+                owner,
+                write_log=wl_store,
+                forge=forge,
+                config=config,
+                check_body=True,
+                check_host=False,
+                check_baseline=False,
+            )
+            if not report_pre.ok:
+                raise ValidationError(f"本机写入日志对账不符，拒绝自动消解历史基线对账异常：{report_pre.mismatches}")
+            if report_pre.warnings:
+                all_worktree_warnings.extend(report_pre.warnings)
+            wl_store.verify_writable()
+            if report_pre.pending_duplicates:
+                commit_pending_duplicates(wl_store, report_pre.pending_duplicates, issue_ref=issue_ref)
+            voided_now, wrote_this_call = _void_pure_baseline_reconcile_comments(
+                forge,
+                config,
+                caller_role=ctx.role,
+                issue_ref=issue_ref,
+                result_val=result_val,
+                targets=pre_void_targets,
+                cwd=cwd,
+                wl_store=wl_store,
+                landed_comment_ids=landed_comment_ids,
+                initial_max_cid=_issue_max_comment_id(pre_issue),
+                completed_steps=completed_steps,
+                retry_cmd=retry_cmd,
+                wrote_so_far=wrote_this_call,
+            )
+            voided_baseline_comments.extend(voided_now)
+            bl_pre_warns = _collect_stoploss_baseline_warnings(pre_issue, pre_folded, forge=forge, wl_store=wl_store)
+            all_baseline_warnings.extend(
+                _emit_stoploss_baseline_warnings(
+                    issue_ref, result_val, bl_pre_warns, seen=seen_baseline_warn_sigs
+                )
+            )
 
     ended = False
     next_required: str | None = None
@@ -970,6 +1815,8 @@ def _cmd_close_all_steps(
 
         step = str(step_act["step"])
         is_mark_ended = step == "label_done" or step_act.get("label_add") == "loop:已结束"
+        step_result_val = str((folded_cur.close or {}).get("result") or result_val or "")
+        step_is_stoploss = _is_stoploss_result(step_result_val)
         try:
             report_step = reconcile_issue(
                 issue_cur,
@@ -980,7 +1827,7 @@ def _cmd_close_all_steps(
                 host_store=hstore,
                 check_body=True,
                 check_host=is_mark_ended,
-                check_baseline=True,
+                check_baseline=not step_is_stoploss,
                 check_worktrees=True,
                 require_all_worktrees_cleaned=is_mark_ended,
             )
@@ -1034,6 +1881,15 @@ def _cmd_close_all_steps(
                     "mismatches": list(report_step.mismatches),
                     "retry_cmd": retry_cmd,
                 },
+            )
+        if step_is_stoploss:
+            bl_step_warns = _collect_stoploss_baseline_warnings(
+                issue_cur, folded_cur, forge=forge, wl_store=wl_store
+            )
+            all_baseline_warnings.extend(
+                _emit_stoploss_baseline_warnings(
+                    issue_ref, step_result_val, bl_step_warns, seen=seen_baseline_warn_sigs
+                )
             )
 
         try:
@@ -1145,6 +2001,10 @@ def _cmd_close_all_steps(
         )
     if all_worktree_warnings:
         out_all["worktree_warnings"] = all_worktree_warnings
+    if all_baseline_warnings:
+        out_all["baseline_warnings"] = all_baseline_warnings
+    if voided_baseline_comments:
+        out_all["voided_baseline_reconcile_comments"] = voided_baseline_comments
     if sync_warn:
         out_all["sync_warning"] = sync_warn
     print(json.dumps(out_all, ensure_ascii=False))
@@ -1229,6 +2089,8 @@ def cmd_close(
                 issue, folded_step = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
                 require_issue_has_intake(issue_ref, folded_step, action_label="执行收尾步骤")
                 is_mark_ended = step == "label_done" or act.get("label_add") == "loop:已结束"
+                step_result_val = str((folded_step.close or {}).get("result") or "")
+                step_is_stoploss = _is_stoploss_result(step_result_val)
                 report_step = reconcile_issue(
                     issue,
                     owner,
@@ -1238,7 +2100,7 @@ def cmd_close(
                     host_store=hstore,
                     check_body=True,
                     check_host=is_mark_ended,
-                    check_baseline=True,
+                    check_baseline=not step_is_stoploss,
                     check_worktrees=True,
                     require_all_worktrees_cleaned=is_mark_ended,
                 )
@@ -1263,6 +2125,14 @@ def cmd_close(
                         out_mismatch["worktree_warnings"] = report_step.warnings
                     print(json.dumps(out_mismatch, ensure_ascii=False))
                     return 0
+                step_baseline_warnings: list[dict[str, Any]] = []
+                if step_is_stoploss:
+                    bl_step_warns = _collect_stoploss_baseline_warnings(
+                        issue, folded_step, forge=forge, wl_store=wl_store
+                    )
+                    step_baseline_warnings = _emit_stoploss_baseline_warnings(
+                        issue_ref, step_result_val, bl_step_warns
+                    )
                 if report_step.pending_duplicates:
                     commit_pending_duplicates(wl_store, report_step.pending_duplicates, issue_ref=issue_ref)
                 if step == "close_issue":
@@ -1290,6 +2160,8 @@ def cmd_close(
                 out_step: dict[str, Any] = {"status": "新记", "step": step, "issue": issue_ref}
                 if report_step.warnings:
                     out_step["worktree_warnings"] = report_step.warnings
+                if step_baseline_warnings:
+                    out_step["baseline_warnings"] = step_baseline_warnings
                 if sync_warn:
                     out_step["sync_warning"] = sync_warn
                 print(json.dumps(out_step, ensure_ascii=False))
@@ -1297,7 +2169,7 @@ def cmd_close(
 
             result_val = act["result"]
             reason_val = act["reason"]
-            refs = act.get("refs", [])
+            refs = list(act.get("refs") or [])
         else:
             result_val = args.result
             reason_val = args.reason
@@ -1311,9 +2183,19 @@ def cmd_close(
             force_mainline_check=(result_val == "完成"),
         )
         require_issue_has_intake(issue_ref, folded, action_label="记收尾")
+
+        reuse_existing_close = False
+        if not args.action and folded.close is not None:
+            existing_result = str(folded.close.get("result") or "")
+            if existing_result != result_val:
+                raise ValidationError(
+                    f"需求 {issue_ref} 已有收尾记录（result={existing_result!r}），与请求的 result={result_val!r} 冲突，拒绝覆盖"
+                )
+            reuse_existing_close = True
+
         # R5-R1 / Astra B2: Check unified D1 (incl. unstopped mainline & available H6) BEFORE any reconciliation bell
         # write so invalid `close(result="完成")` always rejects rc=1 with zero Git/write-log mutations.
-        if result_val == "完成":
+        if result_val == "完成" and not reuse_existing_close:
             host_snapshot = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
             d1_errs = check_d1_completion_conditions(folded, host_snapshot)
             if d1_errs:
@@ -1322,6 +2204,7 @@ def cmd_close(
                     + "；".join(d1_errs)
                 )
 
+        is_stoploss_close = _is_stoploss_result(result_val)
         report = reconcile_issue(
             issue,
             owner,
@@ -1330,6 +2213,7 @@ def cmd_close(
             config=config,
             check_body=True,
             check_host=False,
+            check_baseline=not is_stoploss_close,
         )
         if not report.ok:
             if ctx.role == "调度":
@@ -1356,36 +2240,21 @@ def cmd_close(
                 return 0
             raise ValidationError(f"本机写入日志对账不符，拒绝记收尾：{report.mismatches}")
 
-        cur = current_stage_obj(folded)
-        at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
-        fields = {
-            "stage": "",
-            "refs": refs,
-            "result": result_val,
-            "reason": reason_val,
-            "at_stage": at_stage,
-        }
-        close_body = f"收尾（{result_val}）：{reason_val}"
-        dry_res = record_entry(
-            forge,
-            config,
-            issue_ref,
-            "close",
-            fields,
-            close_body,
-            cwd=cwd,
-            skip_sync=True,
-            dry_run=True,
-            write_log=wl_store,
-            pre_folded=(issue, folded),
-            management_command=close_mgmt_cmd,
-        )
-        wl_store.verify_writable()
-        committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
-        if result_val == "完成" and dry_res["key"] not in folded.by_key:
-            record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
-        try:
-            res = record_entry(
+        fields: dict[str, Any] | None = None
+        close_body = ""
+        dry_res: dict[str, Any] | None = None
+        if not reuse_existing_close:
+            cur = current_stage_obj(folded)
+            at_stage = args.at_stage if args.at_stage is not None else (cur["id"] if cur else "")
+            fields = {
+                "stage": "",
+                "refs": refs,
+                "result": result_val,
+                "reason": reason_val,
+                "at_stage": at_stage,
+            }
+            close_body = f"收尾（{result_val}）：{reason_val}"
+            dry_res = record_entry(
                 forge,
                 config,
                 issue_ref,
@@ -1394,24 +2263,82 @@ def cmd_close(
                 close_body,
                 cwd=cwd,
                 skip_sync=True,
+                dry_run=True,
                 write_log=wl_store,
+                pre_folded=(issue, folded),
                 management_command=close_mgmt_cmd,
             )
-        except CommitStageError as exc:
-            if committed_duplicates:
-                exc.details["committed_duplicate_ids"] = committed_duplicates
-            raise
-        except OSError as exc:
-            recovery = f"修复磁盘或权限后执行 `loop sync --issue {issue_ref}` 核对写入，再原样重试收尾"
-            raise CommitStageError(
-                f"阶段 B 收尾写入失败（{issue_ref}）：{exc}。补救路径：{recovery}",
-                exit_code=4,
-                stage="B",
+
+        close_baseline_warnings: list[dict[str, Any]] = []
+        if is_stoploss_close:
+            bl_warns = _collect_stoploss_baseline_warnings(issue, folded, forge=forge, wl_store=wl_store)
+            close_baseline_warnings = _emit_stoploss_baseline_warnings(issue_ref, result_val, bl_warns)
+        void_targets = (
+            _find_pure_baseline_reconcile_void_targets(issue, folded, owner, wl_store=wl_store)
+            if (ctx.role == "搭档" and not args.action and is_stoploss_close)
+            else []
+        )
+        landed_close_ids: list[int] = []
+        voided_baseline_comments: list[dict[str, Any]] = []
+        retry_cmd_single = _close_retry_command(args, issue_ref)
+        pre_close_max_cid = _issue_max_comment_id(issue)
+
+        if reuse_existing_close:
+            assert folded.close is not None
+            existing_close_key = str(folded.close.get("key") or "")
+            res = {
+                "status": "已存在",
+                "url": str(folded.comment_url_by_key.get(existing_close_key, "")),
+                "key": existing_close_key,
+                "dedup": True,
+                "record": folded.close,
+                "comment_id": folded.comment_id_by_key.get(existing_close_key),
+            }
+            if void_targets:
+                wl_store.verify_writable()
+                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+            wrote_close = False
+        else:
+            assert fields is not None and dry_res is not None
+            wl_store.verify_writable()
+            committed_duplicates = commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+            if result_val == "完成" and dry_res["key"] not in folded.by_key:
+                record_pre_close_mainline_observations(issue, folded, forge=forge, write_log=wl_store)
+            res = _record_close_with_sent_recovery(
+                forge,
+                config,
                 issue_ref=issue_ref,
-                details={"committed_duplicate_ids": committed_duplicates},
-                recovery=recovery,
-                cause=exc,
-            ) from exc
+                owner=owner,
+                fields=fields,
+                close_body=close_body,
+                cwd=cwd,
+                wl_store=wl_store,
+                close_mgmt_cmd=close_mgmt_cmd,
+                pre_close_max_cid=pre_close_max_cid,
+                committed_duplicates=committed_duplicates,
+                retry_cmd=retry_cmd_single,
+                all_steps=False,
+            )
+            wrote_close = not res.get("dedup")
+            if wrote_close and res.get("comment_id") is not None:
+                landed_close_ids.append(int(res["comment_id"]))
+        # Persist `close` before auto-voiding pure-baseline alerts so an interrupted void never reopens scheduling.
+        if void_targets:
+            voided_baseline_comments, _ = _void_pure_baseline_reconcile_comments(
+                forge,
+                config,
+                caller_role=ctx.role,
+                issue_ref=issue_ref,
+                result_val=result_val,
+                targets=void_targets,
+                cwd=cwd,
+                wl_store=wl_store,
+                landed_comment_ids=landed_close_ids,
+                initial_max_cid=pre_close_max_cid,
+                completed_steps=["close_record"] if wrote_close else [],
+                retry_cmd=retry_cmd_single,
+                wrote_so_far=wrote_close,
+            )
         sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
         out_close: dict[str, Any] = {"status": res["status"], "url": res["url"], "key": res["key"]}
         if ctx.role == "搭档" and not args.action:
@@ -1425,6 +2352,10 @@ def cmd_close(
             )
         if report.warnings:
             out_close["worktree_warnings"] = report.warnings
+        if close_baseline_warnings:
+            out_close["baseline_warnings"] = close_baseline_warnings
+        if voided_baseline_comments:
+            out_close["voided_baseline_reconcile_comments"] = voided_baseline_comments
         if sync_warn:
             out_close["sync_warning"] = sync_warn
         print(json.dumps(out_close, ensure_ascii=False))
