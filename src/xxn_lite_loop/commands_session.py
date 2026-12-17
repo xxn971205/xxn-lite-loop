@@ -803,46 +803,100 @@ def _resolve_patrol_for_bell(
     logged_entries: Mapping[int, Mapping[str, Any]],
 ) -> dict[str, Any] | None:
     """Resolve the unique active, write-log-verified patrol matching `patrol_key` strictly prior to `bell_cid`."""
-    owner_comments: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
-    for comment in issue.get("comments") or []:
-        if not isinstance(comment, dict):
-            continue
-        cid = comment.get("id")
-        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or cid >= bell_cid:
-            continue
-        if comment.get("author") != owner:
-            continue
-        parsed = parse_comment_record(comment)
-        if isinstance(parsed, dict):
-            owner_comments.append((cid, comment, parsed))
-    owner_comments.sort(key=lambda item: item[0])
+    owner_comments_by_cid: dict[int, dict[str, Any]] = {}
+    parsed_before_bell: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
+    trusted_void_pairs_all: list[tuple[int, int]] = []
+    trusted_void_pairs_before_bell: list[tuple[int, int]] = []
+    untrusted_voids_before_bell: list[tuple[int, int | None]] = []
 
     def _digest_verified(
         cid: int, comment: dict[str, Any], expected_kind: str, expected_key: str | None = None
     ) -> bool:
         entry = logged_entries.get(cid)
-        if not isinstance(entry, Mapping):
-            return False
-        if entry.get("kind") != expected_kind:
-            return False
-        if expected_key is not None and entry.get("key") != expected_key:
-            return False
-        return entry.get("digest") == content_digest(str(comment.get("body", "")))
+        return (
+            isinstance(entry, Mapping)
+            and entry.get("kind") == expected_kind
+            and (expected_key is None or entry.get("key") == expected_key)
+            and entry.get("digest") == content_digest(str(comment.get("body", "")))
+        )
 
-    void_pairs: list[tuple[int, int]] = []
-    for cid, comment, parsed in owner_comments:
+    for comment in issue.get("comments") or []:
+        if not isinstance(comment, dict):
+            continue
+        cid = comment.get("id")
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or comment.get("author") != owner:
+            continue
+        owner_comments_by_cid[cid] = comment
+        parsed = parse_comment_record(comment)
+        if not isinstance(parsed, dict):
+            continue
+        if cid < bell_cid:
+            parsed_before_bell.append((cid, comment, parsed))
         if parsed.get("kind") == "void" and parsed.get("by") == "搭档":
-            target = parsed.get("comment")
-            if not isinstance(target, bool) and isinstance(target, int) and target > 0:
-                if not _digest_verified(cid, comment, "void"):
-                    return None
-                void_pairs.append((cid, target))
+            raw_target = parsed.get("comment")
+            target = (
+                raw_target
+                if (not isinstance(raw_target, bool) and isinstance(raw_target, int) and raw_target > 0)
+                else None
+            )
+            if target is not None and _digest_verified(cid, comment, "void"):
+                trusted_void_pairs_all.append((cid, target))
+                if cid < bell_cid:
+                    trusted_void_pairs_before_bell.append((cid, target))
+            elif cid < bell_cid:
+                untrusted_voids_before_bell.append((cid, target))
 
-    voided_before_bell, _ = evaluate_void_chain(void_pairs)
+    relevant_cids: set[int] = {
+        cid
+        for cid, _, parsed in parsed_before_bell
+        if parsed.get("kind") == "patrol" and parsed.get("key") == patrol_key
+    }
+    void_edges_before_bell: list[tuple[int, int]] = [
+        *trusted_void_pairs_before_bell,
+        *((cid, target) for cid, target in untrusted_voids_before_bell if target is not None),
+    ]
+    for cid, entry in logged_entries.items():
+        if isinstance(cid, bool) or not isinstance(cid, int) or cid <= 0 or cid >= bell_cid or not isinstance(entry, Mapping):
+            continue
+        ekind, ekey = entry.get("kind"), entry.get("key")
+        if ekind == "patrol" and ekey == patrol_key:
+            relevant_cids.add(cid)
+        elif ekind == "void":
+            raw = ekey[5:] if isinstance(ekey, str) and ekey.startswith("void:") else ""
+            if raw.isascii() and raw.isdigit() and not raw.startswith("0"):
+                void_edges_before_bell.append((cid, int(raw)))
+            else:
+                relevant_cids.add(cid)
+
+    while True:
+        added = {
+            v_cid
+            for v_cid, target_cid in void_edges_before_bell
+            if target_cid in relevant_cids and v_cid not in relevant_cids
+        }
+        if not added:
+            break
+        relevant_cids.update(added)
+
+    for cid in relevant_cids:
+        entry = logged_entries.get(cid)
+        if isinstance(entry, Mapping):
+            comment = owner_comments_by_cid.get(cid)
+            if comment is None or entry.get("digest") != content_digest(str(comment.get("body", ""))):
+                return None
+
+    voided_before_bell, _ = evaluate_void_chain(trusted_void_pairs_before_bell)
+    voided_global, _ = evaluate_void_chain(trusted_void_pairs_all)
+    for v_cid, target in untrusted_voids_before_bell:
+        if v_cid in voided_global and (
+            v_cid in voided_before_bell or (target is not None and target not in relevant_cids)
+        ):
+            continue
+        return None
 
     active_matches = [
         (cid, comment, parsed)
-        for cid, comment, parsed in owner_comments
+        for cid, comment, parsed in parsed_before_bell
         if cid not in voided_before_bell
         and parsed.get("kind") == "patrol"
         and parsed.get("key") == patrol_key
@@ -850,9 +904,7 @@ def _resolve_patrol_for_bell(
     if len(active_matches) != 1:
         return None
     match_cid, match_comment, match_parsed = active_matches[0]
-    if not _digest_verified(match_cid, match_comment, "patrol", patrol_key):
-        return None
-    return match_parsed
+    return match_parsed if _digest_verified(match_cid, match_comment, "patrol", patrol_key) else None
 
 
 def _find_pure_baseline_reconcile_void_targets(

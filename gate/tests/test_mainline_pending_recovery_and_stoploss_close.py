@@ -2709,6 +2709,468 @@ class TestTE9StoplossCloseAndPureBaselineAutoVoid(unittest.TestCase):
                         forge.refresh()
                         self.assertEqual(forge.get_issue(ref)["state"], "open")
 
+    def test_te9_a_historical_logged_patrol_and_void_tampered_to_plain_text_stays_blocked(self) -> None:
+        """Scenario A contrast: logged `< bell_cid` same-key patrol or linked void edited to plain text or deleted
+        MUST fail-closed and keep the bell unvoided under both `--all-steps` (`暂停`) and single-step (`放弃`)."""
+        for mode in ("intact", "plain_text_tamper", "remote_deleted"):
+            for close_variant in ("all_steps_pause", "single_step_abandon"):
+                with self.subTest(mode=mode, close_variant=close_variant):
+                    with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                        os.environ, {"XXN_LOOP_HOME": td}, clear=False
+                    ):
+                        root = Path(td)
+                        baseline = "loop/org+app-1-main"
+                        fx = _seed_issue_fixture(root, with_stage5=False)
+                        forge: FakeForge = fx["forge"]
+                        ref: str = fx["ref"]
+
+                        p1_cid = _append_logged_record(
+                            forge,
+                            fx["wl"],
+                            ref,
+                            fx["title"],
+                            {
+                                "kind": "patrol",
+                                "key": "patrol:issue:对账不符:1",
+                                "by": "巡检",
+                                "stage": "",
+                                "refs": [],
+                                "finding": "对账不符",
+                                "target": "issue",
+                                "evidence": [
+                                    {"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"}
+                                ],
+                            },
+                            at="2026-12-12T10:01:00Z",
+                        )
+                        v1_cid = _append_logged_record(
+                            forge,
+                            fx["wl"],
+                            ref,
+                            fx["title"],
+                            {
+                                "kind": "void",
+                                "key": f"void:{p1_cid}",
+                                "by": "搭档",
+                                "stage": "",
+                                "refs": [],
+                                "comment": p1_cid,
+                                "reason": "作废旧纯基线巡检",
+                            },
+                            at="2026-12-12T10:01:01Z",
+                        )
+                        p2_cid = _append_logged_record(
+                            forge,
+                            fx["wl"],
+                            ref,
+                            fx["title"],
+                            {
+                                "kind": "patrol",
+                                "key": "patrol:issue:对账不符:1",
+                                "by": "巡检",
+                                "stage": "",
+                                "refs": [],
+                                "finding": "对账不符",
+                                "target": "issue",
+                                "evidence": [
+                                    {"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"},
+                                    {"category": "body_hash", "target": "body", "reason": "tampered"},
+                                ],
+                            },
+                            at="2026-12-12T10:01:02Z",
+                        )
+                        bell_cid = _append_logged_record(
+                            forge,
+                            fx["wl"],
+                            ref,
+                            fx["title"],
+                            {
+                                "kind": "bell",
+                                "key": f"bell:reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                "by": "调度",
+                                "stage": "",
+                                "refs": ["patrol:issue:对账不符:1"],
+                                "to": "搭档",
+                                "for": f"reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                            },
+                            at="2026-12-12T10:01:03Z",
+                        )
+                        _append_logged_record(
+                            forge,
+                            fx["wl"],
+                            ref,
+                            fx["title"],
+                            {
+                                "kind": "void",
+                                "key": f"void:{p2_cid}",
+                                "by": "搭档",
+                                "stage": "",
+                                "refs": [],
+                                "comment": p2_cid,
+                                "reason": "作废混合巡检",
+                            },
+                            at="2026-12-12T10:01:04Z",
+                        )
+                        _append_logged_record(
+                            forge,
+                            fx["wl"],
+                            ref,
+                            fx["title"],
+                            {
+                                "kind": "void",
+                                "key": f"void:{v1_cid}",
+                                "by": "搭档",
+                                "stage": "",
+                                "refs": [],
+                                "comment": v1_cid,
+                                "reason": "撤销对旧纯基线巡检的作废",
+                            },
+                            at="2026-12-12T10:01:05Z",
+                        )
+
+                        comments = forge.data["repos"][REPO]["issues"]["1"]["comments"]
+                        if mode == "plain_text_tamper":
+                            for c in comments:
+                                if int(c["id"]) in (v1_cid, p2_cid):
+                                    c["body"] = "普通文本（原结构化块已被移除）"
+                            forge.save()
+                        elif mode == "remote_deleted":
+                            forge.data["repos"][REPO]["issues"]["1"]["comments"] = [
+                                c for c in comments if int(c["id"]) not in (v1_cid, p2_cid)
+                            ]
+                            forge.save()
+
+                        if close_variant == "all_steps_pause":
+                            cli_args = ["close", "--issue", ref, "--result", "暂停", "--reason", "止损", "--all-steps"]
+                        else:
+                            cli_args = ["close", "--issue", ref, "--result", "放弃", "--reason", "单步止损"]
+
+                        rc, out, err = _run_cli(
+                            fx["partner_dir"],
+                            fx["store_path"],
+                            fx["config_path"],
+                            cli_args,
+                            env_home=td,
+                        )
+                        self.assertEqual(rc, 0, (out, err))
+                        payload = json.loads(out)
+                        forge.refresh()
+                        iss = forge.get_issue(ref)
+                        self.assertEqual(iss["state"], "open")
+                        self.assertFalse(any(f'"void:{bell_cid}"' in c["body"] for c in iss["comments"]))
+                        voided_cids = [v["comment_id"] for v in payload.get("voided_baseline_reconcile_comments", [])]
+                        self.assertNotIn(bell_cid, voided_cids)
+                        if close_variant == "all_steps_pause":
+                            self.assertIs(payload["ended"], False)
+                            self.assertEqual(payload["next_required"], "blocked")
+
+    def test_te9_b_unlogged_void_before_bell_trusted_revocation_matrix(self) -> None:
+        """Scenario B contrast: unlogged `< bell_cid` void is ignored iff revoked before bell
+        or globally revoked without touching the same-key patrol or its void chain; otherwise fail-closed."""
+        cases = (
+            ("unrelated_revoked_before_bell", True),
+            ("unrelated_revoked_after_bell", True),
+            ("related_revoked_before_bell", True),
+            ("related_revoked_after_bell", False),
+            ("chain_revoked_after_bell", False),
+        )
+        for case_name, expect_auto_void in cases:
+            for close_variant in ("all_steps_pause", "single_step_abandon"):
+                with self.subTest(case_name=case_name, close_variant=close_variant):
+                    with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                        os.environ, {"XXN_LOOP_HOME": td}, clear=False
+                    ):
+                        root = Path(td)
+                        baseline = "loop/org+app-1-main"
+                        fx = _seed_issue_fixture(root, with_stage5=False)
+                        forge: FakeForge = fx["forge"]
+                        ref: str = fx["ref"]
+
+                        other_comment = forge.add_comment(ref, "无关普通讨论评论")
+                        other_cid = int(other_comment["id"])
+
+                        p1_cid = _append_logged_record(
+                            forge,
+                            fx["wl"],
+                            ref,
+                            fx["title"],
+                            {
+                                "kind": "patrol",
+                                "key": "patrol:issue:对账不符:1",
+                                "by": "巡检",
+                                "stage": "",
+                                "refs": [],
+                                "finding": "对账不符",
+                                "target": "issue",
+                                "evidence": [
+                                    {"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"}
+                                ],
+                            },
+                            at="2026-12-12T10:01:00Z",
+                        )
+
+                        def _add_unlogged_void(target_cid: int, at: str) -> int:
+                            body = render_record_comment(
+                                fx["title"],
+                                {
+                                    "v": 1,
+                                    "kind": "void",
+                                    "key": f"void:{target_cid}",
+                                    "by": "搭档",
+                                    "stage": "",
+                                    "refs": [],
+                                    "comment": target_cid,
+                                    "reason": "未记账作废",
+                                    "at": at,
+                                },
+                                f"未记账作废 #{target_cid}",
+                            )
+                            return int(forge.add_comment(ref, body)["id"])
+
+                        if case_name == "unrelated_revoked_before_bell":
+                            unlogged_v_cid = _add_unlogged_void(other_cid, "2026-12-12T10:01:01Z")
+                            _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "void",
+                                    "key": f"void:{unlogged_v_cid}",
+                                    "by": "搭档",
+                                    "stage": "",
+                                    "refs": [],
+                                    "comment": unlogged_v_cid,
+                                    "reason": "在门铃前撤销未记账无关作废",
+                                },
+                                at="2026-12-12T10:01:02Z",
+                            )
+                            bell_cid = _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "bell",
+                                    "key": f"bell:reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                    "by": "调度",
+                                    "stage": "",
+                                    "refs": ["patrol:issue:对账不符:1"],
+                                    "to": "搭档",
+                                    "for": f"reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                },
+                                at="2026-12-12T10:01:03Z",
+                            )
+                        elif case_name == "unrelated_revoked_after_bell":
+                            unlogged_v_cid = _add_unlogged_void(other_cid, "2026-12-12T10:01:01Z")
+                            bell_cid = _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "bell",
+                                    "key": f"bell:reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                    "by": "调度",
+                                    "stage": "",
+                                    "refs": ["patrol:issue:对账不符:1"],
+                                    "to": "搭档",
+                                    "for": f"reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                },
+                                at="2026-12-12T10:01:02Z",
+                            )
+                            _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "void",
+                                    "key": f"void:{unlogged_v_cid}",
+                                    "by": "搭档",
+                                    "stage": "",
+                                    "refs": [],
+                                    "comment": unlogged_v_cid,
+                                    "reason": "撤销未记账无关作废",
+                                },
+                                at="2026-12-12T10:01:03Z",
+                            )
+                        elif case_name == "related_revoked_before_bell":
+                            v1_cid = _add_unlogged_void(p1_cid, "2026-12-12T10:01:01Z")
+                            _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "void",
+                                    "key": f"void:{v1_cid}",
+                                    "by": "搭档",
+                                    "stage": "",
+                                    "refs": [],
+                                    "comment": v1_cid,
+                                    "reason": "在门铃前撤销未记账作废",
+                                },
+                                at="2026-12-12T10:01:02Z",
+                            )
+                            bell_cid = _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "bell",
+                                    "key": f"bell:reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                    "by": "调度",
+                                    "stage": "",
+                                    "refs": ["patrol:issue:对账不符:1"],
+                                    "to": "搭档",
+                                    "for": f"reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                },
+                                at="2026-12-12T10:01:03Z",
+                            )
+                        elif case_name == "related_revoked_after_bell":
+                            unlogged_v_cid = _add_unlogged_void(p1_cid, "2026-12-12T10:01:01Z")
+                            bell_cid = _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "bell",
+                                    "key": f"bell:reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                    "by": "调度",
+                                    "stage": "",
+                                    "refs": ["patrol:issue:对账不符:1"],
+                                    "to": "搭档",
+                                    "for": f"reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                },
+                                at="2026-12-12T10:01:02Z",
+                            )
+                            _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "void",
+                                    "key": f"void:{unlogged_v_cid}",
+                                    "by": "搭档",
+                                    "stage": "",
+                                    "refs": [],
+                                    "comment": unlogged_v_cid,
+                                    "reason": "事后撤销对巡检的未记账作废",
+                                },
+                                at="2026-12-12T10:01:03Z",
+                            )
+                        else:
+                            v1_cid = _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "void",
+                                    "key": f"void:{p1_cid}",
+                                    "by": "搭档",
+                                    "stage": "",
+                                    "refs": [],
+                                    "comment": p1_cid,
+                                    "reason": "作废巡检",
+                                },
+                                at="2026-12-12T10:01:01Z",
+                            )
+                            unlogged_v_cid = _add_unlogged_void(v1_cid, "2026-12-12T10:01:02Z")
+                            bell_cid = _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "bell",
+                                    "key": f"bell:reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                    "by": "调度",
+                                    "stage": "",
+                                    "refs": ["patrol:issue:对账不符:1"],
+                                    "to": "搭档",
+                                    "for": f"reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                                },
+                                at="2026-12-12T10:01:03Z",
+                            )
+                            _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "void",
+                                    "key": f"void:{unlogged_v_cid}",
+                                    "by": "搭档",
+                                    "stage": "",
+                                    "refs": [],
+                                    "comment": unlogged_v_cid,
+                                    "reason": "事后撤销作废链上的未记账作废",
+                                },
+                                at="2026-12-12T10:01:04Z",
+                            )
+                            _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "void",
+                                    "key": f"void:{v1_cid}",
+                                    "by": "搭档",
+                                    "stage": "",
+                                    "refs": [],
+                                    "comment": v1_cid,
+                                    "reason": "事后撤销对巡检的作废",
+                                },
+                                at="2026-12-12T10:01:05Z",
+                            )
+
+                        if close_variant == "all_steps_pause":
+                            cli_args = ["close", "--issue", ref, "--result", "暂停", "--reason", "止损", "--all-steps"]
+                        else:
+                            cli_args = ["close", "--issue", ref, "--result", "放弃", "--reason", "单步止损"]
+
+                        rc, out, err = _run_cli(
+                            fx["partner_dir"],
+                            fx["store_path"],
+                            fx["config_path"],
+                            cli_args,
+                            env_home=td,
+                        )
+                        self.assertEqual(rc, 0, (out, err))
+                        payload = json.loads(out)
+                        voided_cids = [v["comment_id"] for v in payload.get("voided_baseline_reconcile_comments", [])]
+                        forge.refresh()
+                        iss = forge.get_issue(ref)
+                        if expect_auto_void:
+                            self.assertEqual(voided_cids, [bell_cid, p1_cid])
+                            if close_variant == "all_steps_pause":
+                                self.assertIs(payload["ended"], True)
+                                self.assertEqual(iss["state"], "closed")
+                                indep_checker.check_final_state(
+                                    forge.data,
+                                    root,
+                                    OWNER,
+                                    issue_filter=ref,
+                                    step=f"te9-b-{case_name}",
+                                    write_log_entries=fx["wl"].load_all_entries(),
+                                )
+                            else:
+                                self.assertEqual(iss["state"], "open")
+                                self.assertTrue(any(f'"void:{bell_cid}"' in c["body"] for c in iss["comments"]))
+                        else:
+                            self.assertNotIn(bell_cid, voided_cids)
+                            self.assertEqual(iss["state"], "open")
+                            self.assertFalse(any(f'"void:{bell_cid}"' in c["body"] for c in iss["comments"]))
+                            if close_variant == "all_steps_pause":
+                                self.assertIs(payload["ended"], False)
+                                self.assertEqual(payload["next_required"], "blocked")
+
 
 class TestTE10StructuralBoundaryInvariants(unittest.TestCase):
     """TE-10: Timeless structural boundary checks for S-2 disjoint ownership and version format."""
