@@ -97,7 +97,7 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.tier == 'full'
     runs-on: macos-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -119,6 +119,172 @@ jobs:
 
       - name: Run fast gate
         run: uv run --locked python gate/run.py fast
+
+      - name: Build 4.0.0 wheel
+        run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"
+
+      - name: Stage cleanroom bundle outside source tree (POSIX)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/cleanroom-bundle"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/src/xxn_lite_loop"
+          cp "${RUNNER_TEMP}"/dist-wheel/xxn_lite_loop-4.0.0-*.whl "$STAGE/"
+          cp install.sh SKILL.md README.md "$STAGE/"
+          cp gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md "$STAGE/"
+          cp -R src/xxn_lite_loop/skills "$STAGE/src/xxn_lite_loop/skills"
+
+      - name: Cold-install and verify outside source tree without system python3 (POSIX)
+        shell: bash
+        run: |
+          set -euo pipefail
+          CLEAN_ROOT="${RUNNER_TEMP}/cleanroom-run"
+          BLOCK_BIN="${CLEAN_ROOT}/blocked-python"
+          FAKE_HOME="${CLEAN_ROOT}/home"
+          LOOP_HOME="${FAKE_HOME}/.xxn-loop"
+          TOOL_DIR="${CLEAN_ROOT}/uv-tools"
+          TOOL_BIN="${CLEAN_ROOT}/uv-bin"
+          DEMO_REPO="${CLEAN_ROOT}/demo-repo"
+          BUNDLE="${RUNNER_TEMP}/cleanroom-bundle"
+          WHEEL_PATH="$(ls "${BUNDLE}"/xxn_lite_loop-4.0.0-*.whl)"
+
+          rm -rf "$CLEAN_ROOT"
+          mkdir -p "$BLOCK_BIN" "$FAKE_HOME/.claude" "$DEMO_REPO"
+          for pycmd in python python3; do
+            cat > "${BLOCK_BIN}/${pycmd}" <<'EOF'
+          #!/usr/bin/env bash
+          echo "ERROR: system python must NOT be invoked during uv cleanroom install" >&2
+          exit 99
+          EOF
+            chmod +x "${BLOCK_BIN}/${pycmd}"
+          done
+
+          for sroot in "${FAKE_HOME}/.agents/skills" "${FAKE_HOME}/.claude/skills"; do
+            for sub in references scripts hooks; do
+              mkdir -p "${sroot}/xxn-lite-loop/${sub}"
+              echo "old" > "${sroot}/xxn-lite-loop/${sub}/old.mjs"
+            done
+            mkdir -p "${sroot}/loop-help"
+            cp "${BUNDLE}/legacy_loop_help_v3_0_0_SKILL.md" "${sroot}/loop-help/SKILL.md"
+          done
+          CUSTOM_SKILLS="${CLEAN_ROOT}/custom-skills"
+          mkdir -p "${CUSTOM_SKILLS}/loop-help"
+          cp "${BUNDLE}/legacy_loop_help_v3_0_0_SKILL.md" "${CUSTOM_SKILLS}/loop-help/SKILL.md"
+          echo "keep" > "${CUSTOM_SKILLS}/loop-help/note.md"
+          printf '{"hooks":{"PreToolUse":[{"command":"node ~/.agents/skills/xxn-lite-loop/hooks/guard-command.mjs"}]}}\n' > "${FAKE_HOME}/.claude/settings.json"
+
+          cd "$CLEAN_ROOT"
+          export HOME="$FAKE_HOME"
+          export XXN_LOOP_HOME="$LOOP_HOME"
+          export UV_TOOL_DIR="$TOOL_DIR"
+          export UV_TOOL_BIN_DIR="$TOOL_BIN"
+          export UV_PYTHON_PREFERENCE="only-managed"
+          export PATH="${TOOL_BIN}:${BLOCK_BIN}:${PATH}"
+
+          git init -b main "$DEMO_REPO"
+          git -C "$DEMO_REPO" remote add origin https://github.com/team/cleanroom-demo.git
+
+          # Zero-clone wheel install + loop-install verification outside source tree
+          uv tool install --force --reinstall "$WHEEL_PATH"
+          loop --version | grep -Fq "4.0.0"
+          loop-install --version | grep -Fq "4.0.0"
+
+          ZERO_CLONE_SKILLS="${CLEAN_ROOT}/zero-clone-skills"
+          for sub in references scripts hooks; do
+            mkdir -p "${ZERO_CLONE_SKILLS}/xxn-lite-loop/${sub}"
+            echo "old" > "${ZERO_CLONE_SKILLS}/xxn-lite-loop/${sub}/old.mjs"
+          done
+          mkdir -p "${ZERO_CLONE_SKILLS}/loop-help"
+          cp "${BUNDLE}/legacy_loop_help_v3_0_0_SKILL.md" "${ZERO_CLONE_SKILLS}/loop-help/SKILL.md"
+
+          DRY_OUT="$(loop-install --dry-run --target "$ZERO_CLONE_SKILLS" --with-helper-skills --json)"
+          printf '%s\n' "$DRY_OUT" | grep -Fq '"ok": true'
+          printf '%s\n' "$DRY_OUT" | grep -Fq '"dry_run": true'
+          test ! -e "${ZERO_CLONE_SKILLS}/xxn-lite-loop/SKILL.md"
+          test -f "${ZERO_CLONE_SKILLS}/loop-help/SKILL.md"
+
+          INSTALL_OUT="$(loop-install --target "$ZERO_CLONE_SKILLS" --with-helper-skills --json)"
+          printf '%s\n' "$INSTALL_OUT" | grep -Fq '"ok": true'
+          printf '%s\n' "$INSTALL_OUT" | grep -Fq '"version": "4.0.0"'
+          test -f "${ZERO_CLONE_SKILLS}/xxn-lite-loop/SKILL.md"
+          test -f "${ZERO_CLONE_SKILLS}/xxn-lite-loop/README.md"
+          test -f "${ZERO_CLONE_SKILLS}/xxn-lite-loop-help/SKILL.md"
+          test -f "${ZERO_CLONE_SKILLS}/architect/SKILL.md"
+          test ! -e "${ZERO_CLONE_SKILLS}/loop-help"
+          for sub in references scripts hooks; do
+            test ! -e "${ZERO_CLONE_SKILLS}/xxn-lite-loop/${sub}"
+          done
+
+          CLOG_OUT="$(loop-install --changelog --offline --json)"
+          printf '%s\n' "$CLOG_OUT" | grep -Fq '"ok": true'
+          printf '%s\n' "$CLOG_OUT" | grep -Fq '"source": "bundled_changelog"'
+          printf '%s\n' "$CLOG_OUT" | grep -Fq '"version": "4.0.0"'
+
+          CHECK_OUT="$(XXN_LOOP_NO_UPDATE_CHECK=1 XXN_LOOP_SKILL_ROOTS="$ZERO_CLONE_SKILLS" loop-install --check --json 2> "${CLEAN_ROOT}/check.err")"
+          printf '%s\n' "$CHECK_OUT" | grep -Fq '"ok": true'
+          printf '%s\n' "$CHECK_OUT" | grep -Fq '"status": "ok"'
+          grep -Fq "XXN_LOOP_NO_UPDATE_CHECK" "${CLEAN_ROOT}/check.err"
+
+          DRIFT_SKILLS="${CLEAN_ROOT}/drift-skills"
+          mkdir -p "${DRIFT_SKILLS}/xxn-lite-loop"
+          printf '# xxn-lite-loop (v3.0.0)\n' > "${DRIFT_SKILLS}/xxn-lite-loop/SKILL.md"
+          DRIFT_HELP="$(XXN_LOOP_SKILL_ROOTS="$DRIFT_SKILLS" loop help --json)"
+          printf '%s\n' "$DRIFT_HELP" | grep -Fq '"update_summary"'
+          printf '%s\n' "$DRIFT_HELP" | grep -Fq '"status": "drift"'
+          printf '%s\n' "$DRIFT_HELP" | grep -Fq '"installed_version": "3.0.0"'
+          test ! -e "${LOOP_HOME}/update-check.json"
+
+          loop-install --target "$DRIFT_SKILLS" --json | grep -Fq '"ok": true'
+          FIXED_HELP="$(XXN_LOOP_SKILL_ROOTS="$DRIFT_SKILLS" loop help --json)"
+          printf '%s\n' "$FIXED_HELP" | grep -Fq '"status": "ok"'
+          printf '%s\n' "$FIXED_HELP" | grep -Fq '"installed_version": "4.0.0"'
+
+          UPG_OUT="$(loop-install --upgrade --dry-run --source "$WHEEL_PATH" --target "$ZERO_CLONE_SKILLS" --json)"
+          printf '%s\n' "$UPG_OUT" | grep -Fq '"ok": true'
+          printf '%s\n' "$UPG_OUT" | grep -Fq '"mode": "upgrade"'
+          printf '%s\n' "$UPG_OUT" | grep -Fq '"dry_run": true'
+
+          bash "${BUNDLE}/install.sh" --wheel "$WHEEL_PATH" --with-helper-skills 2> "${CLEAN_ROOT}/install.err"
+          grep -Fq "guard-command.mjs" "${CLEAN_ROOT}/install.err"
+          for sroot in "${FAKE_HOME}/.agents/skills" "${FAKE_HOME}/.claude/skills"; do
+            test -f "${sroot}/xxn-lite-loop/SKILL.md"
+            test -f "${sroot}/xxn-lite-loop-help/SKILL.md"
+            test ! -e "${sroot}/loop-help"
+            test -f "${sroot}/architect/SKILL.md"
+            for sub in references scripts hooks; do
+              test ! -e "${sroot}/xxn-lite-loop/${sub}"
+            done
+          done
+          bash "${BUNDLE}/install.sh" --skip-tool-install --target "$CUSTOM_SKILLS" 2> "${CLEAN_ROOT}/custom-install.err"
+          test -f "${CUSTOM_SKILLS}/xxn-lite-loop-help/SKILL.md"
+          test -f "${CUSTOM_SKILLS}/loop-help/note.md"
+          grep -Fq "WARNING:" "${CLEAN_ROOT}/custom-install.err"
+
+          loop --help >/dev/null
+          loop doctor | grep -Fq '"ok": true'
+          loop doctor | grep -Fq 'common.md'
+          loop config template --scope personal | grep -Fq 'confirm:'
+          loop config template --scope repo | grep -Fq 'gates:'
+          loop config check --json | grep -Fq '"ok": true'
+          HELP_OUT="$(loop help --json)"
+          printf '%s\n' "$HELP_OUT" | grep -Fq '"ok": true'
+          printf '%s\n' "$HELP_OUT" | grep -Fq '"entry_mode": "onboard_repo"'
+          loop help --skills --json | grep -Fq 'xxn-lite-loop-help'
+          loop help --skill xxn-lite-loop-help --json | grep -Fq 'xxn-lite-loop-help'
+          if loop help --skill loop-help --json 2> "${CLEAN_ROOT}/tombstone.err"; then
+            echo "ERROR: retired loop-help must fail with tombstone error" >&2
+            exit 1
+          fi
+          grep -Fq 'xxn-lite-loop-help' "${CLEAN_ROOT}/tombstone.err"
+          loop init --env-only --confirm --json | grep -Fq '"ok": true'
+          loop init --repo-dir "$DEMO_REPO" --mode single --allow-no-ci no --verify-cmd "echo ok" --confirm --json | grep -Fq '"ok": true'
+          loop init --repo-dir "$DEMO_REPO" --dry-run --json | grep -Fq '"noop": true'
+          loop config check --repo-dir "$DEMO_REPO" --json | grep -Fq '"ok": true'
+
+      - name: Run non-core scenarios gate
+        if: needs.changes.outputs.engine == 'true'
+        run: uv run --locked python gate/run.py --lane noncore-scenarios
 
   fast-gate-windows:
     name: Fast Gate (windows-latest)
@@ -176,15 +342,11 @@ jobs:
         run: uv run --locked python gate/run.py fast
 
   wheel-cleanroom:
-    name: Wheel Cleanroom Cold Install (${{ matrix.os }})
-    needs: [changes, fast-gate-macos]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && ((needs.changes.outputs.tier == 'full' && needs.fast-gate-macos.result == 'success') || (needs.changes.outputs.tier == 'loop' && needs.changes.outputs.packaging == 'true' && needs.fast-gate-macos.result == 'skipped')) }}
-    runs-on: ${{ matrix.os }}
+    name: Wheel Cleanroom Cold Install (ubuntu-latest)
+    needs: [changes]
+    if: needs.changes.outputs.tier == 'loop' && needs.changes.outputs.packaging == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJson(needs.changes.outputs.tier == 'full' && '["macos-latest"]' || '["ubuntu-latest"]') }}
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -547,31 +709,6 @@ jobs:
           $ini2 = (& loop init --repo-dir $demoRepo --dry-run --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $ini2.Contains('"noop": true')) { throw "init re-entry dry-run noop failed: $ini2" }
           $chk1 = (& loop config check --repo-dir $demoRepo --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $chk1.Contains('"ok": true')) { throw "config check repo failed: $chk1" }
 
-  full-gate-scenarios-macos:
-    name: Full Gate - Scenarios (macos-latest)
-    needs: [changes, wheel-cleanroom]
-    if: ${{ !cancelled() && needs.changes.outputs.tier == 'full' && needs.changes.outputs.engine == 'true' && needs.changes.result == 'success' && needs.wheel-cleanroom.result == 'success' }}
-    runs-on: macos-latest
-    timeout-minutes: 45
-    env:
-      PYTHONUTF8: "1"
-      PYTHONIOENCODING: "utf-8"
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: astral-sh/setup-uv@v6
-        with:
-          enable-cache: true
-
-      - name: Install Python
-        run: uv python install
-
-      - name: Sync dependencies
-        run: uv sync --locked
-
-      - name: Run non-core scenarios gate
-        run: uv run --locked python gate/run.py --lane noncore-scenarios
-
   full-gate-scenarios:
     name: Full Gate - Scenarios (${{ matrix.os }})
     needs: [changes]
@@ -630,7 +767,7 @@ jobs:
   ci-result:
     name: CI Result
     if: always()
-    needs: [changes, fast-gate-macos, fast-gate-windows, fast-gate-ubuntu, wheel-cleanroom, wheel-cleanroom-windows, full-gate-scenarios-macos, full-gate-scenarios, full-gate-exhaustive]
+    needs: [changes, fast-gate-macos, fast-gate-windows, fast-gate-ubuntu, wheel-cleanroom, wheel-cleanroom-windows, full-gate-scenarios, full-gate-exhaustive]
     runs-on: ubuntu-latest
     steps:
       - name: Verify fail-closed tier truth table across all upstream jobs
@@ -645,15 +782,14 @@ jobs:
           FAST_MACOS: ${{ needs.fast-gate-macos.result }}
           FAST_WINDOWS: ${{ needs.fast-gate-windows.result }}
           FAST_UBUNTU: ${{ needs.fast-gate-ubuntu.result }}
-          WHEEL_POSIX: ${{ needs.wheel-cleanroom.result }}
+          WHEEL_UBUNTU: ${{ needs.wheel-cleanroom.result }}
           WHEEL_WINDOWS: ${{ needs.wheel-cleanroom-windows.result }}
-          SCENARIOS_MACOS: ${{ needs.full-gate-scenarios-macos.result }}
           SCENARIOS_OTHER: ${{ needs.full-gate-scenarios.result }}
           EXHAUSTIVE: ${{ needs.full-gate-exhaustive.result }}
         run: |
           set -euo pipefail
           echo "event=${GITHUB_EVENT_NAME} base_ref=${GITHUB_BASE_REF} tier=${TIER} engine=${ENGINE} packaging=${PACKAGING} changes=${CHANGES_RESULT}"
-          echo "fast_macos=${FAST_MACOS} fast_windows=${FAST_WINDOWS} fast_ubuntu=${FAST_UBUNTU} wheel_posix=${WHEEL_POSIX} wheel_windows=${WHEEL_WINDOWS} scenarios_macos=${SCENARIOS_MACOS} scenarios_other=${SCENARIOS_OTHER} exhaustive=${EXHAUSTIVE}"
+          echo "fast_macos=${FAST_MACOS} fast_windows=${FAST_WINDOWS} fast_ubuntu=${FAST_UBUNTU} wheel_ubuntu=${WHEEL_UBUNTU} wheel_windows=${WHEEL_WINDOWS} scenarios_other=${SCENARIOS_OTHER} exhaustive=${EXHAUSTIVE}"
 
           if [ "${CHANGES_RESULT}" != "success" ]; then
             echo "ERROR: changes job did not succeed (result=${CHANGES_RESULT})" >&2
@@ -715,18 +851,16 @@ jobs:
             expect_result "fast-gate-macos" "${FAST_MACOS}" "success"
             expect_result "fast-gate-windows" "${FAST_WINDOWS}" "success"
             expect_result "fast-gate-ubuntu" "${FAST_UBUNTU}" "skipped"
-            expect_result "wheel-cleanroom" "${WHEEL_POSIX}" "success"
+            expect_result "wheel-cleanroom" "${WHEEL_UBUNTU}" "skipped"
             expect_result "wheel-cleanroom-windows" "${WHEEL_WINDOWS}" "success"
-            expect_result "full-gate-scenarios-macos" "${SCENARIOS_MACOS}" "${engine_expected}"
             expect_result "full-gate-scenarios" "${SCENARIOS_OTHER}" "${engine_expected}"
             expect_result "full-gate-exhaustive" "${EXHAUSTIVE}" "${engine_expected}"
           else
             expect_result "fast-gate-macos" "${FAST_MACOS}" "skipped"
             expect_result "fast-gate-windows" "${FAST_WINDOWS}" "success"
             expect_result "fast-gate-ubuntu" "${FAST_UBUNTU}" "success"
-            expect_result "wheel-cleanroom" "${WHEEL_POSIX}" "${packaging_expected}"
+            expect_result "wheel-cleanroom" "${WHEEL_UBUNTU}" "${packaging_expected}"
             expect_result "wheel-cleanroom-windows" "${WHEEL_WINDOWS}" "skipped"
-            expect_result "full-gate-scenarios-macos" "${SCENARIOS_MACOS}" "skipped"
             expect_result "full-gate-scenarios" "${SCENARIOS_OTHER}" "${engine_expected}"
             expect_result "full-gate-exhaustive" "${EXHAUSTIVE}" "skipped"
           fi
