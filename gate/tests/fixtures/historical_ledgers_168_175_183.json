@@ -28,8 +28,8 @@
       "3.3#1": {
         "pr": "xxn971205/xxn-lite-loop#172",
         "head": "fc8063aa26f06eff3a7b06c9930789378f4e8130",
-        "state": "merged",
-        "merged": true,
+        "state": "closed",
+        "merged": false,
         "base_branch": "loop/xxn971205+xxn-lite-loop-168-main"
       },
       "3.3#2": {
@@ -2481,8 +2481,8 @@
       "3.2#1": {
         "pr": "xxn971205/xxn-lite-loop#177",
         "head": "42f88a033de6c3d3787e1f4eb88b22fc43120454",
-        "state": "merged",
-        "merged": true,
+        "state": "closed",
+        "merged": false,
         "base_branch": "loop/xxn971205+xxn-lite-loop-175-main"
       },
       "3.2#2": {
@@ -2502,8 +2502,8 @@
       "3.4#1": {
         "pr": "xxn971205/xxn-lite-loop#180",
         "head": "ba104ff8b22aa41c547655570b594f0124cee54f",
-        "state": "merged",
-        "merged": true,
+        "state": "closed",
+        "merged": false,
         "base_branch": "loop/xxn971205+xxn-lite-loop-175-main"
       },
       "3.4#2": {
@@ -2521,12 +2521,6 @@
         "base_branch": "loop/xxn971205+xxn-lite-loop-175-main",
         "after_comment_id": 7719392125
       },
-      "3.2#1": {
-        "pr": "xxn971205/xxn-lite-loop#177",
-        "head": "42f88a033de6c3d3787e1f4eb88b22fc43120454",
-        "base_branch": "loop/xxn971205+xxn-lite-loop-175-main",
-        "after_comment_id": 7720509538
-      },
       "3.2#2": {
         "pr": "xxn971205/xxn-lite-loop#178",
         "head": "fbacc8e06dde74e7781a2947eda6215ae9f64796",
@@ -2538,12 +2532,6 @@
         "head": "938081b1babecf17d4b26d102e0fed4fb8df191a",
         "base_branch": "loop/xxn971205+xxn-lite-loop-175-main",
         "after_comment_id": 7721898387
-      },
-      "3.4#1": {
-        "pr": "xxn971205/xxn-lite-loop#180",
-        "head": "ba104ff8b22aa41c547655570b594f0124cee54f",
-        "base_branch": "loop/xxn971205+xxn-lite-loop-175-main",
-        "after_comment_id": 7723039989
       },
       "3.4#2": {
         "pr": "xxn971205/xxn-lite-loop#181",
@@ -5054,8 +5042,8 @@
       "3.1#1": {
         "pr": "xxn971205/xxn-lite-loop#184",
         "head": "656b931a41e171907b9ff9e3c0b7bed98c0a0859",
-        "state": "merged",
-        "merged": true,
+        "state": "closed",
+        "merged": false,
         "base_branch": "loop/xxn971205+xxn-lite-loop-183-main"
       },
       "3.1#2": {

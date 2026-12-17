@@ -35,6 +35,8 @@ from xxn_lite_loop.design_validate import (  # noqa: E402
 )
 from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding  # noqa: E402
 from xxn_lite_loop.engine import (  # noqa: E402
+    _attempt_done_order,
+    build_issue_status,
     default_work_branch,
     evaluate_issue,
     fold_issue,
@@ -1322,30 +1324,59 @@ class TestR1AuthorAppealFlow(unittest.TestCase):
 HISTORICAL_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "historical_ledgers_168_175_183.json"
 
 
-def _load_historical_issue_obj(raw_entry: dict[str, Any]) -> dict[str, Any]:
+def _load_historical_issue_obj(
+    raw_entry: dict[str, Any],
+    *,
+    max_comment_id: int | None = None,
+) -> dict[str, Any]:
     num = int(raw_entry["number"])
     repo = str(raw_entry["repo"])
     title = str(raw_entry["title"])
     comments: list[dict[str, Any]] = []
+    seen_unit_attempts: set[str] = set()
     for item in raw_entry["records"]:
         cid = int(item["id"])
+        if max_comment_id is not None and cid > max_comment_id:
+            continue
+        rec = item["record"]
+        if rec.get("stage") and rec.get("attempt"):
+            seen_unit_attempts.add(f"{rec['stage']}#{rec['attempt']}")
         comments.append({
             "id": cid,
             "author": str(item["author"]),
             "url": f"https://example.invalid/{repo}/issues/{num}#issuecomment-{cid}",
-            "body": render_record_comment(title, item["record"], str(item.get("body_prose") or "历史记录正文")),
+            "body": render_record_comment(title, rec, str(item.get("body_prose") or "历史记录正文")),
         })
+    if max_comment_id is None:
+        prs = {k: dict(v) for k, v in raw_entry["prs"].items()}
+        merged_prs = {k: dict(v) for k, v in raw_entry["merged_prs"].items()}
+        state = str(raw_entry["state"])
+        labels = list(raw_entry["labels"])
+    else:
+        prs = {k: dict(v) for k, v in raw_entry["prs"].items() if k in seen_unit_attempts}
+        merged_prs = {}
+        for k, info in raw_entry["merged_prs"].items():
+            if k not in seen_unit_attempts:
+                continue
+            if int(info.get("after_comment_id", 0)) > max_comment_id:
+                if k in prs:
+                    prs[k]["state"] = "open"
+                    prs[k]["merged"] = False
+            else:
+                merged_prs[k] = dict(info)
+        state = "open"
+        labels = ["loop", "loop:阶段交付"]
     return {
         "repo": repo,
         "number": num,
         "ref": str(raw_entry["ref"]),
         "title": title,
         "body": "历史正文",
-        "state": str(raw_entry["state"]),
-        "labels": list(raw_entry["labels"]),
+        "state": state,
+        "labels": labels,
         "comments": comments,
-        "prs": dict(raw_entry["prs"]),
-        "merged_prs": dict(raw_entry["merged_prs"]),
+        "prs": prs,
+        "merged_prs": merged_prs,
     }
 
 
@@ -1473,6 +1504,69 @@ class TestCurated51AndLegacyReplay(unittest.TestCase):
                 actions, waiting = evaluate_issue(folded, {"owner": owner, "repos": [str(raw_entry["repo"])]})
                 self.assertIsInstance(actions, list)
                 self.assertIsInstance(waiting, list)
+
+                expected_unmerged = {
+                    168: {"3.3#1": "xxn971205/xxn-lite-loop#172"},
+                    175: {
+                        "3.2#1": "xxn971205/xxn-lite-loop#177",
+                        "3.4#1": "xxn971205/xxn-lite-loop#180",
+                    },
+                    183: {"3.1#1": "xxn971205/xxn-lite-loop#184"},
+                }[issue_num]
+                for ua_key, exp_pr in expected_unmerged.items():
+                    pr_info = raw_entry["prs"][ua_key]
+                    self.assertEqual(pr_info["pr"], exp_pr)
+                    self.assertEqual(pr_info["state"], "closed", f"#{issue_num} {ua_key}")
+                    self.assertFalse(pr_info["merged"], f"#{issue_num} {ua_key}")
+                    self.assertNotIn(ua_key, folded.merged_prs, f"#{issue_num} {ua_key}")
+
+                if issue_num == 175:
+                    expected_merged_175 = {"3.1#1", "3.2#2", "3.3#1", "3.4#2"}
+                    self.assertEqual(set(folded.merged_prs.keys()), expected_merged_175)
+                    status_175 = build_issue_status(folded, actions, waiting)
+                    self.assertEqual(
+                        {m["unit_attempt"] for m in status_175["history"]["merged_prs"]},
+                        expected_merged_175,
+                    )
+                    self.assertEqual(status_175["history"]["merge_failures_count"], 2)
+                    for uid in ("3.2", "3.4"):
+                        att1 = folded.unit_attempts[uid][1]
+                        att2 = folded.unit_attempts[uid][2]
+                        self.assertIsNotNone(att1.merge_failure, f"#175 {uid}#1 expected merge_failure")
+                        self.assertIsNone(_attempt_done_order(folded, uid, att1), f"#175 {uid}#1 must not be done")
+                        self.assertIsNotNone(_attempt_done_order(folded, uid, att2), f"#175 {uid}#2 must be done")
+
+    def test_te7_historical_175_merge_failure_mid_slice_replays(self) -> None:
+        """Replay #175 at merge:3.2#1:失败 (cid=7720533035) and merge:3.4#1:失败 (cid=7723083502):
+        each stage must be incomplete (engine & indep_checker) and emit 开会话 for attempt 2."""
+        raw_entry = json.loads(HISTORICAL_FIXTURE_PATH.read_text(encoding="utf-8"))["175"]
+        owner = str(raw_entry["owner"])
+        cfg = {"owner": owner, "repos": [str(raw_entry["repo"])]}
+        slices = (
+            ("3.2", 7720533035, "merge:3.2#1:失败", "loopwork/xxn971205+xxn-lite-loop-175-3.2-r2"),
+            ("3.4", 7723083502, "merge:3.4#1:失败", "loopwork/xxn971205+xxn-lite-loop-175-3.4-r2"),
+        )
+        for unit_id, fail_cid, fail_key, exp_branch in slices:
+            with self.subTest(unit=unit_id, cid=fail_cid):
+                slice_obj = _load_historical_issue_obj(raw_entry, max_comment_id=fail_cid)
+                self.assertEqual(slice_obj["comments"][-1]["id"], fail_cid)
+                folded = fold_issue(slice_obj, owner)
+                c_state = checker._Issue(slice_obj["ref"], slice_obj, owner)
+                self.assertEqual(folded.corrupted, [])
+                self.assertEqual(c_state.corrupt, [])
+                self.assertIn(fail_key, folded.by_key)
+                self.assertNotIn(f"{unit_id}#1", folded.merged_prs)
+                self.assertFalse(is_unit_done(folded, unit_id))
+                self.assertFalse(checker._unit_done(c_state, unit_id)[0])
+
+                actions, _ = evaluate_issue(folded, cfg)
+                self.assertEqual(
+                    [(a["type"], a.get("session"), a.get("unit"), a.get("attempt")) for a in actions],
+                    [("开会话", "阶段", unit_id, 2)],
+                )
+                self.assertEqual(actions[0]["key"], f"open:{raw_entry['ref']}:{unit_id}#2")
+                self.assertEqual(actions[0]["refs"], [fail_key])
+                self.assertEqual(actions[0]["branch"], exp_branch)
 
     def test_te7_synthetic_unasked_direct_confirm_and_legacy_review_boundary(self) -> None:
         """Standalone synthetic boundary: unasked direct dual-switch confirms (`confirm:需求设计:2#1` + `confirm:测试期望:2#1`)
