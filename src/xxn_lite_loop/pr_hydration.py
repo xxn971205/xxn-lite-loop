@@ -32,7 +32,14 @@ from .file_locks import atomic_write_json, resolve_compat_fallback_dir
 from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, now_iso, pr_identity
 from .forge_http import run_readonly_bounded
 from .pr_ownership import provenance_line, resolve_unit_target_repo, verify_pr_ownership
-from .schema import ValidationError, is_fix_batch_unit, is_valid_mainline_targets, parse_comment_record
+from .schema import (
+    MERGE_ASK_KEY_RE,
+    MERGE_AUTO_CONFIRM_KEY_RE,
+    ValidationError,
+    is_fix_batch_unit,
+    is_valid_mainline_targets,
+    parse_comment_record,
+)
 from .write_log import (
     WriteLogStore,
     canonical_issue_lock_key,
@@ -200,6 +207,19 @@ def _latest_bound_merge_confirm(
     return pr_id, head
 
 
+def _is_merge_confirm_key_for_attempt(key: str, ua_key: str) -> bool:
+    if key.startswith(f"confirm:ask:合并进基线:{ua_key}:") or key.startswith(
+        f"confirm:自动:合并进基线:{ua_key}:"
+    ):
+        return True
+    if key.startswith("confirm:ask:合并进基线:"):
+        m_ask = MERGE_ASK_KEY_RE.match(key[len("confirm:") :])
+        if m_ask and m_ask.group(1) == ua_key:
+            return True
+    m = MERGE_AUTO_CONFIRM_KEY_RE.match(key)
+    return bool(m and m.group(1) == ua_key)
+
+
 def _is_order_critical_comment_for_attempt(
     parsed: dict[str, Any],
     unit_id: str,
@@ -212,10 +232,7 @@ def _is_order_critical_comment_for_attempt(
     key = str(parsed.get("key") or "")
     if kind in {"brief", "receipt"} and parsed.get("stage") == unit_id and parsed.get("attempt") == attempt:
         return True
-    if kind == "confirm" and (
-        key.startswith(f"confirm:ask:合并进基线:{ua_key}:")
-        or key.startswith(f"confirm:自动:合并进基线:{ua_key}:")
-    ):
+    if kind == "confirm" and _is_merge_confirm_key_for_attempt(key, ua_key):
         return True
     return False
 
@@ -229,10 +246,7 @@ def _is_approved_merge_confirm_for_attempt(
     if parsed.get("kind") != "confirm" or parsed.get("decision") != "同意":
         return False
     key = str(parsed.get("key") or "")
-    if not (
-        key.startswith(f"confirm:ask:合并进基线:{ua_key}:")
-        or key.startswith(f"confirm:自动:合并进基线:{ua_key}:")
-    ):
+    if not _is_merge_confirm_key_for_attempt(key, ua_key):
         return False
     return str(parsed.get("pr") or "") == pr_id and str(parsed.get("head") or "") == head
 

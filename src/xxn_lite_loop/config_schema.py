@@ -30,6 +30,7 @@ __all__ = [
     "CONCURRENCY_FIELDS",
     "DEFAULT_CONFIRM",
     "DEFAULT_GATES",
+    "DEPRECATED_CONFIRM_NODES",
     "DEPRECATED_MODEL_ROLES",
     "EffectivePreferences",
     "FOLLOW_FIELDS",
@@ -101,10 +102,11 @@ LEGACY_JSON_PREFERENCE_KEYS: frozenset[str] = frozenset(
     }
 )
 
+DEPRECATED_CONFIRM_NODES: frozenset[str] = frozenset({"测试期望"})
+
 DEFAULT_CONFIRM: dict[str, str] = {
     "承接": "开",
     "需求设计": "开",
-    "测试期望": "开",
     "确认开工": "开",
     "合并进基线": "关",
     "合并主分支": "开",
@@ -128,7 +130,6 @@ TIER_PLAN_PRESETS: dict[str, dict[str, Any]] = {
         "confirm": {
             "承接": "关",
             "需求设计": "关",
-            "测试期望": "关",
             "确认开工": "关",
             "合并进基线": "关",
             "合并主分支": "开",

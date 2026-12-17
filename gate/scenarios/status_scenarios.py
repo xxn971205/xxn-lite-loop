@@ -120,17 +120,16 @@ def scenario_v3_status_1_full_lifecycle(h: Harness) -> None:
     assert st_du["issues"][0]["active_sessions"][0]["git_state"] == "delivered_unstopped"
     h.stop_delivered(b2["fq_key"])
 
-    # 6. Drain asks (需求设计 & 测试期望) -> waiting_confirm
+    # 6. Drain single Stage 2 ask (需求设计) -> waiting_confirm
     h.drain_actions(iss)
     st_wait2 = _status_json_verified(h, issue=iss)
     assert st_wait2["summary"]["waiting_user_issues"] == 1
     assert st_wait2["issues"][0]["current_unit"]["status"] == "waiting_confirm"
     ask_keys = [a["key"] for a in st_wait2["issues"][0]["unanswered_asks"]]
-    assert "ask:需求设计:2#1" in ask_keys and "ask:测试期望:2#1" in ask_keys, ask_keys
+    assert ask_keys == ["ask:需求设计:2#1"], ask_keys
 
-    # Confirm 需求设计 & 测试期望 -> baseline established, entry gate asks 确认开工
-    for ak in ("ask:需求设计:2#1", "ask:测试期望:2#1"):
-        h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
+    # Confirm 需求设计 -> baseline established, entry gate asks 确认开工
+    h.record("confirm", iss, _confirm_md(decision="同意"), refs=["ask:需求设计:2#1"], cwd_role=ROLE_PARTNER)
     h.drain_actions(iss)
     st_entry = _status_json_verified(h, issue=iss)
     assert st_entry["issues"][0]["design"]["baseline_established"] is True

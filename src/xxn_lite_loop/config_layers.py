@@ -14,6 +14,7 @@ from typing import Any
 from .config_schema import (
     DEFAULT_CONFIRM,
     DEFAULT_GATES,
+    DEPRECATED_CONFIRM_NODES,
     MODEL_ROLE_KEYS,
     TIER_PLAN_PRESETS,
     UNCLOSABLE_BASELINES,
@@ -115,6 +116,7 @@ class LayeredConfigResult:
     explicit_patrol_ci_pending_grace_seconds: int | None = None
     personal_patch: dict[str, Any] = field(default_factory=dict)
     repo_patch: dict[str, Any] = field(default_factory=dict)
+    deprecation_notices: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -133,6 +135,7 @@ class LayeredConfigResult:
             "rule_isolation": self.rule_isolation,
             "unclosable_baselines": [dict(b) for b in UNCLOSABLE_BASELINES],
             "tier_presets": copy_tier_plan_presets(),
+            "deprecation_notices": list(self.deprecation_notices),
         }
 
 
@@ -169,10 +172,40 @@ def _flatten_patch(patch: Mapping[str, Any]) -> dict[str, Any]:
     return flat
 
 
+def _strip_deprecated_confirm_nodes(
+    patch: Mapping[str, Any],
+    *,
+    scope_label: str,
+) -> tuple[dict[str, Any], list[str]]:
+    notices: list[str] = []
+    cleaned: dict[str, Any] = dict(patch)
+    raw_confirm = patch.get("confirm")
+    if isinstance(raw_confirm, Mapping):
+        kept_confirm: dict[str, str] = {}
+        for node, val in raw_confirm.items():
+            if node in DEPRECATED_CONFIRM_NODES:
+                notices.append(
+                    f"{scope_label}中的 confirm.{node} 已并入单一开关「需求设计」"
+                    "（当前静默兼容保留校验通过，不再写入生效默认确认节点；请按需移除旧键，若需关闭阶段 2 确认请配置 confirm.需求设计）"
+                )
+            else:
+                kept_confirm[node] = val
+        if kept_confirm:
+            cleaned["confirm"] = kept_confirm
+        else:
+            cleaned.pop("confirm", None)
+    return cleaned, notices
+
+
 def _apply_patch(state: dict[str, Any], patch: Mapping[str, Any]) -> None:
     for section in ("confirm", "gates", "concurrency", "models", "patrol", "follow"):
         if section in patch and isinstance(patch[section], Mapping):
-            state[section].update(patch[section])
+            if section == "confirm":
+                state[section].update(
+                    {k: v for k, v in patch[section].items() if k not in DEPRECATED_CONFIRM_NODES}
+                )
+            else:
+                state[section].update(patch[section])
     for scalar in ("retro", "prod_verify", "review_limit"):
         if scalar in patch:
             state[scalar] = patch[scalar]
@@ -326,13 +359,17 @@ def resolve_layered_config(
     # Tier 2: Personal `<loop_home>/preferences.yaml`
     personal_patch: dict[str, Any] = {}
     personal_declared: dict[str, Any] = {}
+    deprecation_notices: list[str] = []
     has_personal = False
     if home_path is not None:
         personal_path = home_path / "preferences.yaml"
         has_personal = personal_path.is_file()
         sources["personal_yaml"] = {"path": str(personal_path), "exists": has_personal, "applied": has_personal}
         if has_personal:
-            personal_patch = load_preferences_file(personal_path, scope="personal")
+            raw_personal = load_preferences_file(personal_path, scope="personal")
+            personal_patch, p_notices = _strip_deprecated_confirm_nodes(raw_personal, scope_label="个人偏好")
+            for n in p_notices:
+                _append_unique(deprecation_notices, n)
             personal_declared = _flatten_patch(personal_patch)
             _apply_patch(state, personal_patch)
             if "patrol" in personal_patch:
@@ -350,7 +387,10 @@ def resolve_layered_config(
         has_repo = repo_path.is_file()
         sources["repo_yaml"] = {"path": str(repo_path), "exists": has_repo, "applied": has_repo}
         if has_repo:
-            repo_patch = load_preferences_file(repo_path, scope="repo")
+            raw_repo = load_preferences_file(repo_path, scope="repo")
+            repo_patch, r_notices = _strip_deprecated_confirm_nodes(raw_repo, scope_label="工程偏好")
+            for n in r_notices:
+                _append_unique(deprecation_notices, n)
             repo_declared = _flatten_patch(repo_patch)
             _apply_patch(state, repo_patch)
             if "patrol" in repo_patch:
@@ -419,6 +459,7 @@ def resolve_layered_config(
         repo_dir=str(resolved_repo_dir) if resolved_repo_dir is not None else None,
         personal_patch=personal_patch,
         repo_patch=repo_patch,
+        deprecation_notices=tuple(deprecation_notices),
     )
 
 
@@ -553,7 +594,11 @@ def _overlay_plan_patch(base: dict[str, Any], patch: Mapping[str, Any] | None) -
     for dict_key in ("gates", "confirm"):
         sub = patch.get(dict_key)
         if isinstance(sub, Mapping):
-            base[dict_key] = {**base.get(dict_key, {}), **sub}
+            if dict_key == "confirm":
+                filtered = {k: v for k, v in sub.items() if k not in DEPRECATED_CONFIRM_NODES}
+                base[dict_key] = {**base.get(dict_key, {}), **filtered}
+            else:
+                base[dict_key] = {**base.get(dict_key, {}), **sub}
     for scalar_key in ("retro", "prod_verify", "review_limit", "mainline_merge"):
         if scalar_key in patch:
             base[scalar_key] = patch[scalar_key]
@@ -729,6 +774,13 @@ def _format_conflicts_lines(conflicts: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _format_deprecation_notices_lines(notices: Sequence[str]) -> list[str]:
+    items = [str(n) for n in notices if n]
+    if not items:
+        return []
+    return ["已合并/废弃配置提示（非阻塞，静默兼容）：", *(f"  - {n}" for n in items)]
+
+
 def format_config_show_text(payload: Mapping[str, Any]) -> str:
     eff = payload["effective"]
     lines: list[str] = [
@@ -742,6 +794,7 @@ def format_config_show_text(payload: Mapping[str, Any]) -> str:
         f"巡检阈值（patrol）：{json.dumps(eff['patrol'], ensure_ascii=False)}",
         f"跟进偏好（follow）：{json.dumps(eff['follow'], ensure_ascii=False)}",
         *_format_conflicts_lines(list(payload.get("conflicts") or [])),
+        *_format_deprecation_notices_lines(list(payload.get("deprecation_notices") or [])),
         f"提示词说明：{payload.get('hints_notice', HINTS_ADVISORY_NOTICE)}",
         f"全局规则隔离：{payload.get('rule_isolation', GENERIC_RULE_ISOLATION_GUIDANCE)}",
         "五条不可关闭底线：",
@@ -764,6 +817,7 @@ def format_config_plan_defaults_text(payload: Mapping[str, Any]) -> str:
         f"确认节点（confirm）：{json.dumps(pd['confirm'], ensure_ascii=False)}",
         f"复盘/生产验证/评审上限：retro={pd['retro']} | prod_verify={pd['prod_verify']} | review_limit={pd['review_limit']}",
         *_format_conflicts_lines(list(payload.get("conflicts") or [])),
+        *_format_deprecation_notices_lines(list(payload.get("deprecation_notices") or [])),
         f"全局规则隔离：{payload.get('rule_isolation', GENERIC_RULE_ISOLATION_GUIDANCE)}",
     ]
     tier_presets = payload.get("tier_presets")
@@ -825,6 +879,7 @@ def format_config_check_text(payload: Mapping[str, Any]) -> str:
     if hints_errs:
         lines.extend(["提示词校验异常：", *(f"  - {e}" for e in hints_errs)])
     lines.extend(_format_conflicts_lines(list(payload.get("conflicts") or [])))
+    lines.extend(_format_deprecation_notices_lines(list(payload.get("deprecation_notices") or [])))
     lines.extend(_format_methods_and_hints_lines(payload))
     lines.append(f"提示词说明：{payload.get('hints_notice', HINTS_ADVISORY_NOTICE)}")
     lines.append(f"全局规则隔离：{payload.get('rule_isolation', GENERIC_RULE_ISOLATION_GUIDANCE)}")
@@ -860,6 +915,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         layout_errors: list[str] = []
         config_errors: list[str] = []
         hints_errors: list[str] = []
+        deprecation_notices: list[str] = []
         conflicts_out: list[dict[str, Any]] = []
         seen_conflict_keys: set[tuple[Any, ...]] = set()
         resolved_home: str | None = None
@@ -908,6 +964,8 @@ def cmd_config(args: argparse.Namespace) -> int:
                         layered = res
                     for he in res.hints_errors:
                         _append_unique(hints_errors, he)
+                    for dn in res.deprecation_notices:
+                        _append_unique(deprecation_notices, dn)
                     for c in res.conflicts:
                         cd = c.to_dict()
                         sig = (cd["key"], json.dumps(cd["personal"], sort_keys=True, ensure_ascii=False), json.dumps(cd["repo"], sort_keys=True, ensure_ascii=False))
@@ -937,6 +995,7 @@ def cmd_config(args: argparse.Namespace) -> int:
             "config_errors": config_errors,
             "hints_errors": hints_errors,
             "conflicts": conflicts_out,
+            "deprecation_notices": deprecation_notices,
             "unclosable_baselines": [dict(b) for b in UNCLOSABLE_BASELINES],
             "hints_notice": HINTS_ADVISORY_NOTICE,
             "rule_isolation": GENERIC_RULE_ISOLATION_GUIDANCE,
@@ -987,6 +1046,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                 "review_limit": eff.review_limit,
             },
             "conflicts": [c.to_dict() for c in layered.conflicts],
+            "deprecation_notices": list(layered.deprecation_notices),
             "sources": {k: dict(v) for k, v in layered.sources.items()},
             "hints_notice": layered.hints_notice,
             "rule_isolation": layered.rule_isolation,

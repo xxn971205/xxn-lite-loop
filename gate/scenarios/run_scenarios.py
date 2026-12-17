@@ -1456,7 +1456,6 @@ def _plan_md(
     c = {
         "承接": "开",
         "需求设计": "开",
-        "测试期望": "开",
         "确认开工": "开",
         "合并进基线": "关",
         "合并主分支": "开",
@@ -1647,11 +1646,11 @@ def scenario_s1(h: Harness) -> None:
     b2 = h.execute_action(h.next(iss)["actions"][0])
     assert b2["key"] == "brief:2#1"
 
-    # 4. 阶段 2 交完成回执 -> B8 强制过“需求设计”和“测试期望”两个确认节点
+    # 4. 阶段 2 交完成回执 -> B8 强制过单一“需求设计”确认节点（需求设计+测试期望合并收归）
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
     out_b8 = h.next(iss)
     ask_keys_2 = [h.execute_action(a)["ask_key"] for a in out_b8["actions"]]
-    assert set(ask_keys_2) == {"ask:需求设计:2#1", "ask:测试期望:2#1"}, ask_keys_2
+    assert ask_keys_2 == ["ask:需求设计:2#1"], ask_keys_2
     for ak in ask_keys_2:
         h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
 
@@ -2277,7 +2276,7 @@ def scenario_s12(h: Harness) -> None:
 
 
 def scenario_s13(h: Harness) -> None:
-    """S13 confirm.需求设计=关 + 测试期望=开 → 阶段2完成时需求设计自动通过(by=偏好)、测试期望问用户→通过后进交付仍停"""
+    """S13 confirm.需求设计=关（旧测试期望=开被兼容忽略）→ 阶段2完成时仅需求设计自动通过(by=偏好)→进交付仍停在确认开工"""
     iss = h.new_issue("偏好自动确认验证", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("1", "需求承接"), ("2", "需求规划"), ("3", "阶段交付"), ("4", "环境验证")], confirm={"承接": "关", "需求设计": "关", "测试期望": "开"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
@@ -2289,19 +2288,14 @@ def scenario_s13(h: Harness) -> None:
     b2 = h.execute_action(h.next(iss)["actions"][0])
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
 
-    # B8 emits BOTH auto-confirm for 需求设计 AND ask for 测试期望
+    # B8 emits ONLY single auto-confirm for 需求设计 (legacy 测试期望=开 silently ignored)
     out_b8 = h.next(iss)
     types = {a["topic"]: a["type"] for a in out_b8["actions"]}
-    assert types == {"需求设计": "记确认（自动通过）", "测试期望": "记待您确认并敲搭档"}, out_b8
-    ask_te = None
-    for a in out_b8["actions"]:
-        res = h.execute_action(a)
-        if a["topic"] == "测试期望":
-            ask_te = res["ask_key"]
-    assert ask_te == "ask:测试期望:2#1"
+    assert types == {"需求设计": "记确认（自动通过）"}, out_b8
+    res_auto = h.execute_action(out_b8["actions"][0])
+    assert res_auto["confirm_key"] == "confirm:自动:需求设计:2#1", res_auto
 
-    # Approve 测试期望 -> stops at gate 进入阶段交付 + 确认开工
-    h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ask_te], cwd_role=ROLE_PARTNER)
+    # Stops at gate 进入阶段交付 + 确认开工
     out_g3 = h.next(iss)
     assert out_g3["actions"][0]["type"] == "记待您确认并敲搭档" and out_g3["actions"][0]["topic"] == "确认开工", out_g3
 

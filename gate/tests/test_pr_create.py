@@ -738,12 +738,7 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
         # Establish confirmed design baseline for design:v1 then publish design:v2 -> reconfirm needed / invalidated
         for rec in (
             {
-                "v": 1, "kind": "confirm", "key": "confirm:自动:需求设计:design:v1", "by": "偏好",
-                "stage": "2", "attempt": 1, "refs": ["design:v1"], "decision": "同意",
-                "at": "2026-12-09T00:00:02Z",
-            },
-            {
-                "v": 1, "kind": "confirm", "key": "confirm:自动:测试期望:design:v1", "by": "偏好",
+                "v": 1, "kind": "confirm", "key": "confirm:需求设计:design:v1", "by": "用户",
                 "stage": "2", "attempt": 1, "refs": ["design:v1"], "decision": "同意",
                 "at": "2026-12-09T00:00:02Z",
             },

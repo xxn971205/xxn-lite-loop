@@ -610,10 +610,10 @@ def scenario_req5_cfg_1_zero_config_and_rule_isolation(h: Harness) -> None:
     h.submit_receipt(b2["fq_key"], _receipt_done_md(), workdir=b2["workdir"])
 
     out_c2 = h.next(iss)
-    assert len(out_c2["actions"]) == 2 and all(a["type"] == "记待您确认并敲搭档" for a in out_c2["actions"]), out_c2
-    assert {a["topic"] for a in out_c2["actions"]} == {"需求设计", "测试期望"}, out_c2
+    assert len(out_c2["actions"]) == 1 and out_c2["actions"][0]["type"] == "记待您确认并敲搭档", out_c2
+    assert out_c2["actions"][0]["topic"] == "需求设计", out_c2
     ask_keys_2 = [h.execute_action(a)["ask_key"] for a in out_c2["actions"]]
-    assert set(ask_keys_2) == {"ask:需求设计:2#1", "ask:测试期望:2#1"}, ask_keys_2
+    assert ask_keys_2 == ["ask:需求设计:2#1"], ask_keys_2
     for ak in ask_keys_2:
         h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
 
