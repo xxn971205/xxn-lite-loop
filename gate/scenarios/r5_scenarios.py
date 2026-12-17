@@ -1577,7 +1577,8 @@ def scenario_r5_patch_p3_plan_tier_inheritance(h: Harness) -> None:
     assert f1.plan["version"] == 2 and f1.plan.get("tier") == "实证" and f1.effective_plan_tier == "实证", f1.plan
     h.record("run", iss1, _run_md("on"), cwd_role=ROLE_PARTNER)
     b1 = h.drain_auto_open(iss1)
-    assert "档位：实证（三档：直行 / 定型 / 实证）" in b1["brief"], b1["brief"]
+    assert "| 档位：实证" in b1["brief"].splitlines()[0], b1["brief"]
+    assert "三档：直行 / 定型 / 实证" not in b1["brief"], b1["brief"]
     h.record(
         "plan",
         iss1,

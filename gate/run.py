@@ -5,13 +5,22 @@ from __future__ import annotations
 
 import argparse
 import ast
+import errno
+import hashlib
 import os
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+
+if os.name == "nt":  # pragma: no cover - Windows-only import
+    import msvcrt  # type: ignore[import-not-found]
+else:
+    import fcntl
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CHECKER_DIR = REPO_ROOT / "gate" / "checker"
@@ -48,6 +57,10 @@ PROFILES: dict[str, tuple[str, ...]] = {
 }
 
 EXHAUSTIVE_DEFAULT_SECONDS = 1500
+LOCK_TARGET_ENV = "LOOP_GATE_LOCK_TARGET"
+HELD_LOCK_ENV = "_LOOP_GATE_HELD_LOCK"
+LOCK_FILE_PREFIX = "xxn-lite-loop-gate-"
+_WINDOWS_LOCK_POLL_SECONDS = 0.05
 
 
 @dataclass(frozen=True)
@@ -56,6 +69,176 @@ class LaneResult:
     passed: bool
     elapsed_s: float
     detail: str = ""
+
+
+@dataclass(frozen=True)
+class WorktreeLock:
+    target: str
+    lock_hash: str
+    lock_path: Path
+    reentrant: bool
+
+
+def _resolve_lock_target(
+    target: Path | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> Path:
+    if target is not None:
+        return Path(target)
+    source_env = os.environ if env is None else env
+    raw_target = source_env.get(LOCK_TARGET_ENV)
+    if raw_target is not None and raw_target.strip() != "":
+        return Path(raw_target.strip())
+    return REPO_ROOT
+
+
+def _darwin_canonical_path(real_path: str) -> str:
+    f_getpath = getattr(fcntl, "F_GETPATH", None)
+    if f_getpath is None:
+        return real_path
+    probe = Path(real_path)
+    tail: list[str] = []
+    while True:
+        try:
+            fd = os.open(os.fspath(probe), os.O_RDONLY)
+        except OSError:
+            parent = probe.parent
+            if parent == probe:
+                return real_path
+            tail.append(probe.name)
+            probe = parent
+            continue
+        try:
+            raw = fcntl.fcntl(fd, f_getpath, b"\x00" * 1024).split(b"\x00", 1)[0]
+            canonical = os.fsdecode(raw)
+        except OSError:
+            return real_path
+        finally:
+            os.close(fd)
+        if not canonical:
+            return real_path
+        if tail:
+            return os.fspath(Path(canonical).joinpath(*reversed(tail)))
+        return canonical
+
+
+def _canonical_worktree_path(target: Path) -> str:
+    real = os.path.realpath(os.fspath(target))
+    if os.name != "nt" and sys.platform == "darwin":
+        real = _darwin_canonical_path(real)
+    return os.path.normcase(real)
+
+
+def _worktree_lock_hash(canonical_path: str) -> str:
+    return hashlib.sha256(canonical_path.encode("utf-8")).hexdigest()[:16]
+
+
+def _worktree_lock_path(lock_hash: str) -> Path:
+    return Path(tempfile.gettempdir()) / f"{LOCK_FILE_PREFIX}{lock_hash}.lock"
+
+
+def _acquire_os_lock(
+    fd: int,
+    *,
+    lock_path: Path,
+    poll_interval: float = _WINDOWS_LOCK_POLL_SECONDS,
+) -> None:
+    if os.name != "nt":
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as exc:
+            if not isinstance(exc, BlockingIOError) and exc.errno not in (
+                errno.EACCES,
+                errno.EAGAIN,
+                getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+            ):
+                raise
+        print(f"=== [gate] waiting for worktree lock: {lock_path} ===", file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        return
+
+    waited = False
+    sleep_s = max(0.005, float(poll_interval))
+    while True:
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+            return
+        except OSError as exc:
+            if exc.errno not in (errno.EDEADLK, errno.EACCES, errno.EAGAIN):
+                raise
+            if not waited:
+                waited = True
+                print(
+                    f"=== [gate] waiting for worktree lock: {lock_path} ===",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            time.sleep(sleep_s)
+
+
+def _release_os_lock(fd: int) -> None:
+    if os.name != "nt":
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return
+    os.lseek(fd, 0, os.SEEK_SET)
+    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+
+
+@contextmanager
+def _worktree_gate_lock(
+    target: Path | None = None,
+    *,
+    poll_interval: float = _WINDOWS_LOCK_POLL_SECONDS,
+) -> Iterator[WorktreeLock]:
+    resolved_target = _resolve_lock_target(target)
+    canonical = _canonical_worktree_path(resolved_target)
+    lock_hash = _worktree_lock_hash(canonical)
+    lock_path = _worktree_lock_path(lock_hash)
+
+    if os.environ.get(HELD_LOCK_ENV) == lock_hash:
+        yield WorktreeLock(
+            target=canonical,
+            lock_hash=lock_hash,
+            lock_path=lock_path,
+            reentrant=True,
+        )
+        return
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    open_flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    fd: int | None = None
+    locked = False
+    prev_held: str | None = None
+    env_updated = False
+    try:
+        fd = os.open(str(lock_path), open_flags, 0o666)
+        _acquire_os_lock(fd, lock_path=lock_path, poll_interval=poll_interval)
+        locked = True
+        prev_held = os.environ.get(HELD_LOCK_ENV)
+        os.environ[HELD_LOCK_ENV] = lock_hash
+        env_updated = True
+        yield WorktreeLock(
+            target=canonical,
+            lock_hash=lock_hash,
+            lock_path=lock_path,
+            reentrant=False,
+        )
+    finally:
+        if env_updated:
+            if prev_held is None:
+                os.environ.pop(HELD_LOCK_ENV, None)
+            else:
+                os.environ[HELD_LOCK_ENV] = prev_held
+        if locked and fd is not None:
+            try:
+                _release_os_lock(fd)
+            finally:
+                os.close(fd)
+        elif fd is not None:
+            os.close(fd)
 
 
 def _configure_utf8_stdio() -> None:
@@ -516,10 +699,11 @@ def main(argv: list[str] | None = None) -> int:
         lane_kwargs["unit_jobs"] = unit_jobs
     if args.cold_spawn:
         lane_kwargs["cold_spawn"] = True
-    results = [_run_lane(lane, **lane_kwargs) for lane in target_lanes]
-    total_s = _print_summary(results)
-    if args.profile == "fast":
-        _emit_fast_health_observe(total_s)
+    with _worktree_gate_lock():
+        results = [_run_lane(lane, **lane_kwargs) for lane in target_lanes]
+        total_s = _print_summary(results)
+        if args.profile == "fast":
+            _emit_fast_health_observe(total_s)
     return 0 if all(r.passed for r in results) else 1
 
 

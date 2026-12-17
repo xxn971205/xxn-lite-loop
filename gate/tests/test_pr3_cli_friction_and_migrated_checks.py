@@ -326,7 +326,9 @@ class TestPr3CliAndAiFrictionFixes(unittest.TestCase):
         rep_untouched = validate_design_doc(tpl["content"])
         self.assertFalse(rep_untouched.ok)
         self.assertTrue({"需求目标", "范围", "验收标准", "测试期望", "阶段拆分"}.issubset(set(rep_untouched.missing)))
+        self.assertFalse(validate_design_doc(tpl["content"], tier="定型").ok)
         self.assertTrue(validate_design_doc(tpl["content"], allow_template_placeholders=True).ok)
+        self.assertTrue(validate_design_doc(tpl["content"], allow_template_placeholders=True, tier="定型").ok)
 
         # cmd_design prints WARNING to stderr when missing is non-empty while keeping rc=0 and JSON stdout
         with tempfile.TemporaryDirectory() as td:

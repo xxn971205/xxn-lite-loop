@@ -493,16 +493,28 @@ def _evaluate_view_sync_for_issue(
     return entry, extra_mismatches, rt_patch, refreshed_iss, refreshed_folded
 
 
+def _safe_nonneg_int(raw: Any) -> int:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw >= 0:
+        return raw
+    return 0
+
+
 def _collect_management_context_reminders(
     host_sessions: Mapping[str, Any] | None,
     *,
     context_pct_threshold: int,
+    max_turns_threshold: int | None = None,
     rt_all: Mapping[str, Any] | None = None,
     now_dt: datetime | None = None,
     cooldown_seconds: int = 0,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     if not isinstance(host_sessions, Mapping):
         return [], {}
+    eff_max_turns = (
+        max_turns_threshold
+        if isinstance(max_turns_threshold, int) and not isinstance(max_turns_threshold, bool) and max_turns_threshold >= 1
+        else None
+    )
     prev_bells = (
         rt_all.get("reminded_bells")
         if isinstance(rt_all, Mapping) and isinstance(rt_all.get("reminded_bells"), Mapping)
@@ -523,22 +535,41 @@ def _collect_management_context_reminders(
         )
         if not is_mgmt:
             continue
-        pct = int(sess.get("context_pct") or 0)
-        if pct >= context_pct_threshold:
+        raw_pct = sess.get("context_pct")
+        if isinstance(raw_pct, bool) or raw_pct is None:
+            pct = 0
+        elif isinstance(raw_pct, (int, float)):
+            pct = int(raw_pct)
+        else:
+            try:
+                pct = int(raw_pct)
+            except (TypeError, ValueError):
+                pct = 0
+        turns = _safe_nonneg_int(sess.get("turns"))
+        pct_hit = pct >= context_pct_threshold
+        turns_hit = eff_max_turns is not None and turns >= eff_max_turns
+        if pct_hit or turns_hit:
             sid = str(sess.get("session_id") or sess.get("started_at") or "").strip()
             rkey = f"mgmt_context:{skey}:{sid}" if sid else f"mgmt_context:{skey}"
             if cooldown_seconds > 0 and _elapsed_seconds_since(prev_bells.get(rkey), now_dt=eff_now) < cooldown_seconds:
                 continue
-            out.append(
-                {
-                    "type": "management_context_high",
-                    "to": "搭档",
-                    "session_key": skey,
-                    "context_pct": pct,
-                    "threshold": context_pct_threshold,
-                    "message": f"管理会话 {skey} 上下文已达 {pct}%（阈值 {context_pct_threshold}%），提醒搭档换新会话",
-                }
-            )
+            reasons: list[str] = []
+            if pct_hit:
+                reasons.append(f"上下文已达 {pct}%（阈值 {context_pct_threshold}%）")
+            if turns_hit:
+                reasons.append(f"轮数已达 {turns} 轮（阈值 {eff_max_turns} 轮）")
+            item: dict[str, Any] = {
+                "type": "management_context_high",
+                "to": "搭档",
+                "session_key": skey,
+                "context_pct": pct,
+                "threshold": context_pct_threshold,
+                "message": f"管理会话 {skey} {'且'.join(reasons)}，提醒搭档换新会话",
+            }
+            if eff_max_turns is not None:
+                item["turns"] = turns
+                item["max_turns_threshold"] = eff_max_turns
+            out.append(item)
             new_reminded[rkey] = now_str
     return out, new_reminded
 

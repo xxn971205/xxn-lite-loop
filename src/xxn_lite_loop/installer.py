@@ -694,7 +694,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--upgrade", action="store_true", help="通过 uv 原地升级命令行工具并同步技能目录")
 
     p.add_argument("--target", action="append", default=[], help="指定技能安装根目录（可多次传入；默认 ~/.agents/skills，若检测到已有兼容技能父目录则一并同步，也可用 XXN_LOOP_SKILL_ROOTS 覆盖）")
-    p.add_argument("--with-helper-skills", dest="with_helper_skills", action="store_true", help="额外注册随包 21 个辅助技能（不覆盖已有目录）")
+    p.add_argument("--with-helper-skills", dest="with_helper_skills", action="store_true", help=f"额外注册随包 {len(BUNDLED_MIT_SKILLS)} 个辅助技能（不覆盖已有目录）")
     p.add_argument("--dry-run", dest="dry_run", action="store_true", help="仅预览计划动作，不写入磁盘、不调用升级命令")
     p.add_argument("--from", dest="from_version", default=None, help="配合 --changelog 指定起始版本（严格大于该版本）")
     p.add_argument("--to", dest="to_version", default=None, help="配合 --changelog 指定截止版本（小于等于该版本）")

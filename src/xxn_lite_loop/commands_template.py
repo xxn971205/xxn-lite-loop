@@ -74,13 +74,15 @@ def cmd_design_check(args: argparse.Namespace) -> int:
     file_path = Path(args.file)
     content = file_path.read_text(encoding="utf-8")
     expected_repos = _split_csv(getattr(args, "repos", None)) or None
-    report = validate_design_doc(content, expected_repos=expected_repos)
+    tier = getattr(args, "tier", "定型")
+    report = validate_design_doc(content, expected_repos=expected_repos, tier=tier)
     full_h, d_h, t_h = compute_design_hashes(content)
     prompt = build_missing_design_prompt(report)
 
     payload: dict[str, Any] = {
         "ok": report.ok,
         "file": str(file_path),
+        "tier": tier,
         "missing": list(report.missing),
         "hashes": {"hash": full_h, "design_hash": d_h, "te_hash": t_h},
         "validation": report.to_dict(),
@@ -233,7 +235,7 @@ def cmd_template(args: argparse.Namespace) -> int:
             text = file_path.read_text(encoding="utf-8")
             meta["file"] = str(file_path)
             if name == "design":
-                report = validate_design_doc(text, allow_template_placeholders=True)
+                report = validate_design_doc(text, allow_template_placeholders=True, tier="定型")
                 errors.extend(report.errors)
                 errors.extend(check_no_host_call_table(text))
             elif name == "brief":
@@ -307,7 +309,11 @@ def cmd_template(args: argparse.Namespace) -> int:
                     meta["source"] = tpl["source"]
                     meta["path"] = tpl["path"]
                     meta["mode"] = "template_check"
-                    if name == "bell":
+                    if name == "design":
+                        report = validate_design_doc(tpl["content"], allow_template_placeholders=True, tier="定型")
+                        errors.extend(report.errors)
+                        errors.extend(check_no_host_call_table(tpl["content"]))
+                    elif name == "bell":
                         errors.extend(validate_bell_message(tpl["content"].strip()))
                     elif name == "plan":
                         errors.extend(validate_plan_input(tpl["content"]))

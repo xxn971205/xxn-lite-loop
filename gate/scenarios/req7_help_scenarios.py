@@ -327,7 +327,8 @@ def scenario_req7_help_1(h: Harness) -> None:
     assert p_skills.returncode == 0, p_skills.stderr
     skills_pl = json.loads(p_skills.stdout)
     assert skills_pl["topic"] == "skills"
-    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 22
+    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 23
+    assert "fix-merge-conflicts" in {s["name"] for s in skills_pl["skills"]}
     _assert_help_contract(skills_pl, (h.dir, cold_root), "REQ7-HELP-1:skills-all")
 
     # Missing explicit issue fails closed (rc=1) with 0 writes

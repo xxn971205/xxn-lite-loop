@@ -297,12 +297,21 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertEqual(ov_skill["source"], "个人")
             self.assertEqual(Path(ov_skill["path"]), override.resolve())
 
-            # --skills returns all 22 skills.
+            rc_fmc, out_fmc, err_fmc = _run_loop_cli(["help", "--skill", "fix-merge-conflicts", "--json"], cwd=work, env_overrides=env)
+            self.assertEqual(rc_fmc, 0, err_fmc)
+            fmc_skill = json.loads(out_fmc)["skills"][0]
+            self.assertEqual(fmc_skill["source"], "默认")
+            self.assertEqual(
+                Path(fmc_skill["path"]),
+                (SKILLS_REPO_DIR / "fix-merge-conflicts" / "SKILL.md").resolve(),
+            )
+
+            # --skills returns all 23 skills.
             rc_all, out_all, err_all = _run_loop_cli(["help", "--skills", "--json"], cwd=work, env_overrides=env)
             self.assertEqual(rc_all, 0, err_all)
             all_skills = json.loads(out_all)["skills"]
             self.assertEqual(len(all_skills), len(ALL_BUNDLED_SKILLS))
-            self.assertEqual(len(all_skills), 22)
+            self.assertEqual(len(all_skills), 23)
 
             # Invalid/unknown skill returns rc=1.
             for bad in ("../how", "unknown-skill-xyz"):
@@ -522,8 +531,8 @@ class TestLoopHelpWizard(unittest.TestCase):
                 )
                 self.assertEqual(rc_sk2, 0, err_sk2)
                 p_sk2 = json.loads(out_sk2)
-                self.assertEqual(len(p_sk2["skills"]), 22)
-                self.assertIn("全部 22 个", p_sk2["plain_summary"])
+                self.assertEqual(len(p_sk2["skills"]), 23)
+                self.assertIn("全部 23 个", p_sk2["plain_summary"])
 
             # N2: --topic skills (without --skills) reports recommended count, not total catalog size.
             rc_ts, out_ts, err_ts = _run_loop_cli(

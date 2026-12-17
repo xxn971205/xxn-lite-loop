@@ -398,7 +398,7 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
                 for p in (REPO_ROOT / "src" / "xxn_lite_loop" / "skills").iterdir()
                 if p.is_dir() and (p / "SKILL.md").is_file() and p.name != installer.HELP_SKILL_NAME
             )
-            self.assertEqual(len(BUNDLED_MIT_SKILLS), 21)
+            self.assertEqual(len(BUNDLED_MIT_SKILLS), 22)
             self.assertEqual(sorted(BUNDLED_MIT_SKILLS), on_disk_helpers)
             for target_root in expected_dual:
                 self.assertTrue((target_root / "xxn-lite-loop" / "SKILL.md").is_file())
@@ -576,6 +576,7 @@ class TestLoopInstallCLI(unittest.TestCase):
 
             rc_h, out_h, _ = _run_installer(["--help"], env=env)
             self.assertEqual(rc_h, 0)
+            self.assertIn(f"额外注册随包 {len(BUNDLED_MIT_SKILLS)} 个辅助技能", out_h)
             self.assertEqual(check_no_host_or_model_binding(out_h, label="loop-install --help"), [])
 
             # Dry-run writes zero files and preserves legacy dirs

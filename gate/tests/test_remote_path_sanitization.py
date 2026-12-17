@@ -329,6 +329,8 @@ class TestSourceEliminations(unittest.TestCase):
                 repo_dir=repo_dir,
             )
             self.assertEqual(find_local_machine_path_leaks(body), [], f"Brief leaked local path:\n{body}")
+            self.assertIn("| 档位：定型", body.splitlines()[0])
+            self.assertNotIn("三档：直行 / 定型 / 实证", body)
             self.assertIn("`loop help --method common`", body)
             self.assertIn("`loop help --method delivery`", body)
             self.assertIn("<loop_home>/methods/", body)

@@ -37,6 +37,7 @@ _HEADING_SYNONYM_GROUPS: dict[str, tuple[str, ...]] = {
     "阶段拆分": ("阶段拆分", "实施计划", "开发拆分", "里程碑", "阶段规划", "拆解计划", "implementation plan", "milestones", "stages"),
     "涉及仓库": ("涉及仓库", "相关仓库", "代码仓库", "影响仓库", "仓库清单", "repositories", "repos"),
     "风险与待定问题": ("风险与待定问题", "风险", "待定问题", "开放问题", "风险与问题", "risks", "open questions"),
+    "__信任边界__": ("信任边界", "信任边界与明确不防", "安全边界", "trust boundary", "trust boundaries"),
 }
 _HEADING_SYNONYMS: dict[str, str] = {
     alias: canonical for canonical, aliases in _HEADING_SYNONYM_GROUPS.items() for alias in aliases
@@ -115,6 +116,7 @@ def convert_existing_design_doc(
     main_repo: str = "",
     repos: Sequence[str] | None = None,
     finalized_sections: Sequence[str] | None = None,
+    tier: str | None = None,
 ) -> DesignConversionResult:
     """5.8: Convert an existing PRD/design doc to standard 6-section format with zero content loss."""
     link_clean = (source_link or "").strip()
@@ -138,6 +140,7 @@ def convert_existing_design_doc(
     finalized_lower = {s.lower() for s in finalized_set}
 
     buckets: dict[str, list[str]] = {sec: [] for sec in REQUIRED_DESIGN_SECTIONS}
+    trust_boundary_parts: list[str] = []
     risk_parts: list[str] = []
     mapped_sections: list[str] = []
     unmapped_headings: list[str] = []
@@ -158,7 +161,14 @@ def convert_existing_design_doc(
         )
         formatted_body = f"> （已定稿原样引用）\n{body}" if is_finalized else body
 
-        if mapped in buckets:
+        if mapped == "__信任边界__":
+            if "范围" not in mapped_sections:
+                mapped_sections.append("范围")
+            if is_finalized and raw_h not in finalized_preserved:
+                finalized_preserved.append(raw_h)
+            if formatted_body:
+                trust_boundary_parts.append(formatted_body)
+        elif mapped in buckets:
             if mapped not in mapped_sections:
                 mapped_sections.append(mapped)
             if is_finalized and raw_h not in finalized_preserved:
@@ -175,6 +185,13 @@ def convert_existing_design_doc(
             if is_finalized and raw_h not in finalized_preserved:
                 finalized_preserved.append(raw_h)
             risk_parts.append(f"### 原文归入：{raw_h}\n{formatted_body}".strip())
+
+    if trust_boundary_parts:
+        combined_tb = "\n\n".join(trust_boundary_parts).strip()
+        if any(re.search(r"(?m)^###\s+信任边界与明确不防\b", part) for part in buckets["范围"]):
+            buckets["范围"].append(combined_tb)
+        else:
+            buckets["范围"].append(f"### 信任边界与明确不防\n{combined_tb}")
 
     # Fill `涉及仓库` from CLI args ONLY if source doc didn't provide it
     repo_list: list[str] = []
@@ -202,7 +219,7 @@ def convert_existing_design_doc(
 
     converted_md = "\n\n".join(md_parts).rstrip() + "\n"
     expected_repos_arg = repo_list or None
-    validation = validate_design_doc(converted_md, expected_repos=expected_repos_arg)
+    validation = validate_design_doc(converted_md, expected_repos=expected_repos_arg, tier=tier)
     missing_prompt = build_missing_design_prompt(validation)
     full_h, d_h, t_h = compute_design_hashes(converted_md)
 
@@ -252,6 +269,7 @@ def split_oversized_design_doc(
     max_chars: int,
     detail_link: str,
     expected_repos: Sequence[str] | None = None,
+    tier: str | None = None,
 ) -> OversizedDesignSplit:
     """5.8: When design exceeds platform length limit, keep 6 required sections + detail link in issue body
     and move optional/extra sections to a companion baseline-branch document."""
@@ -268,7 +286,7 @@ def split_oversized_design_doc(
             companion_doc="",
             moved_sections=[],
             detail_link=link_clean,
-            validation=validate_design_doc(content, expected_repos=expected_repos),
+            validation=validate_design_doc(content, expected_repos=expected_repos, tier=tier),
         )
 
     preamble, ordered_sections = parse_markdown_sections_ordered(content)
@@ -297,7 +315,7 @@ def split_oversized_design_doc(
     kept_parts.extend(required_blocks)
 
     issue_body = "\n\n".join(kept_parts).rstrip() + "\n"
-    validation = validate_design_doc(issue_body, expected_repos=expected_repos)
+    validation = validate_design_doc(issue_body, expected_repos=expected_repos, tier=tier)
     if len(issue_body) > max_chars:
         raise ValidationError(
             f"迁出非必填章节（{moved_sections}）后精简正文仍为 {len(issue_body)} 字符，超过上限 {max_chars}"
@@ -369,6 +387,7 @@ def prepare_design_submission(
     detail_link: str | None = None,
     companion_out: str | None = None,
     cwd: str | Path | None = None,
+    tier: str | None = None,
 ) -> PreparedDesignSubmission:
     """Apply optional oversized split, resolve upgrade-safe hashes, and validate design doc (pure, zero disk writes)."""
     final_content = content
@@ -384,6 +403,7 @@ def prepare_design_submission(
             max_chars=max_chars,
             detail_link=link_clean,
             expected_repos=expected_repos,
+            tier=tier,
         )
         if sp.was_split:
             final_content = sp.issue_body
@@ -400,7 +420,7 @@ def prepare_design_submission(
             }
 
     full_hash, d_hash, t_hash = resolve_design_hashes(final_content, prev_design=prev_design)
-    report = validate_design_doc(final_content, expected_repos=expected_repos)
+    report = validate_design_doc(final_content, expected_repos=expected_repos, tier=tier)
     return PreparedDesignSubmission(
         content=final_content,
         full_hash=full_hash,

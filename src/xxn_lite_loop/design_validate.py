@@ -72,9 +72,16 @@ _TEMPLATE_PLACEHOLDER_SENTENCES: frozenset[str] = frozenset({
     "一句话说明本需求要解决什么问题、面向谁使用以及核心价值。", "明确列出本次纳入交付的核心改动与能力",
     "明确列出本次不包含的范围与边界，防止蔓延", "写出可客观验证的第一条业务或技术验收标准",
     "执行关键操作或输入典型数据", "输出符合预期且无报错",
+    "外部不可信或易变输入（必须校验与隔离）：明确列出外部用户输入、接口回调或并发争用等需防御的边界",
+    "受信任本地环境（明确不防）：明确列出单用户本机运行态等无需过度防御的假设边界",
 })
 _TEMPLATE_TE_EXAMPLE = ("核心主路径", "执行关键操作或输入典型数据", "输出符合预期且无报错")
 _TEMPLATE_STAGE_EXAMPLE = ("完成核心实现与自测", "单测通过、独立评审无阻塞")
+VALID_DESIGN_TIERS: tuple[str, ...] = ("直行", "定型", "实证")
+_STRICT_DESIGN_TIERS: frozenset[str] = frozenset({"定型", "实证"})
+_REVIEW_DEPTH_PLACEHOLDERS: frozenset[str] = frozenset({
+    "写明命中的高危面", "命中的高危面", "高危面说明", "非空高危面说明", "写明高危面",
+})
 _TE_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "编号": ("编号", "id", "te"), "场景": ("场景", "测试场景", "scenario"),
     "输入或步骤": ("输入或步骤", "输入", "步骤", "前置条件", "input", "steps"),
@@ -85,6 +92,7 @@ _TE_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
 _STAGE_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "编号": ("编号", "id", "阶段", "stage"), "任务": ("任务", "工作内容", "task"),
     "完成判定": ("完成判定", "判定", "验收", "donewhen"), "仓库": ("仓库", "涉及仓库", "repo", "repos"),
+    "评审深度": ("评审深度", "评审级别", "reviewdepth"),
 }
 
 _FORBIDDEN_HOST_TOKENS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -106,7 +114,7 @@ _TE_LABELS: tuple[str, ...] = (
     "在哪测", "测试环境", "环境", "对应 AC", "对应",
 )
 
-_STAGE_LABELS: tuple[str, ...] = ("任务", "完成判定", "判定", "涉及仓库", "仓库")
+_STAGE_LABELS: tuple[str, ...] = ("任务", "完成判定", "判定", "涉及仓库", "仓库", "评审深度")
 
 
 @dataclass(frozen=True)
@@ -290,9 +298,19 @@ def resolve_design_hashes(
 
 def _is_placeholder(text: str, *, allow_template_placeholders: bool = False) -> bool:
     cleaned = re.sub(r"^[>\s*-+•·]+", "", text or "").strip()
-    if not cleaned or _PLACEHOLDER_RE.fullmatch(cleaned):
+    if not cleaned:
         return True
-    return not allow_template_placeholders and cleaned in _TEMPLATE_PLACEHOLDER_SENTENCES
+    plain = re.sub(r"[*_`~]+", "", cleaned).strip()
+    if not plain or _PLACEHOLDER_RE.fullmatch(cleaned) or _PLACEHOLDER_RE.fullmatch(plain):
+        return True
+    if not allow_template_placeholders and (
+        cleaned in _TEMPLATE_PLACEHOLDER_SENTENCES or plain in _TEMPLATE_PLACEHOLDER_SENTENCES
+    ):
+        return True
+    return False
+
+
+_FINALIZED_QUOTE_MARKER_RE = re.compile(r"^[>\s]*[（(]已定稿原样引用[）)]\s*$")
 
 
 def _map_pipe_columns(
@@ -301,10 +319,11 @@ def _map_pipe_columns(
     default_map = {name: i for i, name in enumerate(default_order)}
     if len(cells) != len(default_order):
         return default_map, f"「{section_name}」表头必须为 {len(default_order)} 列（{'/'.join(default_order)}），收到 {len(cells)} 列"
+    allowed_roles = set(default_order)
     matched: dict[str, int] = {}
     for idx, raw in enumerate(cells):
         norm = re.sub(r"[\s*_`~：:]+", "", raw).lower()
-        role = next((r for r, keys in aliases.items() if norm in keys), None)
+        role = next((r for r, keys in aliases.items() if r in allowed_roles and norm in keys), None)
         if role is None:
             continue
         if role in matched:
@@ -312,8 +331,8 @@ def _map_pipe_columns(
         matched[role] = idx
     if not matched:
         return default_map, None
-    if len(matched) < len(default_order):
-        miss = [r for r in default_order if r not in matched]
+    miss = [r for r in default_order if r not in matched]
+    if miss:
         return default_map, f"「{section_name}」表头缺少或无法识别必需列：{miss}"
     return matched, None
 
@@ -343,21 +362,67 @@ def _is_pipe_separator(cells: list[str]) -> bool:
     return bool(cells) and all(bool(_PIPE_SEP_CELL_RE.fullmatch(c.strip())) for c in cells)
 
 
-def _structured_label_pattern(labels: Sequence[str]) -> re.Pattern[str]:
+def _find_structured_label_spans(text: str, labels: Sequence[str]) -> list[tuple[int, int, str, str]]:
+    """Find ordered `(start, end, label, value)` spans, respecting `(...)`/`（...）` when scanning terminators."""
     ordered = sorted(labels, key=len, reverse=True)
     joined = "|".join(re.escape(lb) for lb in ordered)
-    return re.compile(rf"({joined})\s*[:：]\s*(.*?)(?=(?:[。；;\n]|(?:{joined})\s*[:：]|\Z))")
+    start_re = re.compile(rf"({joined})\s*[:：]\s*")
+    spans: list[tuple[int, int, str, str]] = []
+    n = len(text)
+    pos = 0
+    while pos < n:
+        m = start_re.search(text, pos)
+        if not m:
+            break
+        label = m.group(1)
+        val_start = m.end()
+        i = val_start
+        paren_depth = 0
+        while i < n:
+            ch = text[i]
+            if ch == "\n":
+                break
+            if ch in "（(":
+                paren_depth += 1
+                i += 1
+                continue
+            if ch in "）)":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                i += 1
+                continue
+            if paren_depth == 0:
+                if ch in "。；;":
+                    break
+                if start_re.match(text, i) is not None:
+                    break
+            i += 1
+        val = text[val_start:i].strip(" ，,。；;")
+        spans.append((m.start(), i, label, val))
+        pos = i
+    return spans
 
 
 def _extract_structured_labels(text: str, labels: Sequence[str]) -> list[tuple[str, str]]:
     """Extract ordered `(label, value)` pairs for `标签：值` patterns in a list item."""
-    pat = _structured_label_pattern(labels)
-    return [(m.group(1), m.group(2).strip(" ，,。；;")) for m in pat.finditer(text)]
+    return [(label, val) for _, _, label, val in _find_structured_label_spans(text, labels)]
 
 
 def _strip_structured_labels(text: str, labels: Sequence[str]) -> str:
     """Remove all matched `标签：值` spans (including empty/placeholder ones) so fallback checks only inspect unlabeled clauses."""
-    return _structured_label_pattern(labels).sub(" ", text)
+    spans = _find_structured_label_spans(text, labels)
+    if not spans:
+        return text
+    parts: list[str] = []
+    pos = 0
+    for start, end, _, _ in spans:
+        if start > pos:
+            parts.append(text[pos:start])
+        parts.append(" ")
+        pos = max(pos, end)
+    if pos < len(text):
+        parts.append(text[pos:])
+    return "".join(parts)
 
 
 def _check_structured_labels(text: str, labels: Sequence[str], item_tag: str, errors: list[str]) -> tuple[bool, dict[str, str]]:
@@ -373,13 +438,44 @@ def _check_structured_labels(text: str, labels: Sequence[str], item_tag: str, er
     return ok, valid_map
 
 
+def _validate_review_depth(raw_val: str, *, allow_template_placeholders: bool = False) -> str | None:
+    val = re.sub(r"[*_`~]", "", (raw_val or "")).strip()
+    if not val:
+        return "缺少「评审深度」（仅允许「标准独立实证」或「高危追加深审（<非空高危面说明>）」）"
+    if val == "标准独立实证":
+        return None
+    if val.startswith("高危追加深审"):
+        rest = val[len("高危追加深审") :].strip()
+        if len(rest) >= 2 and rest[0] in "（(" and rest[-1] in "）)":
+            depth = 0
+            balanced_outer = True
+            for idx, ch in enumerate(rest):
+                if ch in "（(":
+                    depth += 1
+                elif ch in "）)":
+                    depth -= 1
+                    if depth < 0 or (depth == 0 and idx != len(rest) - 1):
+                        balanced_outer = False
+                        break
+            if balanced_outer and depth == 0:
+                inner = rest[1:-1].strip()
+                if (
+                    not inner
+                    or _is_placeholder(inner, allow_template_placeholders=allow_template_placeholders)
+                    or (not allow_template_placeholders and inner in _REVIEW_DEPTH_PLACEHOLDERS)
+                ):
+                    return f"「评审深度」高危追加深审缺少具体高危面说明：{raw_val!r}"
+                return None
+    return f"「评审深度」取值非法：{raw_val!r}（仅允许「标准独立实证」或「高危追加深审（<非空高危面说明>）」）"
+
+
 def _stage_list_item_has_task(rest: str, valid_labels: dict[str, str]) -> bool:
     """Return True if a `阶段拆分` list item provides a non-empty, non-placeholder task description."""
     if "任务" in valid_labels:
         return True
     if re.search(r"任务\s*[:：]", rest):
         return False
-    rem = _strip_structured_labels(rest, ("完成判定", "判定", "涉及仓库", "仓库"))
+    rem = _strip_structured_labels(rest, ("完成判定", "判定", "涉及仓库", "仓库", "评审深度"))
     rem = re.sub(r"^\s*(?:阶段\s*)?\d+(?:\.\d+)?(?:\s*[。，,、；;：:|\-]\s*|\s+|$)", "", rem)
     rem = _REPO_PATH_RE.sub("", _URL_RE.sub("", rem))
     rem = rem.strip(" ，,。；;：:|\t-/")
@@ -430,8 +526,13 @@ def validate_design_doc(
     *,
     expected_repos: Sequence[str] | None = None,
     allow_template_placeholders: bool = False,
+    tier: str | None = None,
 ) -> DesignValidationReport:
     """Deeply validate 5.8's 6 required sections, bidirectional AC<->TE coverage, IDs, tables, and repos."""
+    if tier is not None and tier not in VALID_DESIGN_TIERS:
+        raise ValidationError(f"非法设计档位 tier={tier!r}（仅允许 None / 直行 / 定型 / 实证）")
+    strict_tier = tier in _STRICT_DESIGN_TIERS
+
     def _is_ph(val: str) -> bool:
         return _is_placeholder(val, allow_template_placeholders=allow_template_placeholders)
 
@@ -441,7 +542,11 @@ def validate_design_doc(
 
     # 1. 需求目标
     goal = sections.get("需求目标", "").strip()
-    goal_lines = [ln.strip() for ln, inf in _iter_fenced_lines(goal) if not inf and ln.strip()]
+    goal_lines = [
+        ln.strip()
+        for ln, inf in _iter_fenced_lines(goal)
+        if not inf and ln.strip() and not _FINALIZED_QUOTE_MARKER_RE.fullmatch(ln.strip())
+    ]
     if not goal_lines or all(_is_ph(ln) for ln in goal_lines):
         missing.append("需求目标")
         errors.append("缺少有效的「需求目标」（不能为空或纯占位符）")
@@ -462,6 +567,7 @@ def validate_design_doc(
 
     has_do = "做" in sub_blocks
     has_dont = "不做" in sub_blocks
+    has_trust_boundary = "信任边界与明确不防" in sub_blocks
     do_items: list[str] = []
     if has_do:
         for ln, inf in sub_blocks["做"]:
@@ -470,7 +576,19 @@ def validate_design_doc(
             lm = _LIST_ITEM_RE.match(ln)
             if lm and not _is_ph(lm.group(1)):
                 do_items.append(lm.group(1).strip())
-    if not scope or not has_do or not has_dont or len(do_items) < 1:
+    trust_items: list[str] = []
+    if has_trust_boundary:
+        for ln, inf in sub_blocks["信任边界与明确不防"]:
+            if inf or not ln.strip() or _FINALIZED_QUOTE_MARKER_RE.fullmatch(ln.strip()):
+                continue
+            lm = _LIST_ITEM_RE.match(ln)
+            candidate = lm.group(1).strip() if lm else ln.strip()
+            if candidate and not _is_ph(candidate):
+                trust_items.append(candidate)
+    scope_ok = bool(scope) and has_do and has_dont and len(do_items) >= 1
+    if strict_tier and (not has_trust_boundary or len(trust_items) < 1):
+        scope_ok = False
+    if not scope_ok:
         missing.append("范围")
         if not scope:
             errors.append("缺少「范围」章节")
@@ -481,6 +599,11 @@ def validate_design_doc(
                 errors.append("「范围 / ### 做」至少需要 1 条非空列表项")
             if not has_dont:
                 errors.append("「范围」缺少「### 不做」子章节")
+            if strict_tier:
+                if not has_trust_boundary:
+                    errors.append("「范围」缺少「### 信任边界与明确不防」子章节（定型/实证档必填）")
+                elif len(trust_items) < 1:
+                    errors.append("「范围 / ### 信任边界与明确不防」至少需要 1 条非空非占位说明（定型/实证档必填）")
 
     # 3. 验收标准
     ac_sec = sections.get("验收标准", "")
@@ -683,8 +806,10 @@ def validate_design_doc(
         stage_ok = False
         errors.append("缺少「阶段拆分」章节")
     else:
-        s_default_cols = ("编号", "任务", "完成判定", "仓库")
-        s_col_map = {name: i for i, name in enumerate(s_default_cols)}
+        s_cols_4 = ("编号", "任务", "完成判定", "仓库")
+        s_cols_5 = ("编号", "任务", "完成判定", "仓库", "评审深度")
+        s_active_cols: tuple[str, ...] = s_cols_5 if strict_tier else s_cols_4
+        s_col_map = {name: i for i, name in enumerate(s_active_cols)}
         seen_s_header = False
         for ln, inf in _iter_fenced_lines(split_sec):
             if inf or not ln.strip():
@@ -700,15 +825,35 @@ def validate_design_doc(
                 first_has_s = bool(_STAGE_ID_RE.search(cells[0])) if cells else False
                 if not first_has_s and not seen_s_header:
                     seen_s_header = True
-                    s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_default_cols, "阶段拆分")
+                    if strict_tier:
+                        s_active_cols = s_cols_5
+                        s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_cols_5, "阶段拆分")
+                    elif len(cells) == 5:
+                        s_active_cols = s_cols_5
+                        s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_cols_5, "阶段拆分")
+                    elif len(cells) == 4:
+                        s_active_cols = s_cols_4
+                        s_col_map, hdr_err = _map_pipe_columns(cells, _STAGE_HEADER_ALIASES, s_cols_4, "阶段拆分")
+                    else:
+                        s_active_cols = s_cols_4
+                        s_col_map = {name: i for i, name in enumerate(s_cols_4)}
+                        hdr_err = f"「阶段拆分」表头必须为 4 列或 5 列（编号/任务/完成判定/仓库[/评审深度]），收到 {len(cells)} 列"
                     if hdr_err:
                         stage_ok = False
                         errors.append(hdr_err)
                     continue
-                if len(cells) != 4:
+                if not seen_s_header:
+                    if strict_tier:
+                        s_active_cols = s_cols_5
+                    elif len(cells) == 5:
+                        s_active_cols = s_cols_5
+                    else:
+                        s_active_cols = s_cols_4
+                    s_col_map = {name: i for i, name in enumerate(s_active_cols)}
+                if len(cells) != len(s_active_cols):
                     stage_ok = False
                     errors.append(
-                        f"「阶段拆分」表格行必须为 4 列（编号/任务/完成判定/仓库），收到 {len(cells)} 列：{s}"
+                        f"「阶段拆分」表格行必须为 {len(s_active_cols)} 列（{'/'.join(s_active_cols)}），收到 {len(cells)} 列：{s}"
                     )
                     continue
                 s_id_col = s_col_map["编号"]
@@ -722,11 +867,19 @@ def validate_design_doc(
                 if not allow_template_placeholders and (cells[s_col_map["任务"]], cells[s_col_map["完成判定"]]) == _TEMPLATE_STAGE_EXAMPLE:
                     stage_ok = False
                     errors.append(f"阶段拆分 {sid} 仍为模板示例占位内容，请替换为具体任务与完成判定")
-                for col_name in s_default_cols:
+                for col_name in s_active_cols:
                     idx_c = s_col_map[col_name]
                     if not cells[idx_c] or _is_ph(cells[idx_c]):
                         stage_ok = False
                         errors.append(f"阶段拆分 {sid} 缺少「{col_name}」列内容")
+                if "评审深度" in s_col_map:
+                    rd_err = _validate_review_depth(
+                        cells[s_col_map["评审深度"]],
+                        allow_template_placeholders=allow_template_placeholders,
+                    )
+                    if rd_err:
+                        stage_ok = False
+                        errors.append(f"阶段拆分 {sid} {rd_err}")
             else:
                 lm = _LIST_ITEM_RE.match(ln)
                 if not lm:
@@ -760,6 +913,22 @@ def validate_design_doc(
                 if not has_done_when or not has_repo:
                     stage_ok = False
                     errors.append(f"阶段拆分 {sid} 列表项必须写明完成判定及涉及仓库")
+                review_depth_vals = [
+                    val for lbl, val in _extract_structured_labels(rest, _STAGE_LABELS)
+                    if lbl == "评审深度" and val and not _is_placeholder(val)
+                ]
+                if review_depth_vals:
+                    for rd_val in review_depth_vals:
+                        rd_err = _validate_review_depth(
+                            rd_val,
+                            allow_template_placeholders=allow_template_placeholders,
+                        )
+                        if rd_err:
+                            stage_ok = False
+                            errors.append(f"阶段拆分 {sid} {rd_err}")
+                elif strict_tier and not re.search(r"评审深度\s*[:：]", rest):
+                    stage_ok = False
+                    errors.append(f"阶段拆分 {sid} 列表项缺少「评审深度」（定型/实证档必填）")
 
         if not stage_ids_all:
             stage_ok = False
