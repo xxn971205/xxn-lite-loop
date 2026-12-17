@@ -14,27 +14,49 @@ jobs:
     name: Detect Changes
     runs-on: ubuntu-latest
     outputs:
+      tier: ${{ steps.detect.outputs.tier }}
       engine: ${{ steps.detect.outputs.engine }}
+      packaging: ${{ steps.detect.outputs.packaging }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Detect engine changes
+      - name: Detect tier, engine, and packaging changes
         id: detect
         shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
         run: |
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF}" ] && [ "${GITHUB_BASE_REF}" != "main" ]; then
+            tier="loop"
+          else
+            tier="full"
+          fi
+          echo "tier=${tier}" >> "$GITHUB_OUTPUT"
+
+          if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
+            echo "packaging=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          files="$(git diff --name-only HEAD^1 HEAD)"
+
+          files="$(git -c core.quotepath=false diff --no-renames --name-only HEAD^1 HEAD)"
           printf '%s\n' "$files"
+
           engine_files="$(grep -Ev '^src/xxn_lite_loop/__init__\.py$' <<< "$files" || true)"
-          if grep -Eq '^(src/|gate/checker/|gate/scenarios/|gate/exhaustive/|gate/run\.py$|gate/unit_runner\.py$|gate/health_gate\.py$|\.github/workflows/ci\.yml$)' <<< "$engine_files"; then
+          if grep -Eq '^(src/|gate/checker/|gate/scenarios/|gate/exhaustive/|gate/run\.py$|gate/unit_runner\.py$|gate/cli_worker\.py$|gate/health_gate\.py$|\.github/workflows/ci\.yml$)' <<< "$engine_files"; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
           else
             echo "engine=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if grep -Eq '^(install\.sh$|install\.ps1$|pyproject\.toml$|uv\.lock$|\.python-version$|\.gitignore$|\.gitattributes$|SKILL\.md$|README\.md$|CHANGELOG\.md$|src/xxn_lite_loop/(__init__\.py$|installer\.py$|update_check\.py$|skills_catalog\.py$|skills/|hooks/|methods/|templates/|schemas/|assets/)|gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL\.md$|\.github/workflows/ci\.yml$)' <<< "$files"; then
+            echo "packaging=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "packaging=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Verify health-check policy (trusted base)
@@ -42,10 +64,11 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           HEAD_SHA="$(git rev-parse HEAD)"
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
             BASE_SHA="$(git rev-parse HEAD^1)"
             SCRIPT="gate/health_gate.py"
             TMP_SCRIPT=""
@@ -69,14 +92,67 @@ jobs:
               --event "${GITHUB_EVENT_NAME}"
           fi
 
-  fast-gate:
-    name: Fast Gate (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+  fast-gate-macos:
+    name: Fast Gate (macos-latest)
+    needs: [changes]
+    if: needs.changes.outputs.tier == 'full'
+    runs-on: macos-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [macos-latest, windows-latest]
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Verify loop CLI entrypoint
+        run: uv run --locked loop --help
+
+      - name: Run fast gate
+        run: uv run --locked python gate/run.py fast
+
+  fast-gate-windows:
+    name: Fast Gate (windows-latest)
+    needs: [changes]
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Verify loop CLI entrypoint
+        run: uv run --locked loop --help
+
+      - name: Run fast gate
+        run: uv run --locked python gate/run.py fast
+
+  fast-gate-ubuntu:
+    name: Fast Gate (ubuntu-latest)
+    needs: [changes]
+    if: needs.changes.outputs.tier == 'loop'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -101,12 +177,14 @@ jobs:
 
   wheel-cleanroom:
     name: Wheel Cleanroom Cold Install (${{ matrix.os }})
+    needs: [changes, fast-gate-macos]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && ((needs.changes.outputs.tier == 'full' && needs.fast-gate-macos.result == 'success') || (needs.changes.outputs.tier == 'loop' && needs.changes.outputs.packaging == 'true' && needs.fast-gate-macos.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJson(needs.changes.outputs.tier == 'full' && '["macos-latest"]' || '["ubuntu-latest"]') }}
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -124,7 +202,6 @@ jobs:
         run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"
 
       - name: Stage cleanroom bundle outside source tree (POSIX)
-        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -136,21 +213,7 @@ jobs:
           cp gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md "$STAGE/"
           cp -R src/xxn_lite_loop/skills "$STAGE/src/xxn_lite_loop/skills"
 
-      - name: Stage cleanroom bundle outside source tree (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $stage = Join-Path $env:RUNNER_TEMP "cleanroom-bundle"
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage "src\xxn_lite_loop") | Out-Null
-          Copy-Item (Join-Path $env:RUNNER_TEMP "dist-wheel\xxn_lite_loop-4.0.0-*.whl") $stage
-          Copy-Item install.ps1, SKILL.md, README.md $stage
-          Copy-Item "gate\tests\fixtures\legacy_loop_help_v3_0_0_SKILL.md" $stage
-          Copy-Item -Recurse "src\xxn_lite_loop\skills" (Join-Path $stage "src\xxn_lite_loop\skills")
-
       - name: Cold-install and verify outside source tree without system python3 (POSIX)
-        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -297,8 +360,41 @@ jobs:
           loop init --repo-dir "$DEMO_REPO" --dry-run --json | grep -Fq '"noop": true'
           loop config check --repo-dir "$DEMO_REPO" --json | grep -Fq '"ok": true'
 
+  wheel-cleanroom-windows:
+    name: Wheel Cleanroom Cold Install (windows-latest)
+    needs: [changes]
+    if: needs.changes.outputs.tier == 'full'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install uv-managed Python
+        run: uv python install
+
+      - name: Build 4.0.0 wheel
+        run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"
+
+      - name: Stage cleanroom bundle outside source tree (Windows)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stage = Join-Path $env:RUNNER_TEMP "cleanroom-bundle"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "src\xxn_lite_loop") | Out-Null
+          Copy-Item (Join-Path $env:RUNNER_TEMP "dist-wheel\xxn_lite_loop-4.0.0-*.whl") $stage
+          Copy-Item install.ps1, SKILL.md, README.md $stage
+          Copy-Item "gate\tests\fixtures\legacy_loop_help_v3_0_0_SKILL.md" $stage
+          Copy-Item -Recurse "src\xxn_lite_loop\skills" (Join-Path $stage "src\xxn_lite_loop\skills")
+
       - name: Cold-install and verify outside source tree without system python3 (Windows)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -451,6 +547,31 @@ jobs:
           $ini2 = (& loop init --repo-dir $demoRepo --dry-run --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $ini2.Contains('"noop": true')) { throw "init re-entry dry-run noop failed: $ini2" }
           $chk1 = (& loop config check --repo-dir $demoRepo --json | Out-String); if ($LASTEXITCODE -ne 0 -or -not $chk1.Contains('"ok": true')) { throw "config check repo failed: $chk1" }
 
+  full-gate-scenarios-macos:
+    name: Full Gate - Scenarios (macos-latest)
+    needs: [changes, wheel-cleanroom]
+    if: ${{ !cancelled() && needs.changes.outputs.tier == 'full' && needs.changes.outputs.engine == 'true' && needs.changes.result == 'success' && needs.wheel-cleanroom.result == 'success' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Install Python
+        run: uv python install
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Run non-core scenarios gate
+        run: uv run --locked python gate/run.py --lane noncore-scenarios
+
   full-gate-scenarios:
     name: Full Gate - Scenarios (${{ matrix.os }})
     needs: [changes]
@@ -460,7 +581,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: ${{ fromJson(needs.changes.outputs.tier == 'full' && '["windows-latest"]' || '["ubuntu-latest"]') }}
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -482,8 +603,8 @@ jobs:
 
   full-gate-exhaustive:
     name: Full Gate - Exhaustive (ubuntu-latest)
-    needs: changes
-    if: needs.changes.outputs.engine == 'true'
+    needs: [changes]
+    if: needs.changes.outputs.tier == 'full' && needs.changes.outputs.engine == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -509,28 +630,103 @@ jobs:
   ci-result:
     name: CI Result
     if: always()
-    needs: [changes, fast-gate, wheel-cleanroom, full-gate-scenarios, full-gate-exhaustive]
+    needs: [changes, fast-gate-macos, fast-gate-windows, fast-gate-ubuntu, wheel-cleanroom, wheel-cleanroom-windows, full-gate-scenarios-macos, full-gate-scenarios, full-gate-exhaustive]
     runs-on: ubuntu-latest
     steps:
-      - name: Require every needed job to succeed (or be skipped only when engine unchanged)
+      - name: Verify fail-closed tier truth table across all upstream jobs
         shell: bash
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          TIER: ${{ needs.changes.outputs.tier }}
+          ENGINE: ${{ needs.changes.outputs.engine }}
+          PACKAGING: ${{ needs.changes.outputs.packaging }}
+          FAST_MACOS: ${{ needs.fast-gate-macos.result }}
+          FAST_WINDOWS: ${{ needs.fast-gate-windows.result }}
+          FAST_UBUNTU: ${{ needs.fast-gate-ubuntu.result }}
+          WHEEL_POSIX: ${{ needs.wheel-cleanroom.result }}
+          WHEEL_WINDOWS: ${{ needs.wheel-cleanroom-windows.result }}
+          SCENARIOS_MACOS: ${{ needs.full-gate-scenarios-macos.result }}
+          SCENARIOS_OTHER: ${{ needs.full-gate-scenarios.result }}
+          EXHAUSTIVE: ${{ needs.full-gate-exhaustive.result }}
         run: |
-          echo "engine=${{ needs.changes.outputs.engine }} changes=${{ needs.changes.result }} fast-gate=${{ needs.fast-gate.result }} wheel-cleanroom=${{ needs.wheel-cleanroom.result }}"
-          echo "full-gate-scenarios=${{ needs.full-gate-scenarios.result }} full-gate-exhaustive=${{ needs.full-gate-exhaustive.result }}"
-          for r in "${{ needs.changes.result }}" "${{ needs.fast-gate.result }}" "${{ needs.wheel-cleanroom.result }}"; do
-            if [ "$r" != "success" ]; then
-              echo "ERROR: required core CI job did not succeed (result=$r)" >&2
+          set -euo pipefail
+          echo "event=${GITHUB_EVENT_NAME} base_ref=${GITHUB_BASE_REF} tier=${TIER} engine=${ENGINE} packaging=${PACKAGING} changes=${CHANGES_RESULT}"
+          echo "fast_macos=${FAST_MACOS} fast_windows=${FAST_WINDOWS} fast_ubuntu=${FAST_UBUNTU} wheel_posix=${WHEEL_POSIX} wheel_windows=${WHEEL_WINDOWS} scenarios_macos=${SCENARIOS_MACOS} scenarios_other=${SCENARIOS_OTHER} exhaustive=${EXHAUSTIVE}"
+
+          if [ "${CHANGES_RESULT}" != "success" ]; then
+            echo "ERROR: changes job did not succeed (result=${CHANGES_RESULT})" >&2
+            exit 1
+          fi
+
+          case "${TIER}" in
+            full|loop) ;;
+            *)
+              echo "ERROR: invalid or missing tier output (${TIER})" >&2
+              exit 1
+              ;;
+          esac
+          case "${ENGINE}" in
+            true|false) ;;
+            *)
+              echo "ERROR: invalid or missing engine output (${ENGINE})" >&2
+              exit 1
+              ;;
+          esac
+          case "${PACKAGING}" in
+            true|false) ;;
+            *)
+              echo "ERROR: invalid or missing packaging output (${PACKAGING})" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ] && [ -n "${GITHUB_BASE_REF}" ] && [ "${GITHUB_BASE_REF}" != "main" ]; then
+            expected_tier="loop"
+          else
+            expected_tier="full"
+          fi
+          if [ "${TIER}" != "${expected_tier}" ]; then
+            echo "ERROR: tier mismatch (tier=${TIER}, expected=${expected_tier}, event=${GITHUB_EVENT_NAME}, base_ref=${GITHUB_BASE_REF})" >&2
+            exit 1
+          fi
+
+          expect_result() {
+            local job="$1"
+            local actual="$2"
+            local expected="$3"
+            if [ "${actual}" != "${expected}" ]; then
+              echo "ERROR: job ${job} expected ${expected}, got ${actual} (tier=${TIER} engine=${ENGINE} packaging=${PACKAGING})" >&2
               exit 1
             fi
-          done
-          for r in "${{ needs.full-gate-scenarios.result }}" "${{ needs.full-gate-exhaustive.result }}"; do
-            if [ "${{ needs.changes.outputs.engine }}" = "true" ]; then
-              if [ "$r" != "success" ]; then
-                echo "ERROR: engine changed so full-gate job must succeed (result=$r)" >&2
-                exit 1
-              fi
-            elif [ "$r" != "success" ] && [ "$r" != "skipped" ]; then
-              echo "ERROR: full-gate job ended in unexpected state (result=$r)" >&2
-              exit 1
-            fi
-          done
+          }
+
+          engine_expected="skipped"
+          if [ "${ENGINE}" = "true" ]; then
+            engine_expected="success"
+          fi
+          packaging_expected="skipped"
+          if [ "${PACKAGING}" = "true" ]; then
+            packaging_expected="success"
+          fi
+
+          if [ "${TIER}" = "full" ]; then
+            expect_result "fast-gate-macos" "${FAST_MACOS}" "success"
+            expect_result "fast-gate-windows" "${FAST_WINDOWS}" "success"
+            expect_result "fast-gate-ubuntu" "${FAST_UBUNTU}" "skipped"
+            expect_result "wheel-cleanroom" "${WHEEL_POSIX}" "success"
+            expect_result "wheel-cleanroom-windows" "${WHEEL_WINDOWS}" "success"
+            expect_result "full-gate-scenarios-macos" "${SCENARIOS_MACOS}" "${engine_expected}"
+            expect_result "full-gate-scenarios" "${SCENARIOS_OTHER}" "${engine_expected}"
+            expect_result "full-gate-exhaustive" "${EXHAUSTIVE}" "${engine_expected}"
+          else
+            expect_result "fast-gate-macos" "${FAST_MACOS}" "skipped"
+            expect_result "fast-gate-windows" "${FAST_WINDOWS}" "success"
+            expect_result "fast-gate-ubuntu" "${FAST_UBUNTU}" "success"
+            expect_result "wheel-cleanroom" "${WHEEL_POSIX}" "${packaging_expected}"
+            expect_result "wheel-cleanroom-windows" "${WHEEL_WINDOWS}" "skipped"
+            expect_result "full-gate-scenarios-macos" "${SCENARIOS_MACOS}" "skipped"
+            expect_result "full-gate-scenarios" "${SCENARIOS_OTHER}" "${engine_expected}"
+            expect_result "full-gate-exhaustive" "${EXHAUSTIVE}" "skipped"
+          fi

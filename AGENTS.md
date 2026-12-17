@@ -20,8 +20,9 @@
 | --- | --- | --- |
 | 本地 `fast` | `uv run --locked python gate/run.py fast` | 日常开发快检（`boundary` + `unit` + `checker` + `core-scenarios`） |
 | 本地 `local` / `full` | `uv run --locked python gate/run.py local` / `full` | 按需自查与排障，不作为合并前置 |
-| PR CI | 每次 PR：`Fast Gate` + 双平台 wheel 洁净舱冷装；改动引擎路径（`src/`、`gate/checker/`、`gate/scenarios/`、`gate/exhaustive/`、`gate/run.py`，仅改 `src/xxn_lite_loop/__init__.py` 版本号除外）时追加 `Full Gate`（Scenarios + Exhaustive） | 在 `macos-latest` 与 `windows-latest` 执行；`CI Result` 汇总为唯一必过检查，合并前分支须与 `main` 同步，PR 验证即主干验证，合入后不再重跑 |
-| 手动 CI | `workflow_dispatch` | 改动 CI 自身，或需在任意分支复核全量时手动触发 |
+| `loop/**` PR CI | `pull_request`（目标分支非 `main`，`tier=loop`） | 每次在 `ubuntu-latest` 与 `windows-latest` 执行 `Fast Gate`；改动打包路径（`packaging=true`）时追加 `Wheel Cleanroom Cold Install (ubuntu-latest)`，改动引擎路径（`engine=true`）时追加 `Full Gate - Scenarios (ubuntu-latest)`；零 `macos-latest` 占用且不跑 `Full Gate - Exhaustive`，由 `CI Result` 按 `tier=loop` 真值表汇总放行 |
+| `main` PR CI | `pull_request`（目标分支为 `main`，`tier=full`） | 每次执行双平台 `Fast Gate` + 双平台 wheel 洁净舱冷装；改动引擎路径（`src/`、`gate/checker/`、`gate/scenarios/`、`gate/exhaustive/`、`gate/run.py`、`gate/unit_runner.py`、`gate/cli_worker.py`、`gate/health_gate.py`、`.github/workflows/ci.yml`，单独改动 `src/xxn_lite_loop/__init__.py` 除外）时追加双平台 `Full Gate - Scenarios` 与 `Full Gate - Exhaustive (ubuntu-latest)`；macOS 侧通过 `fast-gate-macos -> wheel-cleanroom -> full-gate-scenarios-macos` 显式单槽串行，Windows 与 Ubuntu 侧并行执行；`CI Result` 汇总为唯一必过检查，合并前分支须与 `main` 同步，PR 验证即主干验证，合入后不再重跑 |
+| 手动 CI | `workflow_dispatch`（强制 `tier=full`、`engine=true`、`packaging=true`） | 改动 CI 自身，或需在任意分支复核双平台全量与 macOS 单槽串行链路时手动触发 |
 
 - **日常 PR 推进节奏**：本地仅跑 `fast` 与改动定向单测（不与 CI 重复跑全量场景），并在本地独立分支/工作树完成非作者独立验证、修完阻断项后再一次性推送开 PR 触发双平台 CI，避免未验先推导致 CI 反复取消重跑。
 - **工程体检与「软途硬关」入口**：唯一规范见 `docs/testing-health-standard.md`，受保护基线见 `policy/health-check.json`，执行脚本见 `gate/health_gate.py`。日常 `gate/run.py fast` 尾部仅离线观测提醒；新业务需求启动前必跑 `uv run --locked python gate/health_gate.py check --target-issue <N> --milestone <vM.m>`，越线或取证不全返回 `2` 阻断；CI `changes` 作业运行受信基线 `verify-policy` 守护受保护文件。

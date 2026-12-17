@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -580,67 +582,475 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             gate_run.main(["fast", "--lane", "boundary"])
         self.assertEqual(ctx.exception.code, 2)
 
+    @staticmethod
+    def _extract_job_blocks(ci_text: str) -> dict[str, str]:
+        jobs_idx = ci_text.find("\njobs:\n")
+        if jobs_idx == -1:
+            raise AssertionError("missing top-level jobs: block in .github/workflows/ci.yml")
+        body = ci_text[jobs_idx + len("\njobs:\n") :]
+        lines = body.splitlines(keepends=True)
+        starts: list[tuple[str, int]] = []
+        offset = 0
+        for line in lines:
+            if line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
+                starts.append((line.strip()[:-1], offset))
+            offset += len(line)
+        blocks: dict[str, str] = {}
+        for idx, (key, start_off) in enumerate(starts):
+            end_off = starts[idx + 1][1] if idx + 1 < len(starts) else len(body)
+            header_end = body.find("\n", start_off) + 1
+            blocks[key] = body[header_end:end_off]
+        return blocks
+
+    @staticmethod
+    def _extract_step_run(job_block: str, step_name: str) -> str:
+        step_marker = f"      - name: {step_name}\n"
+        step_idx = job_block.find(step_marker)
+        if step_idx == -1:
+            raise AssertionError(f"missing step {step_name!r}")
+        run_marker = "\n        run: |\n"
+        run_idx = job_block.find(run_marker, step_idx)
+        if run_idx == -1:
+            raise AssertionError(f"missing multiline run block for step {step_name!r}")
+        rest = job_block[run_idx + len(run_marker) :]
+        collected: list[str] = []
+        for line in rest.splitlines(keepends=True):
+            if line.strip() == "" or line.startswith("          "):
+                collected.append(line)
+            else:
+                break
+        return textwrap.dedent("".join(collected))
+
     def test_ci_workflow_runs_once_on_pr_with_path_gated_full_gate(self) -> None:
-        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+        ci_text = ci_path.read_text(encoding="utf-8")
+        jobs = self._extract_job_blocks(ci_text)
 
-        def _job_block(job_key: str) -> str:
-            marker = f"\n  {job_key}:\n"
-            start = ci_text.find(marker)
-            self.assertNotEqual(start, -1, f"missing CI job {job_key}")
-            rest = ci_text[start + len(marker) :]
-            end = len(rest)
-            for idx, line in enumerate(rest.splitlines(keepends=True)):
-                if idx > 0 and line.startswith("  ") and not line.startswith("   ") and line.rstrip().endswith(":"):
-                    end = sum(len(l) for l in rest.splitlines(keepends=True)[:idx])
-                    break
-            return rest[:end]
+        # Top-level triggers and workflow-level concurrency only (never job-level concurrency)
+        self.assertNotIn("push:", ci_text)
+        self.assertIn("pull_request:", ci_text)
+        self.assertIn("workflow_dispatch:", ci_text)
+        self.assertEqual(ci_text.count("\nconcurrency:\n"), 1)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", ci_text)
+        for job_key, block in jobs.items():
+            self.assertNotIn("\n    concurrency:", block, f"job {job_key} must not use job-level concurrency")
+            self.assertIsNone(
+                re.search(r"^\s+if:\s*!", block, re.MULTILINE),
+                f"job {job_key} has bare YAML !tag expression in if:",
+            )
 
-        changes_block = _job_block("changes")
+        # Full YAML 1.2 parse check via Ruby Psych when available on POSIX
+        if os.name != "nt" and shutil.which("ruby"):
+            yaml_proc = subprocess.run(
+                ["ruby", "-ryaml", "-e", "YAML.load_file(ARGV[0])", str(ci_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(yaml_proc.returncode, 0, f"YAML parse failed: {yaml_proc.stderr}")
+
+        expected_job_keys = [
+            "changes",
+            "fast-gate-macos",
+            "fast-gate-windows",
+            "fast-gate-ubuntu",
+            "wheel-cleanroom",
+            "wheel-cleanroom-windows",
+            "full-gate-scenarios-macos",
+            "full-gate-scenarios",
+            "full-gate-exhaustive",
+            "ci-result",
+        ]
+        self.assertEqual(list(jobs.keys()), expected_job_keys)
+
+        # changes job: single source of truth for tier/engine/packaging + trusted base verify-policy
+        changes_block = jobs["changes"]
         self.assertIn("fetch-depth: 0", changes_block)
+        self.assertIn("tier: ${{ steps.detect.outputs.tier }}", changes_block)
+        self.assertIn("engine: ${{ steps.detect.outputs.engine }}", changes_block)
+        self.assertIn("packaging: ${{ steps.detect.outputs.packaging }}", changes_block)
+        self.assertIn("GITHUB_EVENT_NAME: ${{ github.event_name }}", changes_block)
+        self.assertIn("GITHUB_BASE_REF: ${{ github.base_ref }}", changes_block)
+        self.assertIn("git -c core.quotepath=false diff --no-renames --name-only HEAD^1 HEAD", changes_block)
         self.assertIn("gate/unit_runner\\.py$", changes_block)
+        self.assertIn("gate/cli_worker\\.py$", changes_block)
         self.assertIn("gate/health_gate\\.py$", changes_block)
         self.assertIn("\\.github/workflows/ci\\.yml$", changes_block)
+        self.assertIn("\\.gitignore$", changes_block)
+        self.assertIn("\\.gitattributes$", changes_block)
         self.assertIn('git show "${BASE_SHA}:gate/health_gate.py"', changes_block)
         self.assertIn("verify-policy", changes_block)
 
-        fast_block = _job_block("fast-gate")
-        self.assertNotIn("needs:", fast_block, "fast-gate must start concurrently without waiting on wheel-cleanroom")
-        self.assertIn("timeout-minutes: 15", fast_block)
-        self.assertIn("fail-fast: false", fast_block)
-        self.assertIn("uv run --locked python gate/run.py fast", fast_block)
+        detect_script = self._extract_step_run(changes_block, "Detect tier, engine, and packaging changes")
+        self.assertNotIn("${{", detect_script, "detect bash script must read inputs via env, not template interpolation")
+        self.assertIn("set -euo pipefail", detect_script)
+        verify_script = self._extract_step_run(changes_block, "Verify health-check policy (trusted base)")
+        self.assertNotIn("${{", verify_script, "verify-policy bash script must read inputs via env, not template interpolation")
 
-        scenarios_block = _job_block("full-gate-scenarios")
-        self.assertIn("needs: [changes]", scenarios_block)
-        self.assertNotIn("fast-gate", scenarios_block)
-        self.assertIn("if: needs.changes.outputs.engine == 'true'", scenarios_block)
-        self.assertIn("Full Gate - Scenarios (${{ matrix.os }})", scenarios_block)
-        self.assertIn("timeout-minutes: 45", scenarios_block)
-        self.assertIn("uv run --locked python gate/run.py --lane noncore-scenarios", scenarios_block)
+        # Fast Gate jobs: preserved health_gate.py names + top-level Run fast gate step
+        fast_macos = jobs["fast-gate-macos"]
+        self.assertIn("name: Fast Gate (macos-latest)", fast_macos)
+        self.assertIn("needs: [changes]", fast_macos)
+        self.assertIn("if: needs.changes.outputs.tier == 'full'", fast_macos)
+        self.assertIn("runs-on: macos-latest", fast_macos)
+        self.assertIn("timeout-minutes: 15", fast_macos)
+        self.assertIn("      - name: Run fast gate\n        run: uv run --locked python gate/run.py fast", fast_macos)
 
-        exhaustive_block = _job_block("full-gate-exhaustive")
-        self.assertIn("needs: changes", exhaustive_block)
-        self.assertIn("if: needs.changes.outputs.engine == 'true'", exhaustive_block)
-        self.assertIn("Full Gate - Exhaustive (ubuntu-latest)", exhaustive_block)
+        fast_windows = jobs["fast-gate-windows"]
+        self.assertIn("name: Fast Gate (windows-latest)", fast_windows)
+        self.assertIn("needs: [changes]", fast_windows)
+        self.assertNotIn("\n    if:", fast_windows)
+        self.assertIn("runs-on: windows-latest", fast_windows)
+        self.assertIn("timeout-minutes: 20", fast_windows)
+        self.assertIn("      - name: Run fast gate\n        run: uv run --locked python gate/run.py fast", fast_windows)
+
+        fast_ubuntu = jobs["fast-gate-ubuntu"]
+        self.assertIn("name: Fast Gate (ubuntu-latest)", fast_ubuntu)
+        self.assertIn("needs: [changes]", fast_ubuntu)
+        self.assertIn("if: needs.changes.outputs.tier == 'loop'", fast_ubuntu)
+        self.assertIn("runs-on: ubuntu-latest", fast_ubuntu)
+        self.assertIn("timeout-minutes: 15", fast_ubuntu)
+        self.assertIn("      - name: Run fast gate\n        run: uv run --locked python gate/run.py fast", fast_ubuntu)
+
+        # Wheel cleanroom: POSIX serialized behind fast-gate-macos; Windows runs in parallel
+        wheel_posix = jobs["wheel-cleanroom"]
+        self.assertIn("name: Wheel Cleanroom Cold Install (${{ matrix.os }})", wheel_posix)
+        self.assertIn("needs: [changes, fast-gate-macos]", wheel_posix)
+        self.assertIn("if: ${{ !cancelled() && needs.changes.result == 'success'", wheel_posix)
+        self.assertIn(
+            'os: ${{ fromJson(needs.changes.outputs.tier == \'full\' && \'["macos-latest"]\' || \'["ubuntu-latest"]\') }}',
+            wheel_posix,
+        )
+        self.assertIn("timeout-minutes: 15", wheel_posix)
+
+        wheel_windows = jobs["wheel-cleanroom-windows"]
+        self.assertIn("name: Wheel Cleanroom Cold Install (windows-latest)", wheel_windows)
+        self.assertIn("needs: [changes]", wheel_windows)
+        self.assertIn("if: needs.changes.outputs.tier == 'full'", wheel_windows)
+        self.assertIn("runs-on: windows-latest", wheel_windows)
+        self.assertIn("timeout-minutes: 15", wheel_windows)
+
+        # Scenarios & Exhaustive: macOS serialized behind wheel-cleanroom; Windows/Ubuntu parallel
+        scenarios_macos = jobs["full-gate-scenarios-macos"]
+        self.assertIn("name: Full Gate - Scenarios (macos-latest)", scenarios_macos)
+        self.assertIn("needs: [changes, wheel-cleanroom]", scenarios_macos)
+        self.assertIn(
+            "if: ${{ !cancelled() && needs.changes.outputs.tier == 'full' && needs.changes.outputs.engine == 'true' && needs.changes.result == 'success' && needs.wheel-cleanroom.result == 'success' }}",
+            scenarios_macos,
+        )
+        self.assertIn("runs-on: macos-latest", scenarios_macos)
+        self.assertIn("timeout-minutes: 45", scenarios_macos)
+        self.assertIn("uv run --locked python gate/run.py --lane noncore-scenarios", scenarios_macos)
+
+        scenarios_other = jobs["full-gate-scenarios"]
+        self.assertIn("name: Full Gate - Scenarios (${{ matrix.os }})", scenarios_other)
+        self.assertIn("needs: [changes]", scenarios_other)
+        self.assertIn("if: needs.changes.outputs.engine == 'true'", scenarios_other)
+        self.assertIn(
+            'os: ${{ fromJson(needs.changes.outputs.tier == \'full\' && \'["windows-latest"]\' || \'["ubuntu-latest"]\') }}',
+            scenarios_other,
+        )
+        self.assertIn("timeout-minutes: 45", scenarios_other)
+        self.assertIn("uv run --locked python gate/run.py --lane noncore-scenarios", scenarios_other)
+
+        exhaustive_block = jobs["full-gate-exhaustive"]
+        self.assertIn("name: Full Gate - Exhaustive (ubuntu-latest)", exhaustive_block)
+        self.assertIn("needs: [changes]", exhaustive_block)
+        self.assertIn("if: needs.changes.outputs.tier == 'full' && needs.changes.outputs.engine == 'true'", exhaustive_block)
         self.assertIn("timeout-minutes: 90", exhaustive_block)
         self.assertIn('LOOP_EXHAUSTIVE_SECONDS: "4200"', exhaustive_block)
         self.assertIn("uv run --locked python gate/run.py --lane exhaustive", exhaustive_block)
 
-        result_block = _job_block("ci-result")
+        # CI Result aggregator: all 9 upstream jobs, no inline ${{ }} in bash
+        result_block = jobs["ci-result"]
         self.assertIn("name: CI Result", result_block)
         self.assertIn("if: always()", result_block)
         self.assertIn(
-            "needs: [changes, fast-gate, wheel-cleanroom, full-gate-scenarios, full-gate-exhaustive]",
+            "needs: [changes, fast-gate-macos, fast-gate-windows, fast-gate-ubuntu, wheel-cleanroom, wheel-cleanroom-windows, full-gate-scenarios-macos, full-gate-scenarios, full-gate-exhaustive]",
             result_block,
         )
-        self.assertIn('if [ "$r" != "success" ]; then', result_block)
+        result_script = self._extract_step_run(
+            result_block, "Verify fail-closed tier truth table across all upstream jobs"
+        )
+        self.assertNotIn("${{", result_script, "ci-result bash script must read inputs via env, not template interpolation")
+        self.assertIn("set -euo pipefail", result_script)
 
-        # CI runs once, on the PR: fast gate always, full gate only when engine paths change, one required result
-        self.assertNotIn("push:", ci_text)
-        self.assertIn("pull_request:", ci_text)
-        self.assertIn("workflow_dispatch:", ci_text)
-        self.assertIn("concurrency:", ci_text)
-        self.assertIn("cancel-in-progress:", ci_text)
-        self.assertEqual(ci_text.count("if: needs.changes.outputs.engine == 'true'"), 2)
+        # Extract actual job names from ci.yml and verify global uniqueness in both full and loop tiers
+        job_names: dict[str, str] = {}
+        for job_key, block in jobs.items():
+            m = re.search(r"^    name:\s*(.+?)\s*$", block, re.MULTILINE)
+            self.assertIsNotNone(m, f"missing name: on job {job_key}")
+            assert m is not None
+            job_names[job_key] = m.group(1)
+        for tier in ("full", "loop"):
+            matrix_os_map = {
+                "wheel-cleanroom": "macos-latest" if tier == "full" else "ubuntu-latest",
+                "full-gate-scenarios": "windows-latest" if tier == "full" else "ubuntu-latest",
+            }
+            rendered_names = [
+                name.replace("${{ matrix.os }}", matrix_os_map.get(key, ""))
+                for key, name in job_names.items()
+            ]
+            self.assertEqual(len(rendered_names), len(set(rendered_names)), f"duplicate job name in tier={tier}: {rendered_names}")
+
+    def test_ci_detect_path_classification_and_truth_table_behavior(self) -> None:
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        jobs = self._extract_job_blocks(ci_text)
+        detect_script = self._extract_step_run(jobs["changes"], "Detect tier, engine, and packaging changes")
+        result_script = self._extract_step_run(
+            jobs["ci-result"], "Verify fail-closed tier truth table across all upstream jobs"
+        )
+
+        # Extract the exact regex patterns from ci.yml so this test verifies the workflow's real rules on all OSes
+        grep_patterns = re.findall(r"grep -Eq '([^']+)'", detect_script)
+        self.assertEqual(len(grep_patterns), 2, "expected exactly 2 grep -Eq classifiers (engine and packaging)")
+        engine_re = re.compile(grep_patterns[0])
+        packaging_re = re.compile(grep_patterns[1])
+
+        def _classify(paths: list[str]) -> tuple[bool, bool]:
+            eng_paths = [p for p in paths if p != "src/xxn_lite_loop/__init__.py"]
+            return (
+                any(engine_re.search(p) for p in eng_paths),
+                any(packaging_re.search(p) for p in paths),
+            )
+
+        self.assertEqual(_classify(["AGENTS.md"]), (False, False))
+        self.assertEqual(_classify(["gate/tests/test_scaffold_and_boundary.py"]), (False, False))
+        self.assertEqual(_classify(["src/xxn_lite_loop/__init__.py"]), (False, True))
+        self.assertEqual(_classify(["src/xxn_lite_loop/cli.py"]), (True, False))
+        self.assertEqual(_classify(["gate/cli_worker.py"]), (True, False))
+        self.assertEqual(_classify(["gate/unit_runner.py"]), (True, False))
+        self.assertEqual(_classify(["gate/health_gate.py"]), (True, False))
+        self.assertEqual(_classify([".gitignore"]), (False, True))
+        self.assertEqual(_classify([".gitattributes"]), (False, True))
+        self.assertEqual(_classify(["README.md"]), (False, True))
+        self.assertEqual(_classify(["install.sh"]), (False, True))
+        self.assertEqual(_classify(["pyproject.toml"]), (False, True))
+        self.assertEqual(_classify(["gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md"]), (False, True))
+        self.assertEqual(_classify(["src/xxn_lite_loop/installer.py"]), (True, True))
+        self.assertEqual(_classify(["src/xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md"]), (True, True))
+        self.assertEqual(_classify([".github/workflows/ci.yml"]), (True, True))
+
+        if os.name == "nt":
+            return
+        bash_exe = shutil.which("bash")
+        self.assertIsNotNone(bash_exe, "bash must be available on POSIX")
+        assert bash_exe is not None
+
+        # Execute the real detect script against a temp git repo (including --no-renames rename-out-of-src test)
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            git_env = os.environ.copy()
+            git_env.update(
+                {
+                    "GIT_AUTHOR_NAME": "Tester",
+                    "GIT_AUTHOR_EMAIL": "tester@example.com",
+                    "GIT_COMMITTER_NAME": "Tester",
+                    "GIT_COMMITTER_EMAIL": "tester@example.com",
+                }
+            )
+            subprocess.run(["git", "init", "-b", "main"], cwd=repo, env=git_env, check=True, capture_output=True)
+            (repo / "src" / "xxn_lite_loop").mkdir(parents=True)
+            (repo / "src" / "xxn_lite_loop" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+            (repo / "AGENTS.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "base"], cwd=repo, env=git_env, check=True, capture_output=True)
+
+            # Rename a file out of src/ into docs/: --no-renames must still surface src/xxn_lite_loop/mod.py
+            (repo / "docs").mkdir()
+            subprocess.run(
+                ["git", "mv", "src/xxn_lite_loop/mod.py", "docs/mod.py"],
+                cwd=repo,
+                env=git_env,
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "commit", "-m", "rename out of src"], cwd=repo, env=git_env, check=True, capture_output=True)
+
+            def _run_detect(event_name: str, base_ref: str) -> dict[str, str]:
+                out_file = Path(tmp) / "github_output.txt"
+                out_file.write_text("", encoding="utf-8")
+                env = os.environ.copy()
+                env.update(
+                    {
+                        "GITHUB_EVENT_NAME": event_name,
+                        "GITHUB_BASE_REF": base_ref,
+                        "GITHUB_OUTPUT": str(out_file),
+                    }
+                )
+                proc = subprocess.run(
+                    [bash_exe, "-c", detect_script],
+                    cwd=repo,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, f"detect script failed: {proc.stderr}")
+                parsed: dict[str, str] = {}
+                for line in out_file.read_text(encoding="utf-8").splitlines():
+                    k, v = line.split("=", 1)
+                    parsed[k] = v
+                return parsed
+
+            self.assertEqual(
+                _run_detect("pull_request", "loop/xxn971205+xxn-lite-loop-202-main"),
+                {"tier": "loop", "engine": "true", "packaging": "false"},
+            )
+            self.assertEqual(
+                _run_detect("pull_request", "main"),
+                {"tier": "full", "engine": "true", "packaging": "false"},
+            )
+            # Fail-closed on empty base_ref or workflow_dispatch
+            self.assertEqual(
+                _run_detect("pull_request", ""),
+                {"tier": "full", "engine": "true", "packaging": "false"},
+            )
+            self.assertEqual(
+                _run_detect("workflow_dispatch", ""),
+                {"tier": "full", "engine": "true", "packaging": "true"},
+            )
+            # Shell metacharacters in base_ref must not execute
+            marker_file = Path(tmp) / "pwned"
+            self.assertEqual(
+                _run_detect("pull_request", f"loop/$(touch {marker_file})"),
+                {"tier": "loop", "engine": "true", "packaging": "false"},
+            )
+            self.assertFalse(marker_file.exists())
+
+            # Commit touching only .gitignore -> engine=false, packaging=true
+            (repo / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+            subprocess.run(["git", "add", ".gitignore"], cwd=repo, env=git_env, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "gitignore"], cwd=repo, env=git_env, check=True, capture_output=True)
+            self.assertEqual(
+                _run_detect("pull_request", "loop/202-main"),
+                {"tier": "loop", "engine": "false", "packaging": "true"},
+            )
+
+        # Execute the real ci-result bash script across all 8 valid green states and fail-closed negative states
+        def _run_ci_result(overrides: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            env = {
+                "PATH": os.environ.get("PATH", ""),
+                "GITHUB_EVENT_NAME": "pull_request",
+                "GITHUB_BASE_REF": "main",
+                "CHANGES_RESULT": "success",
+                "TIER": "full",
+                "ENGINE": "true",
+                "PACKAGING": "true",
+                "FAST_MACOS": "success",
+                "FAST_WINDOWS": "success",
+                "FAST_UBUNTU": "skipped",
+                "WHEEL_POSIX": "success",
+                "WHEEL_WINDOWS": "success",
+                "SCENARIOS_MACOS": "success",
+                "SCENARIOS_OTHER": "success",
+                "EXHAUSTIVE": "success",
+            }
+            env.update(overrides)
+            return subprocess.run(
+                [bash_exe, "-c", result_script],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+
+        # All 4 valid tier=full green combinations (pull_request -> main and workflow_dispatch)
+        for engine in ("true", "false"):
+            for packaging in ("true", "false"):
+                eng_res = "success" if engine == "true" else "skipped"
+                proc = _run_ci_result(
+                    {
+                        "GITHUB_EVENT_NAME": "pull_request",
+                        "GITHUB_BASE_REF": "main",
+                        "TIER": "full",
+                        "ENGINE": engine,
+                        "PACKAGING": packaging,
+                        "SCENARIOS_MACOS": eng_res,
+                        "SCENARIOS_OTHER": eng_res,
+                        "EXHAUSTIVE": eng_res,
+                    }
+                )
+                self.assertEqual(proc.returncode, 0, f"full green failed ({engine},{packaging}): {proc.stderr}")
+
+        proc_wd = _run_ci_result({"GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_BASE_REF": ""})
+        self.assertEqual(proc_wd.returncode, 0, proc_wd.stderr)
+
+        # All 4 valid tier=loop green combinations
+        for engine in ("true", "false"):
+            for packaging in ("true", "false"):
+                proc = _run_ci_result(
+                    {
+                        "GITHUB_EVENT_NAME": "pull_request",
+                        "GITHUB_BASE_REF": "loop/xxn971205+xxn-lite-loop-202-main",
+                        "TIER": "loop",
+                        "ENGINE": engine,
+                        "PACKAGING": packaging,
+                        "FAST_MACOS": "skipped",
+                        "FAST_WINDOWS": "success",
+                        "FAST_UBUNTU": "success",
+                        "WHEEL_POSIX": "success" if packaging == "true" else "skipped",
+                        "WHEEL_WINDOWS": "skipped",
+                        "SCENARIOS_MACOS": "skipped",
+                        "SCENARIOS_OTHER": "success" if engine == "true" else "skipped",
+                        "EXHAUSTIVE": "skipped",
+                    }
+                )
+                self.assertEqual(proc.returncode, 0, f"loop green failed ({engine},{packaging}): {proc.stderr}")
+
+        # Negative fail-closed cases: must all exit non-zero
+        negative_cases = [
+            {"CHANGES_RESULT": "failure"},
+            {"TIER": ""},
+            {"TIER": "loop", "GITHUB_BASE_REF": "main"},
+            {"TIER": "loop", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_BASE_REF": ""},
+            {"TIER": "loop", "GITHUB_BASE_REF": ""},
+            {"ENGINE": ""},
+            {"PACKAGING": "invalid"},
+            {"FAST_MACOS": "skipped"},
+            {"FAST_WINDOWS": "cancelled"},
+            {"FAST_UBUNTU": "success"},
+            {"WHEEL_POSIX": "failure"},
+            {"WHEEL_WINDOWS": "skipped"},
+            {"SCENARIOS_MACOS": "skipped"},
+            {"SCENARIOS_OTHER": "cancelled"},
+            {"EXHAUSTIVE": "skipped"},
+            {
+                "GITHUB_BASE_REF": "loop/202-main",
+                "TIER": "loop",
+                "ENGINE": "false",
+                "PACKAGING": "true",
+                "FAST_MACOS": "skipped",
+                "FAST_WINDOWS": "success",
+                "FAST_UBUNTU": "success",
+                "WHEEL_POSIX": "skipped",  # packaging=true but wheel skipped -> must fail
+                "WHEEL_WINDOWS": "skipped",
+                "SCENARIOS_MACOS": "skipped",
+                "SCENARIOS_OTHER": "skipped",
+                "EXHAUSTIVE": "skipped",
+            },
+            {
+                "GITHUB_BASE_REF": "loop/202-main",
+                "TIER": "loop",
+                "ENGINE": "true",
+                "PACKAGING": "false",
+                "FAST_MACOS": "success",  # macOS ran on loop tier -> must fail
+                "FAST_WINDOWS": "success",
+                "FAST_UBUNTU": "success",
+                "WHEEL_POSIX": "skipped",
+                "WHEEL_WINDOWS": "skipped",
+                "SCENARIOS_MACOS": "skipped",
+                "SCENARIOS_OTHER": "success",
+                "EXHAUSTIVE": "skipped",
+            },
+        ]
+        for bad in negative_cases:
+            proc = _run_ci_result(bad)
+            self.assertNotEqual(proc.returncode, 0, f"expected failure for {bad}, got rc=0")
 
 
 if __name__ == "__main__":
