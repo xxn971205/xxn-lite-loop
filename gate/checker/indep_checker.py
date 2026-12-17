@@ -741,21 +741,84 @@ def _latest_valid_mainline_confirm(state, until):
         return None
     return None
 
-def _confirm_node(state,node,unit,attempt,evidence,until=None):
-    plan=state.effective_plan(evidence["_id"])
-    default="关" if node=="合并进基线" else "开"
-    setting=((plan or {}).get("confirm") or {}).get(node,default)
-    allowed={"偏好"} if setting=="关" and node!="合并主分支" else {"用户","模拟用户"}
-    for c in reversed(state.records_of("confirm",until)):
-        if c["_id"]<evidence["_id"]: continue
-        if c.get("by") not in allowed or (c.get("decision")!="同意" and c.get("choice") not in {"同意","通过"}): continue
-        if _unit_attempt(c)!=(unit,attempt): continue
-        matching=node in str(c.get("key","")) or c.get("topic")==node or c.get("node")==node
+_FORMAL_REJECT_CHOICES = frozenset({
+    "拒绝", "不同意", "不通过", "驳回", "打回", "否决", "反对", "不接受", "退回", "返工", "重做", "按原计划返工",
+})
+
+
+def _ua_compatible(ua, unit, attempt):
+    return ua == (unit, attempt) or (ua[1] == 0 and ua[0] in {"", unit})
+
+
+def _latest_user_answer(state, ask, unit, attempt, until=None):
+    local_ask = _local(ask["key"], state.ref)
+    for c in reversed(state.records_of("confirm", until)):
+        if c["_id"] <= ask["_id"]:
+            break
+        if c.get("by") not in {"用户", "模拟用户"}:
+            continue
+        if not _ua_compatible(_unit_attempt(c), unit, attempt):
+            continue
+        if c.get("key") == "confirm:" + local_ask or any(
+            _same_ref(x, local_ask, state.ref) for x in _refs(c)
+        ):
+            return c
+    return None
+
+
+def _is_formal_rejection(answer):
+    if answer.get("decision") == "拒绝":
+        return True
+    choice = answer.get("choice")
+    return (
+        not answer.get("decision")
+        and isinstance(choice, str)
+        and choice.strip() in _FORMAL_REJECT_CHOICES
+    )
+
+
+def _ask_matches_confirm_node(ask, node, unit, attempt):
+    ask_ua = _unit_attempt(ask)
+    if ask_ua == (unit, attempt) and (ask.get("topic") == node or ask.get("node") == node):
+        return True
+    ask_key = str(ask.get("key") or "")
+    exact = f"ask:{node}:{unit}#{attempt}"
+    return (
+        (ask_key == exact or ask_key.startswith(exact + ":"))
+        and _ua_compatible(ask_ua, unit, attempt)
+    )
+
+
+def _confirm_node(state, node, unit, attempt, evidence, until=None):
+    for ask in reversed(state.records_of("ask", until)):
+        if ask["_id"] <= evidence["_id"]:
+            break
+        if not _ask_matches_confirm_node(ask, node, unit, attempt):
+            continue
+        answer = _latest_user_answer(state, ask, unit, attempt, until)
+        if answer and _is_formal_rejection(answer):
+            return None
+    default = "关" if node == "合并进基线" else "开"
+    for c in reversed(state.records_of("confirm", until)):
+        if c["_id"] < evidence["_id"]:
+            break
+        plan = state.effective_plan(c["_id"])
+        setting = ((plan or {}).get("confirm") or {}).get(node, default)
+        allowed = {"偏好"} if setting == "关" and node != "合并主分支" else {"用户", "模拟用户"}
+        if c.get("by") not in allowed or (
+            c.get("decision") != "同意" and c.get("choice") not in {"同意", "通过"}
+        ):
+            continue
+        if _unit_attempt(c) != (unit, attempt):
+            continue
+        matching = node in str(c.get("key", "")) or c.get("topic") == node or c.get("node") == node
         if not matching:
             for ref in _refs(c):
-                ask=state.record(ref)
-                if ask and ask.get("topic")==node and _unit_attempt(ask)==(unit,attempt): matching=True
-        if matching: return c
+                ask = state.record(ref)
+                if ask and ask.get("topic") == node and _unit_attempt(ask) == (unit, attempt):
+                    matching = True
+        if matching:
+            return c
     return None
 
 def _valid_mainline_targets(targets):
