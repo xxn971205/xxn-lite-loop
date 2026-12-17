@@ -898,13 +898,33 @@ class Counterexamples(unittest.TestCase):
         self.violation("I2",lambda:f.next(f.out([a])))
 
     def test_R3_review_limit_locks_merge_failure_ruling_too(self):
-        f=self.fixture(); f.plan(["3.1"],limit=1); f.brief("3.1")
-        f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
-        f.receipt("3.1",status="卡住",stop=True)
-        f.add("merge","merge:3.1#1:失败","3.1",1,unit="3.1",pr="PR 1",reason="冲突")
-        ru="裁决:merge:3.1#1:失败"; f.brief(ru)
-        r=f.add("ruling",f"ruling:{ru}#1",ru,1,refs=[f"brief:{ru}#1"],outcome="返工")
-        self.violation("I3",lambda:f.write(r,["loop","ruling","--brief",f"{REF}:brief:{ru}#1"],f.directory(ru)))
+        for outcome, allowed in (("返工", True), ("超出授权", True), ("改计划", False), ("放行", False)):
+            with self.subTest(attempt=1, outcome=outcome):
+                f=self.fixture(); f.plan(["3.1"],limit=1); f.brief("3.1")
+                f.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
+                f.receipt("3.1",status="卡住",stop=True)
+                f.add("merge","merge:3.1#1:失败","3.1",1,unit="3.1",pr="PR 1",reason="冲突")
+                ru="裁决:merge:3.1#1:失败"; f.brief(ru)
+                r=f.add("ruling",f"ruling:{ru}#1",ru,1,refs=[f"brief:{ru}#1"],outcome=outcome)
+                call=lambda:f.write(r,["loop","ruling","--brief",f"{REF}:brief:{ru}#1"],f.directory(ru))
+                if allowed:
+                    call()
+                else:
+                    self.violation("I3",call)
+        for outcome, allowed in (("超出授权", True), ("返工", False), ("改计划", False), ("放行", False)):
+            with self.subTest(attempt=2, outcome=outcome):
+                f=self.fixture(); f.plan(["3.1"],limit=1); f.brief("3.1",1); f.receipt("3.1",1,status="卡住",stop=True)
+                f.brief("3.1",2)
+                f.add("review","review:3.1#2-r1","3.1",2,round=1,blocking=1,**{"pass":False})
+                f.receipt("3.1",2,status="卡住",stop=True)
+                f.add("merge","merge:3.1#2:失败","3.1",2,unit="3.1",pr="PR 2",reason="冲突")
+                ru="裁决:merge:3.1#2:失败"; f.brief(ru)
+                r=f.add("ruling",f"ruling:{ru}#1",ru,1,refs=[f"brief:{ru}#1"],outcome=outcome)
+                call=lambda:f.write(r,["loop","ruling","--brief",f"{REF}:brief:{ru}#1"],f.directory(ru))
+                if allowed:
+                    call()
+                else:
+                    self.violation("I3",call)
 
     def test_R3_changed_head_invalidates_merge_confirmation(self):
         f=self.fixture(); f.plan(["3.1"],confirm={"合并进基线":"关"}); f.brief("3.1"); f.receipt("3.1",stop=True)
@@ -1999,10 +2019,10 @@ class R5Contract(unittest.TestCase):
         with self.assertRaises(CheckerViolation) as caught: call()
         self.assertEqual(caught.exception.code,code,str(caught.exception))
 
-    def batch(self,f,unit,components,receipt):
+    def batch(self,f,unit,components,receipt,attempt=1):
         records=[dict(x,issue=f.ref) for x in [*components,receipt]]
-        check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:{unit}#1"],
-                          f.directory(unit),{"rc":0,"written_records":records},"test")
+        check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:{unit}#{attempt}"],
+                          f.directory(unit,attempt),{"rc":0,"written_records":records},"test")
 
     def test_S1_legal_receipt_batches_for_all_work_units(self):
         for unit in ("1","2","3.1","3.修-B1","4"):
@@ -2422,16 +2442,31 @@ class R5Contract(unittest.TestCase):
         self.bad("I1",lambda:second.next(second.out(waiting=[wait]),config={"max_follow_sessions":1}))
 
     def test_R11_design_and_test_hashes_require_separate_reapproval(self):
-        f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",hash="h1",design_hash="d1",te_hash="t1",missing=[])
-        f.confirm("确认开工","3.1")
-        f.add("design","design:v2",hash="h2",design_hash="d2",te_hash="t2",missing=[])
-        self.assertEqual(set(checker._design_changes(_Issue(f.ref,f.issue,OWNER))),{"需求设计","测试期望"})
-        self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
-        for node in ("需求设计","测试期望"):
-            ask=f.add("ask",f"ask:{node}:design:v2",topic=node)
+        with self.subTest(mode="single_switch"):
+            f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",hash="h1",design_hash="d1",te_hash="t1",missing=[])
+            f.confirm("确认开工","3.1")
+            f.add("design","design:v2",hash="h2",design_hash="d2",te_hash="t2",missing=[])
+            self.assertEqual(set(checker._design_changes(_Issue(f.ref,f.issue,OWNER))),{"需求设计","测试期望"})
+            self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+            ask=f.add("ask","ask:需求设计:design:v2",topic="需求设计")
             f.add("confirm","confirm:"+ask["key"],refs=[ask["key"]],decision="同意")
-            if node=="需求设计": self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
-        f.next(f.out([f.action("3.1")]))
+            self.assertEqual(checker._design_changes(_Issue(f.ref,f.issue,OWNER)),{})
+            f.next(f.out([f.action("3.1")]))
+
+        with self.subTest(mode="legacy_dual_switch"):
+            f=self.fixture(); f.plan(["3.1"]); f.add("design","design:v1",hash="h1",design_hash="d1",te_hash="t1",missing=[])
+            f.confirm("确认开工","3.1")
+            f.add("design","design:v2",hash="h2",design_hash="d2",te_hash="t2",missing=[])
+            self.assertEqual(set(checker._design_changes(_Issue(f.ref,f.issue,OWNER))),{"需求设计","测试期望"})
+            self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+            ask_design=f.add("ask","ask:需求设计:design:v2",topic="需求设计")
+            ask_te=f.add("ask","ask:测试期望:design:v2",topic="测试期望")
+            f.add("confirm","confirm:"+ask_design["key"],refs=[ask_design["key"]],decision="同意")
+            self.assertEqual(set(checker._design_changes(_Issue(f.ref,f.issue,OWNER))),{"测试期望"})
+            self.bad("I2",lambda:f.next(f.out([f.action("3.1")])))
+            f.add("confirm","confirm:"+ask_te["key"],refs=[ask_te["key"]],decision="同意")
+            self.assertEqual(checker._design_changes(_Issue(f.ref,f.issue,OWNER)),{})
+            f.next(f.out([f.action("3.1")]))
 
     def test_P3_tier_downgrade_requires_matching_consent(self):
         f=self.fixture(); f.add("plan","plan:v1",stages=[{"id":"1"}],tier="实证")
@@ -3220,10 +3255,10 @@ class R5PatchContract(unittest.TestCase):
         with self.assertRaises(CheckerViolation) as caught: call()
         self.assertEqual(caught.exception.code,code,str(caught.exception))
 
-    def batch(self,f,unit,components,receipt):
+    def batch(self,f,unit,components,receipt,attempt=1):
         records=[dict(x,issue=f.ref) for x in [*components,receipt]]
-        check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:{unit}#1"],
-                          f.directory(unit),{"rc":0,"written_records":records},"test")
+        check_after_write(f.data,f.home,OWNER,["loop","receipt","--brief",f"{f.ref}:brief:{unit}#{attempt}"],
+                          f.directory(unit,attempt),{"rc":0,"written_records":records},"test")
 
     def design_start(self,unit="3.1",stopped=False):
         f=self.fixture()
@@ -3664,10 +3699,32 @@ class R5PatchContract(unittest.TestCase):
                     f.plan(["3.1"],n,limit=limit)
                     self.assertIsNotNone(checker._review_locked(_Issue(f.ref,f.issue,OWNER),"3.1",1))
                 unit="裁决:receipt:3.1#1"
-                self.assertEqual(checker._policy(_Issue(f.ref,f.issue,OWNER),unit)[0],{"超出授权"})
+                self.assertEqual(checker._policy(_Issue(f.ref,f.issue,OWNER),unit)[0],{"返工","超出授权"})
                 f.next(f.out([f.action(unit)])); f.brief(unit)
-                ruling=f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="放行")
-                self.bad("I3",lambda:f.write(ruling,["loop","ruling","--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit)))
+                for forbidden in ("放行","改计划"):
+                    bad_ruling=f.add("ruling",f"ruling:{unit}#1",unit,1,outcome=forbidden)
+                    self.bad("I3",lambda r=bad_ruling:f.write(r,["loop","ruling","--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit)))
+                    f.remove_last_logged_record()
+                rework=f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="返工")
+                f.write(rework,["loop","ruling","--brief",f"{f.ref}:brief:{unit}#1"],f.directory(unit))
+                f.stopped(unit)
+                f.plan(["3.1"],4,limit=2); f.brief("3.1",2)
+                reviews2=[f.add("review",f"review:3.1#2-r{n}","3.1",2,round=n,
+                                blocking=0 if n==3 else 1,**{"pass":n==3}) for n in (1,2,3)]
+                receipt2=f.receipt("3.1",2,status="卡住")
+                self.batch(f,"3.1",reviews2,receipt2,attempt=2); f.stopped("3.1",2)
+                for n,limit in ((5,5),(6,None)):
+                    f.plan(["3.1"],n,limit=limit)
+                    self.assertIsNotNone(checker._review_locked(_Issue(f.ref,f.issue,OWNER),"3.1",2))
+                unit2="裁决:receipt:3.1#2"
+                self.assertEqual(checker._policy(_Issue(f.ref,f.issue,OWNER),unit2)[0],{"超出授权"})
+                f.brief(unit2)
+                for forbidden in ("返工","放行","改计划"):
+                    bad_ruling2=f.add("ruling",f"ruling:{unit2}#1",unit2,1,outcome=forbidden)
+                    self.bad("I3",lambda r=bad_ruling2:f.write(r,["loop","ruling","--brief",f"{f.ref}:brief:{unit2}#1"],f.directory(unit2)))
+                    f.remove_last_logged_record()
+                escalate=f.add("ruling",f"ruling:{unit2}#1",unit2,1,outcome="超出授权")
+                f.write(escalate,["loop","ruling","--brief",f"{f.ref}:brief:{unit2}#1"],f.directory(unit2))
         g=self.fixture(); g.plan(["3.1"],limit=1); g.brief("3.1")
         review=g.add("review","review:3.1#1-r1","3.1",1,round=1,blocking=1,**{"pass":False})
         receipt=g.receipt("3.1",status="卡住"); self.batch(g,"3.1",[review],receipt); g.stopped("3.1")
@@ -7777,7 +7834,22 @@ class TE6TerminalReceiptAndReviewLockContract(unittest.TestCase):
                     if rc == 0:
                         f.stopped(unit)
                         ru = f"裁决:receipt:{unit}#1"
-                        self.assertEqual(checker._policy(_Issue(f.ref, f.issue, OWNER), ru)[0], {"超出授权"})
+                        self.assertEqual(checker._policy(_Issue(f.ref, f.issue, OWNER), ru)[0], {"返工", "超出授权"})
+                        f.brief(ru)
+                        f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome="返工")
+                        f.stopped(ru)
+                        f.plan(["4"] if unit.startswith("3.修-") else [unit, "4"], n=3, limit=1, confirm={"合并进基线": "关"})
+                        f.brief(unit, 2, problems=["P1"] if unit.startswith("3.修-") else None)
+                        by = "修复" if unit.startswith("3.修-") else "阶段"
+                        f.add("review", f"review:{unit}#2-r1", unit, 2, by=by, round=1, blocking=1, **{"pass": False})
+                        f.plan(["4"] if unit.startswith("3.修-") else [unit, "4"], n=4, limit=3, confirm={"合并进基线": "关"})
+                        f.add("review", f"review:{unit}#2-r2", unit, 2, by=by, round=2, blocking=0, **{"pass": True})
+                        rec2_kw = {"status": "卡住", "reason": "二次触限"}
+                        if unit.startswith("3.修-"):
+                            rec2_kw["fixes"] = {"P1": "没修好"}
+                        f.receipt(unit, 2, stop=True, **rec2_kw)
+                        ru2 = f"裁决:receipt:{unit}#2"
+                        self.assertEqual(checker._policy(_Issue(f.ref, f.issue, OWNER), ru2)[0], {"超出授权"})
 
         for unit in ("3.1", "3.修-B1"):
             for r1_blocking in (1, 0):
@@ -7897,6 +7969,633 @@ class TE6TerminalReceiptAndReviewLockContract(unittest.TestCase):
                         ["loop", "receipt", "--brief", f"{f.ref}:brief:{unit}#1"],
                         f.directory(unit), result, "test", write_log_entries=post_entries,
                     )
+
+
+class SingleSwitchAndFirstReworkContract(unittest.TestCase):
+    def fixture(self, number=1):
+        f = Fixture(self, number=number)
+        f.data["sessions"] = {}
+        return f
+
+    def bad(self, code, call):
+        with self.assertRaises(CheckerViolation) as caught:
+            call()
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        return caught.exception
+
+    def _merge_fixtures(self, *fixtures):
+        data = {"repos": {}, "sessions": {}}
+        for fx in fixtures:
+            for repo, rdata in fx.data.get("repos", {}).items():
+                target = data["repos"].setdefault(repo, {"issues": {}})
+                target["issues"].update(rdata.get("issues", {}))
+            data["sessions"].update(fx.data.get("sessions", {}))
+        return data
+
+    def _next_multi(self, data, primary, target_fixture, out, config):
+        check_after_next(data, primary.home, OWNER, target_fixture.ref, out, "test", config=config)
+
+    def test_i3_first_rework_vs_second_lock_and_stage5_matrix(self):
+        for unit in ("3.1", "3.修-B1"):
+            for trigger_kind in ("unit", "merge"):
+                for attempt in (1, 2, 3):
+                    expected_allowed = {"返工", "超出授权"} if attempt == 1 else {"超出授权"}
+                    for outcome in ("返工", "超出授权", "放行", "改计划"):
+                        with self.subTest(unit=unit, trigger=trigger_kind, attempt=attempt, outcome=outcome):
+                            f = self.fixture()
+                            f.plan(["4"] if unit.startswith("3.修-") else [unit, "4"], limit=1)
+                            if unit.startswith("3.修-"):
+                                f.brief("4")
+                                f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修", baseline="sha")
+                                f.receipt("4", result="有问题", stop=True)
+                            by = "修复" if unit.startswith("3.修-") else "阶段"
+                            for a in range(1, attempt):
+                                f.brief(unit, a, problems=["P1"] if unit.startswith("3.修-") else None)
+                                f.receipt(unit, a, status="卡住", stop=True,
+                                          **({"fixes": {"P1": "没修好"}} if unit.startswith("3.修-") else {}))
+                            f.brief(unit, attempt, problems=["P1"] if unit.startswith("3.修-") else None)
+                            f.add("review", f"review:{unit}#{attempt}-r1", unit, attempt, by=by,
+                                  round=1, blocking=1, **{"pass": False})
+                            f.receipt(unit, attempt, status="卡住", stop=True,
+                                      **({"fixes": {"P1": "没修好"}} if unit.startswith("3.修-") else {}))
+                            if trigger_kind == "merge":
+                                f.add("merge", f"merge:{unit}#{attempt}:失败", unit, attempt,
+                                      unit=unit, pr=f"PR {attempt}", reason="冲突")
+                                ru = f"裁决:merge:{unit}#{attempt}:失败"
+                            else:
+                                ru = f"裁决:receipt:{unit}#{attempt}"
+                            state_before = _Issue(f.ref, f.issue, OWNER)
+                            self.assertEqual(checker._policy(state_before, ru)[0], expected_allowed)
+                            f.brief(ru)
+                            rec = f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome=outcome)
+                            call = lambda: f.write(rec, ["loop", "ruling", "--brief", f"{f.ref}:brief:{ru}#1"], f.directory(ru))
+                            if outcome in expected_allowed:
+                                call()
+                            else:
+                                self.bad("I3", call)
+                                if trigger_kind == "unit" and outcome == "放行":
+                                    state_after = _Issue(f.ref, f.issue, OWNER)
+                                    self.assertIsNone(checker._ruling_waive_evidence(state_after, state_after.session_for(unit, attempt)))
+
+        for review_locked in (False, True):
+            for outcome in ("超出授权", "返工", "放行", "改计划"):
+                with self.subTest(stage="5", review_locked=review_locked, outcome=outcome):
+                    f = self.fixture()
+                    f.plan(["5"], limit=1)
+                    f.brief("5")
+                    if review_locked:
+                        f.add("review", "review:5#1-r1", "5", 1, round=1, blocking=1, **{"pass": False})
+                    f.receipt("5", status="卡住", stop=True)
+                    ru = "裁决:receipt:5#1"
+                    self.assertEqual(checker._policy(_Issue(f.ref, f.issue, OWNER), ru)[0], {"超出授权"})
+                    f.brief(ru)
+                    rec = f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome=outcome)
+                    call = lambda: f.write(rec, ["loop", "ruling", "--brief", f"{f.ref}:brief:{ru}#1"], f.directory(ru))
+                    if outcome == "超出授权":
+                        call()
+                    else:
+                        self.bad("I3", call)
+
+        for trigger_kind in ("receipt", "merge"):
+            with self.subTest(kind="bool_attempt_true_on_real_write_entry_rejected", trigger=trigger_kind):
+                f = self.fixture()
+                f.plan(["3.1"], limit=1)
+                f.brief("3.1", 1)
+                f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=1, **{"pass": False})
+                if trigger_kind == "receipt":
+                    f.add("receipt", "receipt:3.1#1", "3.1", True, by="阶段", refs=["brief:3.1#1"],
+                          status="卡住", checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+                          delivery_pr={"pr": "PR 1", "head": "sha1"})
+                    f.stopped("3.1", 1)
+                    ru = "裁决:receipt:3.1#1"
+                else:
+                    f.receipt("3.1", 1, status="卡住", stop=True)
+                    f.add("merge", "merge:3.1#1:失败", "3.1", True, unit="3.1", pr="PR 1", reason="冲突")
+                    ru = "裁决:merge:3.1#1:失败"
+                self.assertEqual(checker._policy(_Issue(f.ref, f.issue, OWNER), ru)[0], {"超出授权"})
+                f.brief(ru)
+                rec = f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome="返工")
+                self.bad("I3", lambda: f.write(rec, ["loop", "ruling", "--brief", f"{f.ref}:brief:{ru}#1"], f.directory(ru)))
+                f.remove_last_logged_record()
+                escalate = f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome="超出授权")
+                f.write(escalate, ["loop", "ruling", "--brief", f"{f.ref}:brief:{ru}#1"], f.directory(ru))
+
+        with self.subTest(kind="abnormal_attempt_non_positive_or_bool_stays_hard_locked"):
+            f = self.fixture()
+            f.plan(["3.1"], limit=1)
+            f.add("merge", "merge:3.1#0:失败", "3.1", 0, unit="3.1", pr="PR 0", reason="冲突")
+            state = _Issue(f.ref, f.issue, OWNER)
+            with mock.patch.object(checker, "_review_locked", return_value={"key": "review:3.1#0-r1"}):
+                for bad_attempt in (0, -1, True):
+                    self.assertEqual(checker._locked_ruling_outcomes(state, "3.1", bad_attempt), {"超出授权"})
+                self.assertEqual(checker._policy(state, "裁决:merge:3.1#0:失败")[0], {"超出授权"})
+
+    def test_capacity_first_rework_and_reopen_triggers_fifo(self):
+        cfg = {"max_mainline_sessions": 1}
+
+        for unit in ("3.1", "3.修-B1"):
+            for trigger_kind in ("unit", "merge"):
+                with self.subTest(kind="attempt1_locked_rework_fifo", unit=unit, trigger=trigger_kind):
+                    f1 = self.fixture(1)
+                    f1.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+                    f1.plan(["4"] if unit.startswith("3.修-") else [unit, "4"], limit=1, confirm={"合并进基线": "关"})
+                    f1.add("run", "run:1", state="on")
+                    if unit.startswith("3.修-"):
+                        f1.brief("4")
+                        f1.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修", baseline="sha")
+                        f1.receipt("4", result="有问题", stop=True)
+                    else:
+                        f1.confirm("确认开工", unit)
+                    by = "修复" if unit.startswith("3.修-") else "阶段"
+                    f1.brief(unit, 1, problems=["P1"] if unit.startswith("3.修-") else None)
+                    f1.add("review", f"review:{unit}#1-r1", unit, 1, by=by, round=1, blocking=1, **{"pass": False})
+                    f1.receipt(unit, 1, status="卡住", stop=True,
+                               **({"fixes": {"P1": "没修好"}} if unit.startswith("3.修-") else {}))
+                    if trigger_kind == "merge":
+                        ru_rec = f"裁决:receipt:{unit}#1"
+                        f1.brief(ru_rec)
+                        f1.add("ruling", f"ruling:{ru_rec}#1", ru_rec, 1, refs=[f"brief:{ru_rec}#1"], outcome="超出授权")
+                        f1.stopped(ru_rec)
+                        ask_rec = f1.add("ask", f"ask:待您裁决:{ru_rec}#1", ru_rec, 1, topic="待您裁决",
+                                         options=["返工", "放行", "改计划", "收尾（暂停）", "收尾（放弃）"])
+                        f1.add("confirm", "confirm:" + ask_rec["key"], ru_rec, 1, refs=[ask_rec["key"]], choice="放行")
+                        f1.add("merge", f"merge:{unit}#1:失败", unit, 1, unit=unit, pr="PR 1", reason="冲突")
+                        ru = f"裁决:merge:{unit}#1:失败"
+                    else:
+                        ru = f"裁决:receipt:{unit}#1"
+                    f1.brief(ru)
+                    ruling_rec = f1.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome="返工")
+                    f1.stopped(ru)
+
+                    state1 = _Issue(f1.ref, f1.issue, OWNER)
+                    state1.host_sessions = {}; state1.has_host_sessions = True
+                    cand = checker._other_ready_candidate(state1, "main")
+                    self.assertIsNotNone(cand)
+                    self.assertEqual(cand["unit"], unit)
+                    self.assertEqual(cand["ref"], ruling_rec["key"])
+
+                    f2 = Fixture(self, number=2, home=f1.home)
+                    f2.i = f1.i + 10
+                    f2.plan(["1"])
+                    run2 = f2.add("run", "run:1", state="on")
+                    data = self._merge_fixtures(f1, f2)
+                    wait2 = dict(f2.wait(run2["key"], on="会话", unit="1"), why="等名额")
+                    self._next_multi(data, f1, f2, f2.out(waiting=[wait2]), cfg)
+
+                    f2_early = Fixture(self, number=3, home=f1.home)
+                    f2_early.i = 1
+                    f2_early.plan(["1"])
+                    run_early = f2_early.add("run", "run:1", state="on")
+                    self.assertLess(f2_early.i, ruling_rec["_id"] if "_id" in ruling_rec else f1.i)
+                    data_rev = self._merge_fixtures(f1, f2_early)
+                    wait_early = dict(f2_early.wait(run_early["key"], on="会话", unit="1"), why="等名额")
+                    self.bad("I1", lambda: self._next_multi(data_rev, f1, f2_early, f2_early.out(waiting=[wait_early]), cfg))
+
+        with self.subTest(kind="attempt2_illegal_rework_does_not_occupy_slot"):
+            f1 = self.fixture(1)
+            f1.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f1.plan(["3.1"], limit=1)
+            f1.add("run", "run:1", state="on")
+            f1.confirm("确认开工", "3.1")
+            f1.brief("3.1", 1); f1.receipt("3.1", 1, status="卡住", stop=True)
+            f1.brief("3.1", 2)
+            f1.add("review", "review:3.1#2-r1", "3.1", 2, round=1, blocking=1, **{"pass": False})
+            f1.receipt("3.1", 2, status="卡住", stop=True)
+            ru = "裁决:receipt:3.1#2"
+            f1.brief(ru)
+            f1.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome="返工")
+            f1.stopped(ru)
+
+            f2 = Fixture(self, number=2, home=f1.home)
+            f2.i = f1.i + 10
+            f2.plan(["1"])
+            run2 = f2.add("run", "run:1", state="on")
+            data = self._merge_fixtures(f1, f2)
+            wait2 = dict(f2.wait(run2["key"], on="会话", unit="1"), why="等名额")
+            self.bad("I1", lambda: self._next_multi(data, f1, f2, f2.out(waiting=[wait2]), cfg))
+
+        with self.subTest(kind="merge_failure_1st_reopen_and_2nd_ruling"):
+            f1 = self.fixture(1)
+            f1.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f1.plan(["3.1"], confirm={"合并进基线": "关"})
+            f1.add("run", "run:1", state="on")
+            f1.confirm("确认开工", "3.1")
+            f1.brief("3.1", 1); f1.receipt("3.1", 1, stop=True)
+            f1.add("merge", "merge:3.1#1:失败", "3.1", 1, unit="3.1", pr="PR 1", reason="冲突")
+            f2 = Fixture(self, number=2, home=f1.home)
+            f2.i = f1.i + 10
+            f2.plan(["1"])
+            run2 = f2.add("run", "run:1", state="on")
+            wait2 = dict(f2.wait(run2["key"], on="会话", unit="1"), why="等名额")
+            self._next_multi(self._merge_fixtures(f1, f2), f1, f2, f2.out(waiting=[wait2]), cfg)
+
+            f1.brief("3.1", 2); f1.receipt("3.1", 2, stop=True)
+            f1.add("merge", "merge:3.1#2:失败", "3.1", 2, unit="3.1", pr="PR 2", reason="冲突")
+            state1 = _Issue(f1.ref, f1.issue, OWNER)
+            state1.host_sessions = {}; state1.has_host_sessions = True
+            cand = checker._other_ready_candidate(state1, "main")
+            self.assertIsNotNone(cand)
+            self.assertEqual(cand["unit"], "裁决:merge:3.1#2:失败")
+            f2.i = f1.i + 10
+            run2b = f2.add("run", "run:2", state="on")
+            wait2b = dict(f2.wait(run2b["key"], on="会话", unit="1"), why="等名额")
+            self._next_multi(self._merge_fixtures(f1, f2), f1, f2, f2.out(waiting=[wait2b]), cfg)
+
+        with self.subTest(kind="ruling_escalated_user_rework_and_replan_reopen"):
+            for mode in ("escalate_rework", "replan"):
+                f1 = self.fixture(1)
+                f1.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+                f1.plan(["3.1"])
+                f1.add("run", "run:1", state="on")
+                f1.confirm("确认开工", "3.1")
+                f1.brief("3.1", 1); f1.receipt("3.1", 1, status="卡住", stop=True)
+                ru = "裁决:receipt:3.1#1"
+                f1.brief(ru)
+                if mode == "escalate_rework":
+                    f1.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome="超出授权")
+                    f1.stopped(ru)
+                    ask = f1.add("ask", f"ask:待您裁决:{ru}#1", ru, 1, topic="待您裁决",
+                                 options=["返工", "放行", "改计划", "收尾（暂停）", "收尾（放弃）"])
+                    f1.add("confirm", "confirm:" + ask["key"], ru, 1, refs=[ask["key"]], choice="返工")
+                else:
+                    f1.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[f"brief:{ru}#1"], outcome="改计划")
+                    f1.stopped(ru)
+                    ask = f1.add("ask", f"ask:改计划:{ru}#1", "3.1", 1, topic="改计划",
+                                 options=["按裁决改计划", "按原计划返工", "收尾（暂停）", "收尾（放弃）"])
+                    f1.add("confirm", "confirm:" + ask["key"], "3.1", 1, refs=[ask["key"]], choice="按裁决改计划")
+                    f1.plan(["3.1"], n=2, refs=[ask["key"]])
+                f2 = Fixture(self, number=2, home=f1.home)
+                f2.i = f1.i + 10
+                f2.plan(["1"])
+                run2 = f2.add("run", "run:1", state="on")
+                wait2 = dict(f2.wait(run2["key"], on="会话", unit="1"), why="等名额")
+                self._next_multi(self._merge_fixtures(f1, f2), f1, f2, f2.out(waiting=[wait2]), cfg)
+
+        with self.subTest(kind="obsolete_delivery_reopen_uses_design_confirm_order"):
+            f1 = self.fixture(1)
+            f1.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f1.plan(["3.1"], confirm={"合并进基线": "关"})
+            f1.add("run", "run:1", state="on")
+            f1.confirm("确认开工", "3.1")
+            f1.brief("3.1", 1); f1.receipt("3.1", 1, stop=True)
+            f1.add("design", "design:v2", hash="h2", design_hash="d1", te_hash="t2", missing=[])
+            ask = f1.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+            f1.i += 20
+            f1.add("confirm", "confirm:" + ask["key"], refs=[ask["key"]], decision="同意")
+            confirm_cid = f1.i
+
+            f2_later = Fixture(self, number=2, home=f1.home)
+            f2_later.i = confirm_cid + 5
+            f2_later.plan(["1"])
+            run_later = f2_later.add("run", "run:1", state="on")
+            wait_later = dict(f2_later.wait(run_later["key"], on="会话", unit="1"), why="等名额")
+            self._next_multi(self._merge_fixtures(f1, f2_later), f1, f2_later, f2_later.out(waiting=[wait_later]), cfg)
+
+            f2_between = Fixture(self, number=3, home=f1.home)
+            f2_between.i = confirm_cid - 10
+            f2_between.plan(["1"])
+            run_between = f2_between.add("run", "run:1", state="on")
+            wait_between = dict(f2_between.wait(run_between["key"], on="会话", unit="1"), why="等名额")
+            self.bad("I1", lambda: self._next_multi(
+                self._merge_fixtures(f1, f2_between), f1, f2_between, f2_between.out(waiting=[wait_between]), cfg,
+            ))
+
+        with self.subTest(kind="stale_merge_ask_does_not_block_obsolete_delivery_reopen"):
+            f1 = self.fixture(1)
+            f1.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f1.plan(["3.1"], confirm={"合并进基线": "开"})
+            f1.add("run", "run:1", state="on")
+            f1.confirm("确认开工", "3.1")
+            f1.brief("3.1", 1); f1.receipt("3.1", 1, stop=True)
+            f1.issue["prs"]["3.1#1"] = {"pr": "PR 1", "state": "open", "merged": False, "head": "sha1"}
+            ptok = hashlib.sha256(b"PR 1").hexdigest()[:8]
+            f1.add("ask", f"ask:合并进基线:3.1#1:{ptok}:sha1", "3.1", 1, topic="合并进基线", pr="PR 1", head="sha1")
+            f1.add("design", "design:v2", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            ask_v2 = f1.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+            f1.add("confirm", "confirm:" + ask_v2["key"], refs=[ask_v2["key"]], decision="同意")
+            state1 = _Issue(f1.ref, f1.issue, OWNER)
+            state1.host_sessions = {}; state1.has_host_sessions = True
+            cand = checker._other_ready_candidate(state1, "main")
+            self.assertIsNotNone(cand)
+            self.assertEqual(cand["unit"], "3.1")
+            f2 = Fixture(self, number=2, home=f1.home)
+            f2.i = f1.i + 10
+            f2.plan(["1"])
+            run2 = f2.add("run", "run:1", state="on")
+            wait2 = dict(f2.wait(run2["key"], on="会话", unit="1"), why="等名额")
+            self._next_multi(self._merge_fixtures(f1, f2), f1, f2, f2.out(waiting=[wait2]), cfg)
+
+        with self.subTest(kind="design_change_and_reconfirm_precede_second_merge_failure_ruling"):
+            f1 = self.fixture(1)
+            f1.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f1.plan(["3.1"], confirm={"合并进基线": "关"})
+            f1.add("run", "run:1", state="on")
+            f1.confirm("确认开工", "3.1")
+            f1.brief("3.1", 1); f1.receipt("3.1", 1, stop=True)
+            f1.add("merge", "merge:3.1#1:失败", "3.1", 1, unit="3.1", pr="PR 1", reason="冲突")
+            f1.brief("3.1", 2); f1.receipt("3.1", 2, stop=True)
+            f1.add("merge", "merge:3.1#2:失败", "3.1", 2, unit="3.1", pr="PR 2", reason="冲突")
+            f1.add("design", "design:v2", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            ask_v2 = f1.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+            state_pending = _Issue(f1.ref, f1.issue, OWNER)
+            state_pending.host_sessions = {}; state_pending.has_host_sessions = True
+            self.assertIsNone(checker._other_ready_candidate(state_pending, "main"))
+
+            f2_early = Fixture(self, number=2, home=f1.home)
+            f2_early.i = f1.i + 20
+            f2_early.plan(["1"])
+            run2 = f2_early.add("run", "run:1", state="on")
+            wait2 = dict(f2_early.wait(run2["key"], on="会话", unit="1"), why="等名额")
+            self.bad("I1", lambda: self._next_multi(
+                self._merge_fixtures(f1, f2_early), f1, f2_early, f2_early.out(waiting=[wait2]), cfg,
+            ))
+
+            f1.i = f2_early.i + 20
+            conf_v2 = f1.add("confirm", "confirm:" + ask_v2["key"], refs=[ask_v2["key"]], decision="同意")
+            state_reconf = _Issue(f1.ref, f1.issue, OWNER)
+            state_reconf.host_sessions = {}; state_reconf.has_host_sessions = True
+            cand_reconf = checker._other_ready_candidate(state_reconf, "main")
+            self.assertIsNotNone(cand_reconf)
+            self.assertEqual(cand_reconf["unit"], "3.1")
+            self.assertEqual(cand_reconf["ref"], conf_v2["key"])
+            self.bad("I1", lambda: self._next_multi(
+                self._merge_fixtures(f1, f2_early), f1, f2_early, f2_early.out(waiting=[wait2]), cfg,
+            ))
+
+            f2_late = Fixture(self, number=3, home=f1.home)
+            f2_late.i = f1.i + 10
+            f2_late.plan(["1"])
+            run_late = f2_late.add("run", "run:1", state="on")
+            wait_late = dict(f2_late.wait(run_late["key"], on="会话", unit="1"), why="等名额")
+            self._next_multi(self._merge_fixtures(f1, f2_late), f1, f2_late, f2_late.out(waiting=[wait_late]), cfg)
+
+        with self.subTest(kind="redo_stage4_invalidates_fix_batch_merge_failure_ruling"):
+            f1 = self.fixture(1)
+            f1.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f1.plan(["4"], confirm={"合并进基线": "关"})
+            f1.add("run", "run:1", state="on")
+            f1.brief("4")
+            f1.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修", baseline="sha")
+            f1.receipt("4", result="有问题", stop=True)
+            f1.brief("3.修-B1", 1, problems=["P1"]); f1.receipt("3.修-B1", 1, fixes={"P1": "修好"}, stop=True)
+            f1.add("merge", "merge:3.修-B1#1:失败", "3.修-B1", 1, unit="3.修-B1", pr="PR 1", reason="冲突")
+            f1.brief("3.修-B1", 2, problems=["P1"]); f1.receipt("3.修-B1", 2, fixes={"P1": "修好"}, stop=True)
+            f1.add("merge", "merge:3.修-B1#2:失败", "3.修-B1", 2, unit="3.修-B1", pr="PR 2", reason="冲突")
+            f1.add("plan", "plan:v2", version=2, stages=[{"id": "4", "name": "4", "task": "t", "done_when": ["one"]}],
+                   gates={"进入环境验证": "停"}, confirm={}, redo=["4"], review_limit=2)
+            state1 = _Issue(f1.ref, f1.issue, OWNER)
+            state1.host_sessions = {}; state1.has_host_sessions = True
+            self.assertIsNone(checker._other_ready_candidate(state1, "main"))
+            f2 = Fixture(self, number=2, home=f1.home)
+            f2.i = f1.i + 10
+            f2.plan(["1"])
+            run2 = f2.add("run", "run:1", state="on")
+            wait2 = dict(f2.wait(run2["key"], on="会话", unit="1"), why="等名额")
+            self.bad("I1", lambda: self._next_multi(self._merge_fixtures(f1, f2), f1, f2, f2.out(waiting=[wait2]), cfg))
+
+        with self.subTest(kind="consecutive_second_lost_opens_ruling_not_reopen"):
+            f1 = self.fixture(1)
+            f1.plan(["1"])
+            f1.add("run", "run:1", state="on")
+            f1.brief("1", 1); f1.patrol("1", 1, finding="失联"); f1.stopped("1", 1)
+            f1.brief("1", 2); lost2 = f1.patrol("1", 2, finding="失联"); f1.stopped("1", 2)
+            state1 = _Issue(f1.ref, f1.issue, OWNER)
+            state1.host_sessions = {}; state1.has_host_sessions = True
+            cand = checker._other_ready_candidate(state1, "main")
+            self.assertIsNotNone(cand)
+            self.assertEqual(cand["unit"], "裁决:" + lost2["key"])
+
+    def test_stage2_single_switch_confirm_and_te_only_drift_and_obsolete(self):
+        for auto_confirm in (False, True):
+            for drift_kind in ("design_only", "te_only", "both"):
+                with self.subTest(auto_confirm=auto_confirm, drift=drift_kind):
+                    f = self.fixture()
+                    confirm_cfg = {"需求设计": "关", "合并进基线": "关"} if auto_confirm else {"合并进基线": "关"}
+                    f.plan(["2", "3.1", "4"], confirm=confirm_cfg)
+                    f.brief("2")
+                    f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+                    f.receipt("2", stop=True)
+                    f.confirm("需求设计", "2", by="偏好" if auto_confirm else "用户")
+                    state = _Issue(f.ref, f.issue, OWNER)
+                    done, why = checker._unit_done(state, "2")
+                    self.assertTrue(done, why)
+                    _, baseline = checker._design_state(state)
+                    self.assertEqual(baseline, {"需求设计": "d1", "测试期望": "t1"})
+                    f.confirm("确认开工", "3.1")
+                    f.next(f.out([f.action("3.1")]))
+
+                    f.brief("3.1")
+                    f.receipt("3.1", stop=True)
+                    f.issue["prs"]["3.1#1"] = {"pr": "PR 1", "state": "open", "merged": False, "head": "sha1"}
+                    f.confirm("合并进基线", "3.1", by="偏好", head="sha1")
+
+                    d2 = "d2" if drift_kind in {"design_only", "both"} else "d1"
+                    t2 = "t2" if drift_kind in {"te_only", "both"} else "t1"
+                    expected_nodes = (
+                        {"需求设计"} if drift_kind == "design_only"
+                        else {"测试期望"} if drift_kind == "te_only"
+                        else {"需求设计", "测试期望"}
+                    )
+                    f.add("design", "design:v2", hash="h2", design_hash=d2, te_hash=t2, missing=[])
+                    state_drifted = _Issue(f.ref, f.issue, OWNER)
+                    self.assertEqual(set(checker._design_changes(state_drifted)), expected_nodes)
+                    self.assertTrue(checker._obsolete_delivery(state_drifted, state_drifted.session_for("3.1", 1)))
+                    self.bad("I2", lambda: f.next(f.out([f.action("3.1", "合进基线", {"key": f"merge:{f.ref}:3.1#1"})])))
+                    self.bad("I2", lambda: f.next(f.out([f.action("3.1", extra={"key": f"open:{f.ref}:3.1#2", "attempt": 2})])))
+
+                    ask = f.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+                    f.add("confirm", "confirm:" + ask["key"], refs=[ask["key"]], decision="同意")
+                    state_reconfirmed = _Issue(f.ref, f.issue, OWNER)
+                    self.assertEqual(checker._design_changes(state_reconfirmed), {})
+                    self.assertTrue(checker._obsolete_delivery(state_reconfirmed, state_reconfirmed.session_for("3.1", 1)))
+                    self.bad("I2", lambda: f.next(f.out([f.action("3.1", "合进基线", {"key": f"merge:{f.ref}:3.1#1"})])))
+                    f.next(f.out([f.action("3.1", extra={"key": f"open:{f.ref}:3.1#2", "attempt": 2})]))
+
+    def test_stage2_legacy_dual_switch_interleaved_and_forged_preference(self):
+        with self.subTest(kind="legacy_ask_te_unanswered_or_rejected"):
+            f = self.fixture()
+            f.plan(["2", "3.1"])
+            f.add("run", "run:1", state="on")
+            f.brief("2")
+            f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f.receipt("2", stop=True)
+            ask_d = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+            ask_t = f.add("ask", "ask:测试期望:2#1", "2", 1, topic="测试期望")
+            f.add("confirm", "confirm:" + ask_d["key"], "2", 1, refs=[ask_d["key"]], decision="同意")
+            f.confirm("确认开工", "3.1")
+            done, why = checker._unit_done(_Issue(f.ref, f.issue, OWNER), "2")
+            self.assertFalse(done)
+            self.assertIn("测试期望", why)
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+            f2 = Fixture(self, number=2, home=f.home)
+            f2.i = f.i + 10
+            f2.plan(["1"])
+            run2 = f2.add("run", "run:1", state="on")
+            wait2 = dict(f2.wait(run2["key"], on="会话", unit="1"), why="等名额")
+            self.bad("I1", lambda: self._next_multi(
+                self._merge_fixtures(f, f2), f, f2, f2.out(waiting=[wait2]), {"max_mainline_sessions": 1},
+            ))
+
+            f.add("confirm", "confirm:" + ask_t["key"], "2", 1, refs=[ask_t["key"]], decision="拒绝")
+            self.assertFalse(checker._unit_done(_Issue(f.ref, f.issue, OWNER), "2")[0])
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+        with self.subTest(kind="interleaved_design_between_dual_confirms"):
+            f = self.fixture()
+            f.plan(["2", "3.1"])
+            f.brief("2")
+            f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f.receipt("2", stop=True)
+            ask_d = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+            ask_t = f.add("ask", "ask:测试期望:2#1", "2", 1, topic="测试期望")
+            f.add("confirm", "confirm:" + ask_d["key"], "2", 1, refs=[ask_d["key"]], decision="同意")
+            f.add("design", "design:v2", hash="h2", design_hash="d2", te_hash="t1", missing=[])
+            f.add("confirm", "confirm:" + ask_t["key"], "2", 1, refs=[ask_t["key"]], decision="同意")
+            f.confirm("确认开工", "3.1")
+            self.assertEqual(set(checker._design_changes(_Issue(f.ref, f.issue, OWNER))), {"需求设计"})
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+        with self.subTest(kind="legacy_dual_followed_by_single_switch_reapproval"):
+            f = self.fixture()
+            f.plan(["2", "3.1"])
+            f.brief("2")
+            f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f.receipt("2", stop=True)
+            f.confirm("需求设计", "2")
+            f.confirm("测试期望", "2")
+            f.confirm("确认开工", "3.1")
+            f.add("design", "design:v2", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            ask_d2 = f.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+            ask_t2 = f.add("ask", "ask:测试期望:design:v2", topic="测试期望")
+            f.add("confirm", "confirm:" + ask_d2["key"], refs=[ask_d2["key"]], decision="同意")
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+            f.add("confirm", "confirm:" + ask_t2["key"], refs=[ask_t2["key"]], decision="同意")
+            f.next(f.out([f.action("3.1")]))
+
+            f.add("design", "design:v3", hash="h3", design_hash="d3", te_hash="t3", missing=[])
+            ask_d3 = f.add("ask", "ask:需求设计:design:v3", topic="需求设计")
+            f.add("confirm", "confirm:" + ask_d3["key"], refs=[ask_d3["key"]], decision="同意")
+            self.assertEqual(checker._design_changes(_Issue(f.ref, f.issue, OWNER)), {})
+            f.next(f.out([f.action("3.1")]))
+
+        with self.subTest(kind="forged_preference_confirm_ignored_for_split_and_baseline"):
+            f = self.fixture()
+            f.plan(["2", "3.1"])
+            f.brief("2")
+            f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f.receipt("2", stop=True)
+            f.add("confirm", "confirm:自动:测试期望:2#1", "2", 1, by="偏好", decision="同意")
+            f.confirm("需求设计", "2")
+            f.confirm("确认开工", "3.1")
+            state = _Issue(f.ref, f.issue, OWNER)
+            self.assertTrue(checker._unit_done(state, "2")[0])
+            self.assertEqual(checker._design_state(state)[1], {"需求设计": "d1", "测试期望": "t1"})
+
+            g = self.fixture()
+            g.plan(["3.1"])
+            g.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            g.confirm("确认开工", "3.1")
+            g.add("design", "design:v2", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            ask_d = g.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+            g.add("ask", "ask:测试期望:design:v2", topic="测试期望")
+            g.add("confirm", "confirm:" + ask_d["key"], refs=[ask_d["key"]], decision="同意")
+            g.add("confirm", "confirm:自动:测试期望:design:v2", by="偏好", decision="同意")
+            self.assertEqual(set(checker._design_changes(_Issue(g.ref, g.issue, OWNER))), {"测试期望"})
+            self.bad("I2", lambda: g.next(g.out([g.action("3.1")])))
+
+    def test_cross_version_out_of_order_late_confirm_and_version_prefix_boundary(self):
+        with self.subTest(kind="late_confirm_of_older_version_never_rolls_back_design_or_te_hash"):
+            f = self.fixture()
+            f.plan(["3.1"])
+            f.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f.confirm("确认开工", "3.1")
+            f.add("design", "design:v2", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            ask_v2 = f.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+            f.add("design", "design:v3", hash="h3", design_hash="d3", te_hash="t3", missing=[])
+            ask_v3 = f.add("ask", "ask:需求设计:design:v3", topic="需求设计")
+            conf_v3 = f.add("confirm", "confirm:" + ask_v3["key"], refs=[ask_v3["key"]], decision="同意")
+            _, base_v3, last_v3 = checker._design_state_detail(_Issue(f.ref, f.issue, OWNER))
+            self.assertEqual(base_v3, {"需求设计": "d3", "测试期望": "t3"})
+            self.assertEqual(last_v3["key"], conf_v3["key"])
+
+            f.add("confirm", "confirm:" + ask_v2["key"], refs=[ask_v2["key"]], decision="同意")
+            state_after_late = _Issue(f.ref, f.issue, OWNER)
+            _, base_after, last_after = checker._design_state_detail(state_after_late)
+            self.assertEqual(base_after, {"需求设计": "d3", "测试期望": "t3"})
+            self.assertEqual(last_after["key"], conf_v3["key"])
+            self.assertEqual(checker._design_changes(state_after_late), {})
+            f.next(f.out([f.action("3.1")]))
+
+            f.add("design", "design:v4", hash="h4", design_hash="d2", te_hash="t3", missing=[])
+            self.assertEqual(set(checker._design_changes(_Issue(f.ref, f.issue, OWNER))), {"需求设计"})
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+            f.add("design", "design:v5", hash="h5", design_hash="d3", te_hash="t2", missing=[])
+            self.assertEqual(set(checker._design_changes(_Issue(f.ref, f.issue, OWNER))), {"测试期望"})
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+        with self.subTest(kind="late_legacy_te_confirm_never_rolls_back_newer_single_switch_te_hash"):
+            f = self.fixture()
+            f.plan(["2", "3.1"])
+            f.brief("2")
+            f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f.receipt("2", stop=True)
+            f.confirm("需求设计", "2")
+            f.confirm("测试期望", "2")
+            f.confirm("确认开工", "3.1")
+            f.add("design", "design:v2", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            ask_d2 = f.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+            ask_t2 = f.add("ask", "ask:测试期望:design:v2", topic="测试期望")
+            f.add("confirm", "confirm:" + ask_d2["key"], refs=[ask_d2["key"]], decision="同意")
+            f.add("design", "design:v3", hash="h3", design_hash="d3", te_hash="t3", missing=[])
+            ask_d3 = f.add("ask", "ask:需求设计:design:v3", topic="需求设计")
+            conf_d3 = f.add("confirm", "confirm:" + ask_d3["key"], refs=[ask_d3["key"]], decision="同意")
+            self.assertEqual(checker._design_state(_Issue(f.ref, f.issue, OWNER))[1], {"需求设计": "d3", "测试期望": "t3"})
+
+            f.add("confirm", "confirm:" + ask_t2["key"], refs=[ask_t2["key"]], decision="同意")
+            state_after = _Issue(f.ref, f.issue, OWNER)
+            _, base_after, last_after = checker._design_state_detail(state_after)
+            self.assertEqual(base_after, {"需求设计": "d3", "测试期望": "t3"})
+            self.assertEqual(last_after["key"], conf_d3["key"])
+            self.assertEqual(checker._design_changes(state_after), {})
+            f.next(f.out([f.action("3.1")]))
+
+            f.add("design", "design:v4", hash="h4", design_hash="d3", te_hash="t2", missing=[])
+            self.assertEqual(set(checker._design_changes(_Issue(f.ref, f.issue, OWNER))), {"测试期望"})
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+        with self.subTest(kind="stage2_redo_ignores_late_answer_to_pre_redo_ask"):
+            f = self.fixture()
+            f.plan(["2", "3.1"])
+            f.brief("2", 1)
+            f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f.receipt("2", 1, stop=True)
+            old_ask_d = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+            f.add("ask", "ask:测试期望:2#1", "2", 1, topic="测试期望")
+            f.plan(["2", "3.1"], n=2, redo=["2"])
+            f.brief("2", 2)
+            f.add("design", "design:v2", "2", 2, by="阶段", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            f.receipt("2", 2, stop=True)
+            f.confirm("需求设计", "2", attempt=2)
+            f.confirm("确认开工", "3.1")
+            f.add("design", "design:v3", hash="h3", design_hash="d2", te_hash="t3", missing=[])
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+            f.add("confirm", "confirm:" + old_ask_d["key"], "2", 1, refs=[old_ask_d["key"]], decision="同意")
+            state = _Issue(f.ref, f.issue, OWNER)
+            self.assertEqual(checker._design_state(state)[1], {"需求设计": "d2", "测试期望": "t2"})
+            self.assertEqual(set(checker._design_changes(state)), {"测试期望"})
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+        with self.subTest(kind="design_v1_does_not_match_design_v10"):
+            f = self.fixture()
+            f.plan(["3.1"])
+            f.add("design", "design:v1", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+            f.add("ask", "ask:测试期望:design:v10", topic="测试期望")
+            state = _Issue(f.ref, f.issue, OWNER)
+            self.assertFalse(checker._has_legacy_te_split(state, cutoff=0, design_ver="1"))
+            self.assertTrue(checker._has_legacy_te_split(state, cutoff=0, design_ver="10"))
 
 
 if __name__ == "__main__":
