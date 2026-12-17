@@ -2079,6 +2079,330 @@ class TestTE9StoplossCloseAndPureBaselineAutoVoid(unittest.TestCase):
             self.assertIn("loop reconcile", u_payload["recovery"])
             self.assertTrue(u_payload["landed_comment_ids"])
 
+    def test_te9_single_step_stoploss_retry_reuses_close_and_rejects_result_conflict(self) -> None:
+        """Single-step stoploss retry preserves close-before-void, reuses same-result active close (no close:2),
+        and rejects conflicting results with zero writes."""
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            baseline = "loop/org+app-1-main"
+            fx = _seed_issue_fixture(root, with_stage5=False)
+            forge: FakeForge = fx["forge"]
+            ref: str = fx["ref"]
+
+            patrol_cid = _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "patrol",
+                    "key": "patrol:1",
+                    "by": "巡检",
+                    "stage": "",
+                    "refs": [],
+                    "finding": "对账不符",
+                    "target": "issue",
+                    "evidence": [
+                        {"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"}
+                    ],
+                },
+                at="2026-12-12T10:01:00Z",
+            )
+            bell_cid = _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "bell",
+                    "key": f"bell:reconcile-mismatch:{ref}:patrol:1",
+                    "by": "调度",
+                    "stage": "",
+                    "refs": ["patrol:1"],
+                    "to": "搭档",
+                    "for": f"reconcile-mismatch:{ref}:patrol:1",
+                },
+                at="2026-12-12T10:01:01Z",
+            )
+
+            orig_add = FakeForge.add_comment
+
+            def _fail_void_before_send(self_ff: Any, issue_ref: str, body: str, **kwargs: Any) -> Any:
+                if '"kind":"void"' in body:
+                    raise ForgeNetworkError("pre-send failure on void", sent=False)
+                return orig_add(self_ff, issue_ref, body, **kwargs)
+
+            # 1) Single-step stoploss persists close:1 BEFORE void fails with sent=False (rc=3)
+            with mock.patch.object(FakeForge, "add_comment", _fail_void_before_send):
+                rc_fail, out_fail, err_fail = _run_cli(
+                    fx["partner_dir"],
+                    fx["store_path"],
+                    fx["config_path"],
+                    ["close", "--issue", ref, "--result", "暂停", "--reason", "单步止损"],
+                    env_home=td,
+                )
+            self.assertEqual(rc_fail, 3, (out_fail, err_fail))
+            err_payload = json.loads(out_fail)
+            self.assertEqual(err_payload["failed_step"], "void_baseline_reconcile")
+            self.assertIn("close_record", err_payload["completed_steps"])
+            self.assertTrue(err_payload["landed_comment_ids"])
+
+            forge.refresh()
+            folded_mid = fold_issue(forge.get_issue(ref), OWNER)
+            self.assertIsNotNone(folded_mid.close)
+            assert folded_mid.close is not None
+            self.assertEqual(folded_mid.close["key"], "close:1")
+            self.assertEqual(folded_mid.close["result"], "暂停")
+            self.assertEqual(issue_lifecycle(folded_mid), "收尾中")
+            acts_mid, _ = evaluate_issue(folded_mid, {"owner": OWNER, "repos": [REPO]})
+            self.assertFalse(any(a.get("type") in {"开会话", "记确认"} for a in acts_mid), acts_mid)
+
+            # 2) Conflicting result MUST be rejected rc=1 with ZERO writes (no close:2, no void)
+            comments_before_conflict = len(forge.get_issue(ref)["comments"])
+            rc_conf, _, err_conf = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["close", "--issue", ref, "--result", "放弃", "--reason", "冲突改结果"],
+                env_home=td,
+            )
+            self.assertEqual(rc_conf, 1, err_conf)
+            self.assertIn("冲突", err_conf)
+            forge.refresh()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), comments_before_conflict)
+
+            # 3) Verbatim single-step retry reuses active close:1 (NO close:2!) and voids missing pure-baseline targets
+            rc_retry, out_retry, err_retry = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["close", "--issue", ref, "--result", "暂停", "--reason", "单步止损"],
+                env_home=td,
+            )
+            self.assertEqual(rc_retry, 0, (out_retry, err_retry))
+            retry_payload = json.loads(out_retry)
+            self.assertEqual(retry_payload["status"], "已存在")
+            self.assertEqual(retry_payload["key"], "close:1")
+            voided_cids = [v["comment_id"] for v in retry_payload.get("voided_baseline_reconcile_comments", [])]
+            self.assertEqual(voided_cids, [bell_cid, patrol_cid])
+
+            forge.refresh()
+            close_keys = [
+                r["key"]
+                for r in fold_issue(forge.get_issue(ref), OWNER).records
+                if r.get("kind") == "close"
+            ]
+            self.assertEqual(close_keys, ["close:1"])
+
+            # 4) A further idempotent single-step retry writes ZERO additional comments
+            comments_after_retry = len(forge.get_issue(ref)["comments"])
+            rc_idem, out_idem, err_idem = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["close", "--issue", ref, "--result", "暂停", "--reason", "单步止损"],
+                env_home=td,
+            )
+            self.assertEqual(rc_idem, 0, (out_idem, err_idem))
+            idem_payload = json.loads(out_idem)
+            self.assertEqual(idem_payload["status"], "已存在")
+            self.assertEqual(idem_payload["key"], "close:1")
+            self.assertNotIn("voided_baseline_reconcile_comments", idem_payload)
+            forge.refresh()
+            self.assertEqual(len(forge.get_issue(ref)["comments"]), comments_after_retry)
+
+            # 5) Scheduler completes close steps and indep_checker passes with zero violations
+            rc_s1, out_s1, err_s1 = _run_cli(
+                fx["sched_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["close", "--action", f"close-step:{ref}:close_issue"],
+                env_home=td,
+            )
+            self.assertEqual(rc_s1, 0, (out_s1, err_s1))
+            rc_s2, out_s2, err_s2 = _run_cli(
+                fx["sched_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["close", "--action", f"close-step:{ref}:label_done"],
+                env_home=td,
+            )
+            self.assertEqual(rc_s2, 0, (out_s2, err_s2))
+            forge.refresh()
+            indep_checker.check_final_state(
+                forge.data,
+                root,
+                OWNER,
+                issue_filter=ref,
+                step="single-step-stoploss-retry-reuse",
+                write_log_entries=fx["wl"].load_all_entries(),
+            )
+
+    def test_te9_sent_timeout_readback_strictly_verifies_refs_stage_and_rendered_body(self) -> None:
+        """`sent=True` timeout readback must verify full refs, stage, and rendered body across single-step and
+        `--all-steps` for both `close` and `void`: mismatches return rc=4 without logging or advancing; exact matches succeed."""
+        orig_add = FakeForge.add_comment
+
+        def _mutate_comment_body(raw_body: str, mutation: str) -> str:
+            if mutation == "refs":
+                assert '"refs":[]' in raw_body, raw_body
+                return raw_body.replace('"refs":[]', '"refs":["intake"]', 1)
+            if mutation == "stage":
+                assert '"stage":""' in raw_body, raw_body
+                return raw_body.replace('"stage":""', '"stage":"3.2"', 1)
+            if mutation == "body":
+                parts = raw_body.split("\n\n")
+                assert len(parts) >= 3, raw_body
+                parts[1] = "被篡改的可见摘要正文"
+                return "\n\n".join(parts)
+            raise AssertionError(f"unknown mutation: {mutation}")
+
+        # (1) Mismatch cases: 4 combinations x 3 mutations -> MUST return rc=4, never log foreign comment, never advance
+        for mode_flags in ([], ["--all-steps"]):
+            mode_label = "all-steps" if mode_flags else "single-step"
+            for target_kind in ("close", "void"):
+                for mutation in ("refs", "stage", "body"):
+                    with self.subTest(mode=mode_label, target_kind=target_kind, mutation=mutation):
+                        with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                            os.environ, {"XXN_LOOP_HOME": td}, clear=False
+                        ):
+                            root = Path(td)
+                            baseline = "loop/org+app-1-main"
+                            fx = _seed_issue_fixture(root, with_stage5=False)
+                            forge: FakeForge = fx["forge"]
+                            ref: str = fx["ref"]
+
+                            _append_logged_record(
+                                forge,
+                                fx["wl"],
+                                ref,
+                                fx["title"],
+                                {
+                                    "kind": "bell",
+                                    "key": f"bell:reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                                    "by": "调度",
+                                    "stage": "",
+                                    "refs": [],
+                                    "to": "搭档",
+                                    "for": f"reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                                },
+                                at="2026-12-12T10:01:00Z",
+                            )
+
+                            mutated_cid_holder: dict[str, int | None] = {"cid": None}
+
+                            def _save_mutated_then_timeout(
+                                self_ff: Any, issue_ref: str, body: str, **kwargs: Any
+                            ) -> Any:
+                                if f'"kind":"{target_kind}"' in body:
+                                    tampered = _mutate_comment_body(body, mutation)
+                                    created = orig_add(self_ff, issue_ref, tampered, **kwargs)
+                                    mutated_cid_holder["cid"] = int(created["id"])
+                                    raise ForgeNetworkError("simulated POST timeout after foreign save", sent=True)
+                                return orig_add(self_ff, issue_ref, body, **kwargs)
+
+                            with mock.patch.object(FakeForge, "add_comment", _save_mutated_then_timeout):
+                                rc, out, err = _run_cli(
+                                    fx["partner_dir"],
+                                    fx["store_path"],
+                                    fx["config_path"],
+                                    ["close", "--issue", ref, "--result", "暂停", "--reason", "严格回读校验", *mode_flags],
+                                    env_home=td,
+                                )
+
+                            self.assertEqual(rc, 4, (out, err))
+                            payload = json.loads(out)
+                            self.assertEqual(payload["exit_code"], 4)
+                            self.assertIn("loop reconcile", payload["recovery"])
+
+                            mutated_cid = mutated_cid_holder["cid"]
+                            self.assertIsNotNone(mutated_cid)
+                            logged_cids = {
+                                int(e["comment_id"])
+                                for e in fx["wl"].load_all_entries()
+                                if e.get("comment_id") is not None
+                            }
+                            self.assertNotIn(mutated_cid, logged_cids)
+
+                            forge.refresh()
+                            iss = forge.get_issue(ref)
+                            self.assertEqual(iss["state"], "open")
+                            self.assertNotIn("loop:已结束", iss["labels"])
+                            if target_kind == "close":
+                                self.assertFalse(
+                                    any('"kind":"void"' in c["body"] for c in iss["comments"]),
+                                    "must not proceed to void when close readback is uncertain",
+                                )
+
+        # (2) Exact-match control: `sent=True` timeout on `close` with unmodified comment MUST recover & succeed (rc=0)
+        for mode_flags in ([], ["--all-steps"]):
+            mode_label = "all-steps" if mode_flags else "single-step"
+            with self.subTest(exact_close_recovery_mode=mode_label):
+                with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                    os.environ, {"XXN_LOOP_HOME": td}, clear=False
+                ):
+                    root = Path(td)
+                    baseline = "loop/org+app-1-main"
+                    fx = _seed_issue_fixture(root, with_stage5=False)
+                    forge = fx["forge"]
+                    ref = fx["ref"]
+
+                    bell_cid = _append_logged_record(
+                        forge,
+                        fx["wl"],
+                        ref,
+                        fx["title"],
+                        {
+                            "kind": "bell",
+                            "key": f"bell:reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                            "by": "调度",
+                            "stage": "",
+                            "refs": [],
+                            "to": "搭档",
+                            "for": f"reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                        },
+                        at="2026-12-12T10:01:00Z",
+                    )
+
+                    def _save_exact_close_then_timeout(
+                        self_ff: Any, issue_ref: str, body: str, **kwargs: Any
+                    ) -> Any:
+                        created = orig_add(self_ff, issue_ref, body, **kwargs)
+                        if '"kind":"close"' in body:
+                            raise ForgeNetworkError("simulated POST response timeout after exact close save", sent=True)
+                        return created
+
+                    with mock.patch.object(FakeForge, "add_comment", _save_exact_close_then_timeout):
+                        rc, out, err = _run_cli(
+                            fx["partner_dir"],
+                            fx["store_path"],
+                            fx["config_path"],
+                            ["close", "--issue", ref, "--result", "暂停", "--reason", "收尾超时自愈", *mode_flags],
+                            env_home=td,
+                        )
+                    self.assertEqual(rc, 0, (out, err))
+                    payload = json.loads(out)
+                    self.assertEqual(payload["key"], "close:1")
+                    self.assertEqual(
+                        [v["comment_id"] for v in payload.get("voided_baseline_reconcile_comments", [])],
+                        [bell_cid],
+                    )
+                    forge.refresh()
+                    rep = reconcile_issue(
+                        forge.get_issue(ref), OWNER, write_log=fx["wl"], forge=forge, config={"owner": OWNER, "repos": [REPO]}
+                    )
+                    self.assertTrue(rep.ok, rep.mismatches)
+                    if mode_flags:
+                        self.assertIs(payload["ended"], True)
+                        indep_checker.check_final_state(
+                            forge.data,
+                            root,
+                            OWNER,
+                            issue_filter=ref,
+                            step="close-exact-timeout-self-healed",
+                            write_log_entries=fx["wl"].load_all_entries(),
+                        )
+
 
 class TestTE10StructuralBoundaryInvariants(unittest.TestCase):
     """TE-10: Timeless structural boundary checks for S-2 disjoint ownership and version format."""
