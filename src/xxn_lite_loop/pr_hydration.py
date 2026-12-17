@@ -16,6 +16,7 @@ from typing import Any
 from .baseline_integrity import collect_issue_anchors
 from .baseline_probe import _clean_sha, _is_full_sha40, _parse_iso_tz
 from .engine import (
+    MAINLINE_ASK_KEY_RE,
     FoldedIssue,
     UnitAttempt,
     compute_branch_lineage,
@@ -25,13 +26,14 @@ from .engine import (
     is_merge_unit,
     is_valid_issue_baseline_branch,
     latest_valid_mainline_confirm,
+    mainline_confirm_context,
     requires_mainline_landing,
 )
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
 from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, now_iso, pr_identity
 from .forge_http import run_readonly_bounded
 from .pr_ownership import provenance_line, resolve_unit_target_repo, verify_pr_ownership
-from .schema import ValidationError, is_fix_batch_unit, parse_comment_record
+from .schema import ValidationError, is_fix_batch_unit, is_valid_mainline_targets, parse_comment_record
 from .write_log import (
     WriteLogStore,
     canonical_issue_lock_key,
@@ -852,6 +854,106 @@ def _enrich_self_hydrated_merged_prs(
     return out
 
 
+def _resolve_locked_mainline_target(
+    folded: FoldedIssue,
+    repo: str,
+    *,
+    issue_ref: str,
+    w_store: MergeWitnessStore,
+    voided_all: set[int],
+    max_stage_merge_cid: int,
+) -> tuple[str | None, str | None]:
+    """Resolve authorized `(locked_base, locked_head)` for `repo` from mainline confirm targets or local witness."""
+    accepted = latest_valid_mainline_confirm(folded)
+    if accepted is not None:
+        ask_rec, conf_rec = accepted
+        ask_targets = ask_rec.get("targets")
+        if ask_targets is not None:
+            if not is_valid_mainline_targets(ask_targets):
+                return None, None
+            conf_targets = conf_rec.get("targets")
+            if conf_rec.get("delegate_merge") is True:
+                if not is_valid_mainline_targets(conf_targets) or conf_targets != ask_targets:
+                    return None, None
+            elif conf_targets is not None:
+                if not is_valid_mainline_targets(conf_targets) or conf_targets != ask_targets:
+                    return None, None
+            repo_spec = ask_targets.get(repo)
+            if isinstance(repo_spec, Mapping):
+                lb = str(repo_spec.get("base_branch") or "").strip()
+                lh = _clean_sha(repo_spec.get("head"))
+                if lb and _is_full_sha40(lh):
+                    return lb, lh
+            return None, None
+
+    # Fallback: unvoided local MergeWitnessStore (`mainline:<repo>`) strictly bound to the latest valid mainline confirm.
+    if accepted is None:
+        return None, None
+    _, conf_rec = accepted
+    conf_cid = folded.comment_id_by_key.get(str(conf_rec.get("key") or ""), -1)
+    ml_witness = w_store.load(issue_ref, f"mainline:{repo}")
+    if not isinstance(ml_witness, Mapping):
+        return None, None
+    w_issue = str(ml_witness.get("issue") or "")
+    if not w_issue or canonical_issue_lock_key(w_issue) != canonical_issue_lock_key(issue_ref):
+        return None, None
+    if str(ml_witness.get("repo") or "") != repo or str(ml_witness.get("unit_attempt") or "") != f"mainline:{repo}":
+        return None, None
+    w_cid = ml_witness.get("confirm_cid")
+    if isinstance(w_cid, bool) or not isinstance(w_cid, int) or w_cid <= 0 or w_cid in voided_all:
+        return None, None
+    if w_cid != conf_cid or w_cid <= max_stage_merge_cid:
+        return None, None
+    ctx = mainline_confirm_context(folded)
+    if ctx is not None and w_cid <= ctx[1]:
+        return None, None
+    w_ckey = ml_witness.get("confirm_key")
+    if isinstance(w_ckey, str) and w_ckey and str(conf_rec.get("key") or "") != w_ckey:
+        return None, None
+
+    w_base = str(ml_witness.get("base_branch") or "").strip()
+    w_exp_base = str(ml_witness.get("expected_base_branch") or "").strip()
+    if w_exp_base and w_exp_base != w_base:
+        return None, None
+    w_head = _clean_sha(ml_witness.get("head"))
+    w_exp_head = _clean_sha(ml_witness.get("expected_head"))
+    if w_exp_head and w_exp_head.lower() != w_head.lower():
+        return None, None
+    if w_base and _is_full_sha40(w_head):
+        return w_base, w_head
+    return None, None
+
+
+def _verify_sync_chain_to_stage_tip(
+    sync_merges: Any,
+    locked_head: str,
+    stage_baseline_tip: str,
+) -> bool:
+    """Verify `locked_head` walks strictly via verified forward-sync first-parent hops back to `stage_baseline_tip`."""
+    if not isinstance(sync_merges, Mapping) or not _is_full_sha40(locked_head) or not _is_full_sha40(stage_baseline_tip):
+        return False
+    norm_merges = {str(k).lower(): v for k, v in sync_merges.items() if isinstance(v, Mapping)}
+    cur = locked_head.lower()
+    target = stage_baseline_tip.lower()
+    if cur == target:
+        return False
+    visited: set[str] = set()
+    hops = 0
+    while cur != target:
+        if cur in visited or hops >= 256:
+            return False
+        visited.add(cur)
+        edge = norm_merges.get(cur)
+        if not isinstance(edge, Mapping):
+            return False
+        p1 = _clean_sha(edge.get("first_parent")).lower()
+        if not _is_full_sha40(p1):
+            return False
+        cur = p1
+        hops += 1
+    return hops >= 1
+
+
 def _hydrate_mainline_landing(
     forge: Any,
     issue: dict[str, Any],
@@ -965,13 +1067,25 @@ def _hydrate_mainline_landing(
     live_targets_by_repo: dict[str, dict[str, str]] = {}
     errors: list[str] = []
 
-    repo_specs: list[tuple[str, list[str], str | None, str | None, bool]] = []
+    max_stage_merge_cid = max(
+        (
+            int(info["after_comment_id"])
+            for info in merged_prs_map.values()
+            if isinstance(info, Mapping)
+            and isinstance(info.get("after_comment_id"), int)
+            and not isinstance(info.get("after_comment_id"), bool)
+        ),
+        default=0,
+    )
+
+    repo_specs: list[tuple[str, list[str], str | None, str | None, str | None, str | None, bool]] = []
     for repo in probe_repos:
         infos = participants.get(repo, [])
         req_commits: list[str] = []
         seen_req: set[str] = set()
+        stage_tips: list[str] = []
         stage_dts: list[tuple[datetime, str]] = []
-        latest_tip_entry: tuple[int, str] | None = None
+        latest_tip_entry: tuple[int, float, str] | None = None
         missing_landed_sha = repo in repo_missing_merges or not infos
 
         for info in infos:
@@ -988,17 +1102,70 @@ def _hydrate_mainline_landing(
                 stage_dts.append((dt, raw_at.strip()))
             tip_sha = _clean_sha(info.get("baseline_tip_sha"))
             if _is_full_sha40(tip_sha):
+                if tip_sha not in stage_tips:
+                    stage_tips.append(tip_sha)
                 cid_ord = info.get("after_comment_id")
                 ord_val = cid_ord if (isinstance(cid_ord, int) and not isinstance(cid_ord, bool)) else 0
-                if latest_tip_entry is None or ord_val > latest_tip_entry[0]:
-                    latest_tip_entry = (ord_val, tip_sha)
+                dt_ord = dt.timestamp() if dt is not None else 0.0
+                if latest_tip_entry is None or (ord_val, dt_ord) > (latest_tip_entry[0], latest_tip_entry[1]):
+                    latest_tip_entry = (ord_val, dt_ord, tip_sha)
 
         latest_stage_merged_at = max(stage_dts, key=lambda pair: pair[0])[1] if stage_dts else None
-        expected_baseline_tip = latest_tip_entry[1] if latest_tip_entry is not None else None
-        repo_specs.append((repo, req_commits, latest_stage_merged_at, expected_baseline_tip, missing_landed_sha))
+        stage_baseline_tip = latest_tip_entry[2] if latest_tip_entry is not None else None
+        expected_baseline_tip = stage_baseline_tip
+        promoted_locked_base: str | None = None
 
-    def _probe_mainline_repo(spec: tuple[str, list[str], str | None, str | None, bool]) -> Any:
-        repo, req_commits, latest_stage_merged_at, expected_baseline_tip, _ = spec
+        locked_base, locked_head = _resolve_locked_mainline_target(
+            folded,
+            repo,
+            issue_ref=issue_ref,
+            w_store=w_store,
+            voided_all=voided_all,
+            max_stage_merge_cid=max_stage_merge_cid,
+        )
+        repo_anchor = anchors.get(repo)
+        if (
+            locked_base
+            and _is_full_sha40(locked_head)
+            and _is_full_sha40(stage_baseline_tip)
+            and locked_head is not None
+            and stage_baseline_tip is not None
+            and locked_head.lower() != stage_baseline_tip.lower()
+            and _is_full_sha40(repo_anchor)
+            and callable(getattr(forge, "inspect_baseline_integrity", None))
+        ):
+            expected_landed_tuple = tuple(dict.fromkeys((*req_commits, *stage_tips)))
+            try:
+                bl_res = forge.inspect_baseline_integrity(
+                    repo,
+                    baseline_branch,
+                    anchor_sha=repo_anchor,
+                    expected_landed_commits=expected_landed_tuple,
+                    require_anchor=True,
+                    target_ref=locked_head,
+                )
+            except ForgeError:
+                bl_res = None
+            if (
+                isinstance(bl_res, Mapping)
+                and bl_res.get("status") == "ok"
+                and bl_res.get("truncated") is not True
+                and not bl_res.get("unlinked_commits")
+                and not bl_res.get("missing_expected_commits")
+                and _verify_sync_chain_to_stage_tip(bl_res.get("sync_merges"), locked_head, stage_baseline_tip)
+                and str(bl_res.get("default_branch") or "").strip() == locked_base
+            ):
+                expected_baseline_tip = locked_head
+                promoted_locked_base = locked_base
+
+        repo_specs.append(
+            (repo, req_commits, latest_stage_merged_at, stage_baseline_tip, expected_baseline_tip, promoted_locked_base, missing_landed_sha)
+        )
+
+    def _probe_mainline_repo(
+        spec: tuple[str, list[str], str | None, str | None, str | None, str | None, bool],
+    ) -> Any:
+        repo, req_commits, latest_stage_merged_at, _, expected_baseline_tip, _, _ = spec
         return forge.inspect_mainline_landing(
             repo,
             baseline_branch,
@@ -1014,9 +1181,15 @@ def _hydrate_mainline_landing(
         enabled=not getattr(forge, "self_hydrated_prs", False),
     )
 
-    for (repo, req_commits, latest_stage_merged_at, expected_baseline_tip, missing_landed_sha), res in zip(
-        repo_specs, probe_results
-    ):
+    for (
+        repo,
+        req_commits,
+        latest_stage_merged_at,
+        stage_baseline_tip,
+        expected_baseline_tip,
+        promoted_locked_base,
+        missing_landed_sha,
+    ), res in zip(repo_specs, probe_results):
         if isinstance(res, dict) and res.get("legacy_exempt") is True:
             status_by_repo[repo] = {"verified": True, "method": "legacy_exempt", "legacy_exempt": True}
             continue
@@ -1066,6 +1239,10 @@ def _hydrate_mainline_landing(
 
         repo_verified = bool(res.get("verified") is True)
         repo_err = str(res.get("error") or "")
+        default_br = str(res.get("default_branch") or "").strip()
+        if promoted_locked_base is not None and default_br != promoted_locked_base:
+            repo_verified = False
+            repo_err = f"仓库 {repo} 锁定主干分支 {promoted_locked_base!r} 与远端默认分支 {default_br!r} 不一致（fail-closed）"
         if not participants:
             repo_verified = False
             repo_err = "有效路线缺少已合入的参与交付仓库，无法证明主干落盘（fail-closed）"
@@ -1097,7 +1274,6 @@ def _hydrate_mainline_landing(
         if not repo_verified and repo_err:
             errors.append(repo_err)
 
-        default_br = str(res.get("default_branch") or "").strip()
         b_tip = _clean_sha(res.get("baseline_tip"))
         if default_br and _is_full_sha40(b_tip) and not bool(res.get("baseline_deleted")):
             live_targets_by_repo[repo] = {"base_branch": default_br, "head": b_tip}
@@ -1108,6 +1284,7 @@ def _hydrate_mainline_landing(
             "baseline_deleted": bool(res.get("baseline_deleted")),
             "baseline_tip": res.get("baseline_tip"),
             "anchor_sha": res.get("anchor_sha"),
+            "stage_baseline_tip": stage_baseline_tip,
             "expected_baseline_tip": res.get("expected_baseline_tip"),
             "required_stage_commits": list(res.get("required_stage_commits") or req_commits),
             "latest_stage_merged_at": res.get("latest_stage_merged_at") or latest_stage_merged_at,
