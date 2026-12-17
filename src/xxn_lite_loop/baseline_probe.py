@@ -2,9 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+import base64
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
+import os
+from pathlib import Path
 import re
+import subprocess
+import tempfile
 import threading
 from typing import Any, Callable
 from urllib.parse import quote
@@ -14,7 +21,9 @@ from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, run_readonly_bounded, 
 
 __all__ = [
     "GITHUB_COMPARE_MAX_COMMITS",
+    "GITHUB_COMPARE_MAX_FILES",
     "GITLAB_COMPARE_MAX_COMMITS",
+    "INTERSECTION_MAX_FILES",
     "inspect_fake_baseline_integrity",
     "inspect_fake_mainline_landing",
     "inspect_github_baseline_integrity",
@@ -24,8 +33,23 @@ __all__ = [
 ]
 
 GITHUB_COMPARE_MAX_COMMITS = 250
+GITHUB_COMPARE_MAX_FILES = 300
 GITLAB_COMPARE_MAX_COMMITS = 250
+INTERSECTION_MAX_FILES = 20
 _FULL_SHA_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_REGULAR_FILE_MODES = frozenset({"100644", "100755"})
+_ALLOWED_MERGE_ATTRS = frozenset({"unspecified", "set", "text"})
+_ALLOWED_BINARY_ATTRS = frozenset({"unspecified", "unset"})
+_GIT_ENV_STRIP_KEYS = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+})
 
 
 def _encode_gitlab_project(repo: str) -> str:
@@ -202,6 +226,16 @@ def _gitlab_verify_commit_exact(
     return status, err
 
 
+def _gitlab_compare_is_truncated(data: Mapping[str, Any], *, max_commits: int | None = None) -> bool:
+    if data.get("compare_timeout") is True or data.get("overflow") is True or data.get("truncated") is True:
+        return True
+    if max_commits is not None:
+        raw_commits = data.get("commits")
+        if isinstance(raw_commits, list) and len(raw_commits) >= max_commits:
+            return True
+    return False
+
+
 def _gitlab_is_ancestor(
     client: CliHttpClient,
     enc_repo: str,
@@ -225,13 +259,11 @@ def _gitlab_is_ancestor(
             return (False, False, False), False
         if not isinstance(data, Mapping):
             return (False, False, False), False
-        if data.get("compare_timeout") is True or data.get("truncated") is True:
+        if _gitlab_compare_is_truncated(data, max_commits=GITLAB_COMPARE_MAX_COMMITS):
             return (False, False, True), False
         raw_commits = data.get("commits")
         if not isinstance(raw_commits, list):
             return (False, False, False), False
-        if len(raw_commits) >= GITLAB_COMPARE_MAX_COMMITS:
-            return (False, False, True), False
         if raw_commits:
             return (False, True, False), True
         # Verify commit object exists on platform with exact SHA to rule out phantom refs returning empty commits.
@@ -259,9 +291,11 @@ def _make_integrity_result(
     unlinked_commits: Sequence[dict[str, Any]] = (),
     missing_expected_commits: Sequence[str] = (),
     pr_commits_verified: Sequence[str] = (),
+    sync_merges: Mapping[str, Mapping[str, str]] | None = None,
+    default_branch: str = "",
     error: str = "",
 ) -> dict[str, Any]:
-    return {
+    out: dict[str, Any] = {
         "repo": repo,
         "baseline_branch": baseline_branch,
         "anchor_sha": anchor_sha,
@@ -273,6 +307,2045 @@ def _make_integrity_result(
         "pr_commits_verified": list(pr_commits_verified),
         "error": str(error),
     }
+    if sync_merges:
+        out["sync_merges"] = {str(k): dict(v) for k, v in sync_merges.items()}
+    if default_branch:
+        out["default_branch"] = str(default_branch)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Anti-evil-merge 3-way proof primitives (shared by GitHub, GitLab & FakeForge)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _TreeFileEntry:
+    exists: bool
+    mode: str = ""
+    entry_type: str = ""
+    blob_sha: str = ""
+    content: bytes | None = None
+
+
+@dataclass(frozen=True)
+class _DiffSummary:
+    changed: frozenset[str]
+    renames: tuple[tuple[str, str], ...]
+    entries: Mapping[str, Mapping[str, Any]]
+    renamed_from_to: Mapping[str, tuple[str, str]]
+
+
+@dataclass(frozen=True)
+class _SyncVerifyOutcome:
+    ok: bool
+    upstream_shas_lower: frozenset[str] = frozenset()
+    reason: str = ""
+    truncated: bool = False
+    unavailable_error: str = ""
+
+
+def _git_blob_sha1(content: bytes) -> str:
+    header = f"blob {len(content)}\x00".encode("ascii")
+    return hashlib.sha1(header + content).hexdigest()
+
+
+def _normalize_git_mode(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    s = raw.strip()
+    if not s or set(s) == {"0"}:
+        return "0"
+    if len(s) == 7 and s.startswith("0"):
+        s = s[1:]
+    return s
+
+
+def _entry_type_from_mode(mode: str) -> str:
+    if mode in _REGULAR_FILE_MODES:
+        return "blob"
+    if mode == "120000":
+        return "symlink"
+    if mode == "160000":
+        return "commit"
+    if mode == "040000" or mode == "40000":
+        return "tree"
+    return ""
+
+
+def _normalize_repo_path(path: Any) -> str:
+    if not isinstance(path, str):
+        return ""
+    return path
+
+
+def _is_safe_rel_repo_path(path: str) -> bool:
+    if not path or "\x00" in path or "\\" in path or path.startswith("/") or path.endswith("/"):
+        return False
+    parts = path.split("/")
+    if any(p in {"", ".", ".."} for p in parts):
+        return False
+    if ":" in parts[0]:
+        return False
+    return True
+
+
+def _ancestor_dir_prefixes(paths: Iterable[str]) -> set[str]:
+    prefixes: set[str] = set()
+    for p in paths:
+        parts = p.split("/")
+        for idx in range(1, len(parts)):
+            prefixes.add("/".join(parts[:idx]))
+    return prefixes
+
+
+def _has_rename_or_prefix_conflict(
+    d1: set[str] | frozenset[str],
+    r1: Sequence[tuple[str, str]],
+    d2: set[str] | frozenset[str],
+    r2: Sequence[tuple[str, str]],
+) -> str | None:
+    for src, dst in r1:
+        if src in d2 or dst in d2:
+            return f"双边重命名冲突（B..P1 重命名 {src} -> {dst} 与 B..P2 变更路径相交）"
+    for src, dst in r2:
+        if src in d1 or dst in d1:
+            return f"双边重命名冲突（B..P2 重命名 {src} -> {dst} 与 B..P1 变更路径相交）"
+    pref1 = _ancestor_dir_prefixes(d1)
+    pref2 = _ancestor_dir_prefixes(d2)
+    conflict1 = d1 & pref2
+    if conflict1:
+        return f"文件/目录路径前缀冲突：{sorted(conflict1)[0]}"
+    conflict2 = d2 & pref1
+    if conflict2:
+        return f"文件/目录路径前缀冲突：{sorted(conflict2)[0]}"
+    return None
+
+
+def _verify_non_intersection_paths(
+    d1: set[str] | frozenset[str],
+    d2: set[str] | frozenset[str],
+    e1: set[str] | frozenset[str],
+    e2: set[str] | frozenset[str],
+) -> str | None:
+    inter = d1 & d2
+    d1_only = d1 - inter
+    d2_only = d2 - inter
+    e1_non = e1 - inter
+    e2_non = e2 - inter
+    if e1_non != d2_only or (d2_only & e2):
+        return "非交集路径校验失败（P1..H 或 P2..H 与 B..P2 单边变更不一致，疑似恶魔合并）"
+    if e2_non != d1_only or (d1_only & e1):
+        return "非交集路径校验失败（P2..H 或 P1..H 与 B..P1 单边变更不一致，疑似恶魔合并）"
+    return None
+
+
+def _github_status_category(status: str) -> str:
+    if status in {"added", "copied"}:
+        return "added"
+    if status == "removed":
+        return "removed"
+    if status in {"modified", "changed"}:
+        return "modified"
+    if status == "renamed":
+        return "renamed"
+    return ""
+
+
+def _parse_github_compare_files(raw_files: Sequence[Any]) -> tuple[_DiffSummary | None, str]:
+    changed: set[str] = set()
+    renames: list[tuple[str, str]] = []
+    entries: dict[str, dict[str, Any]] = {}
+    renamed_from_to: dict[str, tuple[str, str]] = {}
+    for item in raw_files:
+        if not isinstance(item, Mapping):
+            return None, "GitHub compare files 包含非对象条目"
+        status = str(item.get("status") or "").strip().lower()
+        cat = _github_status_category(status)
+        fname = _normalize_repo_path(item.get("filename"))
+        sha = _clean_sha(item.get("sha")).lower()
+        if not cat or not fname or not _is_safe_rel_repo_path(fname):
+            return None, f"GitHub compare files 包含非法条目（status={status!r}, filename={fname!r}）"
+        if not _is_full_sha40(sha):
+            return None, f"GitHub compare files 缺少合法 40 位 blob sha（path={fname!r}）"
+        if status == "renamed":
+            prev = _normalize_repo_path(item.get("previous_filename"))
+            if not prev or not _is_safe_rel_repo_path(prev):
+                return None, f"GitHub compare renamed 条目缺少合法 previous_filename（filename={fname!r}）"
+            changed.add(prev)
+            changed.add(fname)
+            renames.append((prev, fname))
+            renamed_from_to[fname] = (prev, sha)
+            entries[fname] = {"status": "renamed", "category": "renamed", "sha": sha, "previous_filename": prev}
+            entries.setdefault(prev, {"status": "renamed_source", "category": "removed", "sha": "", "target": fname})
+        else:
+            changed.add(fname)
+            entries[fname] = {"status": status, "category": cat, "sha": sha}
+    return _DiffSummary(frozenset(changed), tuple(renames), entries, renamed_from_to), ""
+
+
+def _verify_github_non_intersection_metadata(
+    src_diff: _DiffSummary,
+    tgt_diff: _DiffSummary,
+    only_paths: set[str] | frozenset[str],
+    label: str,
+) -> str | None:
+    covered_paths: set[str] = set()
+    for dst, (src, expected_sha) in src_diff.renamed_from_to.items():
+        if dst not in only_paths or src not in only_paths:
+            continue
+        covered_paths.add(src)
+        covered_paths.add(dst)
+        tgt_dst = tgt_diff.entries.get(dst)
+        if not isinstance(tgt_dst, Mapping):
+            return f"GitHub 非交集重命名目标缺失（{label}: {dst}）"
+        tgt_cat = str(tgt_dst.get("category") or "")
+        tgt_sha = str(tgt_dst.get("sha") or "")
+        if tgt_cat == "renamed":
+            if tgt_dst.get("previous_filename") != src or tgt_sha != expected_sha:
+                return f"GitHub 非交集重命名元数据失配（{label}: {src}->{dst}）"
+        elif tgt_cat == "added":
+            tgt_src = tgt_diff.entries.get(src)
+            if not isinstance(tgt_src, Mapping) or tgt_src.get("category") != "removed" or tgt_sha != expected_sha:
+                return f"GitHub 非交集重命名拆解条目失配（{label}: {src}->{dst}）"
+        else:
+            return f"GitHub 非交集重命名状态类别失配（{label}: {dst}）"
+
+    for dst, (src, tgt_sha) in tgt_diff.renamed_from_to.items():
+        if dst in covered_paths or src in covered_paths or dst not in only_paths or src not in only_paths:
+            continue
+        src_src = src_diff.entries.get(src)
+        src_dst = src_diff.entries.get(dst)
+        if (
+            isinstance(src_src, Mapping)
+            and isinstance(src_dst, Mapping)
+            and src_src.get("category") == "removed"
+            and src_dst.get("category") == "added"
+            and src_dst.get("sha") == tgt_sha
+        ):
+            covered_paths.add(src)
+            covered_paths.add(dst)
+        else:
+            return f"GitHub 非交集反向重命名拆解条目失配（{label}: {src}->{dst}）"
+
+    for q in only_paths:
+        if q in covered_paths:
+            continue
+        src_entry = src_diff.entries.get(q)
+        tgt_entry = tgt_diff.entries.get(q)
+        if not isinstance(src_entry, Mapping) or not isinstance(tgt_entry, Mapping):
+            return f"GitHub 非交集路径条目缺失（{label}: {q}）"
+        if src_entry.get("category") != tgt_entry.get("category") or src_entry.get("sha") != tgt_entry.get("sha"):
+            return f"GitHub 非交集路径 {q} 的 sha 或状态类别失配（{label}）"
+    return None
+
+
+def _parse_gitlab_compare_diffs(raw_diffs: Sequence[Any]) -> tuple[_DiffSummary | None, str]:
+    changed: set[str] = set()
+    renames: list[tuple[str, str]] = []
+    entries: dict[str, dict[str, Any]] = {}
+    renamed_from_to: dict[str, tuple[str, str]] = {}
+    for item in raw_diffs:
+        if not isinstance(item, Mapping):
+            return None, "GitLab compare diffs 包含非对象条目"
+        old_p = _normalize_repo_path(item.get("old_path"))
+        new_p = _normalize_repo_path(item.get("new_path"))
+        is_ren = bool(item.get("renamed_file") is True)
+        is_new = bool(item.get("new_file") is True)
+        is_del = bool(item.get("deleted_file") is True)
+        a_mode = _normalize_git_mode(item.get("a_mode"))
+        b_mode = _normalize_git_mode(item.get("b_mode"))
+        if is_ren or (old_p and new_p and old_p != new_p and not is_new and not is_del):
+            if not old_p or not new_p or not _is_safe_rel_repo_path(old_p) or not _is_safe_rel_repo_path(new_p):
+                return None, f"GitLab renamed diff 路径非法（{old_p!r} -> {new_p!r}）"
+            changed.add(old_p)
+            changed.add(new_p)
+            renames.append((old_p, new_p))
+            renamed_from_to[new_p] = (old_p, "")
+            entries[new_p] = {"a_mode": a_mode, "b_mode": b_mode, "new_file": False, "deleted_file": False, "renamed_file": True}
+            entries.setdefault(old_p, {"a_mode": a_mode, "b_mode": "0", "new_file": False, "deleted_file": True, "renamed_file": True})
+        elif is_del:
+            path = old_p or new_p
+            if not path or not _is_safe_rel_repo_path(path):
+                return None, f"GitLab deleted diff 路径非法：{path!r}"
+            changed.add(path)
+            entries[path] = {"a_mode": a_mode, "b_mode": "0", "new_file": False, "deleted_file": True, "renamed_file": False}
+        else:
+            path = new_p or old_p
+            if not path or not _is_safe_rel_repo_path(path):
+                return None, f"GitLab diff 路径非法：{path!r}"
+            changed.add(path)
+            entries[path] = {"a_mode": "0" if is_new else a_mode, "b_mode": b_mode, "new_file": is_new, "deleted_file": False, "renamed_file": False}
+    return _DiffSummary(frozenset(changed), tuple(renames), entries, renamed_from_to), ""
+
+
+def _gitattributes_paths_for(file_path: str) -> list[str]:
+    parts = file_path.split("/")
+    paths = [".gitattributes"]
+    for idx in range(1, len(parts)):
+        paths.append("/".join(parts[:idx]) + "/.gitattributes")
+    return paths
+
+
+def _clean_git_env(empty_config_path: Path | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in _GIT_ENV_STRIP_KEYS}
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = str(empty_config_path) if empty_config_path is not None else os.devnull
+    env["GIT_ATTR_NOSYSTEM"] = "1"
+    return env
+
+
+def _check_gitattributes_for_path(
+    file_path: str,
+    attrs_by_snapshot: Sequence[Mapping[str, bytes]],
+) -> str | None:
+    if not _is_safe_rel_repo_path(file_path):
+        return f"非法文件路径：{file_path!r}"
+    if all(not snap for snap in attrs_by_snapshot):
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="xxn-loop-attr-") as tmp:
+            root = Path(tmp)
+            empty_cfg = root / ".loop_empty_gitconfig"
+            empty_cfg.write_bytes(b"")
+            env = _clean_git_env(empty_cfg)
+            init_proc = subprocess.run(
+                ["git", "init", "-q"],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                timeout=15.0,
+                check=False,
+            )
+            if init_proc.returncode != 0:
+                return f"初始化临时 Git 仓库失败（rc={init_proc.returncode}）"
+            attr_paths = _gitattributes_paths_for(file_path)
+            for snap_idx, snap_attrs in enumerate(attrs_by_snapshot):
+                for rel_attr in attr_paths:
+                    if not _is_safe_rel_repo_path(rel_attr):
+                        return f"非法 .gitattributes 路径：{rel_attr!r}"
+                    target = root / Path(*rel_attr.split("/"))
+                    if rel_attr in snap_attrs:
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        target.write_bytes(snap_attrs[rel_attr])
+                    elif target.exists():
+                        target.unlink()
+                proc = subprocess.run(
+                    ["git", "-c", "core.attributesfile=", "check-attr", "-z", "merge", "binary", "filter", "--", file_path],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    timeout=15.0,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    return f"git check-attr 执行失败（snapshot={snap_idx}, rc={proc.returncode}）"
+                tokens = proc.stdout.split(b"\x00")
+                if tokens and tokens[-1] == b"":
+                    tokens.pop()
+                if len(tokens) != 9:
+                    return f"git check-attr 返回格式异常（snapshot={snap_idx}, tokens={len(tokens)}）"
+                parsed: dict[str, str] = {}
+                for i in range(0, 9, 3):
+                    attr_name = tokens[i + 1].decode("utf-8", errors="replace")
+                    attr_val = tokens[i + 2].decode("utf-8", errors="replace")
+                    parsed[attr_name] = attr_val
+                if parsed.get("merge") not in _ALLOWED_MERGE_ATTRS:
+                    return f"路径 {file_path} 在快照 {snap_idx} 命中非标准 merge 属性：{parsed.get('merge')!r}"
+                if parsed.get("binary") not in _ALLOWED_BINARY_ATTRS:
+                    return f"路径 {file_path} 在快照 {snap_idx} 命中 binary 属性：{parsed.get('binary')!r}"
+                if parsed.get("filter") != "unspecified":
+                    return f"路径 {file_path} 在快照 {snap_idx} 命中 filter 属性：{parsed.get('filter')!r}"
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"执行 git check-attr 异常：{exc}"
+    return None
+
+
+def _run_git_merge_file(ours: bytes, base: bytes, theirs: bytes) -> tuple[bool, bytes, str]:
+    try:
+        with tempfile.TemporaryDirectory(prefix="xxn-loop-mfile-") as tmp:
+            root = Path(tmp)
+            empty_cfg = root / ".loop_empty_gitconfig"
+            empty_cfg.write_bytes(b"")
+            env = _clean_git_env(empty_cfg)
+            p_ours = root / "ours"
+            p_base = root / "base"
+            p_theirs = root / "theirs"
+            p_ours.write_bytes(ours)
+            p_base.write_bytes(base)
+            p_theirs.write_bytes(theirs)
+            proc = subprocess.run(
+                ["git", "merge-file", "-p", str(p_ours), str(p_base), str(p_theirs)],
+                cwd=root,
+                env=env,
+                capture_output=True,
+                timeout=15.0,
+                check=False,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, b"", f"执行 git merge-file 异常：{exc}"
+    if proc.returncode != 0:
+        return False, b"", f"git merge-file 存在冲突或失败（rc={proc.returncode}）"
+    return True, proc.stdout, ""
+
+
+def _entries_equal(a: _TreeFileEntry, b: _TreeFileEntry) -> bool:
+    if a.exists != b.exists:
+        return False
+    if not a.exists:
+        return True
+    if a.mode != b.mode or a.entry_type != b.entry_type or a.blob_sha.lower() != b.blob_sha.lower():
+        return False
+    if a.content is not None and b.content is not None:
+        return a.content == b.content
+    return True
+
+
+def _verify_intersection_entries(
+    file_path: str,
+    e_b: _TreeFileEntry,
+    e_p1: _TreeFileEntry,
+    e_p2: _TreeFileEntry,
+    e_h: _TreeFileEntry,
+    attrs_by_snapshot: Sequence[Mapping[str, bytes]],
+) -> str | None:
+    if _entries_equal(e_p1, e_p2):
+        if _entries_equal(e_h, e_p1):
+            return None
+        return f"交集路径 {file_path} 双边一致但 H 条目不匹配（疑似恶魔合并）"
+
+    for lbl, ent in (("B", e_b), ("P1", e_p1), ("P2", e_p2), ("H", e_h)):
+        if not ent.exists:
+            return f"交集路径 {file_path} 在 {lbl} 处缺失（双边新增/删改冲突拒绝）"
+        if ent.entry_type != "blob" or ent.mode not in _REGULAR_FILE_MODES:
+            return f"交集路径 {file_path} 在 {lbl} 处非普通文件 blob（type={ent.entry_type!r}, mode={ent.mode!r}）"
+        if ent.content is None or not _is_full_sha40(ent.blob_sha):
+            return f"交集路径 {file_path} 在 {lbl} 处缺少完整 blob 内容或 SHA"
+        if _git_blob_sha1(ent.content) != ent.blob_sha.lower():
+            return f"交集路径 {file_path} 在 {lbl} 处内容与 Git blob SHA-1 不符"
+
+    if e_p1.mode == e_p2.mode:
+        expected_mode = e_p1.mode
+    elif e_p1.mode == e_b.mode:
+        expected_mode = e_p2.mode
+    elif e_p2.mode == e_b.mode:
+        expected_mode = e_p1.mode
+    else:
+        return f"交集路径 {file_path} 存在文件权限模式冲突"
+    if e_h.mode != expected_mode:
+        return f"交集路径 {file_path} 的 H 文件权限模式 {e_h.mode!r} != 期望 {expected_mode!r}"
+
+    attr_err = _check_gitattributes_for_path(file_path, attrs_by_snapshot)
+    if attr_err is not None:
+        return attr_err
+
+    assert e_b.content is not None and e_p1.content is not None and e_p2.content is not None and e_h.content is not None
+    ok_merge, merged_bytes, merge_err = _run_git_merge_file(e_p1.content, e_b.content, e_p2.content)
+    if not ok_merge:
+        return f"交集路径 {file_path} 三路合并失败：{merge_err}"
+    merged_sha = _git_blob_sha1(merged_bytes)
+    if merged_sha != e_h.blob_sha.lower() or merged_bytes != e_h.content:
+        return f"交集路径 {file_path} 三路合并结果与 H 内容不符（疑似手工改树/恶魔合并）"
+    return None
+
+
+def _tree_diff_paths_and_exact_renames(
+    base_tree: Mapping[str, _TreeFileEntry],
+    head_tree: Mapping[str, _TreeFileEntry],
+) -> tuple[frozenset[str], tuple[tuple[str, str], ...], frozenset[str], frozenset[str]]:
+    changed: set[str] = set()
+    deleted_paths: set[str] = set()
+    added_paths: set[str] = set()
+    deleted_by_sha: dict[str, list[str]] = {}
+    added_by_sha: dict[str, list[str]] = {}
+    for path in set(base_tree.keys()) | set(head_tree.keys()):
+        b_ent = base_tree.get(path)
+        h_ent = head_tree.get(path)
+        if b_ent is None and h_ent is not None:
+            changed.add(path)
+            added_paths.add(path)
+            if h_ent.blob_sha:
+                added_by_sha.setdefault(h_ent.blob_sha.lower(), []).append(path)
+        elif b_ent is not None and h_ent is None:
+            changed.add(path)
+            deleted_paths.add(path)
+            if b_ent.blob_sha:
+                deleted_by_sha.setdefault(b_ent.blob_sha.lower(), []).append(path)
+        elif b_ent is not None and h_ent is not None:
+            if b_ent.mode != h_ent.mode or b_ent.entry_type != h_ent.entry_type or b_ent.blob_sha.lower() != h_ent.blob_sha.lower():
+                changed.add(path)
+    renames: list[tuple[str, str]] = []
+    for sha, del_paths in deleted_by_sha.items():
+        add_paths = added_by_sha.get(sha)
+        if not add_paths:
+            continue
+        for src in del_paths:
+            for dst in add_paths:
+                if src != dst:
+                    renames.append((src, dst))
+    return frozenset(changed), tuple(renames), frozenset(deleted_paths), frozenset(added_paths)
+
+
+def _extract_github_compare_renames(raw_files: Sequence[Any]) -> tuple[list[tuple[str, str]] | None, str]:
+    renames: list[tuple[str, str]] = []
+    for item in raw_files:
+        if not isinstance(item, Mapping):
+            return None, "GitHub compare files 包含非对象条目"
+        if str(item.get("status") or "").strip().lower() != "renamed":
+            continue
+        fname = _normalize_repo_path(item.get("filename"))
+        prev = _normalize_repo_path(item.get("previous_filename"))
+        if not _is_safe_rel_repo_path(fname) or not _is_safe_rel_repo_path(prev):
+            return None, f"GitHub compare renamed 条目路径非法（{prev!r} -> {fname!r}）"
+        renames.append((prev, fname))
+    return renames, ""
+
+
+def _verify_three_way_merge_from_full_trees(
+    t_b: Mapping[str, _TreeFileEntry],
+    t_p1: Mapping[str, _TreeFileEntry],
+    t_p2: Mapping[str, _TreeFileEntry],
+    t_h: Mapping[str, _TreeFileEntry],
+    load_content: Callable[[_TreeFileEntry], tuple[bytes | None, str]],
+    *,
+    r1_extra: Sequence[tuple[str, str]] = (),
+    r2_extra: Sequence[tuple[str, str]] = (),
+    p1_renames_incomplete: bool = False,
+    p2_renames_incomplete: bool = False,
+) -> tuple[bool, str, str]:
+    """Verify full 3-way merge equality from 4 complete tree maps. Returns `(ok, reject_reason, unavailable_error)`."""
+    d1, r1_auto, del1, add1 = _tree_diff_paths_and_exact_renames(t_b, t_p1)
+    d2, r2_auto, del2, add2 = _tree_diff_paths_and_exact_renames(t_b, t_p2)
+    e1, _, _, _ = _tree_diff_paths_and_exact_renames(t_p1, t_h)
+    e2, _, _, _ = _tree_diff_paths_and_exact_renames(t_p2, t_h)
+
+    r1 = tuple(dict.fromkeys((*r1_auto, *r1_extra)))
+    r2 = tuple(dict.fromkeys((*r2_auto, *r2_extra)))
+    d1_all = set(d1)
+    d2_all = set(d2)
+    for s, t in r1:
+        d1_all.add(s)
+        d1_all.add(t)
+    for s, t in r2:
+        d2_all.add(s)
+        d2_all.add(t)
+
+    conflict_err = _has_rename_or_prefix_conflict(d1_all, r1, d2_all, r2)
+    if conflict_err is not None:
+        return False, conflict_err, ""
+
+    if p1_renames_incomplete and ((del1 & d2_all and add1) or (add1 & d2_all and del1)):
+        return False, "B..P1 重命名证据不完整且存在与 B..P2 相交的删增路径，无法排除双边重命名冲突（fail-closed）", ""
+    if p2_renames_incomplete and ((del2 & d1_all and add2) or (add2 & d1_all and del2)):
+        return False, "B..P2 重命名证据不完整且存在与 B..P1 相交的删增路径，无法排除双边重命名冲突（fail-closed）", ""
+
+    non_inter_err = _verify_non_intersection_paths(d1_all, d2_all, e1, e2)
+    if non_inter_err is not None:
+        return False, non_inter_err, ""
+
+    inter = sorted(d1_all & d2_all)
+    if len(inter) > INTERSECTION_MAX_FILES:
+        return False, f"双边交集文件数 {len(inter)} 超出上限 {INTERSECTION_MAX_FILES}（fail-closed）", ""
+
+    absent = _TreeFileEntry(exists=False)
+    for path in inter:
+        raw_four = [t_b.get(path, absent), t_p1.get(path, absent), t_p2.get(path, absent), t_h.get(path, absent)]
+        if _entries_equal(raw_four[1], raw_four[2]):
+            if not _entries_equal(raw_four[3], raw_four[1]):
+                return False, f"交集路径 {path} 双边一致但 H 条目不匹配（疑似恶魔合并）", ""
+            continue
+        hydrated_four: list[_TreeFileEntry] = []
+        for ent in raw_four:
+            if not ent.exists or ent.entry_type != "blob" or ent.mode not in _REGULAR_FILE_MODES:
+                hydrated_four.append(ent)
+                continue
+            if ent.content is not None:
+                hydrated_four.append(ent)
+                continue
+            blob_bytes, unavail = load_content(ent)
+            if unavail:
+                return False, "", unavail
+            if blob_bytes is None:
+                return False, f"无法读取交集路径 {path} 的 blob 内容", ""
+            hydrated_four.append(
+                _TreeFileEntry(
+                    exists=True,
+                    mode=ent.mode,
+                    entry_type=ent.entry_type,
+                    blob_sha=ent.blob_sha,
+                    content=blob_bytes,
+                )
+            )
+        attrs_by_snapshot: list[dict[str, bytes]] = []
+        for snap_tree in (t_b, t_p1, t_p2, t_h):
+            snap_attrs: dict[str, bytes] = {}
+            for attr_p in _gitattributes_paths_for(path):
+                a_ent = snap_tree.get(attr_p)
+                if a_ent is None or not a_ent.exists:
+                    continue
+                if a_ent.entry_type != "blob" or a_ent.mode not in _REGULAR_FILE_MODES:
+                    return False, f"快照中 {attr_p} 非普通文件 blob（fail-closed）", ""
+                if a_ent.content is not None:
+                    snap_attrs[attr_p] = a_ent.content
+                else:
+                    a_bytes, unavail = load_content(a_ent)
+                    if unavail:
+                        return False, "", unavail
+                    if a_bytes is None:
+                        return False, f"无法读取 {attr_p} blob 内容", ""
+                    snap_attrs[attr_p] = a_bytes
+            attrs_by_snapshot.append(snap_attrs)
+        inter_err = _verify_intersection_entries(
+            path,
+            hydrated_four[0],
+            hydrated_four[1],
+            hydrated_four[2],
+            hydrated_four[3],
+            attrs_by_snapshot,
+        )
+        if inter_err is not None:
+            return False, inter_err, ""
+    return True, "", ""
+
+
+def _extract_github_commit_parents(item: Mapping[str, Any]) -> list[str] | None:
+    raw_parents = item.get("parents")
+    if not isinstance(raw_parents, list):
+        return None
+    out: list[str] = []
+    for p in raw_parents:
+        if not isinstance(p, Mapping):
+            return None
+        sha = _clean_sha(p.get("sha"))
+        if not _is_full_sha40(sha):
+            return None
+        out.append(sha)
+    return out
+
+
+def _extract_gitlab_commit_parents(item: Mapping[str, Any]) -> list[str] | None:
+    raw_parents = item.get("parent_ids")
+    if not isinstance(raw_parents, list):
+        return None
+    out: list[str] = []
+    for p in raw_parents:
+        sha = _clean_sha(p)
+        if not _is_full_sha40(sha):
+            return None
+        out.append(sha)
+    return out
+
+
+def _resolve_github_forward_sync(
+    client: CliHttpClient,
+    repo: str,
+    baseline_branch: str,
+    *,
+    clean_anchor: str,
+    target_ref: str | None,
+    compare_data: Mapping[str, Any],
+    compare_shas: Sequence[str],
+    pr_verified_lower: set[str],
+    max_pages: int,
+    compare_cache: _ProbeCompareCache,
+) -> tuple[list[dict[str, Any]], bool, dict[str, dict[str, str]], str, str]:
+    """Identify and prove legitimate GitHub default_branch -> baseline_branch forward-sync merges.
+
+    Returns `(remaining_unlinked, truncated, sync_merges, default_branch, unavailable_error)`.
+    """
+    raw_commits = compare_data.get("commits")
+    parents_by_sha: dict[str, list[str] | None] = {}
+    if isinstance(raw_commits, list):
+        for item in raw_commits:
+            if not isinstance(item, Mapping):
+                continue
+            sha = _clean_sha(item.get("sha"))
+            if sha:
+                p_list = _extract_github_commit_parents(item)
+                if p_list is not None:
+                    parents_by_sha[sha.lower()] = p_list
+
+    unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
+    missing_parent_shas = [s for s in unlinked_shas if s.lower() not in parents_by_sha]
+
+    def _fetch_gh_parents(sha: str) -> tuple[str, Any]:
+        try:
+            obj = client.get_json(f"repos/{repo}/commits/{_encode_ref(sha)}")
+            if isinstance(obj, Mapping):
+                return "ok", _extract_github_commit_parents(obj)
+            return "ok", None
+        except ForgeNotFoundError:
+            return "not_found", None
+        except ForgeError as exc:
+            return "error", exc
+
+    if missing_parent_shas:
+        parent_outcomes = run_readonly_bounded(missing_parent_shas, _fetch_gh_parents)
+        for sha, (kind, payload) in zip(missing_parent_shas, parent_outcomes):
+            if kind == "error":
+                return [], False, {}, "", f"GitHub 查询提交 {sha[:8]} 父节点失败：{payload}"
+            parents_by_sha[sha.lower()] = payload if kind == "ok" else None
+
+    has_two_parent = any(
+        isinstance(parents_by_sha.get(s.lower()), list) and len(parents_by_sha[s.lower()] or ()) == 2
+        for s in unlinked_shas
+    )
+    if not has_two_parent:
+        fallback_unlinked = [
+            {"sha": s, "reason": f"基线提交 {s[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推或跨 fork PR）"}
+            for s in unlinked_shas
+        ]
+        return fallback_unlinked, False, {}, "", ""
+
+    try:
+        repo_meta = client.get_json(f"repos/{repo}")
+    except ForgeNotFoundError:
+        repo_meta = None
+    except ForgeError as exc:
+        return [], False, {}, "", f"GitHub 读取仓库 {repo} 默认分支失败：{exc}"
+    default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+    if not is_valid_git_branch_name(default_branch) or default_branch == baseline_branch:
+        fallback_unlinked = [
+            {"sha": s, "reason": f"无法确认仓库 {repo} 合法默认分支（{default_branch!r}），拒绝正向同步豁免"}
+            for s in unlinked_shas
+        ]
+        return fallback_unlinked, False, {}, "", ""
+
+    compare_sha_lower = {s.lower() for s in compare_shas}
+    effective_tip_sha = ""
+    if target_ref is not None:
+        effective_tip_sha = _clean_sha(target_ref)
+    else:
+        try:
+            br_obj = client.get_json(f"repos/{repo}/branches/{_encode_ref(baseline_branch)}")
+            c_obj = br_obj.get("commit") if isinstance(br_obj, Mapping) else None
+            br_sha = _clean_sha(c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
+            if _is_full_sha40(br_sha):
+                if br_sha.lower() not in compare_sha_lower:
+                    return [], False, {}, default_branch, f"GitHub 基线 {baseline_branch} 在检查期间发生并发变更（tip={br_sha[:12]}）"
+                effective_tip_sha = br_sha
+        except ForgeNotFoundError:
+            parent_refs = {p.lower() for plist in parents_by_sha.values() if plist for p in plist}
+            if compare_shas and compare_shas[-1].lower() not in parent_refs:
+                effective_tip_sha = compare_shas[-1]
+        except ForgeError as exc:
+            return [], False, {}, default_branch, f"GitHub 查询基线分支 {baseline_branch} 顶点失败：{exc}"
+
+    tree_cache: dict[str, dict[str, _TreeFileEntry]] = {}
+    tree_truncated_commits: set[str] = set()
+    dir_tree_cache: dict[str, list[Mapping[str, Any]]] = {}
+    blob_cache: dict[str, bytes] = {}
+    mainline_prs_cache: list[Mapping[str, Any]] | None = None
+
+    def _get_gh_blob(blob_sha: str) -> tuple[bytes | None, str]:
+        key = blob_sha.lower()
+        if key in blob_cache:
+            return blob_cache[key], ""
+        try:
+            b_obj = client.get_json(f"repos/{repo}/git/blobs/{_encode_ref(blob_sha)}")
+        except ForgeNotFoundError:
+            return None, ""
+        except ForgeError as exc:
+            return None, f"GitHub 读取 blob {blob_sha[:8]} 失败：{exc}"
+        if not isinstance(b_obj, Mapping) or str(b_obj.get("encoding") or "").lower() != "base64":
+            return None, ""
+        raw_b64 = b_obj.get("content")
+        if not isinstance(raw_b64, str):
+            return None, ""
+        try:
+            decoded = base64.b64decode(raw_b64, validate=False)
+        except Exception:
+            return None, ""
+        if _git_blob_sha1(decoded) != key:
+            return None, ""
+        blob_cache[key] = decoded
+        return decoded, ""
+
+    def _get_gh_recursive_tree(commit_sha: str) -> tuple[dict[str, _TreeFileEntry] | None, bool, str]:
+        key = commit_sha.lower()
+        if key in tree_cache:
+            return tree_cache[key], False, ""
+        if key in tree_truncated_commits:
+            return None, True, ""
+        try:
+            t_obj = client.get_json(f"repos/{repo}/git/trees/{_encode_ref(commit_sha)}?recursive=1")
+        except ForgeNotFoundError:
+            return None, False, ""
+        except ForgeError as exc:
+            return None, False, f"GitHub 读取提交 {commit_sha[:8]} 树对象失败：{exc}"
+        if not isinstance(t_obj, Mapping) or not isinstance(t_obj.get("tree"), list):
+            return None, False, ""
+        if t_obj.get("truncated") is True:
+            tree_truncated_commits.add(key)
+            return None, True, ""
+        out: dict[str, _TreeFileEntry] = {}
+        for node in t_obj["tree"]:
+            if not isinstance(node, Mapping):
+                continue
+            ntype = str(node.get("type") or "").strip().lower()
+            if ntype == "tree":
+                continue
+            npath = _normalize_repo_path(node.get("path"))
+            nmode = _normalize_git_mode(node.get("mode"))
+            nsha = _clean_sha(node.get("sha")).lower()
+            if not _is_safe_rel_repo_path(npath) or not _is_full_sha40(nsha):
+                return None, False, ""
+            eff_type = "symlink" if nmode == "120000" else ntype
+            out[npath] = _TreeFileEntry(exists=True, mode=nmode, entry_type=eff_type, blob_sha=nsha)
+        tree_cache[key] = out
+        return out, False, ""
+
+    def _get_gh_dir_tree(tree_ref: str) -> tuple[list[Mapping[str, Any]] | None, bool, str]:
+        key = tree_ref.lower()
+        if key in dir_tree_cache:
+            return dir_tree_cache[key], False, ""
+        try:
+            t_obj = client.get_json(f"repos/{repo}/git/trees/{_encode_ref(tree_ref)}")
+        except ForgeNotFoundError:
+            return None, False, ""
+        except ForgeError as exc:
+            return None, False, f"GitHub 读取目录树 {tree_ref[:8]} 失败：{exc}"
+        if not isinstance(t_obj, Mapping) or not isinstance(t_obj.get("tree"), list):
+            return None, False, ""
+        if t_obj.get("truncated") is True:
+            return None, True, ""
+        items = [n for n in t_obj["tree"] if isinstance(n, Mapping)]
+        dir_tree_cache[key] = items
+        return items, False, ""
+
+    def _lookup_gh_path_entry(commit_sha: str, file_path: str) -> tuple[_TreeFileEntry | None, bool, str]:
+        rec_tree, is_trunc, unavail = _get_gh_recursive_tree(commit_sha)
+        if unavail:
+            return None, False, unavail
+        if rec_tree is not None:
+            return rec_tree.get(file_path, _TreeFileEntry(exists=False)), False, ""
+        if not is_trunc:
+            return None, False, ""
+        # Fallback for huge repos whose recursive tree truncated: walk non-recursive directory levels.
+        parts = file_path.split("/")
+        cur_ref = commit_sha
+        for idx, seg in enumerate(parts):
+            entries_list, d_trunc, d_unavail = _get_gh_dir_tree(cur_ref)
+            if d_unavail:
+                return None, False, d_unavail
+            if d_trunc or entries_list is None:
+                return None, True, ""
+            matched_node = next((n for n in entries_list if str(n.get("path") or "") == seg), None)
+            if matched_node is None:
+                return _TreeFileEntry(exists=False), False, ""
+            ntype = str(matched_node.get("type") or "").strip().lower()
+            nmode = _normalize_git_mode(matched_node.get("mode"))
+            nsha = _clean_sha(matched_node.get("sha")).lower()
+            if idx < len(parts) - 1:
+                if ntype != "tree" or not _is_full_sha40(nsha):
+                    return _TreeFileEntry(exists=False), False, ""
+                cur_ref = nsha
+            else:
+                if not _is_full_sha40(nsha):
+                    return None, False, ""
+                eff_type = "symlink" if nmode == "120000" else ntype
+                return _TreeFileEntry(exists=True, mode=nmode, entry_type=eff_type, blob_sha=nsha), False, ""
+        return _TreeFileEntry(exists=False), False, ""
+
+    def _load_gh_mainline_prs() -> tuple[list[Mapping[str, Any]] | None, str]:
+        nonlocal mainline_prs_cache
+        if mainline_prs_cache is not None:
+            return mainline_prs_cache, ""
+        repo_owner = repo.split("/", 1)[0]
+        head_filter = f"{repo_owner}:{baseline_branch}"
+        ep = (
+            f"repos/{repo}/pulls?state=closed&base={_encode_ref(default_branch)}"
+            f"&head={_encode_ref(head_filter)}&per_page=100"
+        )
+        try:
+            raw_prs = client.paginate_list(ep, max_pages=max_pages)
+        except ForgeError as exc:
+            return None, f"GitHub 查询已合主干 PR 失败：{exc}"
+        mainline_prs_cache = [
+            pr for pr in raw_prs
+            if isinstance(pr, Mapping)
+            and _is_same_github_repo_pr(pr, repo, default_branch)
+            and str((pr.get("head") or {}).get("ref") if isinstance(pr.get("head"), Mapping) else "") == baseline_branch
+        ]
+        return mainline_prs_cache, ""
+
+    def _verify_gh_p2_on_protected_default(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
+        """Verify P2 is an ancestor of pre-merge D_ref. Returns `(ok, truncated, reject_reason, unavail_err)`."""
+        h_on_def, h_valid, h_trunc = _github_is_ancestor(client, repo, h_sha, default_branch, cache=None)
+        if not h_valid:
+            if h_trunc:
+                return False, True, f"校验 {h_sha[:12]} 相对 {default_branch} 祖先关系发生截断", ""
+            return False, False, "", f"GitHub 校验 {h_sha[:8]} 是否已在 {default_branch} 失败"
+
+        if not h_on_def:
+            p2_on_def, p2_valid, p2_trunc = _github_is_ancestor(client, repo, p2_sha, default_branch, cache=None)
+            if not p2_valid:
+                if p2_trunc:
+                    return False, True, f"校验第二父 {p2_sha[:12]} 相对 {default_branch} 祖先关系发生截断", ""
+                return False, False, "", f"GitHub 校验第二父 {p2_sha[:8]} 是否在 {default_branch} 失败"
+            if not p2_on_def:
+                return False, False, f"同步合并提交 {h_sha[:12]} 的第二父 {p2_sha[:12]} 非默认分支 {default_branch} 祖先", ""
+            return True, False, "", ""
+
+        # H is already an ancestor of default_branch: strip demand's own mainline merge subtree (anti-self-reference).
+        ml_prs, ml_err = _load_gh_mainline_prs()
+        if ml_err:
+            return False, False, "", ml_err
+        for pr in ml_prs or ():
+            l_main = _clean_sha(pr.get("merge_commit_sha"))
+            pr_head = _clean_sha((pr.get("head") or {}).get("sha") if isinstance(pr.get("head"), Mapping) else "")
+            if not _is_full_sha40(l_main):
+                continue
+            try:
+                l_obj = client.get_json(f"repos/{repo}/commits/{_encode_ref(l_main)}")
+            except ForgeNotFoundError:
+                continue
+            except ForgeError as exc:
+                return False, False, "", f"GitHub 查询主干合并提交 {l_main[:8]} 失败：{exc}"
+            l_parents = _extract_github_commit_parents(l_obj) if isinstance(l_obj, Mapping) else None
+            if not l_parents or len(l_parents) != 2:
+                continue
+            m_prev, second_p = l_parents[0], l_parents[1]
+            if _is_full_sha40(pr_head) and second_p.lower() != pr_head.lower():
+                continue
+            l_on_def, l_valid, l_trunc = _github_is_ancestor(client, repo, l_main, default_branch, cache=None)
+            if not l_valid:
+                if l_trunc:
+                    return False, True, "校验主干合并提交落盘关系发生截断", ""
+                return False, False, "", f"GitHub 校验主干合并提交 {l_main[:8]} 落盘失败"
+            if not l_on_def:
+                continue
+            h_in_second, hs_valid, hs_trunc = _github_is_ancestor(client, repo, h_sha, second_p, cache=compare_cache)
+            if not hs_valid:
+                if hs_trunc:
+                    return False, True, "校验主干合并提交子树关系发生截断", ""
+                return False, False, "", f"GitHub 校验 {h_sha[:8]} 归属主干合并子树失败"
+            if not h_in_second:
+                continue
+            h_in_mprev, hm_valid, hm_trunc = _github_is_ancestor(client, repo, h_sha, m_prev, cache=compare_cache)
+            if not hm_valid:
+                if hm_trunc:
+                    return False, True, "校验主干合入前参考点 M_prev 发生截断", ""
+                return False, False, "", f"GitHub 校验 {h_sha[:8]} 相对 M_prev 失败"
+            if not h_in_mprev:
+                p2_in_mprev, pm_valid, pm_trunc = _github_is_ancestor(client, repo, p2_sha, m_prev, cache=compare_cache)
+                if not pm_valid:
+                    if pm_trunc:
+                        return False, True, f"校验第二父 {p2_sha[:12]} 相对 M_prev 发生截断", ""
+                    return False, False, "", f"GitHub 校验第二父 {p2_sha[:8]} 相对 M_prev 失败"
+                if p2_in_mprev:
+                    return True, False, "", ""
+                return False, False, f"主干合入后自引用防护拦截：第二父 {p2_sha[:12]} 非主干合入前基点 {m_prev[:12]} 祖先", ""
+
+        # Fallback (e.g. fast-forward mainline landing without 2-parent L_main): P2 must be anchor_sha or linked to a merged same-repo PR targeting default_branch (excluding baseline_branch itself).
+        if p2_sha.lower() == clean_anchor.lower():
+            return True, False, "", ""
+        try:
+            p2_pulls = client.paginate_list(
+                f"repos/{repo}/commits/{_encode_ref(p2_sha)}/pulls?per_page=100",
+                max_pages=max_pages,
+            )
+        except ForgeError as exc:
+            if _is_pagination_truncation_error(exc):
+                return False, True, f"查询第二父 {p2_sha[:12]} 关联主干 PR 分页截断", ""
+            return False, False, "", f"GitHub 查询第二父 {p2_sha[:8]} 关联主干 PR 失败：{exc}"
+        for pr in p2_pulls:
+            if not isinstance(pr, Mapping):
+                continue
+            head_ref = str((pr.get("head") or {}).get("ref") if isinstance(pr.get("head"), Mapping) else "")
+            if head_ref == baseline_branch:
+                continue
+            if _is_same_github_repo_pr(pr, repo, default_branch):
+                return True, False, "", ""
+        return False, False, f"主干合入后自引用防护拦截：第二父 {p2_sha[:12]} 未关联非本基线已合主干 PR", ""
+
+    def _fetch_gh_compare(base_sha: str, head_sha: str) -> tuple[Mapping[str, Any] | None, bool, str]:
+        try:
+            data = client.get_json(f"repos/{repo}/compare/{_encode_ref(base_sha)}...{_encode_ref(head_sha)}")
+        except ForgeNotFoundError:
+            return None, False, ""
+        except ForgeError as exc:
+            return None, False, f"GitHub compare({base_sha[:8]}...{head_sha[:8]}) 失败：{exc}"
+        if not isinstance(data, Mapping):
+            return None, False, ""
+        raw_c = data.get("commits")
+        if not isinstance(raw_c, list):
+            return None, False, ""
+        tc = data.get("total_commits")
+        is_trunc = (isinstance(tc, int) and not isinstance(tc, bool) and tc > len(raw_c)) or len(raw_c) >= GITHUB_COMPARE_MAX_COMMITS
+        return data, is_trunc, ""
+
+    def _verify_gh_sync_merge(h_sha: str, p1_sha: str, p2_sha: str) -> _SyncVerifyOutcome:
+        if p1_sha.lower() == p2_sha.lower() or h_sha.lower() in {p1_sha.lower(), p2_sha.lower()}:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 父提交非法")
+
+        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_gh_p2_on_protected_default(h_sha, p2_sha)
+        if p2_unavail:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=p2_unavail)
+        if not p2_ok:
+            return _SyncVerifyOutcome(ok=False, reason=p2_reason, truncated=p2_trunc)
+
+        cmp_12, trunc_12, err_12 = _fetch_gh_compare(p1_sha, p2_sha)
+        if err_12:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=err_12)
+        if trunc_12:
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p1_sha[:12]}...{p2_sha[:12]}) 发生提交截断", truncated=True)
+        if cmp_12 is None:
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p1_sha[:12]}...{p2_sha[:12]}) 不可用")
+        upstream_shas = [
+            s.lower()
+            for item in cmp_12["commits"]
+            if isinstance(item, Mapping) and (s := _clean_sha(item.get("sha"))) and _is_full_sha40(s)
+        ]
+        if len(upstream_shas) != len(cmp_12["commits"]):
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p1_sha[:12]}...{p2_sha[:12]}) 包含无效提交条目")
+        if not upstream_shas:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 无上游演进提交（空转合并拒绝）")
+
+        cmp_21, trunc_21, err_21 = _fetch_gh_compare(p2_sha, p1_sha)
+        if err_21:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=err_21)
+        if trunc_21:
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p2_sha[:12]}...{p1_sha[:12]}) 发生提交截断", truncated=True)
+        if cmp_21 is None:
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p2_sha[:12]}...{p1_sha[:12]}) 不可用")
+
+        mb_12 = _clean_sha((cmp_12.get("merge_base_commit") or {}).get("sha") if isinstance(cmp_12.get("merge_base_commit"), Mapping) else "")
+        mb_21 = _clean_sha((cmp_21.get("merge_base_commit") or {}).get("sha") if isinstance(cmp_21.get("merge_base_commit"), Mapping) else "")
+        if not _is_full_sha40(mb_12) or not _is_full_sha40(mb_21) or mb_12.lower() != mb_21.lower():
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 无法锁定唯一 40 位 merge_base")
+        b_sha = mb_12
+
+        cmp_1h, trunc_1h, err_1h = _fetch_gh_compare(p1_sha, h_sha)
+        if err_1h:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=err_1h)
+        if trunc_1h:
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p1_sha[:12]}...{h_sha[:12]}) 发生提交截断", truncated=True)
+        if cmp_1h is None:
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p1_sha[:12]}...{h_sha[:12]}) 不可用")
+        mb_1h = _clean_sha((cmp_1h.get("merge_base_commit") or {}).get("sha") if isinstance(cmp_1h.get("merge_base_commit"), Mapping) else "")
+        if mb_1h.lower() != p1_sha.lower():
+            return _SyncVerifyOutcome(ok=False, reason=f"compare(P1...H) 共同祖先 {mb_1h[:12]} != P1")
+
+        cmp_2h, trunc_2h, err_2h = _fetch_gh_compare(p2_sha, h_sha)
+        if err_2h:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=err_2h)
+        if trunc_2h:
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p2_sha[:12]}...{h_sha[:12]}) 发生提交截断", truncated=True)
+        if cmp_2h is None:
+            return _SyncVerifyOutcome(ok=False, reason=f"compare({p2_sha[:12]}...{h_sha[:12]}) 不可用")
+        mb_2h = _clean_sha((cmp_2h.get("merge_base_commit") or {}).get("sha") if isinstance(cmp_2h.get("merge_base_commit"), Mapping) else "")
+        if mb_2h.lower() != p2_sha.lower():
+            return _SyncVerifyOutcome(ok=False, reason=f"compare(P2...H) 共同祖先 {mb_2h[:12]} != P2")
+
+        files_lists = [cmp_21.get("files"), cmp_12.get("files"), cmp_1h.get("files"), cmp_2h.get("files")]
+        if any(not isinstance(fl, list) for fl in files_lists):
+            return _SyncVerifyOutcome(ok=False, reason=f"GitHub compare 缺少 files 列表，无法证明 {h_sha[:12]} 内容完整性")
+
+        if any(len(fl) >= GITHUB_COMPARE_MAX_FILES for fl in files_lists):
+            r1_extra, r1_err = _extract_github_compare_renames(files_lists[0])
+            if r1_extra is None:
+                return _SyncVerifyOutcome(ok=False, reason=r1_err)
+            r2_extra, r2_err = _extract_github_compare_renames(files_lists[1])
+            if r2_extra is None:
+                return _SyncVerifyOutcome(ok=False, reason=r2_err)
+            full_trees: list[dict[str, _TreeFileEntry]] = []
+            for c_sha in (b_sha, p1_sha, p2_sha, h_sha):
+                ft, ft_trunc, ft_unavail = _get_gh_recursive_tree(c_sha)
+                if ft_unavail:
+                    return _SyncVerifyOutcome(ok=False, unavailable_error=ft_unavail)
+                if ft_trunc:
+                    return _SyncVerifyOutcome(ok=False, reason=f"GitHub 递归树 git/trees/{c_sha[:12]} 截断（fail-closed）", truncated=True)
+                if ft is None:
+                    return _SyncVerifyOutcome(ok=False, reason=f"无法读取提交 {c_sha[:12]} 递归树对象")
+                full_trees.append(ft)
+            ok_t, rej_t, unavail_t = _verify_three_way_merge_from_full_trees(
+                full_trees[0],
+                full_trees[1],
+                full_trees[2],
+                full_trees[3],
+                lambda ent: _get_gh_blob(ent.blob_sha),
+                r1_extra=r1_extra,
+                r2_extra=r2_extra,
+                p1_renames_incomplete=len(files_lists[0]) >= GITHUB_COMPARE_MAX_FILES,
+                p2_renames_incomplete=len(files_lists[1]) >= GITHUB_COMPARE_MAX_FILES,
+            )
+            if unavail_t:
+                return _SyncVerifyOutcome(ok=False, unavailable_error=unavail_t)
+            if not ok_t:
+                return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 防恶魔合并校验失败：{rej_t}")
+            return _SyncVerifyOutcome(ok=True, upstream_shas_lower=frozenset(upstream_shas))
+
+        d1_sum, d1_err = _parse_github_compare_files(files_lists[0])
+        d2_sum, d2_err = _parse_github_compare_files(files_lists[1])
+        e1_sum, e1_err = _parse_github_compare_files(files_lists[2])
+        e2_sum, e2_err = _parse_github_compare_files(files_lists[3])
+        for err_msg in (d1_err, d2_err, e1_err, e2_err):
+            if err_msg:
+                return _SyncVerifyOutcome(ok=False, reason=err_msg)
+        assert d1_sum is not None and d2_sum is not None and e1_sum is not None and e2_sum is not None
+
+        conflict_err = _has_rename_or_prefix_conflict(d1_sum.changed, d1_sum.renames, d2_sum.changed, d2_sum.renames)
+        if conflict_err is not None:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} {conflict_err}")
+
+        non_inter_err = _verify_non_intersection_paths(d1_sum.changed, d2_sum.changed, e1_sum.changed, e2_sum.changed)
+        if non_inter_err is not None:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} {non_inter_err}")
+
+        inter = d1_sum.changed & d2_sum.changed
+        d2_only = d2_sum.changed - inter
+        d1_only = d1_sum.changed - inter
+        meta_err = _verify_github_non_intersection_metadata(d2_sum, e1_sum, d2_only, "B..P2 vs P1..H")
+        if meta_err is None:
+            meta_err = _verify_github_non_intersection_metadata(d1_sum, e2_sum, d1_only, "B..P1 vs P2..H")
+        if meta_err is not None:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} {meta_err}")
+
+        if len(inter) > INTERSECTION_MAX_FILES:
+            return _SyncVerifyOutcome(ok=False, reason=f"双边交集文件数 {len(inter)} 超出上限 {INTERSECTION_MAX_FILES}（fail-closed）")
+
+        for path in sorted(inter):
+            four_commits = (b_sha, p1_sha, p2_sha, h_sha)
+            raw_four: list[_TreeFileEntry] = []
+            for c_sha in four_commits:
+                ent, e_trunc, e_unavail = _lookup_gh_path_entry(c_sha, path)
+                if e_unavail:
+                    return _SyncVerifyOutcome(ok=False, unavailable_error=e_unavail)
+                if e_trunc:
+                    return _SyncVerifyOutcome(ok=False, reason=f"读取交集路径 {path} 树对象截断", truncated=True)
+                if ent is None:
+                    return _SyncVerifyOutcome(ok=False, reason=f"无法定位提交 {c_sha[:12]} 的树对象")
+                raw_four.append(ent)
+
+            if _entries_equal(raw_four[1], raw_four[2]):
+                if not _entries_equal(raw_four[3], raw_four[1]):
+                    return _SyncVerifyOutcome(ok=False, reason=f"交集路径 {path} 双边一致但 H 条目不匹配（疑似恶魔合并）")
+                continue
+
+            hydrated_four: list[_TreeFileEntry] = []
+            for ent in raw_four:
+                if not ent.exists or ent.entry_type != "blob" or ent.mode not in _REGULAR_FILE_MODES:
+                    hydrated_four.append(ent)
+                    continue
+                b_bytes, b_unavail = _get_gh_blob(ent.blob_sha)
+                if b_unavail:
+                    return _SyncVerifyOutcome(ok=False, unavailable_error=b_unavail)
+                if b_bytes is None:
+                    return _SyncVerifyOutcome(ok=False, reason=f"无法读取交集路径 {path} 的 blob 内容")
+                hydrated_four.append(
+                    _TreeFileEntry(exists=True, mode=ent.mode, entry_type=ent.entry_type, blob_sha=ent.blob_sha, content=b_bytes)
+                )
+
+            attrs_by_snapshot: list[dict[str, bytes]] = []
+            for c_sha in four_commits:
+                snap_attrs: dict[str, bytes] = {}
+                for attr_p in _gitattributes_paths_for(path):
+                    a_ent, a_trunc, a_unavail = _lookup_gh_path_entry(c_sha, attr_p)
+                    if a_unavail:
+                        return _SyncVerifyOutcome(ok=False, unavailable_error=a_unavail)
+                    if a_trunc:
+                        return _SyncVerifyOutcome(ok=False, reason=f"读取 {attr_p} 树对象截断", truncated=True)
+                    if a_ent is None:
+                        return _SyncVerifyOutcome(ok=False, reason=f"无法定位提交 {c_sha[:12]} 的 {attr_p}")
+                    if not a_ent.exists:
+                        continue
+                    if a_ent.entry_type != "blob" or a_ent.mode not in _REGULAR_FILE_MODES:
+                        return _SyncVerifyOutcome(ok=False, reason=f"提交 {c_sha[:12]} 中 {attr_p} 非普通文件 blob（fail-closed）")
+                    a_bytes, ab_unavail = _get_gh_blob(a_ent.blob_sha)
+                    if ab_unavail:
+                        return _SyncVerifyOutcome(ok=False, unavailable_error=ab_unavail)
+                    if a_bytes is None:
+                        return _SyncVerifyOutcome(ok=False, reason=f"无法读取提交 {c_sha[:12]} 的 {attr_p} 内容")
+                    snap_attrs[attr_p] = a_bytes
+                attrs_by_snapshot.append(snap_attrs)
+
+            inter_err = _verify_intersection_entries(
+                path,
+                hydrated_four[0],
+                hydrated_four[1],
+                hydrated_four[2],
+                hydrated_four[3],
+                attrs_by_snapshot,
+            )
+            if inter_err is not None:
+                return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} {inter_err}")
+
+        return _SyncVerifyOutcome(ok=True, upstream_shas_lower=frozenset(upstream_shas))
+
+    verified_first_parent_bases: set[str] = {clean_anchor.lower()} | set(pr_verified_lower)
+    sync_merge_verified_set: set[str] = set()
+    sync_merges: dict[str, dict[str, str]] = {}
+    sync_upstream_exempted: set[str] = set()
+    rejection_reasons: dict[str, str] = {}
+    attempted_candidates: set[str] = set()
+    sync_truncated = False
+
+    while True:
+        progressed = False
+        for sha in compare_shas:
+            sha_low = sha.lower()
+            if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in attempted_candidates:
+                continue
+            parents = parents_by_sha.get(sha_low)
+            if not parents or len(parents) != 2:
+                continue
+            p1, p2 = parents[0], parents[1]
+            if p1.lower() not in verified_first_parent_bases:
+                continue
+            attempted_candidates.add(sha_low)
+            outcome = _verify_gh_sync_merge(sha, p1, p2)
+            if outcome.unavailable_error:
+                return [], sync_truncated, sync_merges, default_branch, outcome.unavailable_error
+            if outcome.truncated:
+                sync_truncated = True
+            if outcome.ok:
+                sync_merge_verified_set.add(sha_low)
+                verified_first_parent_bases.add(sha_low)
+                sync_merges[sha_low] = {"first_parent": p1.lower(), "second_parent": p2.lower()}
+                sync_upstream_exempted.update(outcome.upstream_shas_lower)
+                progressed = True
+            else:
+                rejection_reasons[sha_low] = outcome.reason
+        if not progressed:
+            break
+
+    remaining_unlinked: list[dict[str, Any]] = []
+    unlinked_low_set: set[str] = set()
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        unlinked_low_set.add(sha_low)
+        reason = rejection_reasons.get(sha_low) or (
+            f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推或跨 fork PR）"
+        )
+        remaining_unlinked.append({"sha": sha, "reason": reason})
+
+    if compare_shas:
+        tip_low = effective_tip_sha.lower() if _is_full_sha40(effective_tip_sha) else ""
+        if not tip_low or tip_low not in (pr_verified_lower | sync_merge_verified_set):
+            if not tip_low or tip_low not in unlinked_low_set:
+                remaining_unlinked.append(
+                    {
+                        "sha": effective_tip_sha or compare_shas[-1],
+                        "reason": f"基线比较终点 {(effective_tip_sha or compare_shas[-1])[:12]} 不属于已验真基线 PR 提交或正向同步合并提交",
+                    }
+                )
+
+    return remaining_unlinked, sync_truncated, sync_merges, default_branch, ""
+
+
+def _resolve_gitlab_forward_sync(
+    client: CliHttpClient,
+    enc: str,
+    repo: str,
+    baseline_branch: str,
+    *,
+    clean_anchor: str,
+    target_ref: str | None,
+    compare_data: Mapping[str, Any],
+    compare_shas: Sequence[str],
+    pr_verified_lower: set[str],
+    max_pages: int,
+    compare_cache: _ProbeCompareCache,
+) -> tuple[list[dict[str, Any]], bool, dict[str, dict[str, str]], str, str]:
+    """Identify and prove legitimate GitLab default_branch -> baseline_branch forward-sync merges.
+
+    Returns `(remaining_unlinked, truncated, sync_merges, default_branch, unavailable_error)`.
+    """
+    raw_commits = compare_data.get("commits")
+    parents_by_sha: dict[str, list[str] | None] = {}
+    if isinstance(raw_commits, list):
+        for item in raw_commits:
+            if not isinstance(item, Mapping):
+                continue
+            sha = _clean_sha(item.get("id") or item.get("sha"))
+            if sha:
+                p_list = _extract_gitlab_commit_parents(item)
+                if p_list is not None:
+                    parents_by_sha[sha.lower()] = p_list
+
+    unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
+    missing_parent_shas = [s for s in unlinked_shas if s.lower() not in parents_by_sha]
+
+    def _fetch_gl_parents(sha: str) -> tuple[str, Any]:
+        try:
+            obj = client.get_json(f"projects/{enc}/repository/commits/{_encode_ref(sha)}")
+            if isinstance(obj, Mapping):
+                return "ok", _extract_gitlab_commit_parents(obj)
+            return "ok", None
+        except ForgeNotFoundError:
+            return "not_found", None
+        except ForgeError as exc:
+            return "error", exc
+
+    if missing_parent_shas:
+        parent_outcomes = run_readonly_bounded(missing_parent_shas, _fetch_gl_parents)
+        for sha, (kind, payload) in zip(missing_parent_shas, parent_outcomes):
+            if kind == "error":
+                return [], False, {}, "", f"GitLab 查询提交 {sha[:8]} 父节点失败：{payload}"
+            parents_by_sha[sha.lower()] = payload if kind == "ok" else None
+
+    has_two_parent = any(
+        isinstance(parents_by_sha.get(s.lower()), list) and len(parents_by_sha[s.lower()] or ()) == 2
+        for s in unlinked_shas
+    )
+    if not has_two_parent:
+        fallback_unlinked = [
+            {"sha": s, "reason": f"基线提交 {s[:12]} 未关联任何已合入 {baseline_branch} 的同仓 MR（疑似私推）"}
+            for s in unlinked_shas
+        ]
+        return fallback_unlinked, False, {}, "", ""
+
+    try:
+        proj_meta = client.get_json(f"projects/{enc}")
+    except ForgeNotFoundError:
+        proj_meta = None
+    except ForgeError as exc:
+        return [], False, {}, "", f"GitLab 读取项目 {repo} 默认分支失败：{exc}"
+    default_branch = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+    project_id = proj_meta.get("id") if isinstance(proj_meta, Mapping) else None
+    if not is_valid_git_branch_name(default_branch) or default_branch == baseline_branch:
+        fallback_unlinked = [
+            {"sha": s, "reason": f"无法确认项目 {repo} 合法默认分支（{default_branch!r}），拒绝正向同步豁免"}
+            for s in unlinked_shas
+        ]
+        return fallback_unlinked, False, {}, "", ""
+
+    compare_sha_lower = {s.lower() for s in compare_shas}
+    effective_tip_sha = ""
+    if target_ref is not None:
+        effective_tip_sha = _clean_sha(target_ref)
+    else:
+        cmp_tip_obj = compare_data.get("commit")
+        cmp_tip = _clean_sha(cmp_tip_obj.get("id") or cmp_tip_obj.get("sha")) if isinstance(cmp_tip_obj, Mapping) else ""
+        if _is_full_sha40(cmp_tip) and cmp_tip.lower() in compare_sha_lower:
+            effective_tip_sha = cmp_tip
+        else:
+            try:
+                br_obj = client.get_json(f"projects/{enc}/repository/branches/{_encode_ref(baseline_branch)}")
+                c_obj = br_obj.get("commit") if isinstance(br_obj, Mapping) else None
+                br_sha = _clean_sha(c_obj.get("id") or c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
+                if _is_full_sha40(br_sha):
+                    if br_sha.lower() not in compare_sha_lower:
+                        return [], False, {}, default_branch, f"GitLab 基线 {baseline_branch} 在检查期间发生并发变更（tip={br_sha[:12]}）"
+                    effective_tip_sha = br_sha
+            except ForgeNotFoundError:
+                parent_refs = {p.lower() for plist in parents_by_sha.values() if plist for p in plist}
+                if compare_shas and compare_shas[-1].lower() not in parent_refs:
+                    effective_tip_sha = compare_shas[-1]
+            except ForgeError as exc:
+                return [], False, {}, default_branch, f"GitLab 查询基线分支 {baseline_branch} 顶点失败：{exc}"
+
+    file_cache: dict[tuple[str, str], tuple[bool, bytes | None, str, bool | None]] = {}
+    mainline_mrs_cache: list[Mapping[str, Any]] | None = None
+
+    def _fetch_gl_file(commit_sha: str, file_path: str) -> tuple[bool, bytes | None, str, bool | None, str]:
+        """Return `(exists, content_bytes, blob_sha, execute_filemode, unavailable_error)`."""
+        key = (commit_sha.lower(), file_path)
+        if key in file_cache:
+            ex, content, bsha, exec_flag = file_cache[key]
+            return ex, content, bsha, exec_flag, ""
+        ep = f"projects/{enc}/repository/files/{quote(file_path, safe='')}?ref={_encode_ref(commit_sha)}"
+        try:
+            f_obj = client.get_json(ep)
+        except ForgeNotFoundError:
+            file_cache[key] = (False, None, "", None)
+            return False, None, "", None, ""
+        except ForgeError as exc:
+            return False, None, "", None, f"GitLab 读取文件 {file_path}@{commit_sha[:8]} 失败：{exc}"
+        if not isinstance(f_obj, Mapping) or str(f_obj.get("encoding") or "").lower() != "base64":
+            return False, None, "", None, f"GitLab 文件 {file_path}@{commit_sha[:8]} 返回非法编码载荷"
+        raw_b64 = f_obj.get("content")
+        if not isinstance(raw_b64, str):
+            return False, None, "", None, f"GitLab 文件 {file_path}@{commit_sha[:8]} 缺少 content"
+        try:
+            decoded = base64.b64decode(raw_b64, validate=False)
+        except Exception:
+            return False, None, "", None, f"GitLab 文件 {file_path}@{commit_sha[:8]} base64 解码失败"
+        computed_sha = _git_blob_sha1(decoded)
+        reported_blob_id = _clean_sha(f_obj.get("blob_id")).lower()
+        if reported_blob_id and reported_blob_id != computed_sha:
+            return False, None, "", None, f"GitLab 文件 {file_path}@{commit_sha[:8]} blob_id 与内容 SHA-1 不符"
+        exec_flag = f_obj.get("execute_filemode") if isinstance(f_obj.get("execute_filemode"), bool) else None
+        file_cache[key] = (True, decoded, computed_sha, exec_flag)
+        return True, decoded, computed_sha, exec_flag, ""
+
+    def _is_valid_gl_pid(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+    def _is_same_gl_mr(mr: Mapping[str, Any], target_branch: str) -> bool:
+        if str(mr.get("state") or "").strip().lower() != "merged":
+            return False
+        if str(mr.get("target_branch") or "") != target_branch:
+            return False
+        src_pid = mr.get("source_project_id")
+        tgt_pid = mr.get("target_project_id")
+        if not (_is_valid_gl_pid(src_pid) and _is_valid_gl_pid(tgt_pid) and _is_valid_gl_pid(project_id)):
+            return False
+        return src_pid == tgt_pid == project_id
+
+    def _load_gl_mainline_mrs() -> tuple[list[Mapping[str, Any]] | None, str]:
+        nonlocal mainline_mrs_cache
+        if mainline_mrs_cache is not None:
+            return mainline_mrs_cache, ""
+        ep = (
+            f"projects/{enc}/merge_requests?state=merged"
+            f"&source_branch={_encode_ref(baseline_branch)}"
+            f"&target_branch={_encode_ref(default_branch)}&per_page=100"
+        )
+        try:
+            raw_mrs = client.paginate_list(ep, max_pages=max_pages)
+        except ForgeError as exc:
+            return None, f"GitLab 查询已合主干 MR 失败：{exc}"
+        mainline_mrs_cache = [
+            mr for mr in raw_mrs
+            if isinstance(mr, Mapping)
+            and _is_same_gl_mr(mr, default_branch)
+            and str(mr.get("source_branch") or "") == baseline_branch
+        ]
+        return mainline_mrs_cache, ""
+
+    def _verify_gl_p2_on_protected_default(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
+        h_on_def, h_valid, h_trunc = _gitlab_is_ancestor(client, enc, h_sha, default_branch, cache=None)
+        if not h_valid:
+            if h_trunc:
+                return False, True, f"校验 {h_sha[:12]} 相对 {default_branch} 祖先关系发生截断", ""
+            return False, False, "", f"GitLab 校验 {h_sha[:8]} 是否已在 {default_branch} 失败"
+
+        if not h_on_def:
+            p2_on_def, p2_valid, p2_trunc = _gitlab_is_ancestor(client, enc, p2_sha, default_branch, cache=None)
+            if not p2_valid:
+                if p2_trunc:
+                    return False, True, f"校验第二父 {p2_sha[:12]} 相对 {default_branch} 祖先关系发生截断", ""
+                return False, False, "", f"GitLab 校验第二父 {p2_sha[:8]} 是否在 {default_branch} 失败"
+            if not p2_on_def:
+                return False, False, f"同步合并提交 {h_sha[:12]} 的第二父 {p2_sha[:12]} 非默认分支 {default_branch} 祖先", ""
+            return True, False, "", ""
+
+        ml_mrs, ml_err = _load_gl_mainline_mrs()
+        if ml_err:
+            return False, False, "", ml_err
+        for mr in ml_mrs or ():
+            l_main = _clean_sha(mr.get("merge_commit_sha"))
+            diff_refs = mr.get("diff_refs") if isinstance(mr.get("diff_refs"), Mapping) else {}
+            pr_head = _clean_sha(mr.get("sha") or diff_refs.get("head_sha"))
+            if not _is_full_sha40(l_main):
+                continue
+            try:
+                l_obj = client.get_json(f"projects/{enc}/repository/commits/{_encode_ref(l_main)}")
+            except ForgeNotFoundError:
+                continue
+            except ForgeError as exc:
+                return False, False, "", f"GitLab 查询主干合并提交 {l_main[:8]} 失败：{exc}"
+            l_parents = _extract_gitlab_commit_parents(l_obj) if isinstance(l_obj, Mapping) else None
+            if not l_parents or len(l_parents) != 2:
+                continue
+            m_prev, second_p = l_parents[0], l_parents[1]
+            if _is_full_sha40(pr_head) and second_p.lower() != pr_head.lower():
+                continue
+            l_on_def, l_valid, l_trunc = _gitlab_is_ancestor(client, enc, l_main, default_branch, cache=None)
+            if not l_valid:
+                if l_trunc:
+                    return False, True, "校验主干合并提交落盘关系发生截断", ""
+                return False, False, "", f"GitLab 校验主干合并提交 {l_main[:8]} 落盘失败"
+            if not l_on_def:
+                continue
+            h_in_second, hs_valid, hs_trunc = _gitlab_is_ancestor(client, enc, h_sha, second_p, cache=compare_cache)
+            if not hs_valid:
+                if hs_trunc:
+                    return False, True, "校验主干合并提交子树关系发生截断", ""
+                return False, False, "", f"GitLab 校验 {h_sha[:8]} 归属主干合并子树失败"
+            if not h_in_second:
+                continue
+            h_in_mprev, hm_valid, hm_trunc = _gitlab_is_ancestor(client, enc, h_sha, m_prev, cache=compare_cache)
+            if not hm_valid:
+                if hm_trunc:
+                    return False, True, "校验主干合入前参考点 M_prev 发生截断", ""
+                return False, False, "", f"GitLab 校验 {h_sha[:8]} 相对 M_prev 失败"
+            if not h_in_mprev:
+                p2_in_mprev, pm_valid, pm_trunc = _gitlab_is_ancestor(client, enc, p2_sha, m_prev, cache=compare_cache)
+                if not pm_valid:
+                    if pm_trunc:
+                        return False, True, f"校验第二父 {p2_sha[:12]} 相对 M_prev 发生截断", ""
+                    return False, False, "", f"GitLab 校验第二父 {p2_sha[:8]} 相对 M_prev 失败"
+                if p2_in_mprev:
+                    return True, False, "", ""
+                return False, False, f"主干合入后自引用防护拦截：第二父 {p2_sha[:12]} 非主干合入前基点 {m_prev[:12]} 祖先", ""
+
+        if p2_sha.lower() == clean_anchor.lower():
+            return True, False, "", ""
+        try:
+            p2_mrs = client.paginate_list(
+                f"projects/{enc}/repository/commits/{_encode_ref(p2_sha)}/merge_requests?per_page=100",
+                max_pages=max_pages,
+            )
+        except ForgeError as exc:
+            if _is_pagination_truncation_error(exc):
+                return False, True, f"查询第二父 {p2_sha[:12]} 关联主干 MR 分页截断", ""
+            return False, False, "", f"GitLab 查询第二父 {p2_sha[:8]} 关联主干 MR 失败：{exc}"
+        for mr in p2_mrs:
+            if not isinstance(mr, Mapping):
+                continue
+            if str(mr.get("source_branch") or "") == baseline_branch:
+                continue
+            if _is_same_gl_mr(mr, default_branch):
+                return True, False, "", ""
+        return False, False, f"主干合入后自引用防护拦截：第二父 {p2_sha[:12]} 未关联非本基线已合主干 MR", ""
+
+    def _fetch_gl_straight_compare(from_sha: str, to_sha: str) -> tuple[_DiffSummary | None, bool, str, str]:
+        if from_sha.lower() == to_sha.lower():
+            return _DiffSummary(frozenset(), (), {}, {}), False, "", ""
+        ep = f"projects/{enc}/repository/compare?from={_encode_ref(from_sha)}&to={_encode_ref(to_sha)}&straight=true"
+        try:
+            data = client.get_json(ep)
+        except ForgeNotFoundError:
+            return None, False, f"GitLab straight compare({from_sha[:12]}..{to_sha[:12]}) 404", ""
+        except ForgeError as exc:
+            return None, False, "", f"GitLab straight compare({from_sha[:8]}..{to_sha[:8]}) 失败：{exc}"
+        if not isinstance(data, Mapping):
+            return None, False, "GitLab straight compare 返回非对象载荷", ""
+        if _gitlab_compare_is_truncated(data):
+            return None, True, f"GitLab straight compare({from_sha[:12]}..{to_sha[:12]}) 超时或溢出截断（fail-closed）", ""
+        raw_diffs = data.get("diffs")
+        if not isinstance(raw_diffs, list):
+            return None, False, "GitLab straight compare 缺少 diffs 列表", ""
+        summary, parse_err = _parse_gitlab_compare_diffs(raw_diffs)
+        if summary is None:
+            return None, False, parse_err, ""
+        return summary, False, "", ""
+
+    def _verify_gl_sync_merge(h_sha: str, p1_sha: str, p2_sha: str) -> _SyncVerifyOutcome:
+        if p1_sha.lower() == p2_sha.lower() or h_sha.lower() in {p1_sha.lower(), p2_sha.lower()}:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 父提交非法")
+
+        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_gl_p2_on_protected_default(h_sha, p2_sha)
+        if p2_unavail:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=p2_unavail)
+        if not p2_ok:
+            return _SyncVerifyOutcome(ok=False, reason=p2_reason, truncated=p2_trunc)
+
+        # 3-dot compare(P1...P2) to collect upstream commits and enforce non-empty upstream evolution.
+        ep_12 = f"projects/{enc}/repository/compare?from={_encode_ref(p1_sha)}&to={_encode_ref(p2_sha)}"
+        try:
+            cmp_12 = client.get_json(ep_12)
+        except ForgeNotFoundError:
+            return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 404")
+        except ForgeError as exc:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=f"GitLab compare({p1_sha[:8]}...{p2_sha[:8]}) 失败：{exc}")
+        if not isinstance(cmp_12, Mapping) or not isinstance(cmp_12.get("commits"), list):
+            return _SyncVerifyOutcome(ok=False, reason="GitLab compare(P1...P2) 返回非法载荷")
+        if _gitlab_compare_is_truncated(cmp_12, max_commits=GITLAB_COMPARE_MAX_COMMITS):
+            return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 截断、溢出或超时", truncated=True)
+        upstream_shas = [
+            s.lower()
+            for item in cmp_12["commits"]
+            if isinstance(item, Mapping) and (s := _clean_sha(item.get("id") or item.get("sha"))) and _is_full_sha40(s)
+        ]
+        if len(upstream_shas) != len(cmp_12["commits"]):
+            return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 包含无效提交条目")
+        if not upstream_shas:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 无上游演进提交（空转合并拒绝）")
+
+        # Lock unique 40-char B via repository/merge_base.
+        mb_ep = f"projects/{enc}/repository/merge_base?refs[]={_encode_ref(p1_sha)}&refs[]={_encode_ref(p2_sha)}"
+        try:
+            mb_obj = client.get_json(mb_ep)
+        except ForgeNotFoundError:
+            return _SyncVerifyOutcome(ok=False, reason=f"GitLab merge_base({p1_sha[:12]}, {p2_sha[:12]}) 未找到共同祖先")
+        except ForgeError as exc:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=f"GitLab merge_base 查询失败：{exc}")
+        b_sha = _clean_sha(mb_obj.get("id") or mb_obj.get("sha")) if isinstance(mb_obj, Mapping) else ""
+        if not _is_full_sha40(b_sha):
+            return _SyncVerifyOutcome(ok=False, reason=f"GitLab merge_base 返回无效 40 位提交号：{b_sha!r}")
+
+        d1_sum, d1_trunc, d1_rej, d1_unavail = _fetch_gl_straight_compare(b_sha, p1_sha)
+        if d1_unavail:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=d1_unavail)
+        if d1_sum is None:
+            return _SyncVerifyOutcome(ok=False, reason=d1_rej, truncated=d1_trunc)
+
+        d2_sum, d2_trunc, d2_rej, d2_unavail = _fetch_gl_straight_compare(b_sha, p2_sha)
+        if d2_unavail:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=d2_unavail)
+        if d2_sum is None:
+            return _SyncVerifyOutcome(ok=False, reason=d2_rej, truncated=d2_trunc)
+
+        e1_sum, e1_trunc, e1_rej, e1_unavail = _fetch_gl_straight_compare(p1_sha, h_sha)
+        if e1_unavail:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=e1_unavail)
+        if e1_sum is None:
+            return _SyncVerifyOutcome(ok=False, reason=e1_rej, truncated=e1_trunc)
+
+        e2_sum, e2_trunc, e2_rej, e2_unavail = _fetch_gl_straight_compare(p2_sha, h_sha)
+        if e2_unavail:
+            return _SyncVerifyOutcome(ok=False, unavailable_error=e2_unavail)
+        if e2_sum is None:
+            return _SyncVerifyOutcome(ok=False, reason=e2_rej, truncated=e2_trunc)
+
+        conflict_err = _has_rename_or_prefix_conflict(d1_sum.changed, d1_sum.renames, d2_sum.changed, d2_sum.renames)
+        if conflict_err is not None:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} {conflict_err}")
+
+        non_inter_err = _verify_non_intersection_paths(d1_sum.changed, d2_sum.changed, e1_sum.changed, e2_sum.changed)
+        if non_inter_err is not None:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} {non_inter_err}")
+
+        inter = sorted(d1_sum.changed & d2_sum.changed)
+        if len(inter) > INTERSECTION_MAX_FILES:
+            return _SyncVerifyOutcome(ok=False, reason=f"双边交集文件数 {len(inter)} 超出上限 {INTERSECTION_MAX_FILES}（fail-closed）")
+
+        for path in inter:
+            d1_ent = d1_sum.entries.get(path) or {}
+            d2_ent = d2_sum.entries.get(path) or {}
+            e1_ent = e1_sum.entries.get(path)
+            e2_ent = e2_sum.entries.get(path)
+
+            mode_b = _normalize_git_mode(d1_ent.get("a_mode") or d2_ent.get("a_mode"))
+            mode_p1 = _normalize_git_mode(d1_ent.get("b_mode"))
+            mode_p2 = _normalize_git_mode(d2_ent.get("b_mode"))
+            mode_h = _normalize_git_mode(e1_ent.get("b_mode")) if isinstance(e1_ent, Mapping) else mode_p1
+            mode_h_from_p2 = _normalize_git_mode(e2_ent.get("b_mode")) if isinstance(e2_ent, Mapping) else mode_p2
+            if mode_h and mode_h_from_p2 and mode_h != mode_h_from_p2:
+                return _SyncVerifyOutcome(ok=False, reason=f"交集路径 {path} 在 GitLab 双向 diff 中 H 权限模式不一致")
+            if not mode_h:
+                mode_h = mode_h_from_p2
+
+            four_specs = ((b_sha, mode_b), (p1_sha, mode_p1), (p2_sha, mode_p2), (h_sha, mode_h))
+            hydrated_four: list[_TreeFileEntry] = []
+            for c_sha, diff_mode in four_specs:
+                if diff_mode == "0":
+                    ex, _, _, _, f_unavail = _fetch_gl_file(c_sha, path)
+                    if f_unavail:
+                        return _SyncVerifyOutcome(ok=False, unavailable_error=f_unavail)
+                    if ex:
+                        return _SyncVerifyOutcome(ok=False, reason=f"交集路径 {path}@{c_sha[:12]} diff 标记删除但文件仍存在")
+                    hydrated_four.append(_TreeFileEntry(exists=False))
+                    continue
+                if diff_mode and diff_mode not in _REGULAR_FILE_MODES:
+                    # Non-regular mode (symlink 120000 / submodule 160000 / tree): fail-closed on non-blob.
+                    hydrated_four.append(
+                        _TreeFileEntry(exists=True, mode=diff_mode, entry_type=_entry_type_from_mode(diff_mode), blob_sha="")
+                    )
+                    continue
+                ex, f_bytes, b_sha_val, exec_flag, f_unavail = _fetch_gl_file(c_sha, path)
+                if f_unavail:
+                    return _SyncVerifyOutcome(ok=False, unavailable_error=f_unavail)
+                if not ex:
+                    hydrated_four.append(_TreeFileEntry(exists=False))
+                    continue
+                eff_mode = diff_mode or ("100755" if exec_flag is True else "100644")
+                if exec_flag is not None and eff_mode in _REGULAR_FILE_MODES:
+                    expected_exec = eff_mode == "100755"
+                    if exec_flag != expected_exec:
+                        return _SyncVerifyOutcome(ok=False, reason=f"交集路径 {path}@{c_sha[:12]} execute_filemode 与 diff mode 不符")
+                hydrated_four.append(
+                    _TreeFileEntry(exists=True, mode=eff_mode, entry_type="blob", blob_sha=b_sha_val, content=f_bytes)
+                )
+
+            # Submodule/symlink in intersection without verifiable blob_sha: fail-closed.
+            if any(ent.exists and (ent.entry_type != "blob" or not ent.blob_sha) for ent in hydrated_four):
+                return _SyncVerifyOutcome(ok=False, reason=f"交集路径 {path} 包含非普通文件 blob（符号链接或子模块冲突拒绝）")
+
+            if _entries_equal(hydrated_four[1], hydrated_four[2]):
+                if not _entries_equal(hydrated_four[3], hydrated_four[1]):
+                    return _SyncVerifyOutcome(ok=False, reason=f"交集路径 {path} 双边一致但 H 条目不匹配（疑似恶魔合并）")
+                continue
+
+            attrs_by_snapshot: list[dict[str, bytes]] = []
+            for c_sha in (b_sha, p1_sha, p2_sha, h_sha):
+                snap_attrs: dict[str, bytes] = {}
+                for attr_p in _gitattributes_paths_for(path):
+                    ex, a_bytes, _, _, a_unavail = _fetch_gl_file(c_sha, attr_p)
+                    if a_unavail:
+                        return _SyncVerifyOutcome(ok=False, unavailable_error=a_unavail)
+                    if ex and a_bytes is not None:
+                        snap_attrs[attr_p] = a_bytes
+                attrs_by_snapshot.append(snap_attrs)
+
+            inter_err = _verify_intersection_entries(
+                path,
+                hydrated_four[0],
+                hydrated_four[1],
+                hydrated_four[2],
+                hydrated_four[3],
+                attrs_by_snapshot,
+            )
+            if inter_err is not None:
+                return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} {inter_err}")
+
+        return _SyncVerifyOutcome(ok=True, upstream_shas_lower=frozenset(upstream_shas))
+
+    verified_first_parent_bases: set[str] = {clean_anchor.lower()} | set(pr_verified_lower)
+    sync_merge_verified_set: set[str] = set()
+    sync_merges: dict[str, dict[str, str]] = {}
+    sync_upstream_exempted: set[str] = set()
+    rejection_reasons: dict[str, str] = {}
+    attempted_candidates: set[str] = set()
+    sync_truncated = False
+
+    while True:
+        progressed = False
+        for sha in compare_shas:
+            sha_low = sha.lower()
+            if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in attempted_candidates:
+                continue
+            parents = parents_by_sha.get(sha_low)
+            if not parents or len(parents) != 2:
+                continue
+            p1, p2 = parents[0], parents[1]
+            if p1.lower() not in verified_first_parent_bases:
+                continue
+            attempted_candidates.add(sha_low)
+            outcome = _verify_gl_sync_merge(sha, p1, p2)
+            if outcome.unavailable_error:
+                return [], sync_truncated, sync_merges, default_branch, outcome.unavailable_error
+            if outcome.truncated:
+                sync_truncated = True
+            if outcome.ok:
+                sync_merge_verified_set.add(sha_low)
+                verified_first_parent_bases.add(sha_low)
+                sync_merges[sha_low] = {"first_parent": p1.lower(), "second_parent": p2.lower()}
+                sync_upstream_exempted.update(outcome.upstream_shas_lower)
+                progressed = True
+            else:
+                rejection_reasons[sha_low] = outcome.reason
+        if not progressed:
+            break
+
+    remaining_unlinked: list[dict[str, Any]] = []
+    unlinked_low_set: set[str] = set()
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        unlinked_low_set.add(sha_low)
+        reason = rejection_reasons.get(sha_low) or (
+            f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 MR（疑似私推）"
+        )
+        remaining_unlinked.append({"sha": sha, "reason": reason})
+
+    if compare_shas:
+        tip_low = effective_tip_sha.lower() if _is_full_sha40(effective_tip_sha) else ""
+        if not tip_low or tip_low not in (pr_verified_lower | sync_merge_verified_set):
+            if not tip_low or tip_low not in unlinked_low_set:
+                remaining_unlinked.append(
+                    {
+                        "sha": effective_tip_sha or compare_shas[-1],
+                        "reason": f"基线比较终点 {(effective_tip_sha or compare_shas[-1])[:12]} 不属于已验真基线 MR 提交或正向同步合并提交",
+                    }
+                )
+
+    return remaining_unlinked, sync_truncated, sync_merges, default_branch, ""
+
+
+def _fake_ancestors_set(ancestry_map: Mapping[str, Any], start: str) -> set[str]:
+    norm_map = {str(k).lower(): v for k, v in ancestry_map.items()}
+    visited: set[str] = set()
+    stack: list[str] = [start.lower()]
+    while stack and len(visited) < 512:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        parents = norm_map.get(cur)
+        if isinstance(parents, (list, tuple)):
+            for p in parents:
+                ps = _clean_sha(p).lower()
+                if ps and ps not in visited:
+                    stack.append(ps)
+    return visited
+
+
+def _fake_unique_merge_base(ancestry_map: Mapping[str, Any], p1: str, p2: str) -> str | None:
+    anc1 = _fake_ancestors_set(ancestry_map, p1)
+    anc2 = _fake_ancestors_set(ancestry_map, p2)
+    common = anc1 & anc2
+    if not common:
+        return None
+    strict_anc_of_common: set[str] = set()
+    for c in common:
+        strict_anc_of_common.update(_fake_ancestors_set(ancestry_map, c) - {c})
+    lcas = [c for c in common if c not in strict_anc_of_common]
+    if len(lcas) != 1 or not _is_full_sha40(lcas[0]):
+        return None
+    return lcas[0]
+
+
+def _normalize_fake_tree(raw_tree: Mapping[str, Any]) -> dict[str, _TreeFileEntry] | None:
+    out: dict[str, _TreeFileEntry] = {}
+    for raw_path, val in raw_tree.items():
+        path = _normalize_repo_path(raw_path)
+        if not path or not _is_safe_rel_repo_path(path):
+            return None
+        if isinstance(val, str):
+            raw_b = val.encode("utf-8")
+            out[path] = _TreeFileEntry(exists=True, mode="100644", entry_type="blob", blob_sha=_git_blob_sha1(raw_b), content=raw_b)
+        elif isinstance(val, (bytes, bytearray)):
+            raw_b = bytes(val)
+            out[path] = _TreeFileEntry(exists=True, mode="100644", entry_type="blob", blob_sha=_git_blob_sha1(raw_b), content=raw_b)
+        elif isinstance(val, Mapping):
+            if val.get("exists") is False:
+                continue
+            mode = _normalize_git_mode(val.get("mode") or "100644")
+            etype = str(val.get("type") or _entry_type_from_mode(mode) or "blob").strip().lower()
+            raw_c = val.get("content")
+            if isinstance(raw_c, str):
+                c_bytes: bytes | None = raw_c.encode("utf-8")
+            elif isinstance(raw_c, (bytes, bytearray)):
+                c_bytes = bytes(raw_c)
+            else:
+                c_bytes = None
+            bsha = _clean_sha(val.get("sha") or val.get("blob_sha")).lower()
+            if not bsha and c_bytes is not None and etype == "blob":
+                bsha = _git_blob_sha1(c_bytes)
+            if not _is_full_sha40(bsha):
+                return None
+            out[path] = _TreeFileEntry(exists=True, mode=mode, entry_type=etype, blob_sha=bsha, content=c_bytes)
+        else:
+            return None
+    return out
+
+
+def _resolve_fake_forward_sync(
+    repo_obj: Mapping[str, Any],
+    bl_entry: Mapping[str, Any],
+    baseline_branch: str,
+    *,
+    clean_anchor: str,
+    clean_target: str,
+    compare_shas: Sequence[str],
+    raw_commits: Sequence[Any],
+    pr_verified_lower: set[str],
+) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]], str]:
+    """Symmetric FakeForge forward-sync verifier using identical parent-chain, default-ancestry, rename, .gitattributes & 3-way merge rules."""
+    ml_cfg = repo_obj.get("mainline") if isinstance(repo_obj.get("mainline"), Mapping) else {}
+    default_branch = str((ml_cfg or {}).get("default_branch") or repo_obj.get("default_branch") or "main").strip() or "main"
+
+    ancestry_map: dict[str, list[str]] = {}
+    for src_map in (repo_obj.get("ancestry"), (ml_cfg or {}).get("ancestry"), bl_entry.get("commit_parents")):
+        if isinstance(src_map, Mapping):
+            for k, v in src_map.items():
+                if isinstance(v, (list, tuple)):
+                    ancestry_map[str(k).lower()] = [_clean_sha(p) for p in v if _clean_sha(p)]
+    for item in raw_commits:
+        if isinstance(item, Mapping):
+            sha = _clean_sha(item.get("sha"))
+            raw_p = item.get("parents")
+            if sha and isinstance(raw_p, (list, tuple)):
+                p_clean = [_clean_sha(p.get("sha") if isinstance(p, Mapping) else p) for p in raw_p]
+                if all(_is_full_sha40(x) for x in p_clean):
+                    ancestry_map[sha.lower()] = p_clean
+
+    branch_heads = repo_obj.get("branch_heads") if isinstance(repo_obj.get("branch_heads"), Mapping) else {}
+    eff_tip_pre = (
+        clean_target
+        or _clean_sha(bl_entry.get("deleted_tip") or bl_entry.get("tip") or bl_entry.get("head") or branch_heads.get(baseline_branch))
+        or (compare_shas[-1] if compare_shas else "")
+    )
+    unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
+    has_two_parent = any(len(ancestry_map.get(s.lower()) or ()) == 2 for s in unlinked_shas)
+    if not has_two_parent or not _is_full_sha40(clean_anchor):
+        return (
+            [{"sha": s, "reason": f"基线提交 {s[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"} for s in unlinked_shas],
+            {},
+            "",
+        )
+    if not _is_full_sha40(eff_tip_pre) or not _fake_ancestry_contains(ancestry_map, eff_tip_pre, clean_anchor):
+        return (
+            [
+                {
+                    "sha": clean_anchor,
+                    "reason": f"FakeForge 基线 {baseline_branch} 无法从 {(eff_tip_pre or '?')[:12]} 回溯到不可变锚点 {clean_anchor[:12]}",
+                }
+            ]
+            + [{"sha": s, "reason": f"基线提交 {s[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"} for s in unlinked_shas],
+            {},
+            "",
+        )
+    default_head = _clean_sha(
+        (ml_cfg or {}).get("default_branch_head")
+        or repo_obj.get("default_branch_head")
+        or branch_heads.get(default_branch)
+    )
+    default_commits = {
+        _clean_sha(x).lower()
+        for x in (
+            list(repo_obj.get("default_branch_commits") or [])
+            + list((ml_cfg or {}).get("default_branch_commits") or [])
+        )
+        if _clean_sha(x)
+    }
+    if default_head:
+        default_commits.add(default_head.lower())
+    extra_sets: dict[str, set[str]] = {default_branch: set(default_commits)}
+    if default_head:
+        extra_sets[default_head] = set(default_commits)
+
+    def _fake_on_default(sha: str) -> bool:
+        return (
+            _fake_ancestry_contains(ancestry_map, default_branch, sha, extra_sets=extra_sets)
+            or (bool(default_head) and _fake_ancestry_contains(ancestry_map, default_head, sha, extra_sets=extra_sets))
+        )
+
+    raw_trees_map: dict[str, Mapping[str, Any]] = {}
+    for src_t in (repo_obj.get("trees"), bl_entry.get("trees")):
+        if isinstance(src_t, Mapping):
+            for k, v in src_t.items():
+                if isinstance(v, Mapping):
+                    raw_trees_map[str(k).lower()] = v
+
+    raw_renames_map: dict[str, list[tuple[str, str]]] = {}
+    for src_r in (repo_obj.get("renames"), bl_entry.get("renames")):
+        if isinstance(src_r, Mapping):
+            for k, v in src_r.items():
+                if isinstance(k, str) and isinstance(v, Sequence) and not isinstance(v, (str, bytes)):
+                    pairs = [
+                        (_normalize_repo_path(pair[0]), _normalize_repo_path(pair[1]))
+                        for pair in v
+                        if isinstance(pair, (list, tuple)) and len(pair) == 2
+                    ]
+                    raw_renames_map[k.lower()] = pairs
+
+    all_extra_prs = [
+        p for p in (list((ml_cfg or {}).get("prs") or []) + list(repo_obj.get("extra_prs") or []))
+        if isinstance(p, Mapping) and p.get("state") == "merged" and p.get("merged") is True and p.get("is_fork") is not True
+    ]
+
+    def _verify_fake_p2_on_default(h_sha: str, p2_sha: str) -> tuple[bool, str]:
+        if not _fake_on_default(h_sha):
+            if _fake_on_default(p2_sha):
+                return True, ""
+            return False, f"同步合并提交 {h_sha[:12]} 的第二父 {p2_sha[:12]} 非默认分支 {default_branch} 祖先"
+
+        for pr in all_extra_prs:
+            if str(pr.get("head_branch") or "") != baseline_branch or str(pr.get("base_branch") or "") != default_branch:
+                continue
+            l_main = _clean_sha(pr.get("merge_commit_sha") or pr.get("landed_sha"))
+            pr_head = _clean_sha(pr.get("head"))
+            l_parents = ancestry_map.get(l_main.lower()) if _is_full_sha40(l_main) else None
+            if not l_parents or len(l_parents) != 2:
+                continue
+            m_prev, second_p = l_parents[0], l_parents[1]
+            if _is_full_sha40(pr_head) and second_p.lower() != pr_head.lower():
+                continue
+            if not _fake_on_default(l_main):
+                continue
+            if not _fake_ancestry_contains(ancestry_map, second_p, h_sha):
+                continue
+            if not _fake_ancestry_contains(ancestry_map, m_prev, h_sha):
+                if _fake_ancestry_contains(ancestry_map, m_prev, p2_sha):
+                    return True, ""
+                return False, f"主干合入后自引用防护拦截：第二父 {p2_sha[:12]} 非主干合入前基点 {m_prev[:12]} 祖先"
+
+        if p2_sha.lower() == clean_anchor.lower():
+            return True, ""
+        for pr in all_extra_prs:
+            if str(pr.get("base_branch") or "") != default_branch or str(pr.get("head_branch") or "") == baseline_branch:
+                continue
+            for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
+                if _clean_sha(pr.get(fld)).lower() == p2_sha.lower():
+                    return True, ""
+        return False, f"主干合入后自引用防护拦截：第二父 {p2_sha[:12]} 未关联非本基线已合主干 PR"
+
+    def _verify_fake_sync_merge(h_sha: str, p1_sha: str, p2_sha: str) -> _SyncVerifyOutcome:
+        if p1_sha.lower() == p2_sha.lower() or h_sha.lower() in {p1_sha.lower(), p2_sha.lower()}:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 父提交非法")
+        p2_ok, p2_reason = _verify_fake_p2_on_default(h_sha, p2_sha)
+        if not p2_ok:
+            return _SyncVerifyOutcome(ok=False, reason=p2_reason)
+        anc_p1 = _fake_ancestors_set(ancestry_map, p1_sha)
+        anc_p2 = _fake_ancestors_set(ancestry_map, p2_sha)
+        upstream = anc_p2 - anc_p1
+        if not upstream:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 无上游演进提交（空转合并拒绝）")
+        b_sha = _fake_unique_merge_base(ancestry_map, p1_sha, p2_sha)
+        if b_sha is None:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 无法锁定唯一 40 位 merge_base")
+        trees_four: list[dict[str, _TreeFileEntry]] = []
+        for c_sha in (b_sha, p1_sha, p2_sha, h_sha):
+            raw_t = raw_trees_map.get(c_sha.lower())
+            if raw_t is None:
+                return _SyncVerifyOutcome(ok=False, reason=f"FakeForge 缺少提交 {c_sha[:12]} 的 trees 快照（禁止无内容证明放行）")
+            norm_t = _normalize_fake_tree(raw_t)
+            if norm_t is None:
+                return _SyncVerifyOutcome(ok=False, reason=f"FakeForge 提交 {c_sha[:12]} 的 trees 快照格式非法")
+            trees_four.append(norm_t)
+        r1_extra = raw_renames_map.get(f"{b_sha.lower()}..{p1_sha.lower()}", [])
+        r2_extra = raw_renames_map.get(f"{b_sha.lower()}..{p2_sha.lower()}", [])
+        ok_t, rej_t, _ = _verify_three_way_merge_from_full_trees(
+            trees_four[0],
+            trees_four[1],
+            trees_four[2],
+            trees_four[3],
+            lambda ent: (ent.content, ""),
+            r1_extra=r1_extra,
+            r2_extra=r2_extra,
+            p1_renames_incomplete=True,
+            p2_renames_incomplete=True,
+        )
+        if not ok_t:
+            return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 防恶魔合并校验失败：{rej_t}")
+        return _SyncVerifyOutcome(ok=True, upstream_shas_lower=frozenset(upstream))
+
+    verified_first_parent_bases: set[str] = {clean_anchor.lower()} | set(pr_verified_lower)
+    sync_merge_verified_set: set[str] = set()
+    sync_merges: dict[str, dict[str, str]] = {}
+    sync_upstream_exempted: set[str] = set()
+    rejection_reasons: dict[str, str] = {}
+    attempted: set[str] = set()
+
+    while True:
+        progressed = False
+        for sha in compare_shas:
+            sha_low = sha.lower()
+            if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in attempted:
+                continue
+            parents = ancestry_map.get(sha_low)
+            if not parents or len(parents) != 2:
+                continue
+            p1, p2 = parents[0], parents[1]
+            if p1.lower() not in verified_first_parent_bases:
+                continue
+            attempted.add(sha_low)
+            outcome = _verify_fake_sync_merge(sha, p1, p2)
+            if outcome.ok:
+                sync_merge_verified_set.add(sha_low)
+                verified_first_parent_bases.add(sha_low)
+                sync_merges[sha_low] = {"first_parent": p1.lower(), "second_parent": p2.lower()}
+                sync_upstream_exempted.update(outcome.upstream_shas_lower)
+                progressed = True
+            else:
+                rejection_reasons[sha_low] = outcome.reason
+        if not progressed:
+            break
+
+    remaining_unlinked: list[dict[str, Any]] = []
+    unlinked_low: set[str] = set()
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        unlinked_low.add(sha_low)
+        reason = rejection_reasons.get(sha_low) or f"基线提交 {sha[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"
+        remaining_unlinked.append({"sha": sha, "reason": reason})
+
+    eff_tip = (
+        clean_target
+        or _clean_sha(bl_entry.get("deleted_tip") or bl_entry.get("tip") or bl_entry.get("head") or branch_heads.get(baseline_branch))
+        or (compare_shas[-1] if compare_shas else "")
+    )
+    if compare_shas:
+        tip_low = eff_tip.lower() if _is_full_sha40(eff_tip) else ""
+        if not tip_low or tip_low not in (pr_verified_lower | sync_merge_verified_set):
+            if not tip_low or tip_low not in unlinked_low:
+                remaining_unlinked.append(
+                    {
+                        "sha": eff_tip or compare_shas[-1],
+                        "reason": f"基线比较终点 {(eff_tip or compare_shas[-1])[:12]} 不属于已验真基线 PR 提交或正向同步合并提交",
+                    }
+                )
+    return remaining_unlinked, sync_merges, default_branch
 
 
 def _sha_matches(actual: str, expected: str) -> bool:
@@ -350,6 +2423,8 @@ def inspect_github_baseline_integrity(
     compare_shas: list[str] = []
     unlinked: list[dict[str, Any]] = []
     verified: list[str] = []
+    sync_merges: dict[str, dict[str, str]] = {}
+    resolved_default_branch = ""
     compare_cache = _ProbeCompareCache()
 
     if clean_anchor:
@@ -403,7 +2478,8 @@ def inspect_github_baseline_integrity(
                 if sha:
                     compare_shas.append(sha)
 
-        if compare_status in {"diverged", "behind"}:
+        anchor_ok = compare_status not in {"diverged", "behind"}
+        if not anchor_ok:
             unlinked.append(
                 {
                     "sha": clean_anchor,
@@ -446,14 +2522,52 @@ def inspect_github_baseline_integrity(
             else:
                 unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推或跨 fork PR）"})
 
+        if anchor_ok and not truncated and unlinked and _is_full_sha40(clean_anchor):
+            pr_verified_lower = {s.lower() for s in verified}
+            rem_unlinked, sync_trunc, sync_merges, resolved_default_branch, unavail_err = _resolve_github_forward_sync(
+                client,
+                repo,
+                baseline_branch,
+                clean_anchor=clean_anchor,
+                target_ref=target_ref,
+                compare_data=compare_data,
+                compare_shas=compare_shas,
+                pr_verified_lower=pr_verified_lower,
+                max_pages=max_pages,
+                compare_cache=compare_cache,
+            )
+            if unavail_err:
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated or sync_trunc,
+                    commits_checked=len(compare_shas),
+                    unlinked_commits=unlinked,
+                    pr_commits_verified=verified,
+                    sync_merges=sync_merges,
+                    default_branch=resolved_default_branch,
+                    error=unavail_err,
+                )
+            truncated = truncated or sync_trunc
+            unlinked = rem_unlinked
+
     compare_sha_set = set(compare_shas)
+    pr_verified_set = set(verified)
     missing_expected: list[str] = []
     landed_cache = compare_cache if target_ref is not None else None
-    landed_candidates = [
-        exp_sha
-        for raw_landed in expected_landed_commits
-        if (exp_sha := _clean_sha(raw_landed)) and not any(_sha_matches(s, exp_sha) for s in compare_sha_set)
-    ]
+    landed_candidates: list[str] = []
+    for raw_landed in expected_landed_commits:
+        exp_sha = _clean_sha(raw_landed)
+        if not exp_sha or exp_sha in missing_expected:
+            continue
+        if any(_sha_matches(s, exp_sha) for s in pr_verified_set):
+            continue
+        if any(_sha_matches(s, exp_sha) for s in compare_sha_set):
+            missing_expected.append(exp_sha)
+            continue
+        landed_candidates.append(exp_sha)
     landed_results = run_readonly_bounded(
         landed_candidates,
         lambda exp_sha: _github_is_ancestor(client, repo, exp_sha, effective_ref, cache=landed_cache),
@@ -472,10 +2586,40 @@ def inspect_github_baseline_integrity(
                 unlinked_commits=unlinked,
                 missing_expected_commits=missing_expected,
                 pr_commits_verified=verified,
+                sync_merges=sync_merges,
+                default_branch=resolved_default_branch,
                 error=f"GitHub 核验实际基线落点 {exp_sha[:8]} 可达性失败（compare 不可用或截断）",
             )
         if not is_anc:
             missing_expected.append(exp_sha)
+            continue
+        if sync_merges:
+            try:
+                exp_pulls = client.paginate_list(
+                    f"repos/{repo}/commits/{_encode_ref(exp_sha)}/pulls?per_page=100",
+                    max_pages=max_pages,
+                )
+            except ForgeError as exc:
+                if _is_pagination_truncation_error(exc):
+                    truncated = True
+                    missing_expected.append(exp_sha)
+                    continue
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated,
+                    commits_checked=len(compare_shas),
+                    unlinked_commits=unlinked,
+                    missing_expected_commits=missing_expected,
+                    pr_commits_verified=verified,
+                    sync_merges=sync_merges,
+                    default_branch=resolved_default_branch,
+                    error=f"GitHub 核验区间外基线落点 {exp_sha[:8]} 关联 PR 失败：{exc}",
+                )
+            if not any(isinstance(pr, Mapping) and _is_same_github_repo_pr(pr, repo, baseline_branch) for pr in exp_pulls):
+                missing_expected.append(exp_sha)
 
     exp_candidates: list[str] = []
     seen_exp: set[str] = set()
@@ -514,6 +2658,8 @@ def inspect_github_baseline_integrity(
                 unlinked_commits=unlinked,
                 missing_expected_commits=missing_expected,
                 pr_commits_verified=verified,
+                sync_merges=sync_merges,
+                default_branch=resolved_default_branch,
                 error=f"GitHub 核验期望提交 {exp_sha[:8]} 失败：{err}",
             )
         if kind == "missing":
@@ -530,6 +2676,8 @@ def inspect_github_baseline_integrity(
         unlinked_commits=unlinked,
         missing_expected_commits=missing_expected,
         pr_commits_verified=verified,
+        sync_merges=sync_merges,
+        default_branch=resolved_default_branch,
     )
 
 
@@ -582,6 +2730,8 @@ def inspect_gitlab_baseline_integrity(
     compare_shas: list[str] = []
     unlinked: list[dict[str, Any]] = []
     verified: list[str] = []
+    sync_merges: dict[str, dict[str, str]] = {}
+    resolved_default_branch = ""
     compare_cache = _ProbeCompareCache()
 
     if clean_anchor:
@@ -623,7 +2773,7 @@ def inspect_gitlab_baseline_integrity(
                 status="unavailable",
                 error=f"GitLab compare 缺少 commits 列表（{repo}）",
             )
-        truncated = bool(compare_data.get("truncated") is True or len(raw_commits) >= GITLAB_COMPARE_MAX_COMMITS)
+        truncated = _gitlab_compare_is_truncated(compare_data, max_commits=GITLAB_COMPARE_MAX_COMMITS)
 
         for item in raw_commits:
             if isinstance(item, Mapping):
@@ -631,6 +2781,7 @@ def inspect_gitlab_baseline_integrity(
                 if sha:
                     compare_shas.append(sha)
 
+        anchor_ok = True
         # Verify ancestry: anchor_sha MUST still be an ancestor of effective_ref (reverse compare must have 0 commits).
         if compare_data.get("compare_same_ref") is not True:
             rev_ep = f"projects/{enc}/repository/compare?from={_encode_ref(effective_ref)}&to={_encode_ref(clean_anchor)}"
@@ -654,16 +2805,17 @@ def inspect_gitlab_baseline_integrity(
                     truncated=truncated,
                     error=f"GitLab 反向祖先校验返回非法载荷（{repo}）",
                 )
-            if rev_data.get("compare_timeout") is True:
+            if _gitlab_compare_is_truncated(rev_data):
                 return _make_integrity_result(
                     repo=repo,
                     baseline_branch=baseline_branch,
                     anchor_sha=clean_anchor,
                     status="unavailable",
                     truncated=True,
-                    error=f"GitLab 反向祖先校验超时截断（{repo} {baseline_branch}）",
+                    error=f"GitLab 反向祖先校验超时、溢出或截断（{repo} {baseline_branch}）",
                 )
             if rev_data["commits"]:
+                anchor_ok = False
                 unlinked.append(
                     {
                         "sha": clean_anchor,
@@ -720,14 +2872,53 @@ def inspect_gitlab_baseline_integrity(
             else:
                 unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联任何已合入 {baseline_branch} 的同仓 MR（疑似私推）"})
 
+        if anchor_ok and not truncated and unlinked and _is_full_sha40(clean_anchor):
+            pr_verified_lower = {s.lower() for s in verified}
+            rem_unlinked, sync_trunc, sync_merges, resolved_default_branch, unavail_err = _resolve_gitlab_forward_sync(
+                client,
+                enc,
+                repo,
+                baseline_branch,
+                clean_anchor=clean_anchor,
+                target_ref=target_ref,
+                compare_data=compare_data,
+                compare_shas=compare_shas,
+                pr_verified_lower=pr_verified_lower,
+                max_pages=max_pages,
+                compare_cache=compare_cache,
+            )
+            if unavail_err:
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated or sync_trunc,
+                    commits_checked=len(compare_shas),
+                    unlinked_commits=unlinked,
+                    pr_commits_verified=verified,
+                    sync_merges=sync_merges,
+                    default_branch=resolved_default_branch,
+                    error=unavail_err,
+                )
+            truncated = truncated or sync_trunc
+            unlinked = rem_unlinked
+
     compare_sha_set = set(compare_shas)
+    pr_verified_set = set(verified)
     missing_expected: list[str] = []
     landed_cache = compare_cache if target_ref is not None else None
-    landed_candidates = [
-        exp_sha
-        for raw_landed in expected_landed_commits
-        if (exp_sha := _clean_sha(raw_landed)) and not any(_sha_matches(s, exp_sha) for s in compare_sha_set)
-    ]
+    landed_candidates: list[str] = []
+    for raw_landed in expected_landed_commits:
+        exp_sha = _clean_sha(raw_landed)
+        if not exp_sha or exp_sha in missing_expected:
+            continue
+        if any(_sha_matches(s, exp_sha) for s in pr_verified_set):
+            continue
+        if any(_sha_matches(s, exp_sha) for s in compare_sha_set):
+            missing_expected.append(exp_sha)
+            continue
+        landed_candidates.append(exp_sha)
     landed_results = run_readonly_bounded(
         landed_candidates,
         lambda exp_sha: _gitlab_is_ancestor(client, enc, exp_sha, effective_ref, cache=landed_cache),
@@ -746,10 +2937,53 @@ def inspect_gitlab_baseline_integrity(
                 unlinked_commits=unlinked,
                 missing_expected_commits=missing_expected,
                 pr_commits_verified=verified,
+                sync_merges=sync_merges,
+                default_branch=resolved_default_branch,
                 error=f"GitLab 核验实际基线落点 {exp_sha[:8]} 可达性失败（compare 超时/截断或不可用）",
             )
         if not is_anc:
             missing_expected.append(exp_sha)
+            continue
+        if sync_merges:
+            try:
+                exp_mrs = client.paginate_list(
+                    f"projects/{enc}/repository/commits/{_encode_ref(exp_sha)}/merge_requests?per_page=100",
+                    max_pages=max_pages,
+                )
+            except ForgeError as exc:
+                if _is_pagination_truncation_error(exc):
+                    truncated = True
+                    missing_expected.append(exp_sha)
+                    continue
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated,
+                    commits_checked=len(compare_shas),
+                    unlinked_commits=unlinked,
+                    missing_expected_commits=missing_expected,
+                    pr_commits_verified=verified,
+                    sync_merges=sync_merges,
+                    default_branch=resolved_default_branch,
+                    error=f"GitLab 核验区间外基线落点 {exp_sha[:8]} 关联 MR 失败：{exc}",
+                )
+            exp_matched = any(
+                isinstance(mr, Mapping)
+                and str(mr.get("state") or "").strip().lower() == "merged"
+                and str(mr.get("target_branch") or "") == baseline_branch
+                and isinstance(mr.get("source_project_id"), int)
+                and not isinstance(mr.get("source_project_id"), bool)
+                and mr.get("source_project_id") > 0
+                and isinstance(mr.get("target_project_id"), int)
+                and not isinstance(mr.get("target_project_id"), bool)
+                and mr.get("target_project_id") > 0
+                and mr.get("source_project_id") == mr.get("target_project_id")
+                for mr in exp_mrs
+            )
+            if not exp_matched:
+                missing_expected.append(exp_sha)
 
     exp_candidates: list[str] = []
     seen_exp: set[str] = set()
@@ -791,6 +3025,8 @@ def inspect_gitlab_baseline_integrity(
                 unlinked_commits=unlinked,
                 missing_expected_commits=missing_expected,
                 pr_commits_verified=verified,
+                sync_merges=sync_merges,
+                default_branch=resolved_default_branch,
                 error=f"GitLab 核验期望提交 {exp_sha[:8]} 失败：{err}",
             )
         if kind == "missing":
@@ -807,6 +3043,8 @@ def inspect_gitlab_baseline_integrity(
         unlinked_commits=unlinked,
         missing_expected_commits=missing_expected,
         pr_commits_verified=verified,
+        sync_merges=sync_merges,
+        default_branch=resolved_default_branch,
     )
 
 
@@ -918,9 +3156,14 @@ def inspect_fake_baseline_integrity(
         truncated = bool(bl_entry.get("truncated") is True)
         extra_known = {_clean_sha(s) for s in (bl_entry.get("known_commits") or []) if _clean_sha(s)}
         reachable_extra = {_clean_sha(s) for s in (bl_entry.get("reachable_commits") or []) if _clean_sha(s)}
-        raw_commits = bl_entry.get("commits") or []
+        commits_by_ref = bl_entry.get("commits_by_ref") if isinstance(bl_entry.get("commits_by_ref"), Mapping) else {}
+        if clean_target and clean_target in commits_by_ref:
+            raw_commits = commits_by_ref[clean_target] or []
+        else:
+            raw_commits = bl_entry.get("commits") or []
         unlinked: list[dict[str, Any]] = []
         verified: list[str] = []
+        compare_shas_ordered: list[str] = []
         seen_commit_shas: set[str] = set()
         for item in raw_commits:
             if isinstance(item, Mapping):
@@ -930,6 +3173,7 @@ def inspect_fake_baseline_integrity(
                 seen_commit_shas.add(sha)
                 if clean_anchor and sha == clean_anchor:
                     continue
+                compare_shas_ordered.append(sha)
                 linked_pr = str(item.get("merged_pr") or "")
                 linked_base = str(item.get("base_branch") or baseline_branch)
                 is_linked = (
@@ -946,16 +3190,41 @@ def inspect_fake_baseline_integrity(
                 seen_commit_shas.add(sha)
                 if clean_anchor and sha == clean_anchor:
                     continue
+                compare_shas_ordered.append(sha)
                 if sha in merged_pr_shas_on_baseline:
                     verified.append(sha)
                 else:
                     unlinked.append({"sha": sha, "reason": f"基线提交 {sha[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"})
 
-        landed_reachable = seen_commit_shas | reachable_extra
+        sync_merges: dict[str, dict[str, str]] = {}
+        resolved_default_branch = ""
+        if not truncated and unlinked and isinstance(repo_obj, Mapping):
+            unlinked, sync_merges, resolved_default_branch = _resolve_fake_forward_sync(
+                repo_obj,
+                bl_entry,
+                baseline_branch,
+                clean_anchor=clean_anchor,
+                clean_target=clean_target,
+                compare_shas=compare_shas_ordered,
+                raw_commits=raw_commits,
+                pr_verified_lower={s.lower() for s in verified},
+            )
+
+        pr_verified_set = set(verified)
         missing_expected: list[str] = []
         for raw_landed in expected_landed_commits:
             s = _clean_sha(raw_landed)
-            if s and s not in missing_expected and not any(_sha_matches(k, s) for k in landed_reachable):
+            if not s or s in missing_expected:
+                continue
+            if any(_sha_matches(k, s) for k in pr_verified_set):
+                continue
+            if any(_sha_matches(k, s) for k in seen_commit_shas):
+                missing_expected.append(s)
+                continue
+            if not any(_sha_matches(k, s) for k in reachable_extra):
+                missing_expected.append(s)
+                continue
+            if sync_merges and not any(_sha_matches(k, s) for k in merged_pr_shas_on_baseline):
                 missing_expected.append(s)
 
         all_known = known_pr_shas | extra_known | seen_commit_shas | reachable_extra
@@ -975,6 +3244,8 @@ def inspect_fake_baseline_integrity(
             unlinked_commits=unlinked,
             missing_expected_commits=missing_expected,
             pr_commits_verified=verified,
+            sync_merges=sync_merges,
+            default_branch=resolved_default_branch,
         )
 
     missing_expected = []
