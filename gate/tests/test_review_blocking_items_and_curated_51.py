@@ -28,7 +28,12 @@ for _p in (str(REPO_ROOT), str(SRC_DIR)):
 
 from gate.checker import indep_checker as checker  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
-from xxn_lite_loop.design_validate import ValidationError, compute_design_hashes  # noqa: E402
+from xxn_lite_loop.design_validate import (  # noqa: E402
+    ValidationError,
+    check_no_host_call_table,
+    compute_design_hashes,
+)
+from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding  # noqa: E402
 from xxn_lite_loop.engine import (  # noqa: E402
     default_work_branch,
     evaluate_issue,
@@ -613,37 +618,37 @@ CURATED_51_SAMPLES: tuple[CuratedBlockingSample, ...] = (
         "#168 3.3#1-r2[2] R2 over-defense 4301-digit synthetic milestone",
     ),
     CuratedBlockingSample(
-        168, 7713229272, "review:3.3#2-r1", 1, 2, 1, True, False,
+        168, 7713229272, "review:3.3#2-r1", 1, 2, 1, False, False,
         {"anchor": "HR-2", "trigger_surface": "owner_ledger_self_destruct", "scope_origin": "r1_initial",
          "summary": "非首行标头行内反引号多故障排版挑刺"},
-        "#168 3.3#2-r1[1] carry-over R1 over-defense formatting",
+        "#168 3.3#2-r1[1] -r2 branch R1 over-defense formatting",
     ),
     CuratedBlockingSample(
-        168, 7713229272, "review:3.3#2-r1", 2, 2, 1, True, True,
+        168, 7713229272, "review:3.3#2-r1", 2, 2, 1, False, True,
         {"anchor": "HR-2", "trigger_surface": "external_untrusted_payload", "scope_origin": "normal_entry_contract_miss",
          "summary": "str.find('-->') 在 JSON 字符串内部 '-->' 提前截断"},
-        "#168 3.3#2-r1[2] carry-over R1 real contract miss",
+        "#168 3.3#2-r1[2] -r2 branch R1 real contract miss",
     ),
     CuratedBlockingSample(
-        168, 7713229272, "review:3.3#2-r1", 3, 2, 1, True, False,
+        168, 7713229272, "review:3.3#2-r1", 3, 2, 1, False, False,
         {"anchor": "HR-2", "trigger_surface": "owner_ledger_self_destruct", "scope_origin": "r1_initial",
          "summary": "引用块闭合围栏多故障排版挑刺"},
-        "#168 3.3#2-r1[3] carry-over R1 over-defense formatting",
+        "#168 3.3#2-r1[3] -r2 branch R1 over-defense formatting",
     ),
     CuratedBlockingSample(
-        168, 7713229272, "review:3.3#2-r1", 4, 2, 1, True, True,
+        168, 7713229272, "review:3.3#2-r1", 4, 2, 1, False, True,
         {"anchor": "HR-2", "trigger_surface": "external_untrusted_payload", "scope_origin": "r1_fix_regression",
          "summary": "坏 JSON 值后多余冒号误判为键"},
-        "#168 3.3#2-r1[4] carry-over R1 real regression",
+        "#168 3.3#2-r1[4] -r2 branch R1 real regression",
     ),
     CuratedBlockingSample(
-        168, 7713229905, "review:3.3#2-r2", 1, 2, 2, True, False,
+        168, 7713229905, "review:3.3#2-r2", 1, 2, 2, False, False,
         {"anchor": "HR-2", "trigger_surface": "owner_ledger_self_destruct", "scope_origin": "r1_initial",
          "summary": "所有者单评论双损坏标头前一个缺闭合吞掉下一行撤销标头"},
         "#168 3.3#2-r2[1] R2 over-defense synthetic dual-corrupt header",
     ),
     CuratedBlockingSample(
-        168, 7713229905, "review:3.3#2-r2", 2, 2, 2, True, False,
+        168, 7713229905, "review:3.3#2-r2", 2, 2, 2, False, False,
         {"anchor": "HR-2", "trigger_surface": "owner_ledger_self_destruct", "scope_origin": "r1_initial",
          "summary": "引用块 4 格缩进合成代码块吞掉中间撤销标头"},
         "#168 3.3#2-r2[2] R2 over-defense synthetic blockquote indent",
@@ -704,10 +709,10 @@ CURATED_51_SAMPLES: tuple[CuratedBlockingSample, ...] = (
         "#175 3.4#1-r1[1] real I3 invariant bug",
     ),
     CuratedBlockingSample(
-        175, 7723764112, "review:3.4#2-r1", 1, 2, 1, True, True,
+        175, 7723764112, "review:3.4#2-r1", 1, 2, 1, False, True,
         {"anchor": "AC-4", "trigger_surface": "normal_repo_workflow", "scope_origin": "r1_fix_regression",
          "summary": "check_after_write follow send 分支未复用 write-log 缓存读盘 2 次"},
-        "#175 3.4#2-r1[1] carry-over R1 real regression",
+        "#175 3.4#2-r1[1] -r2 branch R1 real regression",
     ),
     # ==================== #183 (8 reviews, 27 items: 17 valid, 10 FP) ====================
     CuratedBlockingSample(
@@ -777,13 +782,13 @@ CURATED_51_SAMPLES: tuple[CuratedBlockingSample, ...] = (
         "#183 3.1#1-r2[3] R2 over-defense chmod 000 self-destruct",
     ),
     CuratedBlockingSample(
-        183, 7730558677, "review:3.1#2-r1", 1, 2, 1, True, True,
+        183, 7730558677, "review:3.1#2-r1", 1, 2, 1, False, True,
         {"anchor": "HR-3", "trigger_surface": "external_untrusted_payload", "scope_origin": "r1_fix_regression",
          "summary": "running 会话 last_activity_at 溢出致 silent_minutes 输出 Infinity 破坏严格 JSON"},
-        "#183 3.1#2-r1[1] carry-over R1 real JSON regression",
+        "#183 3.1#2-r1[1] -r2 branch R1 real JSON regression",
     ),
     CuratedBlockingSample(
-        183, 7730559367, "review:3.1#2-r2", 1, 2, 2, True, False,
+        183, 7730559367, "review:3.1#2-r2", 1, 2, 2, False, False,
         {"anchor": "HR-3", "trigger_surface": "synthetic_extreme_constant", "scope_origin": "r1_initial",
          "summary": "台账简报 at 公元 9999 年极值溢出致 elapsed_minutes 写入 Infinity"},
         "#183 3.1#2-r2[1] R2 over-defense synthetic extreme timestamp",
@@ -855,19 +860,19 @@ CURATED_51_SAMPLES: tuple[CuratedBlockingSample, ...] = (
         "#183 3.2#1-r2[5] R2 over-defense case display preference",
     ),
     CuratedBlockingSample(
-        183, 7734610078, "review:3.2#2-r1", 1, 2, 1, True, False,
+        183, 7734610078, "review:3.2#2-r1", 1, 2, 1, False, False,
         {"anchor": "AC-1", "trigger_surface": "style_preference", "scope_origin": "r1_initial",
          "summary": "去重合并压缩单行正文连续空格展示偏好"},
-        "#183 3.2#2-r1[1] carry-over R1 over-defense whitespace style",
+        "#183 3.2#2-r1[1] -r2 branch R1 over-defense whitespace style",
     ),
     CuratedBlockingSample(
-        183, 7734611156, "review:3.2#2-r2", 1, 2, 2, True, True,
+        183, 7734611156, "review:3.2#2-r2", 1, 2, 2, False, True,
         {"anchor": "AC-1", "trigger_surface": "normal_repo_workflow", "scope_origin": "r1_fix_regression",
          "summary": "_extract_raw_body 仅扫首行代码区间导致跨续行行内代码括号单号误删"},
         "#183 3.2#2-r2[1] R2 real r1_fix_regression",
     ),
     CuratedBlockingSample(
-        183, 7734611156, "review:3.2#2-r2", 2, 2, 2, True, False,
+        183, 7734611156, "review:3.2#2-r2", 2, 2, 2, False, False,
         {"anchor": "AC-1", "trigger_surface": "synthetic_extreme_constant", "scope_origin": "r1_initial",
          "summary": "两空格缩进围栏闭合距离 201 行超 200 行 N+1 前瞻常量极限"},
         "#183 3.2#2-r2[2] R2 over-defense 201-line N+1 lookahead constant",
@@ -1314,8 +1319,38 @@ class TestR1AuthorAppealFlow(unittest.TestCase):
                     self.assertNotIn(2, folded_done.unit_attempts.get("3.1") or {})
 
 
+HISTORICAL_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "historical_ledgers_168_175_183.json"
+
+
+def _load_historical_issue_obj(raw_entry: dict[str, Any]) -> dict[str, Any]:
+    num = int(raw_entry["number"])
+    repo = str(raw_entry["repo"])
+    title = str(raw_entry["title"])
+    comments: list[dict[str, Any]] = []
+    for item in raw_entry["records"]:
+        cid = int(item["id"])
+        comments.append({
+            "id": cid,
+            "author": str(item["author"]),
+            "url": f"https://example.invalid/{repo}/issues/{num}#issuecomment-{cid}",
+            "body": render_record_comment(title, item["record"], str(item.get("body_prose") or "历史记录正文")),
+        })
+    return {
+        "repo": repo,
+        "number": num,
+        "ref": str(raw_entry["ref"]),
+        "title": title,
+        "body": "历史正文",
+        "state": str(raw_entry["state"]),
+        "labels": list(raw_entry["labels"]),
+        "comments": comments,
+        "prs": dict(raw_entry["prs"]),
+        "merged_prs": dict(raw_entry["merged_prs"]),
+    }
+
+
 class TestCurated51AndLegacyReplay(unittest.TestCase):
-    """TE-7: 51 curated historical blocking items offline regression + #168/#175/#183 legacy replay."""
+    """TE-7: 51 curated historical blocking items offline regression + real #168/#175/#183 legacy replay."""
 
     def test_te7_curated_51_items_exact_distribution_recall_and_zero_false_positives(self) -> None:
         self.assertEqual(len(CURATED_51_SAMPLES), 51)
@@ -1323,6 +1358,13 @@ class TestCurated51AndLegacyReplay(unittest.TestCase):
         self.assertEqual({k: len(v) for k, v in by_issue.items()}, {168: 14, 175: 10, 183: 27})
         self.assertEqual(len({(s.issue_number, s.comment_id, s.review_key) for s in CURATED_51_SAMPLES}), 20)
         self.assertEqual(len({(s.issue_number, s.comment_id, s.review_key, s.item_index) for s in CURATED_51_SAMPLES}), 51)
+
+        # Cross-check every curated sample against the real folded historical ledgers (#168/#175/#183)
+        raw_fixture = json.loads(HISTORICAL_FIXTURE_PATH.read_text(encoding="utf-8"))
+        folded_by_num = {
+            num: fold_issue(_load_historical_issue_obj(raw_fixture[str(num)]), raw_fixture[str(num)]["owner"])
+            for num in (168, 175, 183)
+        }
 
         valid_total = 0
         valid_recalled = 0
@@ -1334,11 +1376,25 @@ class TestCurated51AndLegacyReplay(unittest.TestCase):
         r2_fp_blocked = 0
 
         for s in CURATED_51_SAMPLES:
+            folded = folded_by_num[s.issue_number]
+            orig_rec = folded.by_key.get(s.review_key)
+            self.assertIsNotNone(orig_rec, f"Missing original review {s.review_key} in #{s.issue_number}")
+            assert orig_rec is not None
+            self.assertEqual(folded.comment_id_by_key.get(s.review_key), s.comment_id)
+            self.assertEqual(orig_rec.get("attempt"), s.attempt)
+            self.assertEqual(orig_rec.get("round"), s.round_num)
+            actual_carry_over = is_carry_over_rework_attempt(folded, str(orig_rec.get("stage") or ""), s.attempt)
+            self.assertEqual(
+                s.carry_over_rework,
+                actual_carry_over,
+                f"carry_over_rework drift on #{s.issue_number} {s.review_key}: sample={s.carry_over_rework} != actual={actual_carry_over}",
+            )
+
             err = validate_review_blocking_items(
                 [s.blocking_item],
                 blocking=1,
                 round_num=s.round_num,
-                carry_over_rework=s.carry_over_rework,
+                carry_over_rework=actual_carry_over,
                 require_when_blocking=True,
             )
             accepted = err is None
@@ -1373,147 +1429,123 @@ class TestCurated51AndLegacyReplay(unittest.TestCase):
         self.assertEqual((r2_fp_blocked, r2_fp_total), (12, 12))
 
     def test_te7_historical_168_175_183_legacy_ledgers_replay_losslessly(self) -> None:
-        """Historical ledgers modeled on #168, #175, #183 (reviews without `blocking_items` + legacy dual-switch confirms)
-        must fold with `corrupted == []` and match `indep_checker` 100%."""
-        full_h, d_h, t_h = compute_design_hashes(BASE_DESIGN_V1)
-        grouped_reviews: dict[int, list[tuple[int, str, str, int, int, int]]] = {}
-        for s in CURATED_51_SAMPLES:
-            stage = s.review_key.split(":", 1)[1].split("#", 1)[0]
-            key_tuple = (s.comment_id, s.review_key, stage, s.attempt, s.round_num)
-            grouped_reviews.setdefault(s.issue_number, [])
-            if not any(x[:5] == key_tuple for x in grouped_reviews[s.issue_number]):
-                cnt = sum(1 for x in CURATED_51_SAMPLES if (x.issue_number, x.comment_id) == (s.issue_number, s.comment_id))
-                grouped_reviews[s.issue_number].append((*key_tuple, cnt))
+        """Replay all 280 real sanitized loop:v1 records from #168 (96), #175 (96), #183 (88)
+        in chronological order (preserving all 3 design versions, all 8/10/8 reviews incl. passing rounds,
+        real asks/confirms/receipts/rulings/close, and merged PRs) and assert 100% parity with indep_checker."""
+        fixture_text = HISTORICAL_FIXTURE_PATH.read_text(encoding="utf-8")
+        self.assertEqual(check_no_host_or_model_binding(fixture_text, label=str(HISTORICAL_FIXTURE_PATH)), [])
+        self.assertEqual(check_no_host_call_table(fixture_text), [])
+        raw_fixture = json.loads(fixture_text)
 
-        for issue_num in (168, 175, 183):
+        expected_meta = {
+            168: (96, 3, 8, "e7c94ecd4b73", "33172066fcd2"),
+            175: (96, 3, 10, "66741a375291", "19cfcf26a286"),
+            183: (88, 3, 8, "4174ad2691f5", "854e363fa739"),
+        }
+
+        for issue_num, (exp_records, exp_designs, exp_reviews, exp_dh, exp_th) in expected_meta.items():
             with self.subTest(historical_issue=issue_num):
-                stages_seen = sorted({row[2] for row in grouped_reviews[issue_num]})
-                comments: list[dict[str, Any]] = []
-                cid = 100
+                raw_entry = raw_fixture[str(issue_num)]
+                owner = str(raw_entry["owner"])
+                issue_obj = _load_historical_issue_obj(raw_entry)
+                self.assertEqual(len(issue_obj["comments"]), exp_records)
 
-                def _emit(rec: dict[str, Any], body: str = "ok", explicit_cid: int | None = None) -> int:
-                    nonlocal cid
-                    cid = explicit_cid if explicit_cid is not None else cid + 1
-                    full = {"v": 1, "at": "2026-12-10T00:00:00+08:00", "refs": [], "stage": "", **rec}
-                    comments.append({
-                        "id": cid,
-                        "author": OWNER,
-                        "url": f"https://example.invalid/{REPO}/issues/{issue_num}#issuecomment-{cid}",
-                        "body": render_record_comment(f"历史单#{issue_num}", full, body),
-                    })
-                    return cid
-
-                _emit({
-                    "kind": "intake", "key": "intake", "by": "搭档",
-                    "owner": OWNER, "source": "用户", "repos": [REPO],
-                    "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-                })
-                _emit({
-                    "kind": "plan", "key": "plan:v1", "by": "搭档", "version": 1, "tier": "定型",
-                    "stages": [{"id": "2", "name": "规划", "task": "设计", "done_when": ["C1"]}]
-                    + [{"id": sid, "name": f"交付 {sid}", "task": "交付", "done_when": ["C1"]} for sid in stages_seen],
-                    "gates": {"进入需求规划": "自动", "进入阶段交付": "自动"},
-                    "confirm": {"需求设计": "开", "测试期望": "开", "确认开工": "关", "合并进基线": "关"},
-                    "review_limit": 2, "retro": False,
-                })
-                _emit({"kind": "run", "key": "run:on:1", "by": "搭档", "state": "on"})
-                _emit({
-                    "kind": "brief", "key": "brief:2#1", "by": "调度", "stage": "2", "attempt": 1,
-                    "title": "规划", "session": "阶段", "done_when": ["C1"],
-                })
-                _emit({
-                    "kind": "design", "key": "design:v1", "by": "阶段", "stage": "2", "attempt": 1,
-                    "refs": ["brief:2#1"], "version": 1, "hash": full_h, "design_hash": d_h, "te_hash": t_h,
-                    "origin": "design.md", "missing": [],
-                })
-                _emit({
-                    "kind": "receipt", "key": "receipt:2#1", "by": "阶段", "stage": "2", "attempt": 1,
-                    "refs": ["brief:2#1", "design:v1"], "status": "完成",
-                    "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
-                })
-                _emit({
-                    "kind": "stopped", "key": "stopped:brief:2#1", "by": "调度", "stage": "2", "attempt": 1,
-                    "brief": "brief:2#1", "refs": ["brief:2#1", "receipt:2#1"], "reason": "已交回",
-                })
-                # Legacy dual-switch confirm on Stage 2 (without ask on #168, with ask on #175/#183)
-                if issue_num == 168:
-                    _emit({
-                        "kind": "confirm", "key": "confirm:需求设计:2#1", "by": "用户",
-                        "stage": "2", "attempt": 1, "decision": "同意", "refs": ["receipt:2#1"],
-                    })
-                    _emit({
-                        "kind": "confirm", "key": "confirm:测试期望:2#1", "by": "用户",
-                        "stage": "2", "attempt": 1, "decision": "同意", "refs": ["receipt:2#1"],
-                    })
-                else:
-                    _emit({
-                        "kind": "ask", "key": "ask:需求设计:2#1", "by": "调度",
-                        "stage": "2", "attempt": 1, "topic": "需求设计", "options": [], "refs": ["receipt:2#1"],
-                    })
-                    _emit({
-                        "kind": "ask", "key": "ask:测试期望:2#1", "by": "调度",
-                        "stage": "2", "attempt": 1, "topic": "测试期望", "options": [], "refs": ["receipt:2#1"],
-                    })
-                    _emit({
-                        "kind": "confirm", "key": "confirm:ask:需求设计:2#1", "by": "用户",
-                        "stage": "2", "attempt": 1, "decision": "同意", "refs": ["ask:需求设计:2#1"],
-                    })
-                    _emit({
-                        "kind": "confirm", "key": "confirm:ask:测试期望:2#1", "by": "用户",
-                        "stage": "2", "attempt": 1, "decision": "同意", "refs": ["ask:测试期望:2#1"],
-                    })
-                _emit({
-                    "kind": "confirm", "key": f"confirm:自动:确认开工:ask:入口:{stages_seen[0]}:p0:r1",
-                    "by": "偏好", "stage": stages_seen[0], "attempt": 1, "decision": "同意",
-                })
-
-                # Emit all historical reviews WITHOUT `blocking_items` grouped by (stage, attempt) with their receipt
-                attempts_grouped: dict[tuple[str, int], list[tuple[int, str, int, int]]] = {}
-                for c_id_orig, rev_key, st, att_n, rnd, blk_cnt in sorted(grouped_reviews[issue_num], key=lambda x: x[0]):
-                    attempts_grouped.setdefault((st, att_n), []).append((c_id_orig, rev_key, rnd, blk_cnt))
-                for (st, att_n), rev_rows in sorted(attempts_grouped.items(), key=lambda kv: kv[1][0][0]):
-                    _emit({
-                        "kind": "brief", "key": f"brief:{st}#{att_n}", "by": "调度",
-                        "stage": st, "attempt": att_n, "title": f"交付 {st}", "session": "阶段",
-                        "done_when": ["C1"],
-                    })
-                    for _, rev_key, rnd, blk_cnt in rev_rows:
-                        _emit({
-                            "kind": "review", "key": rev_key, "by": "阶段",
-                            "stage": st, "attempt": att_n, "refs": [f"brief:{st}#{att_n}"],
-                            "round": rnd, "pass": False, "blocking": blk_cnt,
-                        }, body=f"历史无 blocking_items 评审 {rev_key}")
-                    _emit({
-                        "kind": "receipt", "key": f"receipt:{st}#{att_n}", "by": "阶段",
-                        "stage": st, "attempt": att_n, "refs": [f"brief:{st}#{att_n}"],
-                        "status": "卡住", "reason": "卡住",
-                        "checks": [{"id": "C1", "ok": False, "evidence": "历史阻塞"}],
-                    }, body=f"历史回执 {st}#{att_n}")
-                    _emit({
-                        "kind": "stopped", "key": f"stopped:brief:{st}#{att_n}", "by": "调度",
-                        "stage": st, "attempt": att_n, "brief": f"brief:{st}#{att_n}",
-                        "refs": [f"brief:{st}#{att_n}", f"receipt:{st}#{att_n}"], "reason": "已交回",
-                    })
-
-                issue_obj: dict[str, Any] = {
-                    "repo": REPO, "number": issue_num, "ref": f"{REPO}#{issue_num}",
-                    "title": f"历史单#{issue_num}", "body": BASE_DESIGN_V1,
-                    "state": "open", "labels": ["loop", "loop:阶段交付"],
-                    "comments": comments, "prs": {}, "merged_prs": {},
-                }
-                folded = fold_issue(issue_obj, OWNER)
+                folded = fold_issue(issue_obj, owner)
                 self.assertEqual(folded.corrupted, [], f"#{issue_num} corrupted: {folded.corrupted}")
-                self.assertEqual((folded.confirmed_design_hash, folded.confirmed_te_hash), (d_h, t_h))
-                self.assertTrue(is_unit_done(folded, "2"))
+                self.assertEqual(sum(1 for r in folded.records if r.get("kind") == "design"), exp_designs)
+                reviews = [r for r in folded.records if r.get("kind") == "review"]
+                self.assertEqual(len(reviews), exp_reviews)
+                self.assertTrue(all("blocking_items" not in r for r in reviews))
+                self.assertEqual((folded.confirmed_design_hash, folded.confirmed_te_hash), (exp_dh, exp_th))
 
-                c_state = checker._Issue(issue_obj["ref"], issue_obj, OWNER)
+                c_state = checker._Issue(issue_obj["ref"], issue_obj, owner)
                 self.assertEqual(c_state.corrupt, [])
-                self.assertTrue(checker._unit_done(c_state, "2")[0])
-                self.assertEqual(checker._design_state(c_state)[1], {"需求设计": d_h, "测试期望": t_h})
+                self.assertEqual(checker._design_state(c_state)[1], {"需求设计": exp_dh, "测试期望": exp_th})
 
-                actions, waiting = evaluate_issue(folded, {"owner": OWNER, "repos": [REPO]})
+                stages = [str(st["id"]) for st in (folded.plan or {}).get("stages", [])]
+                self.assertTrue(stages)
+                for sid in stages:
+                    eng_done = is_unit_done(folded, sid)
+                    chk_done = checker._unit_done(c_state, sid)[0]
+                    self.assertEqual(eng_done, chk_done, f"#{issue_num} stage {sid}: engine={eng_done} != checker={chk_done}")
+                    self.assertTrue(eng_done, f"#{issue_num} stage {sid} expected done")
+
+                actions, waiting = evaluate_issue(folded, {"owner": owner, "repos": [str(raw_entry["repo"])]})
                 self.assertIsInstance(actions, list)
                 self.assertIsInstance(waiting, list)
+
+    def test_te7_synthetic_unasked_direct_confirm_and_legacy_review_boundary(self) -> None:
+        """Standalone synthetic boundary: unasked direct dual-switch confirms (`confirm:需求设计:2#1` + `confirm:测试期望:2#1`)
+        plus a legacy review without `blocking_items` fold cleanly and match indep_checker."""
+        full_h, d_h, t_h = compute_design_hashes(BASE_DESIGN_V1)
+        comments: list[dict[str, Any]] = []
+        cid = 200
+
+        def _emit(rec: dict[str, Any], body: str = "ok") -> int:
+            nonlocal cid
+            cid += 1
+            full = {"v": 1, "at": "2026-12-10T00:00:00+08:00", "refs": [], "stage": "", **rec}
+            comments.append({
+                "id": cid,
+                "author": OWNER,
+                "url": f"https://example.invalid/{REPO}/issues/999#issuecomment-{cid}",
+                "body": render_record_comment("合成旧台账边界", full, body),
+            })
+            return cid
+
+        _emit({
+            "kind": "intake", "key": "intake", "by": "搭档",
+            "owner": OWNER, "source": "用户", "repos": [REPO],
+            "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        })
+        _emit({
+            "kind": "plan", "key": "plan:v1", "by": "搭档", "version": 1, "tier": "定型",
+            "stages": [
+                {"id": "2", "name": "规划", "task": "设计", "done_when": ["C1"]},
+                {"id": "3.1", "name": "交付 3.1", "task": "交付", "done_when": ["C1"]},
+            ],
+            "gates": {"进入需求规划": "自动", "进入阶段交付": "自动"},
+            "confirm": {"需求设计": "开", "测试期望": "开", "确认开工": "关", "合并进基线": "关"},
+            "review_limit": 2, "retro": False,
+        })
+        _emit({"kind": "run", "key": "run:on:1", "by": "搭档", "state": "on"})
+        _emit({"kind": "brief", "key": "brief:2#1", "by": "调度", "stage": "2", "attempt": 1, "title": "规划", "session": "阶段", "done_when": ["C1"]})
+        _emit({
+            "kind": "design", "key": "design:v1", "by": "阶段", "stage": "2", "attempt": 1,
+            "refs": ["brief:2#1"], "version": 1, "hash": full_h, "design_hash": d_h, "te_hash": t_h,
+            "origin": "design.md", "missing": [],
+        })
+        _emit({
+            "kind": "receipt", "key": "receipt:2#1", "by": "阶段", "stage": "2", "attempt": 1,
+            "refs": ["brief:2#1", "design:v1"], "status": "完成",
+            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+        })
+        _emit({
+            "kind": "stopped", "key": "stopped:brief:2#1", "by": "调度", "stage": "2", "attempt": 1,
+            "brief": "brief:2#1", "refs": ["brief:2#1", "receipt:2#1"], "reason": "已交回",
+        })
+        _emit({"kind": "confirm", "key": "confirm:需求设计:2#1", "by": "用户", "stage": "2", "attempt": 1, "decision": "同意", "refs": ["receipt:2#1"]})
+        _emit({"kind": "confirm", "key": "confirm:测试期望:2#1", "by": "用户", "stage": "2", "attempt": 1, "decision": "同意", "refs": ["receipt:2#1"]})
+        _emit({"kind": "confirm", "key": "confirm:自动:确认开工:ask:入口:3.1:p0:r1", "by": "偏好", "stage": "3.1", "attempt": 1, "decision": "同意"})
+        _emit({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "title": "交付", "session": "阶段", "done_when": ["C1"]})
+        _emit({"kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "round": 1, "pass": False, "blocking": 1})
+        _emit({"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "卡住", "reason": "卡住", "checks": [{"id": "C1", "ok": False, "evidence": "阻塞"}]})
+        _emit({"kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "brief": "brief:3.1#1", "refs": ["brief:3.1#1", "receipt:3.1#1"], "reason": "已交回"})
+
+        issue_obj: dict[str, Any] = {
+            "repo": REPO, "number": 999, "ref": f"{REPO}#999",
+            "title": "合成旧台账边界", "body": BASE_DESIGN_V1,
+            "state": "open", "labels": ["loop", "loop:阶段交付"],
+            "comments": comments, "prs": {}, "merged_prs": {},
+        }
+        folded = fold_issue(issue_obj, OWNER)
+        c_state = checker._Issue(issue_obj["ref"], issue_obj, OWNER)
+        self.assertEqual(folded.corrupted, [])
+        self.assertEqual(c_state.corrupt, [])
+        self.assertTrue(is_unit_done(folded, "2"))
+        self.assertTrue(checker._unit_done(c_state, "2")[0])
+        self.assertEqual((folded.confirmed_design_hash, folded.confirmed_te_hash), (d_h, t_h))
+        self.assertEqual(checker._design_state(c_state)[1], {"需求设计": d_h, "测试期望": t_h})
 
 
 if __name__ == "__main__":
