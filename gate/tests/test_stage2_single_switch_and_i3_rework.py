@@ -1299,17 +1299,151 @@ class TestB1B2F1F2DualCheckReplayAndInvalidation(unittest.TestCase):
             self.assertEqual(rc2, 0, err2)
             self.assertEqual(json.loads(out2)["status"], "已存在")
 
-        # Pre-write invalidation: switching back to 开 before writing auto-confirm -> 已失效
+        # Pre-write invalidation: switching back to 开 before writing auto-confirm -> 已失效,
+        # and subsequent next MUST recover via deterministic ask:需求设计:2#1:p3:b<ev_cid> (NOT 裁决:认不出)!
         b_inv = _LedgerBuilder()
         b_inv.issue["comments"] = list(b.issue["comments"])
         b_inv._cid = b._cid
+        ev_cid_f2 = b_inv.fold().comment_id_by_key["confirm:ask:回执提问:2#1"]
         b_inv.plan(3, ["2", "3.1"], confirm={"需求设计": "开", "确认开工": "关", "合并进基线": "关"})
+        expected_reask_key = f"ask:需求设计:2#1:p3:b{ev_cid_f2}"
         with tempfile.TemporaryDirectory() as td:
             home, sched_dir, _, store_path, cfg_path, cfg = _init_fake_forge_env(td, b_inv.issue)
             argv = ["record", "confirm", "--action", acts_f2[0]["key"], "--json"]
             rc_inv, out_inv, err_inv = _run_cli_with_store(argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
             self.assertEqual(rc_inv, 0, err_inv)
             self.assertEqual(json.loads(out_inv)["status"], "已失效")
+
+            acts_recover_ask, _ = b_inv.eval_and_check_next("f2:switch-back-to-on:emit-recovery-ask")
+            self.assertEqual(
+                [(a["type"], a.get("local_ask_key")) for a in acts_recover_ask],
+                [("记待您确认并敲搭档", expected_reask_key)],
+            )
+            ask_argv = ["record", "ask", "--action", acts_recover_ask[0]["key"], "--json"]
+            rc_ask, out_ask, err_ask = _run_cli_with_store(ask_argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
+            self.assertEqual(rc_ask, 0, err_ask)
+            res_ask = json.loads(out_ask)
+            self.assertEqual(res_ask["status"], "新记")
+            forge = FakeForge(store_path)
+            checker.check_after_write(forge, home, OWNER, ["loop", *ask_argv], str(sched_dir), res_ask, "f2:recovery-ask:write", config=cfg)
+
+            # While unanswered, next waits on user for the recovery ask (no duplicate ask, no 裁决:认不出)
+            iss_wait = forge.get_issue(b_inv.ref)
+            nxt_wait = loop_next([iss_wait], cfg, issue_filter=b_inv.ref)
+            self.assertEqual(nxt_wait["actions"], [])
+            self.assertEqual([w.get("ask") for w in nxt_wait["waiting"]], [expected_reask_key])
+            checker.check_after_next(forge, home, OWNER, b_inv.ref, nxt_wait, "f2:recovery-ask:wait", config=cfg)
+
+        # Answering the recovery ask under plan:v3 (开) completes Stage 2 and opens 3.1#1 in both engine & checker
+        b_inv.add("ask", expected_reask_key, by="调度", stage="2", attempt=1, topic="需求设计", options=[], refs=["confirm:ask:回执提问:2#1"])
+        b_inv.add("confirm", f"confirm:{expected_reask_key}", by="用户", stage="2", attempt=1, decision="同意", refs=[expected_reask_key])
+        f_inv_done = b_inv.fold()
+        self.assertTrue(is_unit_done(f_inv_done, "2"))
+        self.assertTrue(checker._unit_done(b_inv.checker_state(), "2")[0])
+        self.assertEqual((f_inv_done.confirmed_design_hash, f_inv_done.confirmed_te_hash), ("d1", "t1"))
+        acts_inv_done, _ = b_inv.eval_and_check_next("f2:recovery-ask:done")
+        self.assertEqual([(a["type"], a.get("unit"), a.get("attempt")) for a in acts_inv_done], [("开会话", "3.1", 1)])
+
+    def test_r1_zhangfang_findings_merge_upper_bound_missing_ua_unified_reject_and_merge_reask(self) -> None:
+        # 1) Merge confirm after platform merge (cid > after_comment_id) MUST NOT satisfy 合并进基线!
+        sha = "c" * 40
+        pr_id = f"{REPO}#33"
+        ptok = pr_token(pr_id)
+        h8 = sha[:8]
+        bm = _LedgerBuilder()
+        bm.plan(1, ["3.1", "4"], confirm={"确认开工": "关", "合并进基线": "关"})
+        bm.run_on()
+        bm.design(1, design_hash="d1", te_hash="t1")
+        bm.add("confirm", "confirm:自动:确认开工:ask:入口:3.1:p0:r1", by="偏好", stage="3.1", attempt=1, decision="同意")
+        bm.brief("3.1", 1, branch="loopwork/org+app-1-3.1-r1")
+        bm.add(
+            "receipt", "receipt:3.1#1", by="阶段", stage="3.1", attempt=1, refs=["brief:3.1#1"],
+            status="待确认", checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+            question="继续合入？", options=["是", "否"], after_confirm="完成",
+            delivery_pr={"pr": pr_id, "head": sha},
+        )
+        bm.stop("3.1", 1)
+        bm.add("confirm", f"confirm:自动:合并进基线:3.1#1:{ptok}:{h8}", by="偏好", stage="3.1", attempt=1, decision="同意", pr=pr_id, head=sha, refs=["receipt:3.1#1"])
+        bm.add("ask", "ask:回执提问:3.1#1", by="调度", stage="3.1", attempt=1, topic="回执提问", options=["是", "否"], refs=["receipt:3.1#1"])
+        bm.add("confirm", "confirm:ask:回执提问:3.1#1", by="用户", stage="3.1", attempt=1, choice="是", refs=["ask:回执提问:3.1#1"])
+        ev_cid = bm._cid
+        # Platform already merged at after_comment_id == ev_cid BEFORE recovery confirm is written
+        bm.issue["prs"]["3.1#1"] = {"pr": pr_id, "head": sha, "state": "merged", "merged": True, "base_branch": "loop/org+app-1-main"}
+        bm.issue["merged_prs"]["3.1#1"] = {"pr": pr_id, "head": sha, "base_branch": "loop/org+app-1-main", "after_comment_id": ev_cid}
+        bm.add("confirm", f"confirm:自动:合并进基线:b{ev_cid}:3.1#1:{ptok}:{h8}", by="偏好", stage="3.1", attempt=1, decision="同意", pr=pr_id, head=sha, refs=["confirm:ask:回执提问:3.1#1"])
+        self.assertIsNone(_valid_merge_confirm_for_attempt(bm.fold(), "3.1", bm.fold().unit_attempts["3.1"][1], bm.fold().plan))
+        self.assertFalse(is_unit_done(bm.fold(), "3.1"))
+        self.assertFalse(checker._unit_done(bm.checker_state(), "3.1")[0])
+        acts_pm, _ = bm.eval_and_check_next("zhangfang-p1:post-merge-confirm-rejected")
+        self.assertFalse(any(a.get("type") == "开会话" and a.get("unit") == "4" for a in acts_pm), acts_pm)
+
+        # 2) Legacy confirm missing stage/attempt MUST NOT be accepted as unit approval (matches checker._confirm_node)
+        b_no_ua = self._stage2_builder("开")
+        b_no_ua.add("ask", "ask:需求设计:2#1", by="调度", stage="2", attempt=1, topic="需求设计", options=[], refs=["receipt:2#1"])
+        b_no_ua.add("confirm", "confirm:ask:需求设计:2#1", by="用户", decision="同意", refs=["ask:需求设计:2#1"])
+        b_no_ua.add("confirm", "confirm:自动:确认开工:ask:入口:3.1:p0:r1", by="偏好", stage="3.1", attempt=1, decision="同意")
+        self.assertFalse(is_unit_done(b_no_ua.fold(), "2"))
+        self.assertFalse(checker._unit_done(b_no_ua.checker_state(), "2")[0])
+        acts_no_ua, _ = b_no_ua.eval_and_check_next("zhangfang-p1:missing-ua-confirm")
+        self.assertFalse(any(a.get("type") == "开会话" and a.get("unit") == "3.1" for a in acts_no_ua), acts_no_ua)
+
+        # 3a) Rejection matched by key confirm:<ask_key> with refs=[] triggers reopen (no I1 wait-on-answered!)
+        b_norefs = self._stage2_builder("开")
+        b_norefs.add("ask", "ask:需求设计:2#1", by="调度", stage="2", attempt=1, topic="需求设计", options=[], refs=["receipt:2#1"])
+        b_norefs.add("confirm", "confirm:ask:需求设计:2#1", by="用户", stage="2", attempt=1, decision="拒绝", refs=[])
+        self.assertFalse(is_unit_done(b_norefs.fold(), "2"))
+        self.assertFalse(checker._unit_done(b_norefs.checker_state(), "2")[0])
+        acts_nr, wait_nr = b_norefs.eval_and_check_next("zhangfang-p1:reject-refs-empty")
+        self.assertEqual([(a["type"], a.get("unit"), a.get("attempt")) for a in acts_nr], [("开会话", "2", 2)])
+        self.assertEqual(wait_nr, [])
+
+        # 3b) Foreign-attempt negative choice referencing 2#1 ask MUST NOT trigger 2#2 handover (and must not violate I1)!
+        b_for_rej = self._stage2_builder("开")
+        ev_for_rej = b_for_rej.fold().comment_id_by_key["receipt:2#1"]
+        b_for_rej.add("ask", "ask:需求设计:2#1", by="调度", stage="2", attempt=1, topic="需求设计", options=["通过", "不通过"], refs=["receipt:2#1"])
+        b_for_rej.add("confirm", "confirm:foreign-rej", by="用户", stage="2", attempt=2, choice="不通过", refs=["ask:需求设计:2#1"])
+        acts_fr, wait_fr = b_for_rej.eval_and_check_next("zhangfang-p1:foreign-attempt-negative-choice")
+        self.assertEqual(
+            [(a["type"], a.get("local_ask_key")) for a in acts_fr],
+            [("记待您确认并敲搭档", f"ask:需求设计:2#1:p1:b{ev_for_rej}")],
+        )
+        self.assertEqual(wait_fr, [])
+
+        # 4) Merge node (合并进基线) switch 开 -> 关 -> user confirm -> 开 recovers via ask:合并进基线:p3:b<ev>:<ua>:<ptok>:<h8> (passes _check_i3)
+        sha_m = "d" * 40
+        pr_m = f"{REPO}#44"
+        ptok_m = pr_token(pr_m)
+        h8_m = sha_m[:8]
+        bmr = _LedgerBuilder()
+        bmr.plan(1, ["3.1"], confirm={"确认开工": "关", "合并进基线": "开"})
+        bmr.run_on()
+        bmr.design(1, design_hash="d1", te_hash="t1")
+        bmr.add("confirm", "confirm:自动:确认开工:ask:入口:3.1:p0:r1", by="偏好", stage="3.1", attempt=1, decision="同意")
+        bmr.brief("3.1", 1, branch="loopwork/org+app-1-3.1-r1")
+        bmr.issue["prs"]["3.1#1"] = {"pr": pr_m, "head": sha_m, "state": "open", "merged": False, "base_branch": "loop/org+app-1-main"}
+        bmr.add(
+            "receipt", "receipt:3.1#1", by="阶段", stage="3.1", attempt=1, refs=["brief:3.1#1"],
+            status="完成", checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+            delivery_pr={"pr": pr_m, "head": sha_m},
+        )
+        m_ev_r = bmr._cid
+        bmr.stop("3.1", 1)
+        bmr.add("ask", f"ask:合并进基线:3.1#1:{ptok_m}:{h8_m}", by="调度", stage="3.1", attempt=1, topic="合并进基线", options=[], pr=pr_m, head=sha_m, refs=["receipt:3.1#1"])
+        bmr.plan(2, ["3.1"], confirm={"确认开工": "关", "合并进基线": "关"})
+        bmr.add("confirm", f"confirm:ask:合并进基线:3.1#1:{ptok_m}:{h8_m}", by="用户", stage="3.1", attempt=1, decision="同意", pr=pr_m, head=sha_m, refs=[f"ask:合并进基线:3.1#1:{ptok_m}:{h8_m}"])
+        bmr.plan(3, ["3.1"], confirm={"确认开工": "关", "合并进基线": "开"})
+        expected_merge_reask = f"ask:合并进基线:p3:b{m_ev_r}:3.1#1:{ptok_m}:{h8_m}"
+        acts_mr, _ = bmr.eval_and_check_next("zhangfang-p2:merge-recovery-ask")
+        self.assertEqual([(a["type"], a.get("local_ask_key")) for a in acts_mr], [("记待您确认并敲搭档", expected_merge_reask)])
+        with tempfile.TemporaryDirectory() as td:
+            home, sched_dir, _, store_path, cfg_path, cfg = _init_fake_forge_env(td, bmr.issue)
+            ask_argv = ["record", "ask", "--action", acts_mr[0]["key"], "--json"]
+            rc_ma, out_ma, err_ma = _run_cli_with_store(ask_argv, cwd=sched_dir, home=home, store_path=store_path, cfg_path=cfg_path)
+            self.assertEqual(rc_ma, 0, err_ma)
+            res_ma = json.loads(out_ma)
+            self.assertEqual(res_ma["status"], "新记")
+            forge = FakeForge(store_path)
+            checker.check_after_write(forge, home, OWNER, ["loop", *ask_argv], str(sched_dir), res_ma, "zhangfang-p2:merge-recovery-ask:write", config=cfg)
 
 
 if __name__ == "__main__":

@@ -53,7 +53,9 @@ ENTRY_ASK_KEY_RE = re.compile(r"^ask:入口:([^:]+):p(\d+):r(\d+)$")
 DOWNGRADE_ASK_KEY_RE = re.compile(r"^ask:降档:(直行|定型|实证):(\d+)$")
 DESIGN_RECONFIRM_ASK_KEY_RE = re.compile(r"^ask:(需求设计|测试期望):(design:v\d+)$")
 DESIGN_RECONFIRM_AUTO_KEY_RE = re.compile(r"^confirm:自动:(需求设计|测试期望):(design:v\d+)$")
-MERGE_ASK_KEY_RE = re.compile(r"^ask:合并进基线:(.+#\d+):([0-9a-fA-F]{8}):([0-9a-fA-F]{8})$")
+MERGE_ASK_KEY_RE = re.compile(
+    r"^ask:合并进基线:(?:p\d+:b\d+:)?(.+#\d+):([0-9a-fA-F]{8}):([0-9a-fA-F]{8})$"
+)
 MERGE_AUTO_CONFIRM_KEY_RE = re.compile(
     r"^confirm:自动:合并进基线:(?:b\d+:)?(.+#\d+):([0-9a-fA-F]{8}):([0-9a-fA-F]{8})$"
 )

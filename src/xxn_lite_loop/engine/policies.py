@@ -10,8 +10,6 @@ from ..forge import HostSessionSnapshot, format_fq_key
 from ..record_validate import evaluate_reviews_against_limit
 from ..schema import (
     MAINLINE_ASK_KEY_RE,
-    MERGE_ASK_KEY_RE,
-    MERGE_AUTO_CONFIRM_KEY_RE,
     ValidationError,
     expected_done_when_ids,
     is_fix_batch_unit,
@@ -128,12 +126,18 @@ def _latest_user_answer_for_ask(
     ask: Mapping[str, Any],
     unit_id: str,
     attempt: int,
+    *,
+    until_cid: int | None = None,
 ) -> dict[str, Any] | None:
     local_ask = _local_key(str(ask.get("key") or ""), folded.ref)
     for c_idx in range(len(folded.records) - 1, ask_idx, -1):
         rec = folded.records[c_idx]
         if rec.get("kind") != "confirm":
             continue
+        if until_cid is not None:
+            rec_cid = folded.comment_id_by_key.get(str(rec.get("key") or ""), -1)
+            if rec_cid > until_cid:
+                continue
         if rec.get("by") not in {"用户", "模拟用户"}:
             continue
         if not _ua_compatible(_record_unit_attempt(rec), unit_id, attempt):
@@ -146,6 +150,36 @@ def _latest_user_answer_for_ask(
     return None
 
 
+def _ask_has_any_confirm(folded: FoldedIssue, ask: Mapping[str, Any] | None) -> bool:
+    """Mirror indep_checker._Issue.confirm_for so waiting/ask checks never wait on an already-answered ask (I1)."""
+    if not isinstance(ask, Mapping):
+        return False
+    ask_key = str(ask.get("key") or "")
+    if not ask_key:
+        return False
+    if ask_key in folded.confirms_by_ask:
+        return True
+    local_ask = _local_key(ask_key, folded.ref)
+    rec = folded.by_key.get(f"confirm:{local_ask}")
+    return isinstance(rec, Mapping) and rec.get("kind") == "confirm"
+
+
+def _latest_unit_ask_answer(
+    folded: FoldedIssue,
+    ask: Mapping[str, Any] | None,
+    unit_id: str,
+    attempt: int,
+    *,
+    until_cid: int | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(ask, Mapping):
+        return None
+    ask_idx = folded.record_index.get(str(ask.get("key") or ""), -1)
+    if ask_idx < 0:
+        return None
+    return _latest_user_answer_for_ask(folded, ask_idx, ask, unit_id, attempt, until_cid=until_cid)
+
+
 def _formal_node_rejection(
     folded: FoldedIssue,
     node: str,
@@ -153,6 +187,7 @@ def _formal_node_rejection(
     attempt: int,
     *,
     basis_idx: int,
+    until_cid: int | None = None,
 ) -> dict[str, Any] | None:
     """Return latest formal user rejection for `(node, unit_id, attempt)` after `basis_idx` (mirrors indep_checker._confirm_node)."""
     for a_idx in range(len(folded.records) - 1, -1, -1):
@@ -161,9 +196,13 @@ def _formal_node_rejection(
         rec = folded.records[a_idx]
         if rec.get("kind") != "ask":
             continue
+        if until_cid is not None:
+            ask_cid = folded.comment_id_by_key.get(str(rec.get("key") or ""), -1)
+            if ask_cid > until_cid:
+                continue
         if not _ask_matches_confirm_node(rec, node, unit_id, attempt):
             continue
-        answer = _latest_user_answer_for_ask(folded, a_idx, rec, unit_id, attempt)
+        answer = _latest_user_answer_for_ask(folded, a_idx, rec, unit_id, attempt, until_cid=until_cid)
         if answer is not None and _is_formal_rejection(answer):
             return answer
     return None
@@ -270,37 +309,6 @@ def effective_unit_confirm_nodes(
 _UNIT_AUTO_CONFIRM_TARGET_RE = re.compile(r"^(.+)#(\d+)(?::b\d+)?$")
 
 
-def _confirm_unit_attempt(folded: FoldedIssue, rec: Mapping[str, Any]) -> tuple[str, int]:
-    ua = _record_unit_attempt(rec)
-    if ua[0] and ua[1] > 0:
-        return ua
-    key = str(rec.get("key") or "")
-    m_mac = MERGE_AUTO_CONFIRM_KEY_RE.match(key)
-    if m_mac:
-        u_part, a_part = m_mac.group(1).rsplit("#", 1)
-        if a_part.isdigit():
-            return u_part, int(a_part)
-    if key.startswith("confirm:ask:"):
-        m_ma = MERGE_ASK_KEY_RE.match(key[len("confirm:") :])
-        if m_ma:
-            u_part, a_part = m_ma.group(1).rsplit("#", 1)
-            if a_part.isdigit():
-                return u_part, int(a_part)
-    if key.startswith("confirm:自动:"):
-        rest = key.split("confirm:自动:", 1)[1]
-        if ":" in rest:
-            _, target_part = rest.split(":", 1)
-            if not target_part.startswith("ask:入口:"):
-                m_uac = _UNIT_AUTO_CONFIRM_TARGET_RE.fullmatch(target_part)
-                if m_uac:
-                    return m_uac.group(1), int(m_uac.group(2))
-    for ask in _confirm_associated_asks(folded, rec):
-        ask_ua = _record_unit_attempt(ask)
-        if ask_ua[0] and ask_ua[1] > 0:
-            return ask_ua
-    return ua
-
-
 def _confirm_matches_node(
     folded: FoldedIssue,
     rec: Mapping[str, Any],
@@ -339,7 +347,7 @@ def _unit_node_confirmed_record(
             continue
         if rec.get("decision") != "同意" and rec.get("choice") not in {"同意", "通过"}:
             continue
-        if _confirm_unit_attempt(folded, rec) != (unit_id, att.attempt):
+        if _record_unit_attempt(rec) != (unit_id, att.attempt):
             continue
         if _confirm_matches_node(folded, rec, node, unit_id, att.attempt):
             return rec
@@ -947,7 +955,12 @@ def _valid_merge_confirm_for_attempt(
         return None
     basis = _completion_basis_info(folded, unit_id, att)
     basis_idx = folded.record_index.get(basis[1], -1) if basis is not None else -1
-    if _formal_node_rejection(folded, "合并进基线", unit_id, att.attempt, basis_idx=basis_idx) is not None:
+    merged_info = folded.merged_prs.get(ua_key)
+    raw_after_cid = merged_info.get("after_comment_id") if isinstance(merged_info, dict) else None
+    merge_limit_cid = raw_after_cid if type(raw_after_cid) is int else None
+    if _formal_node_rejection(
+        folded, "合并进基线", unit_id, att.attempt, basis_idx=basis_idx, until_cid=merge_limit_cid
+    ) is not None:
         return None
 
     has_pr = isinstance(pr_info, dict) and bool(pr_info.get("pr")) and bool(pr_info.get("head"))
@@ -960,11 +973,15 @@ def _valid_merge_confirm_for_attempt(
         rec = folded.records[c_idx]
         if rec.get("kind") != "confirm":
             continue
+        if merge_limit_cid is not None:
+            rec_cid = folded.comment_id_by_key.get(str(rec.get("key") or ""), -1)
+            if rec_cid > merge_limit_cid:
+                continue
         if rec.get("decision") != "同意" and rec.get("choice") not in {"同意", "通过"}:
             continue
         if not _confirm_satisfies_unit_node_actor(folded, rec, "合并进基线", eff_plan):
             continue
-        if _confirm_unit_attempt(folded, rec) != (unit_id, att.attempt):
+        if _record_unit_attempt(rec) != (unit_id, att.attempt):
             continue
         if not _confirm_matches_node(folded, rec, "合并进基线", unit_id, att.attempt):
             continue
@@ -1339,7 +1356,12 @@ def _completion_basis_info(
         if not _brief_checks_all_ok(att):
             return None
         q_ask_key = f"ask:回执提问:{unit_id}#{att.attempt}"
-        q_conf = folded.confirms_by_ask.get(q_ask_key)
+        q_ask = folded.asks.get(q_ask_key)
+        q_conf = (
+            _latest_unit_ask_answer(folded, q_ask, unit_id, att.attempt)
+            if q_ask is not None
+            else folded.confirms_by_ask.get(q_ask_key)
+        )
         if q_conf is not None:
             b_ord = folded.record_order(q_conf["key"])
             if not _stage4_pass_ok(folded.record_order(att.receipt["key"])):

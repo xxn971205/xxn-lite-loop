@@ -33,6 +33,7 @@ from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, now_iso, pr_
 from .forge_http import run_readonly_bounded
 from .pr_ownership import provenance_line, resolve_unit_target_repo, verify_pr_ownership
 from .schema import (
+    MERGE_ASK_KEY_RE,
     MERGE_AUTO_CONFIRM_KEY_RE,
     ValidationError,
     is_fix_batch_unit,
@@ -211,6 +212,10 @@ def _is_merge_confirm_key_for_attempt(key: str, ua_key: str) -> bool:
         f"confirm:自动:合并进基线:{ua_key}:"
     ):
         return True
+    if key.startswith("confirm:ask:合并进基线:"):
+        m_ask = MERGE_ASK_KEY_RE.match(key[len("confirm:") :])
+        if m_ask and m_ask.group(1) == ua_key:
+            return True
     m = MERGE_AUTO_CONFIRM_KEY_RE.match(key)
     return bool(m and m.group(1) == ua_key)
 
