@@ -2642,6 +2642,33 @@ class TestOfflineObserveAndHygiene(unittest.TestCase):
         dot_loop = sorted(p.name for p in (REPO_ROOT / ".xxn-loop").iterdir())
         self.assertEqual(dot_loop, ["hints.md"])
 
+    def test_single_macos_job_extracts_only_run_fast_gate_step_elapsed_ms(self) -> None:
+        base_time = dt.datetime(2026, 12, 18, 0, 0, 0, tzinfo=dt.timezone.utc)
+
+        def _step(name: str, start_s: int, end_s: int) -> dict[str, Any]:
+            return {
+                "name": name,
+                "status": "completed",
+                "conclusion": "success",
+                "started_at": (base_time + dt.timedelta(seconds=start_s)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "completed_at": (base_time + dt.timedelta(seconds=end_s)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+
+        merged_macos_job = {
+            "name": "Fast Gate (macos-latest)",
+            "status": "completed",
+            "conclusion": "success",
+            "steps": [
+                _step("Verify loop CLI entrypoint", 0, 5),
+                _step("Run fast gate", 5, 205),
+                _step("Build 4.0.0 wheel", 205, 210),
+                _step("Stage cleanroom bundle outside source tree (POSIX)", 210, 212),
+                _step("Cold-install and verify outside source tree without system python3 (POSIX)", 212, 242),
+                _step("Run non-core scenarios gate", 242, 842),
+            ],
+        }
+        self.assertEqual(health_gate._extract_step_elapsed_ms(merged_macos_job, "Run fast gate"), 200_000)
+
 
 if __name__ == "__main__":
     unittest.main()

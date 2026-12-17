@@ -436,7 +436,9 @@ class TestWheelAndInstallers(unittest.TestCase):
 
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn("wheel-cleanroom:", ci_text)
-        self.assertIn("Wheel Cleanroom Cold Install (${{ matrix.os }})", ci_text)
+        self.assertIn("Wheel Cleanroom Cold Install (ubuntu-latest)", ci_text)
+        self.assertIn("Wheel Cleanroom Cold Install (windows-latest)", ci_text)
+        self.assertIn("Stage cleanroom bundle outside source tree (POSIX)", ci_text)
         self.assertIn("UV_PYTHON_PREFERENCE", ci_text)
         self.assertIn("blocked-python", ci_text)
         self.assertIn("install.sh", ci_text)
