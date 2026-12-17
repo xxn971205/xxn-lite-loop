@@ -657,12 +657,17 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             "fast-gate-ubuntu",
             "wheel-cleanroom",
             "wheel-cleanroom-windows",
-            "full-gate-scenarios-macos",
             "full-gate-scenarios",
             "full-gate-exhaustive",
             "ci-result",
         ]
         self.assertEqual(list(jobs.keys()), expected_job_keys)
+        self.assertNotIn("full-gate-scenarios-macos", jobs)
+
+        # Single macOS job guard: exactly 1 macos-latest runner in the entire workflow, gated to tier=full
+        macos_jobs = [key for key, block in jobs.items() if "macos-latest" in block]
+        self.assertEqual(macos_jobs, ["fast-gate-macos"])
+        self.assertEqual(ci_text.count("runs-on: macos-latest"), 1)
 
         # changes job: single source of truth for tier/engine/packaging + trusted base verify-policy
         changes_block = jobs["changes"]
@@ -688,14 +693,39 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         verify_script = self._extract_step_run(changes_block, "Verify health-check policy (trusted base)")
         self.assertNotIn("${{", verify_script, "verify-policy bash script must read inputs via env, not template interpolation")
 
-        # Fast Gate jobs: preserved health_gate.py names + top-level Run fast gate step
+        # Fast Gate jobs: preserved health_gate.py names + top-level Run fast gate step;
+        # macOS runs Fast Gate -> POSIX Wheel Cleanroom -> noncore-scenarios (engine=true) in one job
         fast_macos = jobs["fast-gate-macos"]
         self.assertIn("name: Fast Gate (macos-latest)", fast_macos)
         self.assertIn("needs: [changes]", fast_macos)
         self.assertIn("if: needs.changes.outputs.tier == 'full'", fast_macos)
         self.assertIn("runs-on: macos-latest", fast_macos)
-        self.assertIn("timeout-minutes: 15", fast_macos)
+        self.assertIn("timeout-minutes: 45", fast_macos)
+        self.assertEqual(fast_macos.count("      - name: Run fast gate\n"), 1)
         self.assertIn("      - name: Run fast gate\n        run: uv run --locked python gate/run.py fast", fast_macos)
+        self.assertIn(
+            '      - name: Build 4.0.0 wheel\n        run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"',
+            fast_macos,
+        )
+        self.assertIn("      - name: Stage cleanroom bundle outside source tree (POSIX)\n", fast_macos)
+        self.assertIn(
+            "      - name: Cold-install and verify outside source tree without system python3 (POSIX)\n",
+            fast_macos,
+        )
+        self.assertIn(
+            "      - name: Run non-core scenarios gate\n"
+            "        if: needs.changes.outputs.engine == 'true'\n"
+            "        run: uv run --locked python gate/run.py --lane noncore-scenarios",
+            fast_macos,
+        )
+        macos_step_order = [
+            fast_macos.index("      - name: Run fast gate\n"),
+            fast_macos.index("      - name: Build 4.0.0 wheel\n"),
+            fast_macos.index("      - name: Stage cleanroom bundle outside source tree (POSIX)\n"),
+            fast_macos.index("      - name: Cold-install and verify outside source tree without system python3 (POSIX)\n"),
+            fast_macos.index("      - name: Run non-core scenarios gate\n"),
+        ]
+        self.assertEqual(macos_step_order, sorted(macos_step_order))
 
         fast_windows = jobs["fast-gate-windows"]
         self.assertIn("name: Fast Gate (windows-latest)", fast_windows)
@@ -713,16 +743,26 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertIn("timeout-minutes: 15", fast_ubuntu)
         self.assertIn("      - name: Run fast gate\n        run: uv run --locked python gate/run.py fast", fast_ubuntu)
 
-        # Wheel cleanroom: POSIX serialized behind fast-gate-macos; Windows runs in parallel
-        wheel_posix = jobs["wheel-cleanroom"]
-        self.assertIn("name: Wheel Cleanroom Cold Install (${{ matrix.os }})", wheel_posix)
-        self.assertIn("needs: [changes, fast-gate-macos]", wheel_posix)
-        self.assertIn("if: ${{ !cancelled() && needs.changes.result == 'success'", wheel_posix)
-        self.assertIn(
-            'os: ${{ fromJson(needs.changes.outputs.tier == \'full\' && \'["macos-latest"]\' || \'["ubuntu-latest"]\') }}',
-            wheel_posix,
-        )
-        self.assertIn("timeout-minutes: 15", wheel_posix)
+        # Wheel cleanroom: Ubuntu-only for tier=loop && packaging=true; macOS cleanroom runs inside fast-gate-macos
+        wheel_ubuntu = jobs["wheel-cleanroom"]
+        self.assertIn("name: Wheel Cleanroom Cold Install (ubuntu-latest)", wheel_ubuntu)
+        self.assertIn("needs: [changes]", wheel_ubuntu)
+        self.assertIn("if: needs.changes.outputs.tier == 'loop' && needs.changes.outputs.packaging == 'true'", wheel_ubuntu)
+        self.assertIn("runs-on: ubuntu-latest", wheel_ubuntu)
+        self.assertIn("timeout-minutes: 15", wheel_ubuntu)
+        self.assertNotIn("macos-latest", wheel_ubuntu)
+        self.assertNotIn("matrix:", wheel_ubuntu)
+
+        # Keep POSIX wheel cleanroom scripts identical between fast-gate-macos and wheel-cleanroom
+        for cleanroom_step in (
+            "Stage cleanroom bundle outside source tree (POSIX)",
+            "Cold-install and verify outside source tree without system python3 (POSIX)",
+        ):
+            self.assertEqual(
+                self._extract_step_run(fast_macos, cleanroom_step),
+                self._extract_step_run(wheel_ubuntu, cleanroom_step),
+                f"POSIX cleanroom step drifted between fast-gate-macos and wheel-cleanroom: {cleanroom_step}",
+            )
 
         wheel_windows = jobs["wheel-cleanroom-windows"]
         self.assertIn("name: Wheel Cleanroom Cold Install (windows-latest)", wheel_windows)
@@ -731,18 +771,7 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertIn("runs-on: windows-latest", wheel_windows)
         self.assertIn("timeout-minutes: 15", wheel_windows)
 
-        # Scenarios & Exhaustive: macOS serialized behind wheel-cleanroom; Windows/Ubuntu parallel
-        scenarios_macos = jobs["full-gate-scenarios-macos"]
-        self.assertIn("name: Full Gate - Scenarios (macos-latest)", scenarios_macos)
-        self.assertIn("needs: [changes, wheel-cleanroom]", scenarios_macos)
-        self.assertIn(
-            "if: ${{ !cancelled() && needs.changes.outputs.tier == 'full' && needs.changes.outputs.engine == 'true' && needs.changes.result == 'success' && needs.wheel-cleanroom.result == 'success' }}",
-            scenarios_macos,
-        )
-        self.assertIn("runs-on: macos-latest", scenarios_macos)
-        self.assertIn("timeout-minutes: 45", scenarios_macos)
-        self.assertIn("uv run --locked python gate/run.py --lane noncore-scenarios", scenarios_macos)
-
+        # Scenarios & Exhaustive: Windows (tier=full) / Ubuntu (tier=loop) parallel; macOS runs inside fast-gate-macos
         scenarios_other = jobs["full-gate-scenarios"]
         self.assertIn("name: Full Gate - Scenarios (${{ matrix.os }})", scenarios_other)
         self.assertIn("needs: [changes]", scenarios_other)
@@ -762,14 +791,15 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertIn('LOOP_EXHAUSTIVE_SECONDS: "4200"', exhaustive_block)
         self.assertIn("uv run --locked python gate/run.py --lane exhaustive", exhaustive_block)
 
-        # CI Result aggregator: all 9 upstream jobs, no inline ${{ }} in bash
+        # CI Result aggregator: all 8 upstream jobs, no inline ${{ }} in bash
         result_block = jobs["ci-result"]
         self.assertIn("name: CI Result", result_block)
         self.assertIn("if: always()", result_block)
         self.assertIn(
-            "needs: [changes, fast-gate-macos, fast-gate-windows, fast-gate-ubuntu, wheel-cleanroom, wheel-cleanroom-windows, full-gate-scenarios-macos, full-gate-scenarios, full-gate-exhaustive]",
+            "needs: [changes, fast-gate-macos, fast-gate-windows, fast-gate-ubuntu, wheel-cleanroom, wheel-cleanroom-windows, full-gate-scenarios, full-gate-exhaustive]",
             result_block,
         )
+        self.assertNotIn("SCENARIOS_MACOS", result_block)
         result_script = self._extract_step_run(
             result_block, "Verify fail-closed tier truth table across all upstream jobs"
         )
@@ -785,7 +815,6 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             job_names[job_key] = m.group(1)
         for tier in ("full", "loop"):
             matrix_os_map = {
-                "wheel-cleanroom": "macos-latest" if tier == "full" else "ubuntu-latest",
                 "full-gate-scenarios": "windows-latest" if tier == "full" else "ubuntu-latest",
             }
             rendered_names = [
@@ -943,9 +972,8 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
                 "FAST_MACOS": "success",
                 "FAST_WINDOWS": "success",
                 "FAST_UBUNTU": "skipped",
-                "WHEEL_POSIX": "success",
+                "WHEEL_UBUNTU": "skipped",
                 "WHEEL_WINDOWS": "success",
-                "SCENARIOS_MACOS": "success",
                 "SCENARIOS_OTHER": "success",
                 "EXHAUSTIVE": "success",
             }
@@ -970,7 +998,7 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
                         "TIER": "full",
                         "ENGINE": engine,
                         "PACKAGING": packaging,
-                        "SCENARIOS_MACOS": eng_res,
+                        "WHEEL_UBUNTU": "skipped",
                         "SCENARIOS_OTHER": eng_res,
                         "EXHAUSTIVE": eng_res,
                     }
@@ -986,16 +1014,15 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
                 proc = _run_ci_result(
                     {
                         "GITHUB_EVENT_NAME": "pull_request",
-                        "GITHUB_BASE_REF": "loop/xxn971205+xxn-lite-loop-202-main",
+                        "GITHUB_BASE_REF": "loop/xxn971205+xxn-lite-loop-211-main",
                         "TIER": "loop",
                         "ENGINE": engine,
                         "PACKAGING": packaging,
                         "FAST_MACOS": "skipped",
                         "FAST_WINDOWS": "success",
                         "FAST_UBUNTU": "success",
-                        "WHEEL_POSIX": "success" if packaging == "true" else "skipped",
+                        "WHEEL_UBUNTU": "success" if packaging == "true" else "skipped",
                         "WHEEL_WINDOWS": "skipped",
-                        "SCENARIOS_MACOS": "skipped",
                         "SCENARIOS_OTHER": "success" if engine == "true" else "skipped",
                         "EXHAUSTIVE": "skipped",
                     }
@@ -1012,38 +1039,50 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             {"ENGINE": ""},
             {"PACKAGING": "invalid"},
             {"FAST_MACOS": "skipped"},
+            {"FAST_MACOS": "failure"},
             {"FAST_WINDOWS": "cancelled"},
             {"FAST_UBUNTU": "success"},
-            {"WHEEL_POSIX": "failure"},
+            {"WHEEL_UBUNTU": "success"},
+            {"WHEEL_UBUNTU": "failure"},
             {"WHEEL_WINDOWS": "skipped"},
-            {"SCENARIOS_MACOS": "skipped"},
             {"SCENARIOS_OTHER": "cancelled"},
             {"EXHAUSTIVE": "skipped"},
             {
-                "GITHUB_BASE_REF": "loop/202-main",
+                "GITHUB_BASE_REF": "loop/211-main",
                 "TIER": "loop",
                 "ENGINE": "false",
                 "PACKAGING": "true",
                 "FAST_MACOS": "skipped",
                 "FAST_WINDOWS": "success",
                 "FAST_UBUNTU": "success",
-                "WHEEL_POSIX": "skipped",  # packaging=true but wheel skipped -> must fail
+                "WHEEL_UBUNTU": "skipped",  # packaging=true but wheel skipped -> must fail
                 "WHEEL_WINDOWS": "skipped",
-                "SCENARIOS_MACOS": "skipped",
                 "SCENARIOS_OTHER": "skipped",
                 "EXHAUSTIVE": "skipped",
             },
             {
-                "GITHUB_BASE_REF": "loop/202-main",
+                "GITHUB_BASE_REF": "loop/211-main",
+                "TIER": "loop",
+                "ENGINE": "false",
+                "PACKAGING": "false",
+                "FAST_MACOS": "skipped",
+                "FAST_WINDOWS": "success",
+                "FAST_UBUNTU": "success",
+                "WHEEL_UBUNTU": "success",  # packaging=false but wheel ran -> must fail
+                "WHEEL_WINDOWS": "skipped",
+                "SCENARIOS_OTHER": "skipped",
+                "EXHAUSTIVE": "skipped",
+            },
+            {
+                "GITHUB_BASE_REF": "loop/211-main",
                 "TIER": "loop",
                 "ENGINE": "true",
                 "PACKAGING": "false",
                 "FAST_MACOS": "success",  # macOS ran on loop tier -> must fail
                 "FAST_WINDOWS": "success",
                 "FAST_UBUNTU": "success",
-                "WHEEL_POSIX": "skipped",
+                "WHEEL_UBUNTU": "skipped",
                 "WHEEL_WINDOWS": "skipped",
-                "SCENARIOS_MACOS": "skipped",
                 "SCENARIOS_OTHER": "success",
                 "EXHAUSTIVE": "skipped",
             },
