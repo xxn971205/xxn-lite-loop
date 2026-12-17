@@ -586,6 +586,13 @@ def _review_locked(state,unit,attempt,until=None):
             return r
     return None
 
+def _locked_ruling_outcomes(state,unit,attempt,until=None):
+    if unit=="5":
+        return {"超出授权"}
+    if _review_locked(state,unit,attempt,until):
+        return {"返工","超出授权"} if type(attempt) is int and attempt==1 else {"超出授权"}
+    return None
+
 def _policy(state,ruling_unit,until=None):
     typ,target=_trigger(state,ruling_unit)
     normal=["返工","放行","改计划","收尾（暂停）","收尾（放弃）"]
@@ -593,13 +600,14 @@ def _policy(state,ruling_unit,until=None):
     if typ=="problem": return {"问题分诊","超出授权"},["修","不修","回需求规划","收尾（暂停）","收尾（放弃）"],target
     if typ=="merge":
         unit,attempt=_target_attempt(state,target)
-        allowed={"超出授权"} if unit=="5" or _review_locked(state,unit,attempt,until) else {"返工","改计划","超出授权"}
+        locked=_locked_ruling_outcomes(state,unit,attempt,until)
+        allowed=locked if locked is not None else {"返工","改计划","超出授权"}
         return allowed,["返工","改计划","收尾（暂停）","收尾（放弃）"],None
     if typ=="follow": return {"重开跟进","超出授权"},["重开跟进","停跟"],None
     if typ=="unit":
         unit,attempt=_target_attempt(state,target)
-        allowed={"返工","放行","改计划","超出授权"}
-        if unit=="5" or _review_locked(state,unit,attempt,until): allowed={"超出授权"}
+        locked=_locked_ruling_outcomes(state,unit,attempt,until)
+        allowed=locked if locked is not None else {"返工","放行","改计划","超出授权"}
         return allowed,normal,None
     return None,None,None
 
@@ -658,7 +666,7 @@ def _completion_evidence(state,session,until=None):
 
 def _nodes(unit):
     if unit=="1": return ["承接"]
-    if unit=="2": return ["需求设计","测试期望"]
+    if unit=="2": return ["需求设计"]
     if re.fullmatch(r"3\.\d+",unit) or unit.startswith("3.修-"): return ["合并进基线"]
     return []
 
@@ -829,7 +837,15 @@ def _unit_done(state,unit,until=None):
     if unit == "5" and not _latest_valid_mainline_confirm(state, until):
         return False, "缺少最新一轮合并主分支确认"
     confirmations={}
-    for node in _nodes(unit):
+    nodes=list(_nodes(unit))
+    if unit=="2" and _has_legacy_te_split(
+        state,
+        cutoff=max(state.cutoff("2",until),session.brief["_id"]),
+        until=until,
+        attempt=session.attempt,
+    ):
+        nodes.append("测试期望")
+    for node in nodes:
         limit=until
         if node=="合并进基线":
             info=state.issue.get("merged_prs",{}).get(f"{unit}#{session.attempt}")
@@ -955,35 +971,96 @@ def _preference_allowed(state,rec,node):
     default="关" if node=="合并进基线" else "开"
     return ((plan or {}).get("confirm") or {}).get(node,default)=="关"
 
-def _design_state(state,until=None):
+def _record_confirm_text(state,rec):
+    parts=[str(rec.get(field) or "") for field in ("key","topic","node")]
+    refs=list(_refs(rec))
+    parts.extend(str(ref) for ref in refs)
+    key=str(rec.get("key") or "")
+    if rec.get("kind")=="confirm" and key.startswith("confirm:"):
+        refs.append(key[len("confirm:"):])
+    for ref in refs:
+        ask=state.record(ref)
+        if ask and ask.get("kind")=="ask":
+            for field in ("key","topic","node"):
+                if ask.get(field):
+                    parts.append(str(ask.get(field)))
+    return " ".join(parts)
+
+def _has_legacy_te_split(state,*,cutoff,until=None,design_ver=None,attempt=None):
+    ver_pat=re.compile(rf"design:v{re.escape(str(design_ver))}(?!\d)") if design_ver is not None else None
+    for rec in state.records:
+        if rec["_id"]<=cutoff or (until is not None and rec["_id"]>until):
+            continue
+        kind=rec.get("kind")
+        if kind not in {"ask","confirm"}:
+            continue
+        if kind=="confirm" and not _preference_allowed(state,rec,"测试期望"):
+            continue
+        text=_record_confirm_text(state,rec)
+        node=next((n for n in ("需求设计","测试期望","确认开工") if n in text),None)
+        if node!="测试期望":
+            continue
+        if ver_pat is not None:
+            if ver_pat.search(text):
+                return True
+        elif attempt is not None:
+            if not re.search(r"design:v\d+",text) and _unit_attempt(rec)==("2",attempt):
+                return True
+    return False
+
+def _design_state_detail(state,until=None):
     designs=[]
     for d in state.records_of("design",until):
         unit,attempt=_unit_attempt(d)
         session=state.session_for(unit,attempt)
         if session and session.late_delivery: continue
         designs.append(d)
-    if not designs: return [],{}
+    if not designs: return [],{},None
     plan=state.effective_plan(until)
     stages=[str(x.get("id")) for x in (plan or {}).get("stages",[]) if isinstance(x,dict)]
     cutoff=state.cutoff("2",until) if "2" in stages else 0
     baseline={}
+    baseline_id={}
+    last_confirm=None
     for c in state.records_of("confirm",until):
         if not _approved(c) or c["_id"]<=cutoff: continue
-        text=" ".join(str(c.get(x) or "") for x in ("key","topic","node"))
-        text+=" "+" ".join(str(x) for x in _refs(c))
+        text=_record_confirm_text(state,c)
         node=next((n for n in ("需求设计","测试期望","确认开工") if n in text),None)
         if not node or not _preference_allowed(state,c,node): continue
-        stage,_=_unit_attempt(c)
+        stage,attempt=_unit_attempt(c)
         match=re.search(r"design:v(\d+)",text)
+        design_ver=None
         if match:
-            d=next((x for x in designs if x.get("key")=="design:v"+match.group(1) and x["_id"]<=c["_id"]),None)
+            design_ver=match.group(1)
+            d=next((x for x in designs if x.get("key")=="design:v"+design_ver and x["_id"]<=c["_id"]),None)
         elif (node in {"需求设计","测试期望"} and stage=="2" and "2" in stages) or (node=="确认开工" and "2" not in stages):
             d=next((x for x in reversed(designs) if x["_id"]<=c["_id"]),None)
         else: continue
         if not d: continue
-        nodes=("需求设计","测试期望") if node=="确认开工" else (node,)
-        for n in nodes:
-            baseline[n]=d.get("design_hash" if n=="需求设计" else "te_hash",d.get("hash"))
+        if node=="确认开工":
+            for n in ("需求设计","测试期望"):
+                baseline[n]=d.get("design_hash" if n=="需求设计" else "te_hash",d.get("hash"))
+                baseline_id[n]=d["_id"]
+        elif node=="测试期望":
+            baseline["测试期望"]=d.get("te_hash",d.get("hash"))
+            baseline_id["测试期望"]=d["_id"]
+        else:
+            baseline["需求设计"]=d.get("design_hash",d.get("hash"))
+            baseline_id["需求设计"]=d["_id"]
+            if design_ver is not None:
+                split=_has_legacy_te_split(state,cutoff=cutoff,until=until,design_ver=design_ver)
+            else:
+                session2=state.session_for("2",attempt)
+                scope_cutoff=max(cutoff,session2.brief["_id"]) if session2 else cutoff
+                split=_has_legacy_te_split(state,cutoff=scope_cutoff,until=until,attempt=attempt)
+            if not split and d["_id"]>=baseline_id.get("测试期望",0):
+                baseline["测试期望"]=d.get("te_hash",d.get("hash"))
+                baseline_id["测试期望"]=d["_id"]
+        last_confirm=c
+    return designs,baseline,last_confirm
+
+def _design_state(state,until=None):
+    designs,baseline,_=_design_state_detail(state,until)
     return designs,baseline
 
 def _design_changes(state,until=None):
@@ -2085,6 +2162,84 @@ def _ready_sequence(state,item):
             ids.append(info["after_comment_id"])
     return max(ids,default=0),state.ref
 
+def _valid_unit_merge_rulings(state,unit):
+    result=[]
+    for rec in state.records_of("ruling"):
+        ruling_unit=str(rec.get("stage") or "")
+        typ,target=_trigger(state,ruling_unit)
+        session=state.session_for(ruling_unit,int(rec.get("attempt") or 0))
+        if (typ in {"unit","merge"} and _target_attempt(state,target)[0]==unit and
+                session and session.end is rec and not session.late_delivery):
+            result.append(rec)
+    return result
+
+def _merge_failures_since_last_ruling(state,unit):
+    cutoff=state.cutoff(unit)
+    last_ruling_id=max((r["_id"] for r in _valid_unit_merge_rulings(state,unit) if r["_id"]>cutoff),default=cutoff)
+    failures=[]
+    for rec in state.records_of("merge"):
+        if rec["_id"]<=last_ruling_id: continue
+        m_unit,m_attempt=_target_attempt(state,rec)
+        if m_unit!=unit: continue
+        session=state.session_for(unit,m_attempt)
+        if session and session.brief["_id"]<=cutoff: continue
+        failures.append(rec)
+    return failures
+
+def _effective_plan_referencing_ask(state,ask_key):
+    for p in reversed(state.records_of("plan")):
+        if not any(_same_ref(ref,ask_key,state.ref) for ref in _refs(p)): continue
+        if state.effective_plan(p["_id"]) is p:
+            return p
+        for c in state.records_of("confirm"):
+            if c["_id"]>=p["_id"] and state.effective_plan(c["_id"]) is p:
+                return p
+    return None
+
+def _confirm_targets_attempt(state,rec,unit,attempt):
+    if _unit_attempt(rec)==(unit,attempt):
+        return True
+    ruling_units=[]
+    stage=str(rec.get("stage") or "")
+    if stage.startswith("裁决:"):
+        ruling_units.append(stage)
+    refs=list(_refs(rec))
+    key=str(rec.get("key") or "")
+    if key.startswith("confirm:"):
+        refs.append(key[len("confirm:"):])
+    for ref in refs:
+        ask=state.record(ref)
+        if not ask or ask.get("kind")!="ask": continue
+        if _unit_attempt(ask)==(unit,attempt):
+            return True
+        ru=_ask_ruling_unit(ask)
+        if ru:
+            ruling_units.append(ru)
+        ask_key=str(ask.get("key") or "")
+        if ask_key.startswith("ask:改计划:"):
+            m=_UNIT_ATTEMPT.fullmatch(ask_key[len("ask:改计划:"):])
+            if m and m.group(1).startswith("裁决:"):
+                ruling_units.append(m.group(1))
+    for ru in ruling_units:
+        typ,target=_trigger(state,ru)
+        if typ in {"unit","merge"} and _target_attempt(state,target)==(unit,attempt):
+            return True
+    return False
+
+def _latest_stopped_ruling_for_attempt(state,unit,attempt,after_id):
+    latest_rec=None
+    latest_session=None
+    for rec in state.records_of("ruling"):
+        if rec["_id"]<=after_id: continue
+        ru=str(rec.get("stage") or "")
+        typ,target=_trigger(state,ru)
+        if typ not in {"unit","merge"} or _target_attempt(state,target)!=(unit,attempt): continue
+        rs=state.session_for(ru,int(rec.get("attempt") or 0))
+        if not rs or not rs.stop or rs.end is not rec or rs.late_delivery: continue
+        if latest_rec is None or rec["_id"]>latest_rec["_id"]:
+            latest_rec,latest_session=rec,rs
+    return latest_rec,latest_session
+
 def _other_ready_candidate(state,pool):
     """Infer an unambiguous pending open without importing the scheduler."""
     if state.issue.get("state")!="open" or "loop:已结束" in state.issue.get("labels",[]) or state.corrupt:
@@ -2163,16 +2318,42 @@ def _other_ready_candidate(state,pool):
             ruling="裁决:"+delivery["key"]
             if not any(s.unit==ruling for s in state.sessions):
                 unit,trigger=ruling,delivery; break
+    for session in reversed(state.sessions):
+        if unit is not None: break
+        if (not session.stop or session.role not in {"阶段","修复"} or
+                (session.role=="阶段" and session.unit not in stages) or
+                session.brief["_id"]<=state.cutoff(session.unit) or
+                any(s.unit==session.unit and s.attempt>session.attempt for s in state.sessions)):
+            continue
+        failures=_merge_failures_since_last_ruling(state,session.unit)
+        if len(failures)>=2 and _target_attempt(state,failures[-1])==(session.unit,session.attempt):
+            ruling="裁决:"+failures[-1]["key"]
+            if not any(s.unit==ruling for s in state.sessions):
+                unit,trigger=ruling,failures[-1]; break
     if unit is None:
-        repairable=_repairable(state)
-        pending,_=_problem_snapshot(state)
-        verification=[s for s in state.sessions if s.unit in {"4","5"} and s.stop and s.delivery]
-        unresolved_fix=any(s.role=="修复" and not _unit_done(state,s.unit)[0] for s in state.sessions)
-        if (repairable and verification and not unresolved_fix and
-                all(pid in repairable for pid in _pending(pending))):
-            numbers=[int(m.group(1)) for s in state.sessions if (m:=re.fullmatch(r"3\.修-B(\d+)",s.unit))]
-            unit=f"3.修-B{max(numbers,default=0)+1}"; problems=sorted(repairable)
-            trigger=next((r for r in reversed(state.records_of("problem")) if r.get("pid") in repairable),None)
+        unresolved_fixes=[
+            s for s in state.sessions
+            if s.role=="修复" and s.brief["_id"]>state.cutoff("4")
+            and s.brief["_id"]>state.cutoff(s.unit)
+            and not _unit_done(state,s.unit)[0]
+            and not any(
+                r.get("pid") in _problem_ids(s.brief.get("problems")) and r["_id"]<state.cutoff("4")
+                for r in state.records_of("problem")
+            )
+        ]
+        if unresolved_fixes:
+            latest_fix=max(unresolved_fixes,key=lambda s:s.brief["_id"])
+            unit=latest_fix.unit
+            if latest_fix.brief.get("problems") is not None:
+                problems=list(latest_fix.brief.get("problems"))
+        else:
+            repairable=_repairable(state)
+            pending,_=_problem_snapshot(state)
+            verification=[s for s in state.sessions if s.unit in {"4","5"} and s.stop and s.delivery]
+            if repairable and verification and all(pid in repairable for pid in _pending(pending)):
+                numbers=[int(m.group(1)) for s in state.sessions if (m:=re.fullmatch(r"3\.修-B(\d+)",s.unit))]
+                unit=f"3.修-B{max(numbers,default=0)+1}"; problems=sorted(repairable)
+                trigger=next((r for r in reversed(state.records_of("problem")) if r.get("pid") in repairable),None)
     if unit is None:
         unit=next((u for u in stages if not _unit_done(state,u)[0]),None)
     if not unit: return None
@@ -2186,14 +2367,62 @@ def _other_ready_candidate(state,pool):
     if prior:
         latest=max(prior,key=lambda s:s.attempt)
         if not latest.stop: return None
-        retry=any(p.get("finding") in {"失联","上下文过长"} and
-                  _same_ref(p.get("target"),latest.key,state.ref) and p["_id"]>latest.brief["_id"]
-                  for p in state.records_of("patrol"))
-        retry=retry or any(c["_id"]>latest.brief["_id"] and _unit_attempt(c)==(unit,latest.attempt) and
-                           (c.get("decision")=="拒绝" or c.get("choice") in {"返工","按原计划返工","继续"})
-                           for c in state.records_of("confirm"))
-        retry=retry or ((not latest.delivered or latest.late_delivery) and _stopped_for_reconciliation(state,latest))
-        if not retry: return None
+        reopen_triggers=[]
+        for p in state.records_of("patrol"):
+            if (p.get("finding")=="上下文过长" and _same_ref(p.get("target"),latest.key,state.ref) and
+                    p["_id"]>latest.brief["_id"]):
+                reopen_triggers.append(p)
+        lost=_lost_report(state,latest)
+        if lost:
+            previous=state.session_for(unit,latest.attempt-1)
+            previous_lost=_lost_report(state,previous) if previous else None
+            rulings=_unit_rulings(state,unit)
+            consecutive=bool(previous_lost and previous.brief["_id"]>state.cutoff(unit) and
+                             not any(previous_lost["_id"]<r["_id"]<lost["_id"] for r in rulings))
+            if not consecutive and not any(r["_id"]>lost["_id"] for r in rulings):
+                reopen_triggers.append(lost)
+        for c in state.records_of("confirm"):
+            if (c["_id"]>latest.brief["_id"] and c.get("by") in {"用户","模拟用户"} and
+                    (c.get("decision")=="拒绝" or c.get("choice") in {"返工","按原计划返工","继续"}) and
+                    _confirm_targets_attempt(state,c,unit,latest.attempt)):
+                reopen_triggers.append(c)
+        latest_ruling,latest_ruling_session=_latest_stopped_ruling_for_attempt(
+            state,unit,latest.attempt,latest.brief["_id"]
+        )
+        if latest_ruling is not None:
+            ru=str(latest_ruling.get("stage") or "")
+            allowed,_,_=_policy(state,ru,latest_ruling["_id"]-1)
+            outcome=latest_ruling.get("outcome")
+            if outcome=="返工" and allowed and "返工" in allowed:
+                reopen_triggers.append(latest_ruling)
+            elif outcome=="改计划" and allowed and "改计划" in allowed:
+                ask_key=f"ask:改计划:{ru}#{latest_ruling_session.attempt}"
+                conf=state.confirm_for(ask_key)
+                if conf and conf.get("choice")=="按裁决改计划":
+                    new_plan=_effective_plan_referencing_ask(state,ask_key)
+                    if new_plan:
+                        reopen_triggers.extend((new_plan,conf))
+            elif outcome=="超出授权" and allowed and "超出授权" in allowed:
+                ask_key=f"ask:待您裁决:{ru}#{latest_ruling_session.attempt}"
+                conf=state.confirm_for(ask_key)
+                if conf and conf.get("choice")=="改计划":
+                    new_plan=_effective_plan_referencing_ask(state,ask_key)
+                    if new_plan:
+                        reopen_triggers.extend((new_plan,conf))
+        failures=_merge_failures_since_last_ruling(state,unit)
+        if len(failures)==1 and _target_attempt(state,failures[0])==(unit,latest.attempt):
+            reopen_triggers.append(failures[0])
+        if not _design_changes(state) and _obsolete_delivery(state,latest):
+            designs,_,last_design_confirm=_design_state_detail(state)
+            if designs:
+                reopen_triggers.append(designs[-1])
+            if last_design_confirm:
+                reopen_triggers.append(last_design_confirm)
+        if (not latest.delivered or latest.late_delivery) and _stopped_for_reconciliation(state,latest):
+            reopen_triggers.append(latest.stop)
+        if not reopen_triggers: return None
+        candidates=[t for t in ([trigger]+reopen_triggers) if t is not None]
+        trigger=max(candidates,key=lambda r:r["_id"])
         attempt=latest.attempt+1
     item={"issue":state.ref,"unit":unit,"session":_unit_role(unit)}
     if trigger: item["ref"]=trigger["key"]
