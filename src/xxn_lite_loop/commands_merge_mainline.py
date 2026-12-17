@@ -208,7 +208,7 @@ def _is_merged_pending_drifted(
 ) -> bool:
     live_repo = str(live_pr.get("repo") or p_repo)
     live_pr_id = str(live_pr.get("pr") or p_pr_id)
-    live_head = str(live_pr.get("head") or "")
+    live_head = str(live_pr.get("head") or "").strip()
     live_base = str(live_pr.get("base_branch") or "")
     live_head_branch = str(live_pr.get("head_branch") or "")
     return (
@@ -219,6 +219,84 @@ def _is_merged_pending_drifted(
         or live_head != p_head
         or live_base != p_base
         or live_head_branch != baseline_branch
+    )
+
+
+def _inspect_pending_mainline_pr(
+    forge: Any,
+    pending_store: Any,
+    pending: Mapping[str, Any],
+    *,
+    issue_ref: str,
+    ml_ua_key: str,
+    target_repo: str,
+    target_platform: PlatformKind | None,
+    baseline_branch: str,
+    requested_pr: str | None,
+) -> dict[str, Any] | None:
+    """Validate and inspect a pending mainline PR on platform.
+
+    Returns a merged-settlement dict `(repo, pr_id, head, base, landed_sha, merged_at)` if the PR is
+    merged without drift, returns `None` after clearing stale pending if the PR is still open, and
+    raises `ValidationError` (rc=1) or `CommitStageError` (rc=4) otherwise.
+    """
+    p_phase = str(pending.get("phase") or "")
+    p_repo = str(pending["repo"])
+    if p_repo != target_repo:
+        raise ValidationError(f"待决主干合并记录仓库 {p_repo!r} 与目标仓库 {target_repo!r} 不一致")
+    p_pr_id = str(pending["pr_id"])
+    p_head = str(pending["expected_head"])
+    p_base = str(pending["expected_base_branch"])
+    if requested_pr is not None and pr_identity(p_repo, requested_pr) != pr_identity(p_repo, p_pr_id):
+        raise ValidationError(
+            f"存在未决主干合并记录 {p_pr_id}（phase={p_phase}），与传入 --pr {requested_pr} 不一致；请先恢复 {p_pr_id}"
+        )
+    live_pr = _lookup_pr_by_id(forge, issue_ref, ml_ua_key, p_repo, p_pr_id)
+    if isinstance(live_pr, dict) and live_pr.get("state") == "merged" and live_pr.get("merged") is True:
+        live_head = str(live_pr.get("head") or "").strip()
+        live_base = str(live_pr.get("base_branch") or "")
+        if _is_merged_pending_drifted(
+            live_pr,
+            p_repo=p_repo,
+            p_pr_id=p_pr_id,
+            p_head=p_head,
+            p_base=p_base,
+            baseline_branch=baseline_branch,
+        ):
+            pending_store.clear(issue_ref, ml_ua_key)
+            raise CommitStageError(
+                f"待决主干 PR {p_pr_id} 在平台上已合入但目标或提交发生漂移（head={live_head!r} vs {p_head!r}, base={live_base!r} vs {p_base!r}）",
+                exit_code=4,
+                stage="B",
+                issue_ref=issue_ref,
+                recovery=f"请人工核查 {p_repo} 主干提交并刷新需求状态：`loop sync --issue {issue_ref}`",
+            )
+        live_landed = _resolve_live_pr_landed_sha(
+            forge,
+            platform=target_platform,
+            repo=p_repo,
+            pr_id=p_pr_id,
+            baseline_branch=baseline_branch,
+            expected_base=p_base,
+            live_pr=live_pr,
+            live_head=live_head,
+        )
+        return {
+            "repo": p_repo,
+            "pr_id": p_pr_id,
+            "head": p_head,
+            "base": p_base,
+            "landed_sha": live_landed,
+            "merged_at": str(live_pr.get("merged_at") or "").strip(),
+        }
+
+    if isinstance(live_pr, dict) and live_pr.get("state") == "open":
+        pending_store.clear(issue_ref, ml_ua_key)
+        return None
+
+    pending_store.clear(issue_ref, ml_ua_key)
+    raise ValidationError(
+        f"待决主干 PR {p_pr_id} 在平台上已关闭未合并或不存在，已清理陈旧待决记录"
     )
 
 
@@ -392,49 +470,27 @@ def cmd_merge_mainline(
         # ------------------------------------------------------------------
         pending = pending_store.load(issue_ref, ml_ua_key)
         if pending is not None and str(pending.get("phase") or "") == "executed_verified":
-            p_phase = "executed_verified"
-            p_repo = str(pending["repo"])
-            if p_repo != target_repo:
-                raise ValidationError(f"待决主干合并记录仓库 {p_repo!r} 与目标仓库 {target_repo!r} 不一致")
-            p_pr_id = str(pending["pr_id"])
-            p_head = str(pending["expected_head"])
-            p_base = str(pending["expected_base_branch"])
-            p_rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {p_repo} --pr {p_pr_id}"
-            if requested_pr is not None and pr_identity(p_repo, requested_pr) != pr_identity(p_repo, p_pr_id):
-                raise ValidationError(
-                    f"存在未决主干合并记录 {p_pr_id}（phase={p_phase}），与传入 --pr {requested_pr} 不一致；请先恢复 {p_pr_id}"
-                )
-            live_pr = _lookup_pr_by_id(forge, issue_ref, ml_ua_key, p_repo, p_pr_id)
-            if isinstance(live_pr, dict) and live_pr.get("state") == "merged" and live_pr.get("merged") is True:
-                live_head = str(live_pr.get("head") or "").strip()
-                live_base = str(live_pr.get("base_branch") or "")
-                live_merged_at = str(live_pr.get("merged_at") or "").strip()
-                if _is_merged_pending_drifted(
-                    live_pr,
-                    p_repo=p_repo,
-                    p_pr_id=p_pr_id,
-                    p_head=p_head,
-                    p_base=p_base,
-                    baseline_branch=baseline_branch,
-                ):
-                    pending_store.clear(issue_ref, ml_ua_key)
-                    raise CommitStageError(
-                        f"待决主干 PR {p_pr_id} 在平台上已合入但目标或提交发生漂移（head={live_head!r} vs {p_head!r}, base={live_base!r} vs {p_base!r}）",
-                        exit_code=4,
-                        stage="B",
-                        issue_ref=issue_ref,
-                        recovery=f"请人工核查 {p_repo} 主干提交并刷新需求状态：`loop sync --issue {issue_ref}`",
-                    )
-                live_landed = _resolve_live_pr_landed_sha(
-                    forge,
-                    platform=target_platform,
-                    repo=p_repo,
-                    pr_id=p_pr_id,
-                    baseline_branch=baseline_branch,
-                    expected_base=p_base,
-                    live_pr=live_pr,
-                    live_head=live_head,
-                )
+            settled = _inspect_pending_mainline_pr(
+                forge,
+                pending_store,
+                pending,
+                issue_ref=issue_ref,
+                ml_ua_key=ml_ua_key,
+                target_repo=target_repo,
+                target_platform=target_platform,
+                baseline_branch=baseline_branch,
+                requested_pr=requested_pr,
+            )
+            if settled is None:
+                pending = None
+            else:
+                p_repo = settled["repo"]
+                p_pr_id = settled["pr_id"]
+                p_head = settled["head"]
+                p_base = settled["base"]
+                live_landed = settled["landed_sha"]
+                live_merged_at = settled["merged_at"]
+                p_rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {p_repo} --pr {p_pr_id}"
                 p_landed = str(pending.get("landed_sha") or "").strip()
                 p_merged_at = str(pending.get("merged_at") or "").strip()
                 p_dt = _parse_iso_dt(p_merged_at)
@@ -493,15 +549,6 @@ def cmd_merge_mainline(
                 _emit(rec_out, scheduler_reason=f"已凭执行凭据恢复 {p_repo} 主干合并见证，可推进收尾")
                 return 0
 
-            if isinstance(live_pr, dict) and live_pr.get("state") == "open":
-                pending_store.clear(issue_ref, ml_ua_key)
-                pending = None
-            else:
-                pending_store.clear(issue_ref, ml_ua_key)
-                raise ValidationError(
-                    f"待决主干 PR {p_pr_id} 在平台上已关闭未合并或不存在，已清理陈旧待决记录"
-                )
-
         hstore = host_store if host_store is not None else forge
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
@@ -528,47 +575,22 @@ def cmd_merge_mainline(
         # and BEFORE live baseline SHA check so deleted baselines still settle).
         # ------------------------------------------------------------------
         if pending is not None:
-            p_phase = str(pending.get("phase") or "")
-            p_repo = str(pending["repo"])
-            if p_repo != target_repo:
-                raise ValidationError(f"待决主干合并记录仓库 {p_repo!r} 与目标仓库 {target_repo!r} 不一致")
-            p_pr_id = str(pending["pr_id"])
-            p_head = str(pending["expected_head"])
-            p_base = str(pending["expected_base_branch"])
-            if requested_pr is not None and pr_identity(p_repo, requested_pr) != pr_identity(p_repo, p_pr_id):
-                raise ValidationError(
-                    f"存在未决主干合并记录 {p_pr_id}（phase={p_phase}），与传入 --pr {requested_pr} 不一致；请先恢复 {p_pr_id}"
-                )
-            live_pr = _lookup_pr_by_id(forge, issue_ref, ml_ua_key, p_repo, p_pr_id)
-            if isinstance(live_pr, dict) and live_pr.get("state") == "merged" and live_pr.get("merged") is True:
-                live_head = str(live_pr.get("head") or "").strip()
-                live_base = str(live_pr.get("base_branch") or "")
-                if _is_merged_pending_drifted(
-                    live_pr,
-                    p_repo=p_repo,
-                    p_pr_id=p_pr_id,
-                    p_head=p_head,
-                    p_base=p_base,
-                    baseline_branch=baseline_branch,
-                ):
-                    pending_store.clear(issue_ref, ml_ua_key)
-                    raise CommitStageError(
-                        f"待决主干 PR {p_pr_id} 在平台上已合入但目标或提交发生漂移（head={live_head!r} vs {p_head!r}, base={live_base!r} vs {p_base!r}）",
-                        exit_code=4,
-                        stage="B",
-                        issue_ref=issue_ref,
-                        recovery=f"请人工核查 {p_repo} 主干提交并刷新需求状态：`loop sync --issue {issue_ref}`",
-                    )
-                live_landed = _resolve_live_pr_landed_sha(
-                    forge,
-                    platform=target_platform,
-                    repo=p_repo,
-                    pr_id=p_pr_id,
-                    baseline_branch=baseline_branch,
-                    expected_base=p_base,
-                    live_pr=live_pr,
-                    live_head=live_head,
-                )
+            settled = _inspect_pending_mainline_pr(
+                forge,
+                pending_store,
+                pending,
+                issue_ref=issue_ref,
+                ml_ua_key=ml_ua_key,
+                target_repo=target_repo,
+                target_platform=target_platform,
+                baseline_branch=baseline_branch,
+                requested_pr=requested_pr,
+            )
+            if settled is not None:
+                p_repo = settled["repo"]
+                p_pr_id = settled["pr_id"]
+                p_head = settled["head"]
+                live_landed = settled["landed_sha"]
                 # p_phase == "prepared" (or platform_merged_unattributed): NEVER fabricate bot witness!
                 pending_store.clear(issue_ref, ml_ua_key)
                 sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
@@ -589,14 +611,6 @@ def cmd_merge_mainline(
                     unattr_out["sync_warning"] = sync_warn
                 _emit(unattr_out, scheduler_reason=f"{p_repo} 主干 PR 已落盘（执行归属未知），待决已清理，可推进收尾")
                 return 0
-
-            if isinstance(live_pr, dict) and live_pr.get("state") == "open":
-                pending_store.clear(issue_ref, ml_ua_key)
-            else:
-                pending_store.clear(issue_ref, ml_ua_key)
-                raise ValidationError(
-                    f"待决主干 PR {p_pr_id} 在平台上已关闭未合并或不存在，已清理陈旧待决记录"
-                )
 
         # ------------------------------------------------------------------
         # Stage A Priority 2: Already landed on platform without pending

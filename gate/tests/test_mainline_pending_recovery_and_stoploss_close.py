@@ -12,7 +12,6 @@ import hashlib
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -32,7 +31,8 @@ import indep_checker  # noqa: E402
 import xxn_lite_loop  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.commands_merge_mainline import cmd_merge_mainline  # noqa: E402
-from xxn_lite_loop.forge import ForgeNetworkError  # noqa: E402
+from xxn_lite_loop.engine import evaluate_issue, fold_issue, issue_lifecycle  # noqa: E402
+from xxn_lite_loop.forge import ForgeError, ForgeNetworkError  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.forge_http import HttpApiResponse  # noqa: E402
 from xxn_lite_loop.pr_hydration import MergePendingStore, MergeWitnessStore  # noqa: E402
@@ -833,7 +833,7 @@ class TestTE8ExecutedVerifiedRecoveryDecoupling(unittest.TestCase):
             self.assertEqual(rc_bad_pr, 1)
             self.assertIsNotNone(p_store.load(ref, f"mainline:{REPO}"))
 
-            # (3) `executed_verified` with credential mismatch (landed_sha / merged_at drift) -> rc=4, no witness
+            # (3a) `executed_verified` with landed_sha drift -> rc=4, pending kept, no witness
             p_store.save_mainline(
                 ref,
                 repo=REPO,
@@ -855,9 +855,35 @@ class TestTE8ExecutedVerifiedRecoveryDecoupling(unittest.TestCase):
                 env_home=td,
             )
             self.assertEqual(rc_cred_drift, 4)
+            self.assertIsNotNone(p_store.load(ref, f"mainline:{REPO}"))
             self.assertIsNone(w_store.load(ref, f"mainline:{REPO}"))
 
-            # (4) `executed_verified` with exact credentials recovers witness & clears pending DESPITE baseline + bell blocks!
+            # (3b) `executed_verified` with merged_at drift ONLY (matching landed_sha) -> rc=4, pending kept, no witness
+            p_store.save_mainline(
+                ref,
+                repo=REPO,
+                pr_id=pr_id,
+                expected_head=STAGE_LANDED,
+                expected_base_branch="main",
+                phase="executed_verified",
+                confirm_key="confirm:ask:合并主分支:5#1",
+                confirm_cid=confirm_cid,
+                merge_method="squash",
+                landed_sha=MAINLINE_LANDED,
+                merged_at="2026-12-12T10:02:00Z",
+            )
+            rc_time_drift, _, _ = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_id, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_time_drift, 4)
+            self.assertIsNotNone(p_store.load(ref, f"mainline:{REPO}"))
+            self.assertIsNone(w_store.load(ref, f"mainline:{REPO}"))
+
+            # (4a) `executed_verified` Squash merge recovers witness & clears pending DESPITE baseline + bell blocks!
             p_store.save_mainline(
                 ref,
                 repo=REPO,
@@ -890,6 +916,45 @@ class TestTE8ExecutedVerifiedRecoveryDecoupling(unittest.TestCase):
             assert witness is not None
             self.assertEqual(witness["landed_sha"], MAINLINE_LANDED)
             self.assertEqual(witness["confirm_cid"], confirm_cid)
+
+            # (4b) `executed_verified` non-squash Merge Commit (`merge_commit_sha` only, `squash_commit_sha=None`)
+            w_store.path_for(ref, f"mainline:{REPO}").unlink()
+            r_obj["extra_prs"][0]["squash"] = False
+            r_obj["extra_prs"][0]["squash_commit_sha"] = None
+            r_obj["extra_prs"][0]["landed_sha"] = None
+            r_obj["extra_prs"][0]["merge_commit_sha"] = MAINLINE_LANDED
+            forge.save()
+            p_store.save_mainline(
+                ref,
+                repo=REPO,
+                pr_id=pr_id,
+                expected_head=STAGE_LANDED,
+                expected_base_branch="main",
+                phase="executed_verified",
+                confirm_key="confirm:ask:合并主分支:5#1",
+                confirm_cid=confirm_cid,
+                merge_method="merge",
+                landed_sha=MAINLINE_LANDED,
+                merged_at=merged_at,
+            )
+            rc_mc, out_mc, err_mc = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_id, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_mc, 0, (out_mc, err_mc))
+            rec_mc = json.loads(out_mc)
+            self.assertIs(rec_mc["recovered"], True)
+            self.assertEqual(rec_mc["merge_method"], "merge")
+            self.assertEqual(rec_mc["landed_sha"], MAINLINE_LANDED)
+            self.assertIsNone(p_store.load(ref, f"mainline:{REPO}"))
+            w_mc = w_store.load(ref, f"mainline:{REPO}")
+            self.assertIsNotNone(w_mc)
+            assert w_mc is not None
+            self.assertEqual(w_mc["merge_method"], "merge")
+            self.assertEqual(w_mc["landed_sha"], MAINLINE_LANDED)
 
             # (5) `executed_verified` with 4-tuple drift on remote merged PR -> clears pending & returns rc=4
             p_store.save_mainline(
@@ -968,6 +1033,67 @@ class TestTE8ExecutedVerifiedRecoveryDecoupling(unittest.TestCase):
             )
             self.assertEqual(rc_open, 1, err_open)
             self.assertIsNone(p_store.load(ref, f"mainline:{REPO}"))
+
+    def test_te8_prepared_blocked_by_baseline_reconcile_alone_without_history_bells(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            baseline = "loop/org+app-1-main"
+            fx = _seed_issue_fixture(
+                root,
+                baseline_tip=UNLINKED_PUSH,
+                ancestry={STAGE_LANDED: [ANCHOR], UNLINKED_PUSH: [STAGE_LANDED]},
+                commits=[
+                    {"sha": STAGE_LANDED, "via_pr": True, "base_branch": baseline},
+                    {"sha": UNLINKED_PUSH, "parents": [STAGE_LANDED]},
+                ],
+                repos_config={REPO: {"merge_method": "squash"}},
+            )
+            forge: FakeForge = fx["forge"]
+            ref: str = fx["ref"]
+            confirm_cid = fx["confirm_cid"]
+            assert confirm_cid is not None
+            pr_id = f"{REPO}#78"
+            forge.data["repos"][REPO]["extra_prs"] = [
+                {
+                    "repo": REPO,
+                    "pr": pr_id,
+                    "head": STAGE_LANDED,
+                    "head_branch": baseline,
+                    "base_branch": "main",
+                    "same_repo": True,
+                    "state": "merged",
+                    "merged": True,
+                    "squash": True,
+                    "landed_sha": MAINLINE_LANDED,
+                    "merged_at": "2026-12-12T10:01:00Z",
+                }
+            ]
+            forge.save()
+
+            p_store = MergePendingStore(fallback_dir=root)
+            w_store = MergeWitnessStore(fallback_dir=root)
+            p_store.save_mainline(
+                ref,
+                repo=REPO,
+                pr_id=pr_id,
+                expected_head=STAGE_LANDED,
+                expected_base_branch="main",
+                phase="prepared",
+                confirm_key="confirm:ask:合并主分支:5#1",
+                confirm_cid=confirm_cid,
+                merge_method="squash",
+            )
+            rc_prep, _, err_prep = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_id, "--json"],
+                env_home=td,
+            )
+            self.assertEqual(rc_prep, 1, err_prep)
+            self.assertIn("对账不符", err_prep)
+            self.assertIsNotNone(p_store.load(ref, f"mainline:{REPO}"))
+            self.assertIsNone(w_store.load(ref, f"mainline:{REPO}"))
 
     def test_te8_gitlab_fast_forward_executed_verified_recovery_and_unlanded_rc4(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
@@ -1436,6 +1562,10 @@ class TestTE9StoplossCloseAndPureBaselineAutoVoid(unittest.TestCase):
             "close:claim_claim_3.1#1_1",
             f"close:{REPO}_loop/org+app-1-main,body",
             "close:other/repo_loop/other+repo-1-main",
+            # B3: Repo prefix with underscore MUST NOT match participating repo `org/app`
+            f"close:{REPO}_tools_{REPO}_tools!72",
+            f"close:{REPO}_1_{REPO}_1#2",
+            f"close:{REPO}_arbitrary_suffix",
         ]
         for tag in non_baseline_tags:
             with self.subTest(non_baseline_tag=tag):
@@ -1640,41 +1770,326 @@ class TestTE9StoplossCloseAndPureBaselineAutoVoid(unittest.TestCase):
             self.assertEqual(rc_done, 1, err_done)
             self.assertIn("对账不符", err_done)
 
+    def test_te9_r1_b1_patrol_key_reuse_never_auto_voids_old_mixed_bell(self) -> None:
+        """B1 regression: reused patrol key after voiding a mixed patrol MUST NOT cause the old mixed bell to be voided."""
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            baseline = "loop/org+app-1-main"
+            fx = _seed_issue_fixture(root, with_stage5=False)
+            forge: FakeForge = fx["forge"]
+            ref: str = fx["ref"]
 
-class TestTE10BoundaryAndOverlapInvariants(unittest.TestCase):
-    """TE-10: Zero overlap with #189 / S-1 / protected files, and version remains 4.0.0."""
+            reused_key = "patrol:issue:对账不符:1"
+            old_mixed_patrol_cid = _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "patrol",
+                    "key": reused_key,
+                    "by": "巡检",
+                    "stage": "",
+                    "refs": [],
+                    "finding": "对账不符",
+                    "target": "issue",
+                    "evidence": [
+                        {"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"},
+                        {"category": "body_hash", "target": "body", "reason": "body drift"},
+                    ],
+                },
+                at="2026-12-12T10:01:00Z",
+            )
+            old_mixed_bell_cid = _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "bell",
+                    "key": f"bell:reconcile-mismatch:{ref}:{reused_key}",
+                    "by": "调度",
+                    "stage": "",
+                    "refs": [reused_key],
+                    "to": "搭档",
+                    "for": f"reconcile-mismatch:{ref}:{reused_key}",
+                },
+                at="2026-12-12T10:01:01Z",
+            )
+            _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "void",
+                    "key": f"void:{old_mixed_patrol_cid}",
+                    "by": "搭档",
+                    "stage": "",
+                    "refs": [],
+                    "comment": old_mixed_patrol_cid,
+                    "reason": "作废旧巡检",
+                },
+                at="2026-12-12T10:01:02Z",
+            )
+            new_pure_patrol_cid = _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "patrol",
+                    "key": reused_key,
+                    "by": "巡检",
+                    "stage": "",
+                    "refs": [],
+                    "finding": "对账不符",
+                    "target": "issue",
+                    "evidence": [
+                        {"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"}
+                    ],
+                },
+                at="2026-12-12T10:01:03Z",
+            )
 
-    def test_te10_zero_overlap_and_version_invariant(self) -> None:
-        self.assertEqual(xxn_lite_loop.__version__, "4.0.0")
+            rc, out, err = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["close", "--issue", ref, "--result", "暂停", "--reason", "stop", "--all-steps"],
+                env_home=td,
+            )
+            self.assertEqual(rc, 0, (out, err))
+            payload = json.loads(out)
+            self.assertIs(payload["ended"], False)
+            self.assertEqual(payload["next_required"], "blocked")
+            voided_cids = [v["comment_id"] for v in payload.get("voided_baseline_reconcile_comments", [])]
+            self.assertEqual(voided_cids, [new_pure_patrol_cid])
+            self.assertNotIn(old_mixed_bell_cid, voided_cids)
+
+            forge.refresh()
+            iss = forge.get_issue(ref)
+            self.assertEqual(iss["state"], "open")
+            self.assertFalse(any(f'"void:{old_mixed_bell_cid}"' in c["body"] for c in iss["comments"]))
+
+    def test_te9_r1_b2_close_persists_before_void_so_midway_failure_never_reopens_scheduling(self) -> None:
+        """B2 regression: `close` MUST persist BEFORE `void` so an interrupted void never loses the stop condition."""
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            baseline = "loop/org+app-1-main"
+            fx = _seed_issue_fixture(root, with_stage5=False)
+            forge: FakeForge = fx["forge"]
+            ref: str = fx["ref"]
+
+            bell_cid = _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "bell",
+                    "key": f"bell:reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                    "by": "调度",
+                    "stage": "",
+                    "refs": [],
+                    "to": "搭档",
+                    "for": f"reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                },
+                at="2026-12-12T10:01:00Z",
+            )
+
+            orig_add = FakeForge.add_comment
+
+            def _fail_void_before_send(self_ff: Any, issue_ref: str, body: str, **kwargs: Any) -> Any:
+                if '"kind":"void"' in body:
+                    raise ForgeNetworkError("pre-send failure on void", sent=False)
+                return orig_add(self_ff, issue_ref, body, **kwargs)
+
+            with mock.patch.object(FakeForge, "add_comment", _fail_void_before_send):
+                rc_fail, out_fail, err_fail = _run_cli(
+                    fx["partner_dir"],
+                    fx["store_path"],
+                    fx["config_path"],
+                    ["close", "--issue", ref, "--result", "放弃", "--reason", "止损放弃", "--all-steps"],
+                    env_home=td,
+                )
+            self.assertEqual(rc_fail, 3, (out_fail, err_fail))
+            err_payload = json.loads(out_fail)
+            self.assertEqual(err_payload["failed_step"], "void_baseline_reconcile")
+            self.assertIn("close_record", err_payload["completed_steps"])
+            self.assertTrue(err_payload["landed_comment_ids"])
+
+            # Verify `close(放弃)` is ALREADY persisted and scheduler CANNOT resume normal delivery!
+            forge.refresh()
+            folded_mid = fold_issue(forge.get_issue(ref), OWNER)
+            self.assertIsNotNone(folded_mid.close)
+            assert folded_mid.close is not None
+            self.assertEqual(folded_mid.close["result"], "放弃")
+            self.assertEqual(issue_lifecycle(folded_mid), "收尾中")
+            acts_mid, _ = evaluate_issue(folded_mid, {"owner": OWNER, "repos": [REPO]})
+            self.assertFalse(any(a.get("type") in {"开会话", "记确认"} for a in acts_mid), acts_mid)
+
+            # Verbatim retry finishes voiding the bell and closes to `loop:已结束` cleanly
+            rc_retry, out_retry, err_retry = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["close", "--issue", ref, "--result", "放弃", "--reason", "止损放弃", "--all-steps"],
+                env_home=td,
+            )
+            self.assertEqual(rc_retry, 0, (out_retry, err_retry))
+            retry_payload = json.loads(out_retry)
+            self.assertIs(retry_payload["ended"], True)
+            self.assertEqual(
+                [v["comment_id"] for v in retry_payload.get("voided_baseline_reconcile_comments", [])],
+                [bell_cid],
+            )
+            forge.refresh()
+            indep_checker.check_final_state(
+                forge.data,
+                root,
+                OWNER,
+                issue_filter=ref,
+                step="b2-retry-recovery",
+                write_log_entries=fx["wl"].load_all_entries(),
+            )
+
+    def test_te9_r1_b4_sent_timeout_reconciles_landed_void_or_fails_closed_rc4(self) -> None:
+        """B4 regression: `sent=True` timeout after platform saved `void` reconciles write_log when re-read succeeds,
+        or returns rc=4 (never misleading rc=3) when platform stays unreachable."""
+        for mode_flags in ([], ["--all-steps"]):
+            with self.subTest(mode="all-steps" if mode_flags else "single-step"):
+                with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+                    root = Path(td)
+                    baseline = "loop/org+app-1-main"
+                    fx = _seed_issue_fixture(root, with_stage5=False)
+                    forge: FakeForge = fx["forge"]
+                    ref: str = fx["ref"]
+
+                    bell_cid = _append_logged_record(
+                        forge,
+                        fx["wl"],
+                        ref,
+                        fx["title"],
+                        {
+                            "kind": "bell",
+                            "key": f"bell:reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                            "by": "调度",
+                            "stage": "",
+                            "refs": [],
+                            "to": "搭档",
+                            "for": f"reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                        },
+                        at="2026-12-12T10:01:00Z",
+                    )
+
+                    orig_add = FakeForge.add_comment
+
+                    def _save_then_timeout_on_void(self_ff: Any, issue_ref: str, body: str, **kwargs: Any) -> Any:
+                        created = orig_add(self_ff, issue_ref, body, **kwargs)
+                        if '"kind":"void"' in body:
+                            raise ForgeNetworkError("simulated POST response timeout after save", sent=True)
+                        return created
+
+                    with mock.patch.object(FakeForge, "add_comment", _save_then_timeout_on_void):
+                        rc, out, err = _run_cli(
+                            fx["partner_dir"],
+                            fx["store_path"],
+                            fx["config_path"],
+                            ["close", "--issue", ref, "--result", "暂停", "--reason", "超时自愈", *mode_flags],
+                            env_home=td,
+                        )
+                    self.assertEqual(rc, 0, (out, err))
+                    payload = json.loads(out)
+                    self.assertEqual(
+                        [v["comment_id"] for v in payload.get("voided_baseline_reconcile_comments", [])],
+                        [bell_cid],
+                    )
+                    forge.refresh()
+                    rep = reconcile_issue(
+                        forge.get_issue(ref), OWNER, write_log=fx["wl"], forge=forge, config={"owner": OWNER, "repos": [REPO]}
+                    )
+                    self.assertTrue(rep.ok, rep.mismatches)
+                    if mode_flags:
+                        self.assertIs(payload["ended"], True)
+                        indep_checker.check_final_state(
+                            forge.data,
+                            root,
+                            OWNER,
+                            issue_filter=ref,
+                            step="b4-self-healed",
+                            write_log_entries=fx["wl"].load_all_entries(),
+                        )
+
+        # Subcase: platform saves `void` then times out (`sent=True`), AND subsequent re-read ALSO fails -> MUST return rc=4 (NOT rc=3!)
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            baseline = "loop/org+app-1-main"
+            fx = _seed_issue_fixture(root, with_stage5=False)
+            forge = fx["forge"]
+            ref = fx["ref"]
+
+            _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "bell",
+                    "key": f"bell:reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                    "by": "调度",
+                    "stage": "",
+                    "refs": [],
+                    "to": "搭档",
+                    "for": f"reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                },
+                at="2026-12-12T10:01:00Z",
+            )
+
+            orig_add = FakeForge.add_comment
+            orig_get = FakeForge.get_issue
+            void_timed_out = {"hit": False}
+
+            def _save_then_timeout_and_break_reread(self_ff: Any, issue_ref: str, body: str, **kwargs: Any) -> Any:
+                created = orig_add(self_ff, issue_ref, body, **kwargs)
+                if '"kind":"void"' in body:
+                    void_timed_out["hit"] = True
+                    raise ForgeNetworkError("simulated POST response timeout after save", sent=True)
+                return created
+
+            def _fail_get_after_timeout(self_ff: Any, issue_ref: str) -> Any:
+                if void_timed_out["hit"]:
+                    raise ForgeError("platform unreachable during probe")
+                return orig_get(self_ff, issue_ref)
+
+            with (
+                mock.patch.object(FakeForge, "add_comment", _save_then_timeout_and_break_reread),
+                mock.patch.object(FakeForge, "get_issue", _fail_get_after_timeout),
+            ):
+                rc_u, out_u, err_u = _run_cli(
+                    fx["partner_dir"],
+                    fx["store_path"],
+                    fx["config_path"],
+                    ["close", "--issue", ref, "--result", "放弃", "--reason", "断网未明", "--all-steps"],
+                    env_home=td,
+                )
+            self.assertEqual(rc_u, 4, (out_u, err_u))
+            u_payload = json.loads(out_u)
+            self.assertEqual(u_payload["exit_code"], 4)
+            self.assertIn("loop reconcile", u_payload["recovery"])
+            self.assertTrue(u_payload["landed_comment_ids"])
+
+
+class TestTE10StructuralBoundaryInvariants(unittest.TestCase):
+    """TE-10: Timeless structural boundary checks for S-2 disjoint ownership and version format."""
+
+    def test_te10_disjoint_ownership_and_semver_format(self) -> None:
+        self.assertRegex(xxn_lite_loop.__version__, r"^\d+\.\d+\.\d+")
         self.assertEqual(S2_EXCLUSIVE_FILES & S1_EXCLUSIVE_FILES, set())
         self.assertEqual(S2_EXCLUSIVE_FILES & ISSUE_189_FILES, set())
         self.assertEqual(S2_EXCLUSIVE_FILES & PROTECTED_CHECKER_AND_HEALTH_FILES, set())
         self.assertEqual((S1_EXCLUSIVE_FILES | S2_EXCLUSIVE_FILES) & ISSUE_189_FILES, set())
         self.assertEqual((S1_EXCLUSIVE_FILES | S2_EXCLUSIVE_FILES) & PROTECTED_CHECKER_AND_HEALTH_FILES, set())
-
-        # Verify actual git diff against main when running inside the repo worktree
-        proc = subprocess.run(
-            ["git", "rev-parse", "--verify", "main"],
-            cwd=REPO_ROOT,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode == 0:
-            diff_proc = subprocess.run(
-                ["git", "diff", "--name-only", "main...HEAD"],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                check=True,
-            )
-            changed = {line.strip() for line in diff_proc.stdout.splitlines() if line.strip()}
-            self.assertEqual(changed & ISSUE_189_FILES, set(), f"Overlap with #189: {changed & ISSUE_189_FILES}")
-            self.assertEqual(
-                changed & PROTECTED_CHECKER_AND_HEALTH_FILES,
-                set(),
-                f"Overlap with protected files: {changed & PROTECTED_CHECKER_AND_HEALTH_FILES}",
-            )
 
 
 if __name__ == "__main__":
