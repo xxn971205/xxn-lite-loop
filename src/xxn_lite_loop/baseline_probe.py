@@ -226,6 +226,16 @@ def _gitlab_verify_commit_exact(
     return status, err
 
 
+def _gitlab_compare_is_truncated(data: Mapping[str, Any], *, max_commits: int | None = None) -> bool:
+    if data.get("compare_timeout") is True or data.get("overflow") is True or data.get("truncated") is True:
+        return True
+    if max_commits is not None:
+        raw_commits = data.get("commits")
+        if isinstance(raw_commits, list) and len(raw_commits) >= max_commits:
+            return True
+    return False
+
+
 def _gitlab_is_ancestor(
     client: CliHttpClient,
     enc_repo: str,
@@ -249,13 +259,11 @@ def _gitlab_is_ancestor(
             return (False, False, False), False
         if not isinstance(data, Mapping):
             return (False, False, False), False
-        if data.get("compare_timeout") is True or data.get("truncated") is True:
+        if _gitlab_compare_is_truncated(data, max_commits=GITLAB_COMPARE_MAX_COMMITS):
             return (False, False, True), False
         raw_commits = data.get("commits")
         if not isinstance(raw_commits, list):
             return (False, False, False), False
-        if len(raw_commits) >= GITLAB_COMPARE_MAX_COMMITS:
-            return (False, False, True), False
         if raw_commits:
             return (False, True, False), True
         # Verify commit object exists on platform with exact SHA to rule out phantom refs returning empty commits.
@@ -367,11 +375,11 @@ def _entry_type_from_mode(mode: str) -> str:
 def _normalize_repo_path(path: Any) -> str:
     if not isinstance(path, str):
         return ""
-    return path.strip().strip("/")
+    return path
 
 
 def _is_safe_rel_repo_path(path: str) -> bool:
-    if not path or "\x00" in path or "\\" in path or path.startswith("/"):
+    if not path or "\x00" in path or "\\" in path or path.startswith("/") or path.endswith("/"):
         return False
     parts = path.split("/")
     if any(p in {"", ".", ".."} for p in parts):
@@ -743,8 +751,10 @@ def _verify_intersection_entries(
 def _tree_diff_paths_and_exact_renames(
     base_tree: Mapping[str, _TreeFileEntry],
     head_tree: Mapping[str, _TreeFileEntry],
-) -> tuple[frozenset[str], tuple[tuple[str, str], ...]]:
+) -> tuple[frozenset[str], tuple[tuple[str, str], ...], frozenset[str], frozenset[str]]:
     changed: set[str] = set()
+    deleted_paths: set[str] = set()
+    added_paths: set[str] = set()
     deleted_by_sha: dict[str, list[str]] = {}
     added_by_sha: dict[str, list[str]] = {}
     for path in set(base_tree.keys()) | set(head_tree.keys()):
@@ -752,10 +762,12 @@ def _tree_diff_paths_and_exact_renames(
         h_ent = head_tree.get(path)
         if b_ent is None and h_ent is not None:
             changed.add(path)
+            added_paths.add(path)
             if h_ent.blob_sha:
                 added_by_sha.setdefault(h_ent.blob_sha.lower(), []).append(path)
         elif b_ent is not None and h_ent is None:
             changed.add(path)
+            deleted_paths.add(path)
             if b_ent.blob_sha:
                 deleted_by_sha.setdefault(b_ent.blob_sha.lower(), []).append(path)
         elif b_ent is not None and h_ent is not None:
@@ -770,7 +782,22 @@ def _tree_diff_paths_and_exact_renames(
             for dst in add_paths:
                 if src != dst:
                     renames.append((src, dst))
-    return frozenset(changed), tuple(renames)
+    return frozenset(changed), tuple(renames), frozenset(deleted_paths), frozenset(added_paths)
+
+
+def _extract_github_compare_renames(raw_files: Sequence[Any]) -> tuple[list[tuple[str, str]] | None, str]:
+    renames: list[tuple[str, str]] = []
+    for item in raw_files:
+        if not isinstance(item, Mapping):
+            return None, "GitHub compare files 包含非对象条目"
+        if str(item.get("status") or "").strip().lower() != "renamed":
+            continue
+        fname = _normalize_repo_path(item.get("filename"))
+        prev = _normalize_repo_path(item.get("previous_filename"))
+        if not _is_safe_rel_repo_path(fname) or not _is_safe_rel_repo_path(prev):
+            return None, f"GitHub compare renamed 条目路径非法（{prev!r} -> {fname!r}）"
+        renames.append((prev, fname))
+    return renames, ""
 
 
 def _verify_three_way_merge_from_full_trees(
@@ -782,12 +809,14 @@ def _verify_three_way_merge_from_full_trees(
     *,
     r1_extra: Sequence[tuple[str, str]] = (),
     r2_extra: Sequence[tuple[str, str]] = (),
+    p1_renames_incomplete: bool = False,
+    p2_renames_incomplete: bool = False,
 ) -> tuple[bool, str, str]:
     """Verify full 3-way merge equality from 4 complete tree maps. Returns `(ok, reject_reason, unavailable_error)`."""
-    d1, r1_auto = _tree_diff_paths_and_exact_renames(t_b, t_p1)
-    d2, r2_auto = _tree_diff_paths_and_exact_renames(t_b, t_p2)
-    e1, _ = _tree_diff_paths_and_exact_renames(t_p1, t_h)
-    e2, _ = _tree_diff_paths_and_exact_renames(t_p2, t_h)
+    d1, r1_auto, del1, add1 = _tree_diff_paths_and_exact_renames(t_b, t_p1)
+    d2, r2_auto, del2, add2 = _tree_diff_paths_and_exact_renames(t_b, t_p2)
+    e1, _, _, _ = _tree_diff_paths_and_exact_renames(t_p1, t_h)
+    e2, _, _, _ = _tree_diff_paths_and_exact_renames(t_p2, t_h)
 
     r1 = tuple(dict.fromkeys((*r1_auto, *r1_extra)))
     r2 = tuple(dict.fromkeys((*r2_auto, *r2_extra)))
@@ -803,6 +832,11 @@ def _verify_three_way_merge_from_full_trees(
     conflict_err = _has_rename_or_prefix_conflict(d1_all, r1, d2_all, r2)
     if conflict_err is not None:
         return False, conflict_err, ""
+
+    if p1_renames_incomplete and ((del1 & d2_all and add1) or (add1 & d2_all and del1)):
+        return False, "B..P1 重命名证据不完整且存在与 B..P2 相交的删增路径，无法排除双边重命名冲突（fail-closed）", ""
+    if p2_renames_incomplete and ((del2 & d1_all and add2) or (add2 & d1_all and del2)):
+        return False, "B..P2 重命名证据不完整且存在与 B..P1 相交的删增路径，无法排除双边重命名冲突（fail-closed）", ""
 
     non_inter_err = _verify_non_intersection_paths(d1_all, d2_all, e1, e2)
     if non_inter_err is not None:
@@ -1053,8 +1087,8 @@ def _resolve_github_forward_sync(
             npath = _normalize_repo_path(node.get("path"))
             nmode = _normalize_git_mode(node.get("mode"))
             nsha = _clean_sha(node.get("sha")).lower()
-            if not npath or not _is_full_sha40(nsha):
-                continue
+            if not _is_safe_rel_repo_path(npath) or not _is_full_sha40(nsha):
+                return None, False, ""
             eff_type = "symlink" if nmode == "120000" else ntype
             out[npath] = _TreeFileEntry(exists=True, mode=nmode, entry_type=eff_type, blob_sha=nsha)
         tree_cache[key] = out
@@ -1308,6 +1342,12 @@ def _resolve_github_forward_sync(
             return _SyncVerifyOutcome(ok=False, reason=f"GitHub compare 缺少 files 列表，无法证明 {h_sha[:12]} 内容完整性")
 
         if any(len(fl) >= GITHUB_COMPARE_MAX_FILES for fl in files_lists):
+            r1_extra, r1_err = _extract_github_compare_renames(files_lists[0])
+            if r1_extra is None:
+                return _SyncVerifyOutcome(ok=False, reason=r1_err)
+            r2_extra, r2_err = _extract_github_compare_renames(files_lists[1])
+            if r2_extra is None:
+                return _SyncVerifyOutcome(ok=False, reason=r2_err)
             full_trees: list[dict[str, _TreeFileEntry]] = []
             for c_sha in (b_sha, p1_sha, p2_sha, h_sha):
                 ft, ft_trunc, ft_unavail = _get_gh_recursive_tree(c_sha)
@@ -1324,6 +1364,10 @@ def _resolve_github_forward_sync(
                 full_trees[2],
                 full_trees[3],
                 lambda ent: _get_gh_blob(ent.blob_sha),
+                r1_extra=r1_extra,
+                r2_extra=r2_extra,
+                p1_renames_incomplete=len(files_lists[0]) >= GITHUB_COMPARE_MAX_FILES,
+                p2_renames_incomplete=len(files_lists[1]) >= GITHUB_COMPARE_MAX_FILES,
             )
             if unavail_t:
                 return _SyncVerifyOutcome(ok=False, unavailable_error=unavail_t)
@@ -1627,6 +1671,9 @@ def _resolve_gitlab_forward_sync(
         file_cache[key] = (True, decoded, computed_sha, exec_flag)
         return True, decoded, computed_sha, exec_flag, ""
 
+    def _is_valid_gl_pid(val: Any) -> bool:
+        return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
     def _is_same_gl_mr(mr: Mapping[str, Any], target_branch: str) -> bool:
         if str(mr.get("state") or "").strip().lower() != "merged":
             return False
@@ -1634,11 +1681,9 @@ def _resolve_gitlab_forward_sync(
             return False
         src_pid = mr.get("source_project_id")
         tgt_pid = mr.get("target_project_id")
-        if src_pid is not None and tgt_pid is not None and src_pid != tgt_pid:
+        if not (_is_valid_gl_pid(src_pid) and _is_valid_gl_pid(tgt_pid) and _is_valid_gl_pid(project_id)):
             return False
-        if project_id is not None and tgt_pid is not None and tgt_pid != project_id:
-            return False
-        return True
+        return src_pid == tgt_pid == project_id
 
     def _load_gl_mainline_mrs() -> tuple[list[Mapping[str, Any]] | None, str]:
         nonlocal mainline_mrs_cache
@@ -1760,7 +1805,7 @@ def _resolve_gitlab_forward_sync(
             return None, False, "", f"GitLab straight compare({from_sha[:8]}..{to_sha[:8]}) 失败：{exc}"
         if not isinstance(data, Mapping):
             return None, False, "GitLab straight compare 返回非对象载荷", ""
-        if data.get("compare_timeout") is True or data.get("overflow") is True or data.get("truncated") is True:
+        if _gitlab_compare_is_truncated(data):
             return None, True, f"GitLab straight compare({from_sha[:12]}..{to_sha[:12]}) 超时或溢出截断（fail-closed）", ""
         raw_diffs = data.get("diffs")
         if not isinstance(raw_diffs, list):
@@ -1790,12 +1835,8 @@ def _resolve_gitlab_forward_sync(
             return _SyncVerifyOutcome(ok=False, unavailable_error=f"GitLab compare({p1_sha[:8]}...{p2_sha[:8]}) 失败：{exc}")
         if not isinstance(cmp_12, Mapping) or not isinstance(cmp_12.get("commits"), list):
             return _SyncVerifyOutcome(ok=False, reason="GitLab compare(P1...P2) 返回非法载荷")
-        if (
-            cmp_12.get("compare_timeout") is True
-            or cmp_12.get("truncated") is True
-            or len(cmp_12["commits"]) >= GITLAB_COMPARE_MAX_COMMITS
-        ):
-            return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 截断或超时", truncated=True)
+        if _gitlab_compare_is_truncated(cmp_12, max_commits=GITLAB_COMPARE_MAX_COMMITS):
+            return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 截断、溢出或超时", truncated=True)
         upstream_shas = [
             s.lower()
             for item in cmp_12["commits"]
@@ -2096,6 +2137,12 @@ def _resolve_fake_forward_sync(
                 if all(_is_full_sha40(x) for x in p_clean):
                     ancestry_map[sha.lower()] = p_clean
 
+    branch_heads = repo_obj.get("branch_heads") if isinstance(repo_obj.get("branch_heads"), Mapping) else {}
+    eff_tip_pre = (
+        clean_target
+        or _clean_sha(bl_entry.get("deleted_tip") or bl_entry.get("tip") or bl_entry.get("head") or branch_heads.get(baseline_branch))
+        or (compare_shas[-1] if compare_shas else "")
+    )
     unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
     has_two_parent = any(len(ancestry_map.get(s.lower()) or ()) == 2 for s in unlinked_shas)
     if not has_two_parent or not _is_full_sha40(clean_anchor):
@@ -2104,8 +2151,18 @@ def _resolve_fake_forward_sync(
             {},
             "",
         )
-
-    branch_heads = repo_obj.get("branch_heads") if isinstance(repo_obj.get("branch_heads"), Mapping) else {}
+    if not _is_full_sha40(eff_tip_pre) or not _fake_ancestry_contains(ancestry_map, eff_tip_pre, clean_anchor):
+        return (
+            [
+                {
+                    "sha": clean_anchor,
+                    "reason": f"FakeForge 基线 {baseline_branch} 无法从 {(eff_tip_pre or '?')[:12]} 回溯到不可变锚点 {clean_anchor[:12]}",
+                }
+            ]
+            + [{"sha": s, "reason": f"基线提交 {s[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"} for s in unlinked_shas],
+            {},
+            "",
+        )
     default_head = _clean_sha(
         (ml_cfg or {}).get("default_branch_head")
         or repo_obj.get("default_branch_head")
@@ -2224,6 +2281,8 @@ def _resolve_fake_forward_sync(
             lambda ent: (ent.content, ""),
             r1_extra=r1_extra,
             r2_extra=r2_extra,
+            p1_renames_incomplete=True,
+            p2_renames_incomplete=True,
         )
         if not ok_t:
             return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 防恶魔合并校验失败：{rej_t}")
@@ -2533,6 +2592,34 @@ def inspect_github_baseline_integrity(
             )
         if not is_anc:
             missing_expected.append(exp_sha)
+            continue
+        if sync_merges:
+            try:
+                exp_pulls = client.paginate_list(
+                    f"repos/{repo}/commits/{_encode_ref(exp_sha)}/pulls?per_page=100",
+                    max_pages=max_pages,
+                )
+            except ForgeError as exc:
+                if _is_pagination_truncation_error(exc):
+                    truncated = True
+                    missing_expected.append(exp_sha)
+                    continue
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated,
+                    commits_checked=len(compare_shas),
+                    unlinked_commits=unlinked,
+                    missing_expected_commits=missing_expected,
+                    pr_commits_verified=verified,
+                    sync_merges=sync_merges,
+                    default_branch=resolved_default_branch,
+                    error=f"GitHub 核验区间外基线落点 {exp_sha[:8]} 关联 PR 失败：{exc}",
+                )
+            if not any(isinstance(pr, Mapping) and _is_same_github_repo_pr(pr, repo, baseline_branch) for pr in exp_pulls):
+                missing_expected.append(exp_sha)
 
     exp_candidates: list[str] = []
     seen_exp: set[str] = set()
@@ -2686,7 +2773,7 @@ def inspect_gitlab_baseline_integrity(
                 status="unavailable",
                 error=f"GitLab compare 缺少 commits 列表（{repo}）",
             )
-        truncated = bool(compare_data.get("truncated") is True or len(raw_commits) >= GITLAB_COMPARE_MAX_COMMITS)
+        truncated = _gitlab_compare_is_truncated(compare_data, max_commits=GITLAB_COMPARE_MAX_COMMITS)
 
         for item in raw_commits:
             if isinstance(item, Mapping):
@@ -2718,14 +2805,14 @@ def inspect_gitlab_baseline_integrity(
                     truncated=truncated,
                     error=f"GitLab 反向祖先校验返回非法载荷（{repo}）",
                 )
-            if rev_data.get("compare_timeout") is True:
+            if _gitlab_compare_is_truncated(rev_data):
                 return _make_integrity_result(
                     repo=repo,
                     baseline_branch=baseline_branch,
                     anchor_sha=clean_anchor,
                     status="unavailable",
                     truncated=True,
-                    error=f"GitLab 反向祖先校验超时截断（{repo} {baseline_branch}）",
+                    error=f"GitLab 反向祖先校验超时、溢出或截断（{repo} {baseline_branch}）",
                 )
             if rev_data["commits"]:
                 anchor_ok = False
@@ -2856,6 +2943,47 @@ def inspect_gitlab_baseline_integrity(
             )
         if not is_anc:
             missing_expected.append(exp_sha)
+            continue
+        if sync_merges:
+            try:
+                exp_mrs = client.paginate_list(
+                    f"projects/{enc}/repository/commits/{_encode_ref(exp_sha)}/merge_requests?per_page=100",
+                    max_pages=max_pages,
+                )
+            except ForgeError as exc:
+                if _is_pagination_truncation_error(exc):
+                    truncated = True
+                    missing_expected.append(exp_sha)
+                    continue
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=truncated,
+                    commits_checked=len(compare_shas),
+                    unlinked_commits=unlinked,
+                    missing_expected_commits=missing_expected,
+                    pr_commits_verified=verified,
+                    sync_merges=sync_merges,
+                    default_branch=resolved_default_branch,
+                    error=f"GitLab 核验区间外基线落点 {exp_sha[:8]} 关联 MR 失败：{exc}",
+                )
+            exp_matched = any(
+                isinstance(mr, Mapping)
+                and str(mr.get("state") or "").strip().lower() == "merged"
+                and str(mr.get("target_branch") or "") == baseline_branch
+                and isinstance(mr.get("source_project_id"), int)
+                and not isinstance(mr.get("source_project_id"), bool)
+                and mr.get("source_project_id") > 0
+                and isinstance(mr.get("target_project_id"), int)
+                and not isinstance(mr.get("target_project_id"), bool)
+                and mr.get("target_project_id") > 0
+                and mr.get("source_project_id") == mr.get("target_project_id")
+                for mr in exp_mrs
+            )
+            if not exp_matched:
+                missing_expected.append(exp_sha)
 
     exp_candidates: list[str] = []
     seen_exp: set[str] = set()
@@ -3094,6 +3222,9 @@ def inspect_fake_baseline_integrity(
                 missing_expected.append(s)
                 continue
             if not any(_sha_matches(k, s) for k in reachable_extra):
+                missing_expected.append(s)
+                continue
+            if sync_merges and not any(_sha_matches(k, s) for k in merged_pr_shas_on_baseline):
                 missing_expected.append(s)
 
         all_known = known_pr_shas | extra_known | seen_commit_shas | reachable_extra

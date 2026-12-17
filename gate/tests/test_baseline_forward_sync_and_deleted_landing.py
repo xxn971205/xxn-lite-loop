@@ -1590,6 +1590,344 @@ class TestTE6AndTE7DeletedBaselineLandingAndSyncChain(unittest.TestCase):
                     self.assertEqual(after_iss["labels"], before_labels)
 
 
+class TestR1ReviewSecurityRegressions(unittest.TestCase):
+    """Regressions for R1 auditor (7 blockers) and verifier (rename+edit in full-tree mode)."""
+
+    def test_r1_1_leading_space_filename_not_normalized_away(self) -> None:
+        gh_repo = _MockGitRepo(GH_REPO)
+        a = gh_repo.add_commit(_sha("r1-1-gh-A"), [], {"base.txt": "0\n"})
+        s1 = gh_repo.add_commit(_sha("r1-1-gh-S1"), [a], {"base.txt": "0\n", "f": "same\n"})
+        m1 = gh_repo.add_commit(_sha("r1-1-gh-M1"), [a], {"base.txt": "0\n", "f": "same\n"})
+        h_evil = gh_repo.add_commit(_sha("r1-1-gh-H"), [s1, m1], {"base.txt": "0\n", "f": "same\n", " f": "evil\n"})
+        gh_repo.link_github_pr(s1, number=1, base_branch=BASELINE_GH)
+        gh_repo.set_branch("main", m1)
+        gh_repo.set_branch(BASELINE_GH, h_evil)
+        gh = GitHubForge(owner=OWNER, runner=gh_repo.github_runner(), retry_sleep=lambda _: None)
+        res_gh = gh.inspect_baseline_integrity(GH_REPO, BASELINE_GH, anchor_sha=a, expected_landed_commits=(s1,))
+        self.assertEqual(res_gh["status"], "mismatch", res_gh)
+
+        gl_repo = _MockGitRepo(GL_REPO)
+        ga = gl_repo.add_commit(_sha("r1-1-gl-A"), [], {"base.txt": "0\n"})
+        gs1 = gl_repo.add_commit(_sha("r1-1-gl-S1"), [ga], {"base.txt": "0\n", "f": "same\n"})
+        gm1 = gl_repo.add_commit(_sha("r1-1-gl-M1"), [ga], {"base.txt": "0\n", "f": "same\n"})
+        gh_e = gl_repo.add_commit(_sha("r1-1-gl-H"), [gs1, gm1], {"base.txt": "0\n", "f": "same\n", " f": "evil\n"})
+        gl_repo.link_gitlab_mr(gs1, iid=1, target_branch=BASELINE_GL)
+        gl_repo.set_branch("main", gm1)
+        gl_repo.set_branch(BASELINE_GL, gh_e)
+        gl = GitLabForge(owner=OWNER, pinned_token="tok", runner=gl_repo.gitlab_runner(), retry_sleep=lambda _: None)
+        res_gl = gl.inspect_baseline_integrity(GL_REPO, BASELINE_GL, anchor_sha=ga, expected_landed_commits=(gs1,))
+        self.assertEqual(res_gl["status"], "mismatch", res_gl)
+
+    def test_r1_2_rename_plus_edit_blocked_in_github_300_fallback_and_fakeforge(self) -> None:
+        base_lines = "\n".join(f"line {i}" for i in range(1, 101)) + "\n"
+        p1_lines = base_lines.replace("line 10\n", "line 10 edited by p1\n")
+        p2_lines = base_lines.replace("line 90\n", "line 90 edited by p2\n")
+
+        # (a) GitHub >=300 bulk update + bilateral rename+edit (a.txt->b.txt vs a.txt->c.txt)
+        gh_repo = _MockGitRepo(GH_REPO)
+        a = gh_repo.add_commit(_sha("r1-2-A"), [], {"a.txt": base_lines})
+        s1 = gh_repo.add_commit(_sha("r1-2-S1"), [a], {"b.txt": p1_lines})
+        bulk_m1 = {f"bulk_{i}.txt": f"v{i}\n" for i in range(305)}
+        bulk_m1["c.txt"] = p2_lines
+        m1 = gh_repo.add_commit(_sha("r1-2-M1"), [a], bulk_m1)
+        h_tree = dict(bulk_m1)
+        h_tree["b.txt"] = p1_lines
+        h = gh_repo.add_commit(_sha("r1-2-H"), [s1, m1], h_tree)
+        gh_repo.link_github_pr(s1, number=1, base_branch=BASELINE_GH)
+        gh_repo.set_branch("main", m1)
+        gh_repo.set_branch(BASELINE_GH, h)
+        # Simulate GitHub diff -M reporting renamed on B..P1 (a.txt -> b.txt)
+        gh_repo.compare_file_overrides[(m1, s1)] = [
+            {
+                "filename": "b.txt",
+                "previous_filename": "a.txt",
+                "status": "renamed",
+                "sha": _blob_sha(p1_lines.encode("utf-8")),
+            }
+        ]
+        gh = GitHubForge(owner=OWNER, runner=gh_repo.github_runner(), retry_sleep=lambda _: None)
+        res_gh_ren = gh.inspect_baseline_integrity(GH_REPO, BASELINE_GH, anchor_sha=a, expected_landed_commits=(s1,))
+        self.assertEqual(res_gh_ren["status"], "mismatch", res_gh_ren)
+
+        # (b) Even if B..P1 has no rename hint (capped >=300 on both sides) with rename+edit vs delete
+        gh_repo2 = _MockGitRepo(GH_REPO)
+        a2 = gh_repo2.add_commit(_sha("r1-2b-A"), [], {"a.txt": base_lines})
+        s1_2_tree = {f"sbulk_{i}.txt": f"s{i}\n" for i in range(305)}
+        s1_2_tree["b.txt"] = p1_lines
+        s1_2 = gh_repo2.add_commit(_sha("r1-2b-S1"), [a2], s1_2_tree)
+        m1_2_tree = {f"mbulk_{i}.txt": f"m{i}\n" for i in range(305)}
+        m1_2 = gh_repo2.add_commit(_sha("r1-2b-M1"), [a2], m1_2_tree)  # deletes a.txt
+        h_2_tree = {**s1_2_tree, **m1_2_tree}
+        h_2 = gh_repo2.add_commit(_sha("r1-2b-H"), [s1_2, m1_2], h_2_tree)
+        gh_repo2.link_github_pr(s1_2, number=2, base_branch=BASELINE_GH)
+        gh_repo2.set_branch("main", m1_2)
+        gh_repo2.set_branch(BASELINE_GH, h_2)
+        gh2 = GitHubForge(owner=OWNER, runner=gh_repo2.github_runner(), retry_sleep=lambda _: None)
+        res_gh2 = gh2.inspect_baseline_integrity(GH_REPO, BASELINE_GH, anchor_sha=a2, expected_landed_commits=(s1_2,))
+        self.assertEqual(res_gh2["status"], "mismatch", res_gh2)
+
+        # (c) FakeForge: bilateral rename+edit without explicit renames metadata MUST fail-closed
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            ff = FakeForge(store_path)
+            fa, fs1, fm1, fh = _sha("r1-2f-A"), _sha("r1-2f-S1"), _sha("r1-2f-M1"), _sha("r1-2f-H")
+            ff.data["repos"][GH_REPO] = {
+                "default_branch": "main",
+                "default_branch_head": fm1,
+                "ancestry": {fs1: [fa], fm1: [fa], fh: [fs1, fm1]},
+                "trees": {
+                    fa: {"a.txt": base_lines},
+                    fs1: {"b.txt": p1_lines},
+                    fm1: {"c.txt": p2_lines},
+                    fh: {"b.txt": p1_lines, "c.txt": p2_lines},
+                },
+                "extra_prs": [
+                    {
+                        "pr": f"{GH_REPO}#1",
+                        "repo": GH_REPO,
+                        "head": fs1,
+                        "head_branch": "loopwork/s1",
+                        "base_branch": BASELINE_GH,
+                        "state": "merged",
+                        "merged": True,
+                        "landed_sha": fs1,
+                        "baseline_tip_sha": fs1,
+                    }
+                ],
+                "baselines": {
+                    BASELINE_GH: {
+                        "head": fh,
+                        "commits": [
+                            {"sha": fs1},
+                            {"sha": fm1},
+                            {"sha": fh},
+                        ],
+                    }
+                },
+            }
+            ff.save()
+            res_ff = ff.inspect_baseline_integrity(GH_REPO, BASELINE_GH, anchor_sha=fa, expected_landed_commits=(fs1,))
+            self.assertEqual(res_ff["status"], "mismatch", res_ff)
+            self.assertIn(fs1, res_ff["pr_commits_verified"])
+
+    def test_r1_3_out_of_compare_expected_landed_requires_pr_linkage_under_sync(self) -> None:
+        # GitHub: anchor_sha is ancestor of H, NOT in compare_shas, NOT linked to baseline PR -> rejected!
+        gh_repo = _MockGitRepo(GH_REPO)
+        a = gh_repo.add_commit(_sha("r1-3-gh-A"), [], {"a.txt": "0\n"})
+        s1 = gh_repo.add_commit(_sha("r1-3-gh-S1"), [a], {"a.txt": "0\n", "s.txt": "1\n"})
+        m1 = gh_repo.add_commit(_sha("r1-3-gh-M1"), [a], {"a.txt": "0\n", "m.txt": "2\n"})
+        h = gh_repo.add_commit(_sha("r1-3-gh-H"), [s1, m1], {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"})
+        gh_repo.link_github_pr(s1, number=1, base_branch=BASELINE_GH)
+        gh_repo.set_branch("main", m1)
+        gh_repo.set_branch(BASELINE_GH, h)
+        gh = GitHubForge(owner=OWNER, runner=gh_repo.github_runner(), retry_sleep=lambda _: None)
+        res_gh = gh.inspect_baseline_integrity(GH_REPO, BASELINE_GH, anchor_sha=a, expected_landed_commits=(s1, a))
+        self.assertEqual(res_gh["status"], "mismatch", res_gh)
+        self.assertIn(a, res_gh["missing_expected_commits"])
+
+        # GitLab: same unlinked anchor in expected_landed_commits -> rejected!
+        gl_repo = _MockGitRepo(GL_REPO)
+        ga = gl_repo.add_commit(_sha("r1-3-gl-A"), [], {"a.txt": "0\n"})
+        gs1 = gl_repo.add_commit(_sha("r1-3-gl-S1"), [ga], {"a.txt": "0\n", "s.txt": "1\n"})
+        gm1 = gl_repo.add_commit(_sha("r1-3-gl-M1"), [ga], {"a.txt": "0\n", "m.txt": "2\n"})
+        gh_l = gl_repo.add_commit(_sha("r1-3-gl-H"), [gs1, gm1], {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"})
+        gl_repo.link_gitlab_mr(gs1, iid=1, target_branch=BASELINE_GL)
+        gl_repo.set_branch("main", gm1)
+        gl_repo.set_branch(BASELINE_GL, gh_l)
+        gl = GitLabForge(owner=OWNER, pinned_token="tok", runner=gl_repo.gitlab_runner(), retry_sleep=lambda _: None)
+        res_gl = gl.inspect_baseline_integrity(GL_REPO, BASELINE_GL, anchor_sha=ga, expected_landed_commits=(gs1, ga))
+        self.assertEqual(res_gl["status"], "mismatch", res_gl)
+        self.assertIn(ga, res_gl["missing_expected_commits"])
+
+        # FakeForge: unlinked reachable_extra in expected_landed_commits under sync -> rejected!
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            ff = FakeForge(store_path)
+            fa, fs1, fm1, fh = _sha("r1-3-f-A"), _sha("r1-3-f-S1"), _sha("r1-3-f-M1"), _sha("r1-3-f-H")
+            ff.data["repos"][GH_REPO] = {
+                "default_branch": "main",
+                "default_branch_head": fm1,
+                "ancestry": {fs1: [fa], fm1: [fa], fh: [fs1, fm1]},
+                "trees": {
+                    fa: {"a.txt": "0\n"},
+                    fs1: {"a.txt": "0\n", "s.txt": "1\n"},
+                    fm1: {"a.txt": "0\n", "m.txt": "2\n"},
+                    fh: {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"},
+                },
+                "extra_prs": [
+                    {
+                        "pr": f"{GH_REPO}#1",
+                        "repo": GH_REPO,
+                        "head": fs1,
+                        "head_branch": "loopwork/s1",
+                        "base_branch": BASELINE_GH,
+                        "state": "merged",
+                        "merged": True,
+                        "landed_sha": fs1,
+                        "baseline_tip_sha": fs1,
+                    }
+                ],
+                "baselines": {
+                    BASELINE_GH: {
+                        "head": fh,
+                        "reachable_commits": [fa],
+                        "commits": [
+                            {"sha": fs1},
+                            {"sha": fm1},
+                            {"sha": fh},
+                        ],
+                    }
+                },
+            }
+            ff.save()
+            res_ff = ff.inspect_baseline_integrity(GH_REPO, BASELINE_GH, anchor_sha=fa, expected_landed_commits=(fs1, fa))
+            self.assertEqual(res_ff["status"], "mismatch", res_ff)
+            self.assertIn(fa, res_ff["missing_expected_commits"])
+            self.assertIn(fs1, res_ff["pr_commits_verified"])
+
+    def test_r1_4_and_5_gitlab_overflow_flags_and_missing_source_project_id(self) -> None:
+        gl_repo = _MockGitRepo(GL_REPO)
+        a = gl_repo.add_commit(_sha("r1-4-A"), [], {"a.txt": "0\n"})
+        s1 = gl_repo.add_commit(_sha("r1-4-S1"), [a], {"a.txt": "0\n", "s.txt": "1\n"})
+        m1 = gl_repo.add_commit(_sha("r1-4-M1"), [a], {"a.txt": "0\n", "m.txt": "2\n"})
+        h = gl_repo.add_commit(_sha("r1-4-H"), [s1, m1], {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"})
+        gl_repo.link_gitlab_mr(s1, iid=1, target_branch=BASELINE_GL)
+        gl_repo.set_branch("main", m1)
+        gl_repo.set_branch(BASELINE_GL, h)
+        # R1 #4: overflow=True on forward anchor compare / reverse anchor compare / P1...P2 compare
+        for mode, extra_key in (
+            ("forward_overflow", (a, h)),
+            ("reverse_overflow", (h, a)),
+            ("upstream_overflow", (s1, m1)),
+        ):
+            with self.subTest(overflow_mode=mode):
+                gl_repo.compare_extra_fields.clear()
+                gl_repo.compare_extra_fields[extra_key] = {"overflow": True}
+                gl = GitLabForge(owner=OWNER, pinned_token="tok", runner=gl_repo.gitlab_runner(), retry_sleep=lambda _: None)
+                res = gl.inspect_baseline_integrity(GL_REPO, BASELINE_GL, anchor_sha=a, expected_landed_commits=(s1,))
+                self.assertNotEqual(res["status"], "ok", res)
+                self.assertTrue(res["truncated"], res)
+        gl_repo.compare_extra_fields.clear()
+
+        # R1 #5: GitLab FF mainline fallback with source_project_id=None MUST reject!
+        gl_ff = _MockGitRepo(GL_REPO)
+        fa = gl_ff.add_commit(_sha("r1-5-A"), [], {"a.txt": "0\n"})
+        fs1 = gl_ff.add_commit(_sha("r1-5-S1"), [fa], {"a.txt": "0\n", "s.txt": "1\n"})
+        fm1 = gl_ff.add_commit(_sha("r1-5-M1"), [fa], {"a.txt": "0\n", "m.txt": "2\n"})
+        fh = gl_ff.add_commit(_sha("r1-5-H"), [fs1, fm1], {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"})
+        gl_ff.link_gitlab_mr(fs1, iid=1, target_branch=BASELINE_GL)
+        gl_ff.commit_prs.setdefault(fm1, []).append({
+            "iid": 88,
+            "state": "merged",
+            "source_branch": "feature/deleted-fork",
+            "target_branch": "main",
+            "source_project_id": None,
+            "target_project_id": gl_ff.project_id,
+        })
+        gl_ff.set_branch("main", fh)  # FF landed
+        gl_ff.set_branch(BASELINE_GL, fh)
+        gl2 = GitLabForge(owner=OWNER, pinned_token="tok", runner=gl_ff.gitlab_runner(), retry_sleep=lambda _: None)
+        res_ff = gl2.inspect_baseline_integrity(GL_REPO, BASELINE_GL, anchor_sha=fa, expected_landed_commits=(fs1,))
+        self.assertEqual(res_ff["status"], "mismatch", res_ff)
+
+    def test_r1_6_confirm_targets_not_overridden_by_witness_and_r1_7_fakeforge_anchor_check(self) -> None:
+        # R1 #6: ask has NO targets, confirm explicitly carries stage tip S, local witness has sync tip H -> MUST NOT promote to H!
+        gh_repo = _MockGitRepo(GH_REPO)
+        ga = gh_repo.add_commit(_sha("r1-6-A"), [], {"a.txt": "0\n"})
+        gs1 = gh_repo.add_commit(_sha("r1-6-S1"), [ga], {"a.txt": "0\n", "s.txt": "1\n"})
+        gm1 = gh_repo.add_commit(_sha("r1-6-M1"), [ga], {"a.txt": "0\n", "m.txt": "2\n"})
+        gh_h = gh_repo.add_commit(_sha("r1-6-H"), [gs1, gm1], {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"})
+        gl_main = gh_repo.add_commit(_sha("r1-6-Lmain"), [gm1, gh_h], {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"})
+        gh_repo.link_github_pr(gs1, number=41, base_branch=BASELINE_GH)
+        gh_repo.set_branch("main", gl_main)
+        gh_repo.mainline_prs.append({
+            "number": 99,
+            "state": "closed",
+            "merged_at": "2026-01-01T00:06:00Z",
+            "merge_commit_sha": gl_main,
+            "base": {"ref": "main", "repo": {"full_name": GH_REPO}},
+            "head": {"ref": BASELINE_GH, "sha": gh_h, "repo": {"full_name": GH_REPO}},
+        })
+        gh_forge = GitHubForge(owner=OWNER, runner=gh_repo.github_runner(), retry_sleep=lambda _: None)
+        helper = TestTE6AndTE7DeletedBaselineLandingAndSyncChain()
+        with tempfile.TemporaryDirectory() as tmp:
+            w_store = MergeWitnessStore(fallback_dir=Path(tmp))
+            w_store.save(
+                f"{GH_REPO}#1",
+                f"mainline:{GH_REPO}",
+                repo=GH_REPO,
+                pr_id=f"{GH_REPO}#99",
+                head=gh_h,
+                base_branch="main",
+                confirm_cid=10,
+                confirm_key="confirm:ask:合并主分支:mainline:p1:r1",
+                expected_head=gh_h,
+                expected_base_branch="main",
+                merged_at="2026-01-01T00:06:00Z",
+            )
+            iss_conf_override = helper._seed_issue_with_stage_and_mainline_confirm(
+                repo=GH_REPO,
+                baseline=BASELINE_GH,
+                anchor=ga,
+                stage_landed=gs1,
+                stage_tip=gs1,
+                stage_pr_id=f"{GH_REPO}#41",
+                ask_targets=None,
+                confirm_targets={GH_REPO: {"base_branch": "main", "head": gs1}},
+                delegate_merge=False,
+            )
+            with mock.patch.object(gh_forge, "get_pr", return_value=iss_conf_override["prs"]["3.1#1"]):
+                hyd = hydrate_issue_prs(gh_forge, iss_conf_override, OWNER, witness_store=w_store, force_mainline_check=True)
+            self.assertFalse(hyd["mainline_status"]["verified"], hyd["mainline_status"])
+            self.assertEqual(hyd["mainline_evidence"][GH_REPO]["expected_baseline_tip"], gs1)
+            self.assertIsNone(_verified_deleted_baseline_target_ref(hyd, GH_REPO))
+
+        # R1 #7: FakeForge forward sync MUST reject when anchor_sha is unrelated / unreachable from effective tip!
+        with tempfile.TemporaryDirectory() as tmp:
+            store_path = Path(tmp) / "store.json"
+            ff = FakeForge(store_path)
+            fa, fs1, fm1, fh = _sha("r1-7-A"), _sha("r1-7-S1"), _sha("r1-7-M1"), _sha("r1-7-H")
+            bogus_anchor = _sha("r1-7-BOGUS-ANCHOR")
+            ff.data["repos"][GH_REPO] = {
+                "default_branch": "main",
+                "default_branch_head": fm1,
+                "ancestry": {fs1: [fa], fm1: [fa], fh: [fs1, fm1]},
+                "trees": {
+                    fa: {"a.txt": "0\n"},
+                    fs1: {"a.txt": "0\n", "s.txt": "1\n"},
+                    fm1: {"a.txt": "0\n", "m.txt": "2\n"},
+                    fh: {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"},
+                },
+                "extra_prs": [
+                    {
+                        "pr": f"{GH_REPO}#1",
+                        "repo": GH_REPO,
+                        "head": fs1,
+                        "head_branch": "loopwork/s1",
+                        "base_branch": BASELINE_GH,
+                        "state": "merged",
+                        "merged": True,
+                        "landed_sha": fs1,
+                        "baseline_tip_sha": fs1,
+                    }
+                ],
+                "baselines": {
+                    BASELINE_GH: {
+                        "head": fh,
+                        "commits": [
+                            {"sha": fs1},
+                            {"sha": fm1},
+                            {"sha": fh},
+                        ],
+                    }
+                },
+            }
+            ff.save()
+            res_bogus = ff.inspect_baseline_integrity(GH_REPO, BASELINE_GH, anchor_sha=bogus_anchor, expected_landed_commits=(fs1,))
+            self.assertEqual(res_bogus["status"], "mismatch", res_bogus)
+            self.assertIn(fs1, res_bogus["pr_commits_verified"])
+
+
 def fold_issue_from(issue: dict[str, Any], owner: str) -> Any:
     from xxn_lite_loop.engine import fold_issue
     return fold_issue(issue, owner)

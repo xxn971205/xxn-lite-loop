@@ -16,7 +16,6 @@ from typing import Any
 from .baseline_integrity import collect_issue_anchors
 from .baseline_probe import _clean_sha, _is_full_sha40, _parse_iso_tz
 from .engine import (
-    MAINLINE_ASK_KEY_RE,
     FoldedIssue,
     UnitAttempt,
     compute_branch_lineage,
@@ -865,31 +864,31 @@ def _resolve_locked_mainline_target(
 ) -> tuple[str | None, str | None]:
     """Resolve authorized `(locked_base, locked_head)` for `repo` from mainline confirm targets or local witness."""
     accepted = latest_valid_mainline_confirm(folded)
-    if accepted is not None:
-        ask_rec, conf_rec = accepted
-        ask_targets = ask_rec.get("targets")
-        if ask_targets is not None:
-            if not is_valid_mainline_targets(ask_targets):
-                return None, None
-            conf_targets = conf_rec.get("targets")
-            if conf_rec.get("delegate_merge") is True:
-                if not is_valid_mainline_targets(conf_targets) or conf_targets != ask_targets:
-                    return None, None
-            elif conf_targets is not None:
-                if not is_valid_mainline_targets(conf_targets) or conf_targets != ask_targets:
-                    return None, None
-            repo_spec = ask_targets.get(repo)
-            if isinstance(repo_spec, Mapping):
-                lb = str(repo_spec.get("base_branch") or "").strip()
-                lh = _clean_sha(repo_spec.get("head"))
-                if lb and _is_full_sha40(lh):
-                    return lb, lh
-            return None, None
-
-    # Fallback: unvoided local MergeWitnessStore (`mainline:<repo>`) strictly bound to the latest valid mainline confirm.
     if accepted is None:
         return None, None
-    _, conf_rec = accepted
+    ask_rec, conf_rec = accepted
+    ask_targets = ask_rec.get("targets")
+    conf_targets = conf_rec.get("targets")
+    if ask_targets is not None:
+        if not is_valid_mainline_targets(ask_targets):
+            return None, None
+        if conf_rec.get("delegate_merge") is True:
+            if not is_valid_mainline_targets(conf_targets) or conf_targets != ask_targets:
+                return None, None
+        elif conf_targets is not None:
+            if not is_valid_mainline_targets(conf_targets) or conf_targets != ask_targets:
+                return None, None
+        repo_spec = ask_targets.get(repo)
+        if isinstance(repo_spec, Mapping):
+            lb = str(repo_spec.get("base_branch") or "").strip()
+            lh = _clean_sha(repo_spec.get("head"))
+            if lb and _is_full_sha40(lh):
+                return lb, lh
+        return None, None
+    if conf_targets is not None:
+        return None, None
+
+    # Fallback: unvoided local MergeWitnessStore (`mainline:<repo>`) strictly bound to the latest valid mainline confirm.
     conf_cid = folded.comment_id_by_key.get(str(conf_rec.get("key") or ""), -1)
     ml_witness = w_store.load(issue_ref, f"mainline:{repo}")
     if not isinstance(ml_witness, Mapping):
@@ -1240,9 +1239,11 @@ def _hydrate_mainline_landing(
         repo_verified = bool(res.get("verified") is True)
         repo_err = str(res.get("error") or "")
         default_br = str(res.get("default_branch") or "").strip()
+        evidence_expected_tip = res.get("expected_baseline_tip")
         if promoted_locked_base is not None and default_br != promoted_locked_base:
             repo_verified = False
             repo_err = f"仓库 {repo} 锁定主干分支 {promoted_locked_base!r} 与远端默认分支 {default_br!r} 不一致（fail-closed）"
+            evidence_expected_tip = stage_baseline_tip
         if not participants:
             repo_verified = False
             repo_err = "有效路线缺少已合入的参与交付仓库，无法证明主干落盘（fail-closed）"
@@ -1285,7 +1286,7 @@ def _hydrate_mainline_landing(
             "baseline_tip": res.get("baseline_tip"),
             "anchor_sha": res.get("anchor_sha"),
             "stage_baseline_tip": stage_baseline_tip,
-            "expected_baseline_tip": res.get("expected_baseline_tip"),
+            "expected_baseline_tip": evidence_expected_tip,
             "required_stage_commits": list(res.get("required_stage_commits") or req_commits),
             "latest_stage_merged_at": res.get("latest_stage_merged_at") or latest_stage_merged_at,
             "baseline_covers_required": bool(res.get("baseline_covers_required")),
