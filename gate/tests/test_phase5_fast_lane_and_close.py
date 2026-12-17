@@ -122,7 +122,7 @@ class TestD41TierPlanPresetsAndLayering(unittest.TestCase):
         )
         self.assertEqual(
             zhixing["confirm"],
-            {"承接": "关", "需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+            {"承接": "关", "需求设计": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
         )
         self.assertIs(zhixing["retro"], False)
         self.assertIs(zhixing["prod_verify"], False)

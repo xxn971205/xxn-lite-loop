@@ -132,13 +132,13 @@ def _filter_orphan_unit_records(folded: FoldedIssue) -> list[dict[str, Any]]:
 
 def _validate_pass4a_rulings(folded: FoldedIssue) -> None:
     """Pass 4a: I3 fold-time validation of ruling outcomes against '裁决能交什么'."""
-    for rec in folded.records:
+    for r_idx, rec in enumerate(folded.records):
         if rec["kind"] != "ruling":
             continue
         ru_id = rec.get("stage") or ""
         if not ru_id.startswith("裁决:"):
             continue
-        policy = ruling_policy_for_unit(folded, ru_id)
+        policy = ruling_policy_for_unit(folded, ru_id, at_idx=r_idx - 1)
         outcome = rec.get("outcome")
         r_cid = folded.comment_id_by_key.get(rec["key"], -1)
         r_url = folded.comment_url_by_key.get(rec["key"], "")

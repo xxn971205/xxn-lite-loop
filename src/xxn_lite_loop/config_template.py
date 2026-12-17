@@ -80,7 +80,7 @@ def render_config_template(scope: str = "personal") -> str:
     ]
 
     if "confirm" in expected_keys:
-        lines.append("# 确认节点开关（可选：开 / 关；合并主分支不可设为关）")
+        lines.append("# 确认节点开关（可选：开 / 关；阶段 2 统一由「需求设计」一并确认设计与测试期望；合并主分支不可设为关）")
         lines.append("confirm:")
         for node, default_val in DEFAULT_CONFIRM.items():
             lines.append(f"  {node}: {_yaml_scalar(default_val)}")

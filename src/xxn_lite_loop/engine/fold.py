@@ -9,7 +9,6 @@ from ..schema import (
     CLAIM_KEY_RE,
     CorruptedRecord,
     DESIGN_RECONFIRM_ASK_KEY_RE,
-    DESIGN_RECONFIRM_AUTO_KEY_RE,
     DOWNGRADE_ASK_KEY_RE,
     MERGE_ASK_KEY_RE,
     MERGE_AUTO_CONFIRM_KEY_RE,
@@ -39,7 +38,6 @@ from .state import (
     REVIEW_KEY_RE,
     UnitAttempt,
     _design_hash_of,
-    _entry_stage_group,
     _extract_comment_human_body,
     _is_plan_effective,
     _problem_pid_from_ruling_trigger,
@@ -49,11 +47,11 @@ from .state import (
     _unit_record_target_brief,
     _valid_patrols_for_attempt,
     effective_plan_tier,
-    first_delivery_stage_id,
     is_retro_on,
     collect_merge_evidence_errors,
 )
 from .policies import (
+    _recompute_design_baseline_state,
     _review_limit_trigger_key,
     evaluate_reviews_against_limit,
     review_limit_exceeded,
@@ -658,14 +656,6 @@ def _fold_clean_records(
                 if u_id not in lst:
                     lst.append(u_id)
 
-    def _lock_confirmed_design(node_name: str, target_design: dict[str, Any], at_idx: int) -> None:
-        if node_name in {"需求设计", "both"}:
-            folded.confirmed_design_hash = _design_hash_of(target_design)
-        if node_name in {"测试期望", "both"}:
-            folded.confirmed_te_hash = _te_hash_of(target_design)
-        folded.design_baseline_established = True
-        folded.design_confirmed_at_idx = at_idx
-
     def _check_delivery_late(kind_name: str, delivery_idx: int, u_id: str, att_n: int) -> bool:
         if precomputed_late is not None:
             return (u_id, att_n) in precomputed_late
@@ -764,10 +754,6 @@ def _fold_clean_records(
             for r_stage in rec.get("redo") or []:
                 folded.redo_cutoff[r_stage] = max(folded.redo_cutoff.get(r_stage, -1), eff_idx)
                 folded.redo_plan_version[r_stage] = int(rec["version"])
-                if r_stage == "2":
-                    folded.confirmed_design_hash = None
-                    folded.confirmed_te_hash = None
-                    folded.design_baseline_established = False
                 if r_stage == "4":
                     folded.problems.clear()
                     problem_events.clear()
@@ -963,9 +949,6 @@ def _fold_clean_records(
                 _ensure_attempt(stage, attempt, idx).asks[key] = rec
         elif kind == "confirm":
             folded.confirms.append(rec)
-            eff_plan_now = folded.plan_effective_at(idx)
-            plan_sids_now = {str(s.get("id", "")) for s in (eff_plan_now.get("stages") or [])} if eff_plan_now else set()
-            first_deliv_now = first_delivery_stage_id(eff_plan_now)
 
             for rkey in refs:
                 if rkey in folded.asks:
@@ -985,53 +968,22 @@ def _fold_clean_records(
                         prob_pid = _problem_pid_from_ruling_trigger(folded, trig_key)
                         if prob_pid is not None:
                             problem_events.append(((cid, 0), "confirm_triage", (idx, prob_pid, choice, rec)))
-                    # R5-R11: Lock confirmed design / TE hashes on approval
-                    if rec.get("decision") == "同意":
-                        m_dr = DESIGN_RECONFIRM_ASK_KEY_RE.match(rkey)
-                        if m_dr:
-                            node_n, dkey = m_dr.group(1), m_dr.group(2)
-                            target_d = folded.by_key.get(dkey) or folded.design
-                            if target_d is not None:
-                                _lock_confirmed_design(node_n, target_d, idx)
-                        elif rkey.startswith("ask:需求设计:2#") and folded.design is not None:
-                            _lock_confirmed_design("需求设计", folded.design, idx)
-                        elif rkey.startswith("ask:测试期望:2#") and folded.design is not None:
-                            _lock_confirmed_design("测试期望", folded.design, idx)
-                        else:
-                            m_ent = ENTRY_ASK_RE.match(rkey)
-                            if m_ent and "2" not in plan_sids_now and first_deliv_now is not None:
-                                if m_ent.group(1) in _entry_stage_group(first_deliv_now, eff_plan_now):
-                                    if not folded.design_baseline_established and folded.design is not None:
-                                        _lock_confirmed_design("both", folded.design, idx)
 
             if rec.get("by") == "偏好" and key.startswith("confirm:自动:"):
                 m_mac = MERGE_AUTO_CONFIRM_KEY_RE.match(key)
-                m_dra = DESIGN_RECONFIRM_AUTO_KEY_RE.match(key)
                 if m_mac:
                     ua_str, ptok, h8 = m_mac.group(1), m_mac.group(2), m_mac.group(3)
                     u_part, a_part = ua_str.rsplit("#", 1)
                     if a_part.isdigit():
                         _ensure_attempt(u_part, int(a_part), idx).merge_auto_confirms[(ptok, h8)] = rec
-                elif m_dra:
-                    node_n, dkey = m_dra.group(1), m_dra.group(2)
-                    target_d = folded.by_key.get(dkey) or folded.design
-                    if target_d is not None and rec.get("decision") == "同意":
-                        _lock_confirmed_design(node_n, target_d, idx)
                 else:
                     rest = key.split("confirm:自动:", 1)[1]
                     if ":" in rest:
                         node_name, target_part = rest.split(":", 1)
-                        if target_part.startswith("ask:入口:"):
-                            if node_name == "确认开工" and "2" not in plan_sids_now and rec.get("decision") == "同意":
-                                if not folded.design_baseline_established and folded.design is not None:
-                                    _lock_confirmed_design("both", folded.design, idx)
-                        elif "#" in target_part:
+                        if not target_part.startswith("ask:入口:") and "#" in target_part:
                             u_part, a_part = target_part.rsplit("#", 1)
                             if a_part.isdigit():
                                 _ensure_attempt(u_part, int(a_part), idx).auto_confirms[node_name] = rec
-                                if u_part == "2" and rec.get("decision") == "同意" and folded.design is not None:
-                                    if node_name in {"需求设计", "测试期望"}:
-                                        _lock_confirmed_design(node_name, folded.design, idx)
 
     if invalid_claim_keys:
         clean_after_claims = [r for r in records if r["key"] not in invalid_claim_keys]
@@ -1072,6 +1024,8 @@ def _fold_clean_records(
             )
         ]
         _refresh_latest_valid_design()
+
+    _recompute_design_baseline_state(folded)
 
     if as_of_max_cid is None:
         _validate_pass4a_rulings(folded)

@@ -24,30 +24,344 @@ from .state import (
     RULING_UNIT_OPTIONS, RULING_UNRECOGNIZED_OPTIONS, UnitAttempt,
     _design_hash_of, _latest_ruling_for_parent, _problem_pid_from_ruling_trigger,
     _ruling_unit_parent, _te_hash_of, _unit_has_delivery, _valid_patrols_for_attempt,
-    all_unstopped_briefs, is_confirm_node_off,
+    all_unstopped_briefs, compute_branch_lineage, is_confirm_node_off,
     is_merge_unit, is_session_running,
     is_valid_issue_baseline_branch,
     unit_confirm_nodes,
 )
 
+
+def _plan_effective_up_to(folded: FoldedIssue, at_idx: int) -> dict[str, Any] | None:
+    """Return the latest effective plan with `eff_idx <= at_idx` without falling back to future plans."""
+    chosen: dict[str, Any] | None = None
+    for eff_idx, pl in folded.plans:
+        if eff_idx <= at_idx:
+            chosen = pl
+    return chosen
+
+
+def _record_unit_attempt(rec: Mapping[str, Any]) -> tuple[str, int]:
+    stage = str(rec.get("stage") or "")
+    attempt = rec.get("attempt")
+    if stage and attempt is not None and not isinstance(attempt, bool):
+        try:
+            return stage, int(attempt)
+        except (ValueError, TypeError):
+            pass
+    key = str(rec.get("key") or "")
+    if key.startswith("brief:"):
+        m = BRIEF_KEY_RE.fullmatch(key)
+        if m:
+            return m.group(1), int(m.group(2))
+    return stage, 0
+
+
+def _is_confirm_approved(rec: Mapping[str, Any] | None) -> bool:
+    return bool(
+        rec
+        and (
+            rec.get("decision") == "同意"
+            or rec.get("choice") in {"同意", "通过", "同意降档"}
+        )
+    )
+
+
+def _is_confirm_actor_allowed(
+    folded: FoldedIssue,
+    rec: Mapping[str, Any],
+    node: str,
+    *,
+    plan: dict[str, Any] | None = None,
+) -> bool:
+    by = rec.get("by")
+    if by != "偏好":
+        return by in {"用户", "模拟用户"}
+    if node == "合并主分支":
+        return False
+    eff_plan = plan
+    if eff_plan is None:
+        r_idx = folded.record_index.get(str(rec.get("key") or ""), -1)
+        eff_plan = _plan_effective_up_to(folded, r_idx) if r_idx >= 0 else None
+    return is_confirm_node_off(eff_plan, node)
+
+
+def _confirm_associated_asks(folded: FoldedIssue, rec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    refs: list[str] = [r for r in (rec.get("refs") or []) if isinstance(r, str)]
+    key = str(rec.get("key") or "")
+    if rec.get("kind") == "confirm" and key.startswith("confirm:"):
+        refs.append(key[len("confirm:") :])
+    asks: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    prefix = f"{folded.ref}:"
+    for ref in refs:
+        local_ref = ref[len(prefix) :] if ref.startswith(prefix) else ref
+        if local_ref in seen:
+            continue
+        ask = folded.by_key.get(local_ref)
+        if ask and ask.get("kind") == "ask":
+            seen.add(local_ref)
+            asks.append(ask)
+    return asks
+
+
+def _record_confirm_text(folded: FoldedIssue, rec: Mapping[str, Any]) -> str:
+    parts = [str(rec.get(field) or "") for field in ("key", "topic", "node")]
+    parts.extend(str(ref) for ref in (rec.get("refs") or []))
+    for ask in _confirm_associated_asks(folded, rec):
+        for field in ("key", "topic", "node"):
+            if ask.get(field):
+                parts.append(str(ask.get(field)))
+    return " ".join(parts)
+
+
+def has_legacy_te_split(
+    folded: FoldedIssue,
+    *,
+    cutoff_idx: int = -1,
+    until_idx: int | None = None,
+    design_ver: str | int | None = None,
+    attempt: int | None = None,
+) -> bool:
+    """Detect legacy split '测试期望' ask/confirm records in the active scope (mirrors indep_checker._has_legacy_te_split)."""
+    ver_pat = (
+        re.compile(rf"design:v{re.escape(str(design_ver))}(?!\d)")
+        if design_ver is not None
+        else None
+    )
+    for idx, rec in enumerate(folded.records):
+        if idx <= cutoff_idx or (until_idx is not None and idx > until_idx):
+            continue
+        kind = rec.get("kind")
+        if kind not in {"ask", "confirm"}:
+            continue
+        if kind == "confirm" and not _is_confirm_actor_allowed(folded, rec, "测试期望"):
+            continue
+        text = _record_confirm_text(folded, rec)
+        node = next((n for n in ("需求设计", "测试期望", "确认开工") if n in text), None)
+        if node != "测试期望":
+            continue
+        if ver_pat is not None:
+            if ver_pat.search(text):
+                return True
+        elif attempt is not None:
+            if not re.search(r"design:v\d+", text) and _record_unit_attempt(rec) == ("2", attempt):
+                return True
+    return False
+
+
+def effective_unit_confirm_nodes(
+    folded: FoldedIssue,
+    plan: dict[str, Any] | None,
+    unit_id: str,
+    att: UnitAttempt | None,
+) -> list[str]:
+    """Return active confirm nodes for `unit_id`, appending legacy '测试期望' iff split records exist on stage 2."""
+    nodes = list(unit_confirm_nodes(plan, unit_id))
+    if unit_id == "2" and att is not None:
+        brief_idx = (
+            folded.record_index.get(att.brief["key"], att.first_idx)
+            if att.brief is not None
+            else att.first_idx
+        )
+        scope_cutoff = max(folded.cutoff_for("2"), brief_idx)
+        if has_legacy_te_split(folded, cutoff_idx=scope_cutoff, attempt=att.attempt):
+            nodes.append("测试期望")
+    return nodes
+
+
+def _find_direct_confirm_for_node(
+    folded: FoldedIssue,
+    unit_id: str,
+    att: UnitAttempt,
+    node: str,
+    plan_to_use: dict[str, Any] | None,
+    *,
+    basis_idx: int,
+) -> dict[str, Any] | None:
+    """Match direct unit confirm records (with or without referenced ask) aligned with indep_checker._confirm_node."""
+    node_off = is_confirm_node_off(plan_to_use, node)
+    allowed_by = {"偏好"} if (node_off and node != "合并主分支") else {"用户", "模拟用户"}
+    for c_idx in range(len(folded.records) - 1, -1, -1):
+        if basis_idx >= 0 and c_idx < basis_idx:
+            break
+        rec = folded.records[c_idx]
+        if rec.get("kind") != "confirm":
+            continue
+        if rec.get("by") not in allowed_by:
+            continue
+        if rec.get("decision") != "同意" and rec.get("choice") not in {"同意", "通过"}:
+            continue
+        if _record_unit_attempt(rec) != (unit_id, att.attempt):
+            continue
+        key_s = str(rec.get("key") or "")
+        matching = (
+            node in key_s
+            or rec.get("topic") == node
+            or rec.get("node") == node
+        )
+        if not matching:
+            for ask in _confirm_associated_asks(folded, rec):
+                if ask.get("topic") == node and _record_unit_attempt(ask) == (unit_id, att.attempt):
+                    matching = True
+                    break
+        if matching:
+            return rec
+    return None
+
+
+def _recompute_design_baseline_state(folded: FoldedIssue) -> None:
+    """Whole-snapshot design baseline recomputation isomorphic to indep_checker._design_state_detail."""
+    folded.confirmed_design_hash = None
+    folded.confirmed_te_hash = None
+    folded.confirmed_design_cid = 0
+    folded.confirmed_te_cid = 0
+    folded.design_baseline_established = False
+    folded.design_confirmed_at_idx = -1
+
+    designs: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, rec in enumerate(folded.records):
+        if rec.get("kind") != "design":
+            continue
+        if rec.get("by") == "阶段":
+            st = str(rec.get("stage") or "")
+            att_n = rec.get("attempt")
+            ua = (folded.unit_attempts.get(st) or {}).get(att_n) if (st and att_n is not None) else None
+            if ua is not None and ua.late_delivery:
+                continue
+        cid = folded.comment_id_by_key.get(rec["key"], -1)
+        designs.append((idx, cid, rec))
+    if not designs:
+        return
+
+    stages = [
+        str(x.get("id"))
+        for x in ((folded.plan or {}).get("stages") or [])
+        if isinstance(x, dict)
+    ]
+    cutoff_idx = folded.cutoff_for("2") if "2" in stages else -1
+    stage2_atts = folded.unit_attempts.get("2") or {}
+
+    for c_idx, c in enumerate(folded.records):
+        if c.get("kind") != "confirm":
+            continue
+        if not _is_confirm_approved(c) or c_idx <= cutoff_idx:
+            continue
+        asks = _confirm_associated_asks(folded, c)
+        if any(folded.record_index.get(a["key"], -1) <= cutoff_idx for a in asks):
+            continue
+        text = _record_confirm_text(folded, c)
+        node = next((n for n in ("需求设计", "测试期望", "确认开工") if n in text), None)
+        if not node or not _is_confirm_actor_allowed(folded, c, node):
+            continue
+        stage, attempt = _record_unit_attempt(c)
+        match = re.search(r"design:v(\d+)", text)
+        design_ver: str | None = None
+        session2_brief_idx = -1
+        target: tuple[int, int, dict[str, Any]] | None = None
+        if match:
+            design_ver = match.group(1)
+            target_key = f"design:v{design_ver}"
+            target = next(
+                (item for item in designs if item[2].get("key") == target_key and item[0] <= c_idx),
+                None,
+            )
+        elif node in {"需求设计", "测试期望"} and stage == "2" and "2" in stages:
+            session2 = stage2_atts.get(attempt)
+            if session2 is not None and session2.brief is not None:
+                session2_brief_idx = folded.record_index.get(session2.brief["key"], session2.first_idx)
+                if session2_brief_idx <= cutoff_idx:
+                    continue
+            latest2_att: int | None = None
+            for att_n, ua in sorted(stage2_atts.items()):
+                if ua.brief is None:
+                    continue
+                b_i = folded.record_index.get(ua.brief["key"], ua.first_idx)
+                if cutoff_idx < b_i <= c_idx:
+                    latest2_att = att_n
+            if latest2_att is not None and attempt != latest2_att:
+                continue
+            if latest2_att is not None and any(
+                _record_unit_attempt(a)[0] == "2" and _record_unit_attempt(a)[1] != latest2_att
+                for a in asks
+            ):
+                continue
+            target = next((item for item in reversed(designs) if item[0] <= c_idx), None)
+        elif node == "确认开工" and "2" not in stages:
+            target = next((item for item in reversed(designs) if item[0] <= c_idx), None)
+        else:
+            continue
+        if target is None:
+            continue
+
+        d_idx, d_cid, d_rec = target
+        d_rank = d_cid if d_cid > 0 else d_idx + 1
+        if node == "确认开工":
+            targets: tuple[str, ...] = ("需求设计", "测试期望")
+        elif node == "测试期望":
+            targets = ("测试期望",)
+        else:
+            if design_ver is not None:
+                split = has_legacy_te_split(folded, cutoff_idx=cutoff_idx, design_ver=design_ver)
+            else:
+                scope_cutoff = max(cutoff_idx, session2_brief_idx) if session2_brief_idx >= 0 else cutoff_idx
+                split = has_legacy_te_split(folded, cutoff_idx=scope_cutoff, attempt=attempt)
+            targets = ("需求设计",) if split else ("需求设计", "测试期望")
+
+        updated = False
+        for t_node in targets:
+            if t_node == "需求设计":
+                if d_rank >= folded.confirmed_design_cid:
+                    folded.confirmed_design_hash = _design_hash_of(d_rec)
+                    folded.confirmed_design_cid = d_rank
+                    updated = True
+            else:
+                if d_rank >= folded.confirmed_te_cid:
+                    folded.confirmed_te_hash = _te_hash_of(d_rec)
+                    folded.confirmed_te_cid = d_rank
+                    updated = True
+        if updated:
+            folded.design_baseline_established = True
+            folded.design_confirmed_at_idx = c_idx
+
+
 def design_reconfirm_needed(folded: FoldedIssue) -> list[str]:
-    """R5-R11: Return list of confirm nodes ('需求设计', '测试期望') that require re-confirmation
-    after design baseline was established and a newer design changed design_hash or te_hash."""
+    """R5-R11: Return confirm nodes requiring re-confirmation after design baseline was established.
+
+    Single-switch default returns ['需求设计'] whenever design_hash or te_hash drifts;
+    legacy in-flight split designs preserve split-node re-confirmation.
+    """
     if not folded.design_baseline_established or folded.design is None:
         return []
-    # Do not trigger re-confirmation while currently executing stage 1 or redoing stage 2 itself
     if folded.plan:
         for st in folded.plan.get("stages") or []:
             if st["id"] not in {"1", "2"}:
                 break
             if not is_unit_done(folded, st["id"]):
                 return []
-    needed: list[str] = []
     cur_d = _design_hash_of(folded.design)
     cur_t = _te_hash_of(folded.design)
-    if folded.confirmed_design_hash is not None and cur_d != folded.confirmed_design_hash:
+    d_changed = folded.confirmed_design_hash is not None and cur_d != folded.confirmed_design_hash
+    t_changed = folded.confirmed_te_hash is not None and cur_t != folded.confirmed_te_hash
+    if not d_changed and not t_changed:
+        return []
+    d_key = str(folded.design.get("key") or "")
+    m_ver = re.fullmatch(r"design:v(\d+)", d_key)
+    stages = [
+        str(x.get("id"))
+        for x in ((folded.plan or {}).get("stages") or [])
+        if isinstance(x, dict)
+    ]
+    cutoff_idx = folded.cutoff_for("2") if "2" in stages else -1
+    is_legacy_split = bool(
+        m_ver is not None
+        and has_legacy_te_split(folded, cutoff_idx=cutoff_idx, design_ver=m_ver.group(1))
+    )
+    if not is_legacy_split:
+        return ["需求设计"]
+    needed: list[str] = []
+    if d_changed:
         needed.append("需求设计")
-    if folded.confirmed_te_hash is not None and cur_t != folded.confirmed_te_hash:
+    if t_changed:
         needed.append("测试期望")
     return needed
 
@@ -140,7 +454,128 @@ def _latest_review_has_blocking(att: UnitAttempt | None) -> bool:
     return int(latest.get("blocking", 0)) > 0 or not bool(latest.get("pass", False))
 
 
-def ruling_policy_for_unit(folded: FoldedIssue, ruling_unit_id: str) -> dict[str, Any]:
+def is_carry_over_rework_attempt(
+    folded: FoldedIssue,
+    unit_id: str,
+    attempt: int,
+) -> bool:
+    """Return True iff `unit_id#attempt` is an attempt>=2 rework carrying over the prior attempt's work branch
+    (exempting redo cutoffs, reset=true, unverified stops, branch switches, and design/TE invalidation)."""
+    if not isinstance(attempt, int) or isinstance(attempt, bool) or attempt < 2:
+        return False
+    if not is_merge_unit(unit_id):
+        return False
+    _, should_carry_over, prev_num = compute_branch_lineage(folded, unit_id, attempt)
+    if not should_carry_over or prev_num is None:
+        return False
+    atts = folded.unit_attempts.get(unit_id) or {}
+    prev_att = atts.get(prev_num)
+    cur_att = atts.get(attempt)
+    if prev_att is None:
+        return False
+    prev_branch = (prev_att.brief or {}).get("branch")
+    cur_branch = (cur_att.brief or {}).get("branch") if cur_att is not None else None
+    if (
+        isinstance(prev_branch, str)
+        and prev_branch.strip()
+        and isinstance(cur_branch, str)
+        and cur_branch.strip()
+        and prev_branch.strip() != cur_branch.strip()
+    ):
+        return False
+    if is_attempt_invalidated_by_design(folded, unit_id, prev_att):
+        return False
+    if (
+        cur_att is not None
+        and (prev_att.brief_design_hash is not None or prev_att.brief_te_hash is not None)
+        and (cur_att.brief_design_hash is not None or cur_att.brief_te_hash is not None)
+        and (prev_att.brief_design_hash, prev_att.brief_te_hash)
+        != (cur_att.brief_design_hash, cur_att.brief_te_hash)
+    ):
+        return False
+    return True
+
+
+def _review_limit_exceeded_at(
+    folded: FoldedIssue,
+    att: UnitAttempt | None,
+    *,
+    at_idx: int | None = None,
+) -> bool:
+    if att is None or att.late_delivery:
+        return False
+    if at_idx is None:
+        return review_limit_exceeded(folded.plan, att)
+    reviews_up_to = [
+        rev for rev in att.reviews if 0 <= folded.record_index.get(rev["key"], -1) <= at_idx
+    ]
+    if not reviews_up_to:
+        return False
+    anchor_idx = at_idx
+    if att.receipt is not None and not att.late_delivery:
+        d_idx = folded.record_index.get(att.receipt["key"], -1)
+        if 0 <= d_idx <= at_idx:
+            anchor_idx = d_idx
+    anchor_plan = _plan_effective_up_to(folded, anchor_idx)
+    anchor_limit = anchor_plan.get("review_limit") if isinstance(anchor_plan, dict) else None
+    anchor_lim_int = (
+        anchor_limit
+        if isinstance(anchor_limit, int) and not isinstance(anchor_limit, bool) and anchor_limit > 0
+        else None
+    )
+    for rev in reviews_up_to:
+        r_idx = folded.record_index.get(rev["key"], -1)
+        write_plan = _plan_effective_up_to(folded, r_idx) if r_idx >= 0 else None
+        write_limit = write_plan.get("review_limit") if isinstance(write_plan, dict) else None
+        write_lim_int = (
+            write_limit
+            if isinstance(write_limit, int) and not isinstance(write_limit, bool) and write_limit > 0
+            else None
+        )
+        if write_lim_int is not None and evaluate_reviews_against_limit([rev], write_lim_int)[0]:
+            return True
+        if anchor_lim_int is not None and evaluate_reviews_against_limit([rev], anchor_lim_int)[0]:
+            return True
+    return False
+
+
+def _raw_ruling_target_attempt(folded: FoldedIssue, trig_rec: Mapping[str, Any] | None) -> Any:
+    if not isinstance(trig_rec, Mapping):
+        return None
+    if trig_rec.get("kind") == "patrol":
+        target_brief = folded.by_key.get(str(trig_rec.get("target") or ""))
+        return target_brief.get("attempt") if isinstance(target_brief, Mapping) else None
+    return trig_rec.get("attempt")
+
+
+def _locked_ruling_outcomes(
+    folded: FoldedIssue,
+    p_unit: str,
+    p_att_n: int,
+    *,
+    at_idx: int | None = None,
+    raw_attempt: Any = None,
+) -> set[str] | None:
+    """Single source of truth for 5.2 I3 locked ruling outcomes (mirrors indep_checker._locked_ruling_outcomes)."""
+    if p_unit == "5":
+        return {"超出授权"}
+    p_att = (folded.unit_attempts.get(p_unit) or {}).get(p_att_n)
+    if _review_limit_exceeded_at(folded, p_att, at_idx=at_idx):
+        strict_first = (
+            type(p_att_n) is int
+            and p_att_n == 1
+            and (raw_attempt is None or (type(raw_attempt) is int and raw_attempt == 1))
+        )
+        return {"返工", "超出授权"} if strict_first else {"超出授权"}
+    return None
+
+
+def ruling_policy_for_unit(
+    folded: FoldedIssue,
+    ruling_unit_id: str,
+    *,
+    at_idx: int | None = None,
+) -> dict[str, Any]:
     """5.2 '裁决能交什么' (I3, R4-S2 & R4-N7) authoritative table."""
     if not ruling_unit_id.startswith("裁决:"):
         return {
@@ -178,27 +613,33 @@ def ruling_policy_for_unit(folded: FoldedIssue, ruling_unit_id: str) -> dict[str
             "parent": parent,
             "target_pid": None,
         }
+    raw_attempt = _raw_ruling_target_attempt(folded, trig_rec)
     if MERGE_FAIL_KEY_RE.match(trigger) or (trig_rec and trig_rec["kind"] == "merge"):
+        locked = (
+            _locked_ruling_outcomes(
+                folded, parent[0], parent[1], at_idx=at_idx, raw_attempt=raw_attempt
+            )
+            if parent is not None
+            else None
+        )
         return {
             "category": "merge_fail",
-            "allowed_outcomes": {"返工", "改计划", "超出授权"},
+            "allowed_outcomes": locked if locked is not None else {"返工", "改计划", "超出授权"},
             "ask_options": list(RULING_MERGE_FAIL_OPTIONS),
             "parent": parent,
             "target_pid": None,
         }
-    restricted = False
-    if parent is not None:
-        p_unit, p_att_n = parent
-        if p_unit == "5":
-            restricted = True
-        else:
-            p_att = (folded.unit_attempts.get(p_unit) or {}).get(p_att_n)
-            if review_limit_exceeded(folded.plan, p_att):
-                restricted = True
-    if restricted:
+    locked = (
+        _locked_ruling_outcomes(
+            folded, parent[0], parent[1], at_idx=at_idx, raw_attempt=raw_attempt
+        )
+        if parent is not None
+        else None
+    )
+    if locked is not None:
         return {
             "category": "unit_restricted",
-            "allowed_outcomes": {"超出授权"},
+            "allowed_outcomes": locked,
             "ask_options": list(RULING_UNIT_OPTIONS),
             "parent": parent,
             "target_pid": None,
@@ -622,12 +1063,12 @@ def _all_confirm_nodes_approved(
     att: UnitAttempt,
     eff_plan: dict[str, Any] | None = None,
 ) -> bool:
+    basis = _completion_basis_info(folded, unit_id, att)
+    basis_idx = folded.record_index.get(basis[1], -1) if basis else -1
     plan_to_use = eff_plan
     if plan_to_use is None:
-        basis = _completion_basis_info(folded, unit_id, att)
-        basis_idx = folded.record_index.get(basis[1], -1) if basis else -1
         plan_to_use = folded.plan_effective_at(basis_idx) if basis_idx >= 0 else folded.plan
-    nodes = unit_confirm_nodes(plan_to_use, unit_id)
+    nodes = effective_unit_confirm_nodes(folded, plan_to_use, unit_id, att)
     for node in nodes:
         if node == "合并进基线":
             if _valid_merge_confirm_for_attempt(folded, unit_id, att, plan_to_use) is None:
@@ -649,6 +1090,11 @@ def _all_confirm_nodes_approved(
         if conf is not None and conf.get("decision") == "同意":
             if node_off or conf.get("by") in {"用户", "模拟用户"}:
                 continue
+        direct_conf = _find_direct_confirm_for_node(
+            folded, unit_id, att, node, plan_to_use, basis_idx=basis_idx
+        )
+        if direct_conf is not None:
+            continue
         return False
     return True
 
@@ -700,7 +1146,8 @@ def _completion_basis_info(
     ruling_info = _latest_ruling_for_parent(folded, unit_id, att.attempt)
     if ruling_info is not None:
         ru_id, ru_att_n, r_rec = ruling_info
-        policy = ruling_policy_for_unit(folded, ru_id)
+        r_idx = folded.record_index.get(r_rec["key"], -1)
+        policy = ruling_policy_for_unit(folded, ru_id, at_idx=(r_idx - 1) if r_idx >= 0 else None)
         if r_rec["outcome"] == "放行" and "放行" in policy["allowed_outcomes"]:
             b_ord = folded.record_order(r_rec["key"])
             if unit_id == "4" and (_has_pending_problem_after(folded, b_ord) or _has_fix_batch_done_after(folded, b_ord)):
@@ -839,15 +1286,19 @@ def _attempt_done_order(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> 
         return None
 
     done_ord = basis[0]
-    for node in unit_confirm_nodes(eff_plan, unit_id):
+    for node in effective_unit_confirm_nodes(folded, eff_plan, unit_id, att):
         if node == "合并进基线":
             m_conf = _valid_merge_confirm_for_attempt(folded, unit_id, att, eff_plan)
             if m_conf is not None:
                 done_ord = max(done_ord, folded.record_order(m_conf["key"]))
-        elif node in att.auto_confirms:
+        elif is_confirm_node_off(eff_plan, node) and node in att.auto_confirms:
             done_ord = max(done_ord, folded.record_order(att.auto_confirms[node]["key"]))
         else:
             conf = folded.confirms_by_ask.get(f"ask:{node}:{unit_id}#{att.attempt}")
+            if conf is None:
+                conf = _find_direct_confirm_for_node(
+                    folded, unit_id, att, node, eff_plan, basis_idx=basis_idx
+                )
             if conf:
                 done_ord = max(done_ord, folded.record_order(conf["key"]))
 

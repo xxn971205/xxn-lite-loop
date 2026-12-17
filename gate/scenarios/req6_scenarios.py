@@ -662,12 +662,12 @@ def scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation(h: Harness) 
     assert d2["design_hash"] == d1["design_hash"], (d1, d2)
     assert d2["te_hash"] != d1["te_hash"], (d1, d2)
 
-    # Only asks 测试期望 (NOT 需求设计), blocks merge & blocks close(完成)!
+    # Single-switch Stage 2: TE-only change asks 需求设计:design:v2, blocks merge & blocks close(完成)!
     out_v2 = h.next(iss)
-    assert len(out_v2["actions"]) == 1 and out_v2["actions"][0]["ask_key"] == f"{iss}:ask:测试期望:design:v2", out_v2
+    assert len(out_v2["actions"]) == 1 and out_v2["actions"][0]["ask_key"] == f"{iss}:ask:需求设计:design:v2", out_v2
     h.cli("close", "--issue", iss, "--result", "完成", "--reason", "未重审偷关", cwd_role=ROLE_PARTNER, expect_ok=False)
 
-    # Approve ask:测试期望:design:v2
+    # Approve ask:需求设计:design:v2
     ak_te2 = h.execute_action(out_v2["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak_te2], cwd_role=ROLE_PARTNER)
 
@@ -680,7 +680,7 @@ def scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation(h: Harness) 
     brief_32_2 = b32_2["brief"]
     assert d2["design_hash"] in brief_32_2 and d2["te_hash"] in brief_32_2, brief_32_2
     assert "PR #20" in brief_32_2 and "沿用原分支与原 PR 接着改" in brief_32_2, brief_32_2
-    assert "design:v2" in brief_32_2 and "confirm:ask:测试期望:design:v2" in brief_32_2, brief_32_2
+    assert "design:v2" in brief_32_2 and "confirm:ask:需求设计:design:v2" in brief_32_2, brief_32_2
 
     # 2) Change ONLY main design body INCLUDING a fenced code block containing fake `## 测试期望` ->
     #    design_hash MUST change while te_hash MUST stay IDENTICAL to v2!

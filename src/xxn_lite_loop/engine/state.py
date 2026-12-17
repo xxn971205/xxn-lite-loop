@@ -44,7 +44,6 @@ DEFAULT_GATES: dict[str, str] = {
 DEFAULT_CONFIRM: dict[str, str] = {
     "承接": "开",
     "需求设计": "开",
-    "测试期望": "开",
     "确认开工": "开",
     "合并进基线": "关",
     "合并主分支": "开",
@@ -147,7 +146,7 @@ def unit_confirm_nodes(plan: dict[str, Any] | None, unit_id: str) -> list[str]:
     if unit_id == "1":
         return ["承接"]
     if unit_id == "2":
-        return ["需求设计", "测试期望"]
+        return ["需求设计"]
     if unit_id == "5":
         return ["合并主分支"]
     if unit_id == "3" or is_delivery_substage(unit_id) or is_fix_batch_unit(unit_id):
@@ -411,6 +410,8 @@ class FoldedIssue:
 
     confirmed_design_hash: str | None = None
     confirmed_te_hash: str | None = None
+    confirmed_design_cid: int = 0
+    confirmed_te_cid: int = 0
     design_baseline_established: bool = False
     design_confirmed_at_idx: int = -1
 

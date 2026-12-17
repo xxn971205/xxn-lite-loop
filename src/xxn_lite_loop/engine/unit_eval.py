@@ -27,19 +27,20 @@ from .state import (
     is_session_unstopped,
     is_stage_unit,
     session_title,
-    unit_confirm_nodes,
 )
 from .policies import (
     _all_confirm_nodes_approved,
     _brief_checks_all_ok,
     _completion_basis_info,
     _consecutive_lost_streak,
+    _find_direct_confirm_for_node,
     _latest_review_has_blocking,
     _merge_failures_since_last_ruling,
     _merged_pr_order,
     _review_limit_trigger_key,
     _session_waiting_item,
     _valid_merge_confirm_for_attempt,
+    effective_unit_confirm_nodes,
     is_attempt_invalidated_by_design,
     is_unit_done,
     latest_valid_mainline_ask,
@@ -142,7 +143,7 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
         ]
         if unit_asks and all(a["key"] in folded.confirms_by_ask for a in unit_asks):
             basis_ref = [att.receipt["key"]] if att.receipt else ([att.brief["key"]] if att.brief else [])
-            for node in unit_confirm_nodes(folded.plan, unit_id):
+            for node in effective_unit_confirm_nodes(folded, folded.plan, unit_id, att):
                 if node == "承接":
                     continue
                 if node == "合并进基线":
@@ -783,7 +784,7 @@ def _evaluate_unit(
         b9_actions: list[dict[str, Any]] = []
         basis_ref = basis[1] if basis is not None else (att.receipt["key"] if att.receipt else (att.brief["key"] if att.brief else ""))
         if need_unit_nodes:
-            for node in unit_confirm_nodes(eff_plan, unit_id):
+            for node in effective_unit_confirm_nodes(folded, eff_plan, unit_id, att):
                 if node == "合并进基线":
                     if _valid_merge_confirm_for_attempt(folded, unit_id, att, eff_plan) is not None:
                         continue
@@ -857,6 +858,10 @@ def _evaluate_unit(
                     )
                     continue
                 if node in att.auto_confirms and is_confirm_node_off(eff_plan, node):
+                    continue
+                if _find_direct_confirm_for_node(
+                    folded, unit_id, att, node, eff_plan, basis_idx=basis_idx
+                ) is not None:
                     continue
                 ask_key = f"ask:{node}:{ua_key}"
                 if ask_key in folded.asks:

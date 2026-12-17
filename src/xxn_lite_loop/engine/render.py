@@ -267,7 +267,8 @@ def _format_review_limit_clause(plan: Mapping[str, Any] | None, *, require_revie
         if require_reviews:
             return (
                 f"评审轮次上限：当前生效路线为 {raw} 轮（第 {raw} 轮通过且 blocking=0 仍可交 `status: 完成`；"
-                f"第 {raw} 轮未通过或出现第 {raw + 1} 轮即永久锁定本 attempt，仅可交 `status: 卡住` 并附全量连续评审，且裁决仅允许 `超出授权`）。"
+                f"第 {raw} 轮未通过或出现第 {raw + 1} 轮即永久锁定本 attempt，仅可交 `status: 卡住` 并附全量连续评审；"
+                "非阶段 5 首次尝试触限时裁决允许 `返工` 或 `超出授权`，二次及以后尝试或阶段 5 触限仅允许 `超出授权`）。"
             )
         return (
             f"评审轮次上限：当前生效路线为 {raw} 轮（规划评审与对抗核查最多 {raw} 轮，达上限仍未收敛不得继续私开新轮）。"
