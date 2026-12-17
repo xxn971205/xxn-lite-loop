@@ -8598,5 +8598,302 @@ class SingleSwitchAndFirstReworkContract(unittest.TestCase):
             self.assertTrue(checker._has_legacy_te_split(state, cutoff=0, design_ver="10"))
 
 
+class ConfirmNodeWriteTimeAndFormalRejectContract(unittest.TestCase):
+    def fixture(self):
+        return Fixture(self)
+
+    def bad(self, code, func):
+        with self.assertRaises(CheckerViolation) as caught:
+            func()
+        self.assertEqual(caught.exception.code, code, str(caught.exception))
+        return caught.exception
+
+    def _stage2_fixture(self, initial_switch):
+        f = self.fixture()
+        f.plan(["2", "3.1"], confirm={"需求设计": initial_switch, "合并进基线": "关"})
+        f.brief("2")
+        f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+        f.receipt("2", stop=True)
+        return f
+
+    def test_b1_write_time_plan_switch_matrix_aligns_confirm_design_and_i5(self):
+        matrix = (
+            ("开", "开", "after", "用户", True, True),
+            ("开", "开", "after", "偏好", False, False),
+            ("关", "关", "after", "偏好", True, True),
+            ("关", "关", "after", "用户", False, True),
+            ("关", "开", "after", "用户", True, True),
+            ("关", "开", "after", "模拟用户", True, True),
+            ("关", "开", "after", "偏好", False, False),
+            ("关", "开", "before", "偏好", True, True),
+            ("开", "关", "after", "偏好", True, True),
+            ("开", "关", "before", "用户", True, True),
+            ("开", "关", "after", "用户", False, True),
+        )
+        for sw1, sw2, timing, actor, expect_done, expect_i5_ok in matrix:
+            with self.subTest(sw1=sw1, sw2=sw2, timing=timing, actor=actor):
+                f = self._stage2_fixture(sw1)
+                if timing == "after":
+                    f.plan(["2", "3.1"], n=2, confirm={"需求设计": sw2, "合并进基线": "关"})
+                if actor == "偏好":
+                    rec = f.confirm("需求设计", "2", by="偏好")
+                    cmd = ["loop", "confirm", "--issue", f.ref]
+                    cwd = f.directory(role="调度")
+                else:
+                    ask = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+                    rec = f.add("confirm", "confirm:" + ask["key"], "2", 1, by=actor, decision="同意", refs=[ask["key"]])
+                    cmd = ["loop", "record", "confirm", "--issue", f.ref]
+                    cwd = f.directory(role="搭档")
+                if timing == "before":
+                    f.plan(["2", "3.1"], n=2, confirm={"需求设计": sw2, "合并进基线": "关"})
+                f.confirm("确认开工", "3.1")
+                state = _Issue(f.ref, f.issue, OWNER)
+                session = state.session_for("2", 1)
+                evidence = checker._completion_evidence(state, session)
+                matched = checker._confirm_node(state, "需求设计", "2", 1, evidence)
+                done, why = checker._unit_done(state, "2")
+                _, baseline, _ = checker._design_state_detail(state)
+                if expect_done:
+                    self.assertIsNotNone(matched, why)
+                    self.assertEqual(matched["key"], rec["key"])
+                    self.assertTrue(done, why)
+                    self.assertEqual(baseline, {"需求设计": "d1", "测试期望": "t1"})
+                    f.next(f.out([f.action("3.1")]))
+                else:
+                    self.assertIsNone(matched)
+                    self.assertFalse(done)
+                    self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+                    if actor == "偏好":
+                        self.assertEqual(baseline, {})
+                if expect_i5_ok:
+                    f.write(rec, cmd, cwd)
+                else:
+                    self.bad("I5", lambda: f.write(rec, cmd, cwd))
+
+        with self.subTest(kind="off_to_on_direct_user_confirm_without_ask"):
+            f = self._stage2_fixture("关")
+            f.plan(["2", "3.1"], n=2, confirm={"需求设计": "开", "合并进基线": "关"})
+            rec = f.confirm("需求设计", "2", by="用户")
+            f.confirm("确认开工", "3.1")
+            state = _Issue(f.ref, f.issue, OWNER)
+            evidence = checker._completion_evidence(state, state.session_for("2", 1))
+            self.assertEqual(checker._confirm_node(state, "需求设计", "2", 1, evidence)["key"], rec["key"])
+            self.assertTrue(checker._unit_done(state, "2")[0])
+            f.next(f.out([f.action("3.1")]))
+
+        with self.subTest(kind="mainline_merge_never_allows_preference_after_plan_switch"):
+            f = self.fixture()
+            f.plan(["5"], confirm={"合并主分支": "开"})
+            f.brief("5")
+            f.receipt("5", stop=True)
+            f.plan(["5"], n=2, confirm={"合并主分支": "关"})
+            rec = f.confirm("合并主分支", "5", by="偏好")
+            state = _Issue(f.ref, f.issue, OWNER)
+            evidence = checker._completion_evidence(state, state.session_for("5", 1))
+            self.assertIsNone(checker._confirm_node(state, "合并主分支", "5", 1, evidence))
+            self.bad("I5", lambda: f.write(rec, ["loop", "confirm", "--issue", f.ref], f.directory(role="调度")))
+
+    def test_b2_formal_rejection_overrides_earlier_direct_approval_and_allows_reopen(self):
+        for rejector in ("用户", "模拟用户"):
+            with self.subTest(kind="single_switch_design_formal_reject", rejector=rejector):
+                f = self._stage2_fixture("开")
+                direct = f.confirm("需求设计", "2", by="用户")
+                direct_cid = f.i
+                ask = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+                ask_cid = f.i
+                f.add("confirm", "confirm:" + ask["key"], "2", 1, by=rejector, decision="拒绝", refs=[ask["key"]])
+                reject_cid = f.i
+                f.confirm("确认开工", "3.1")
+
+                state = _Issue(f.ref, f.issue, OWNER)
+                session = state.session_for("2", 1)
+                evidence = checker._completion_evidence(state, session)
+
+                self.assertEqual(checker._confirm_node(state, "需求设计", "2", 1, evidence, direct_cid)["key"], direct["key"])
+                self.assertTrue(checker._unit_done(state, "2", direct_cid)[0])
+                self.assertTrue(checker._unit_done(state, "2", ask_cid)[0])
+
+                self.assertIsNone(checker._confirm_node(state, "需求设计", "2", 1, evidence, reject_cid))
+                self.assertIsNone(checker._confirm_node(state, "需求设计", "2", 1, evidence))
+                done, why = checker._unit_done(state, "2")
+                self.assertFalse(done)
+                self.assertIn("需求设计", why)
+                self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+                f.next(f.out([f.action("2", extra={"key": f"open:{f.ref}:2#2", "attempt": 2})]))
+
+                f.plan(["2", "3.1"], n=2, confirm={"需求设计": "关", "合并进基线": "关"})
+                f.add("confirm", "confirm:自动:需求设计:2#1", "2", 1, by="偏好", decision="同意", refs=[ask["key"]])
+                state_after_pref = _Issue(f.ref, f.issue, OWNER)
+                self.assertIsNone(checker._confirm_node(state_after_pref, "需求设计", "2", 1, evidence))
+                self.assertFalse(checker._unit_done(state_after_pref, "2")[0])
+
+        with self.subTest(kind="legacy_dual_switch_te_formal_reject_isolated_by_node"):
+            f = self._stage2_fixture("开")
+            direct_d = f.confirm("需求设计", "2", by="用户")
+            f.confirm("测试期望", "2", by="用户")
+            both_direct_cid = f.i
+            ask_t = f.add("ask", "ask:测试期望:2#1", "2", 1, topic="测试期望")
+            f.add("confirm", "confirm:" + ask_t["key"], "2", 1, by="用户", decision="拒绝", refs=[ask_t["key"]])
+            f.confirm("确认开工", "3.1")
+
+            state = _Issue(f.ref, f.issue, OWNER)
+            evidence = checker._completion_evidence(state, state.session_for("2", 1))
+            self.assertTrue(checker._unit_done(state, "2", both_direct_cid)[0])
+            self.assertEqual(checker._confirm_node(state, "需求设计", "2", 1, evidence)["key"], direct_d["key"])
+            self.assertIsNone(checker._confirm_node(state, "测试期望", "2", 1, evidence))
+            done, why = checker._unit_done(state, "2")
+            self.assertFalse(done)
+            self.assertIn("测试期望", why)
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+            f.next(f.out([f.action("2", extra={"key": f"open:{f.ref}:2#2", "attempt": 2})]))
+
+        with self.subTest(kind="formal_choice_negative_vs_positive_and_attempt_redo_isolation"):
+            f = self._stage2_fixture("开")
+            f.confirm("需求设计", "2", by="用户")
+            ask = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计", options=["通过", "不通过"])
+            f.add("confirm", "confirm:" + ask["key"], "2", 1, by="用户", choice="不通过", refs=[ask["key"]])
+            f.confirm("确认开工", "3.1")
+            state = _Issue(f.ref, f.issue, OWNER)
+            evidence = checker._completion_evidence(state, state.session_for("2", 1))
+            self.assertIsNone(checker._confirm_node(state, "需求设计", "2", 1, evidence))
+            self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+            f.brief("2", 2)
+            f.add("design", "design:v2", "2", 2, by="阶段", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            f.receipt("2", 2, stop=True)
+            ask2 = f.add("ask", "ask:需求设计:2#2", "2", 2, topic="需求设计", options=["通过", "不通过"])
+            ok2 = f.add("confirm", "confirm:" + ask2["key"], "2", 2, by="用户", choice="通过", refs=[ask2["key"]])
+            state2 = _Issue(f.ref, f.issue, OWNER)
+            ev2 = checker._completion_evidence(state2, state2.session_for("2", 2))
+            self.assertEqual(checker._confirm_node(state2, "需求设计", "2", 2, ev2)["key"], ok2["key"])
+            self.assertTrue(checker._unit_done(state2, "2")[0])
+            f.next(f.out([f.action("3.1")]))
+
+            g = self._stage2_fixture("开")
+            g.confirm("需求设计", "2", by="用户")
+            g_ask = g.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+            g.add("confirm", "confirm:" + g_ask["key"], "2", 1, by="用户", decision="拒绝", refs=[g_ask["key"]])
+            g.plan(["2", "3.1"], n=2, redo=["2"], confirm={"需求设计": "开", "合并进基线": "关"})
+            g.brief("2", 2)
+            g.add("design", "design:v2", "2", 2, by="阶段", hash="h2", design_hash="d2", te_hash="t2", missing=[])
+            g.receipt("2", 2, stop=True)
+            g.confirm("需求设计", "2", attempt=2, by="用户")
+            g.confirm("确认开工", "3.1")
+            self.assertTrue(checker._unit_done(_Issue(g.ref, g.issue, OWNER), "2")[0])
+            g.next(g.out([g.action("3.1")]))
+
+        with self.subTest(kind="ask_key_without_stage_triggers_and_foreign_asks_isolated"):
+            f = self._stage2_fixture("开")
+            direct = f.confirm("需求设计", "2", by="用户")
+            ask_v2 = f.add("ask", "ask:需求设计:design:v2", topic="需求设计")
+            f.add("confirm", "confirm:" + ask_v2["key"], by="用户", decision="拒绝", refs=[ask_v2["key"]])
+            ask_10 = f.add("ask", "ask:需求设计:2#10", "2", 10, topic="需求设计")
+            f.add("confirm", "confirm:" + ask_10["key"], "2", 10, by="用户", decision="拒绝", refs=[ask_10["key"]])
+            state_ok = _Issue(f.ref, f.issue, OWNER)
+            ev_ok = checker._completion_evidence(state_ok, state_ok.session_for("2", 1))
+            self.assertEqual(checker._confirm_node(state_ok, "需求设计", "2", 1, ev_ok)["key"], direct["key"])
+
+            ask_bare = f.add("ask", "ask:需求设计:2#1", topic="需求设计")
+            f.add("confirm", "confirm:" + ask_bare["key"], by="用户", decision="拒绝", refs=[ask_bare["key"]])
+            state_rej = _Issue(f.ref, f.issue, OWNER)
+            ev_rej = checker._completion_evidence(state_rej, state_rej.session_for("2", 1))
+            self.assertIsNone(checker._confirm_node(state_rej, "需求设计", "2", 1, ev_rej))
+
+        with self.subTest(kind="custom_affirmative_and_neutral_choice_do_not_falsely_reject"):
+            for options, picked in (
+                (["同意按当前方案执行", "不通过"], "同意按当前方案执行"),
+                (["暂缓讨论", "拒绝"], "暂缓讨论"),
+            ):
+                f = self._stage2_fixture("开")
+                direct = f.confirm("需求设计", "2", by="用户")
+                ask = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计", options=options)
+                f.add("confirm", "confirm:" + ask["key"], "2", 1, by="用户", choice=picked, refs=[ask["key"]])
+                f.confirm("确认开工", "3.1")
+                state = _Issue(f.ref, f.issue, OWNER)
+                ev = checker._completion_evidence(state, state.session_for("2", 1))
+                matched = checker._confirm_node(state, "需求设计", "2", 1, ev)
+                self.assertIsNotNone(matched, picked)
+                self.assertEqual(matched["key"], direct["key"])
+                self.assertTrue(checker._unit_done(state, "2")[0])
+                f.next(f.out([f.action("3.1")]))
+
+        with self.subTest(kind="multi_answer_void_recovery_and_mismatched_attempt_answer_guard"):
+            f = self._stage2_fixture("开")
+            f.confirm("需求设计", "2", by="用户")
+            ask = f.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+            first_agree = f.add("confirm", "confirm:" + ask["key"], "2", 1, by="用户", decision="同意", refs=[ask["key"]])
+            f.add("confirm", "confirm:reanswer:reject", "2", 1, by="用户", decision="拒绝", refs=[ask["key"]])
+            rej_cid = f.i
+            state_rej = _Issue(f.ref, f.issue, OWNER)
+            ev_rej = checker._completion_evidence(state_rej, state_rej.session_for("2", 1))
+            self.assertIsNone(checker._confirm_node(state_rej, "需求设计", "2", 1, ev_rej))
+
+            f.add("confirm", "confirm:foreign-attempt", "2", 2, by="用户", decision="同意", refs=[ask["key"]])
+            state_foreign = _Issue(f.ref, f.issue, OWNER)
+            ev_foreign = checker._completion_evidence(state_foreign, state_foreign.session_for("2", 1))
+            self.assertIsNone(checker._confirm_node(state_foreign, "需求设计", "2", 1, ev_foreign))
+
+            f.add("void", "void:reject", comment=rej_cid)
+            state_voided = _Issue(f.ref, f.issue, OWNER)
+            ev_voided = checker._completion_evidence(state_voided, state_voided.session_for("2", 1))
+            restored = checker._confirm_node(state_voided, "需求设计", "2", 1, ev_voided)
+            self.assertIsNotNone(restored)
+            self.assertEqual(restored["key"], first_agree["key"])
+
+            g = self._stage2_fixture("开")
+            g.confirm("需求设计", "2", by="用户")
+            g_ask = g.add("ask", "ask:需求设计:2#1", "2", 1, topic="需求设计")
+            g.add("confirm", "confirm:" + g_ask["key"], "2", 1, by="用户", decision="拒绝", refs=[g_ask["key"]])
+            override = g.add("confirm", "confirm:reanswer:agree", "2", 1, by="用户", decision="同意", refs=[g_ask["key"]])
+            g_state = _Issue(g.ref, g.issue, OWNER)
+            g_ev = checker._completion_evidence(g_state, g_state.session_for("2", 1))
+            self.assertEqual(checker._confirm_node(g_state, "需求设计", "2", 1, g_ev)["key"], override["key"])
+
+    def test_recovery_key_auto_confirm_after_receipt_question_evidence(self):
+        f = self.fixture()
+        f.plan(["2", "3.1"], confirm={"需求设计": "关", "合并进基线": "关"})
+        f.brief("2")
+        f.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+        f.receipt("2", status="待确认", after_confirm="完成", question="请确认收口", stop=True)
+        f.confirm("需求设计", "2", by="偏好")
+        q_ask = f.add("ask", "ask:回执提问:2#1", "2", 1, topic="回执提问", refs=["receipt:2#1"])
+        q_conf = f.add("confirm", "confirm:" + q_ask["key"], "2", 1, by="用户", decision="同意", refs=[q_ask["key"]])
+        ev_cid = f.i
+        f.confirm("确认开工", "3.1")
+
+        state_before = _Issue(f.ref, f.issue, OWNER)
+        ev_before = checker._completion_evidence(state_before, state_before.session_for("2", 1))
+        self.assertEqual(ev_before["key"], q_conf["key"])
+        self.assertIsNone(checker._confirm_node(state_before, "需求设计", "2", 1, ev_before))
+        self.assertFalse(checker._unit_done(state_before, "2")[0])
+        self.bad("I2", lambda: f.next(f.out([f.action("3.1")])))
+
+        recovery = f.add("confirm", f"confirm:自动:需求设计:2#1:b{ev_cid}", "2", 1, by="偏好", decision="同意")
+        state_after = _Issue(f.ref, f.issue, OWNER)
+        ev_after = checker._completion_evidence(state_after, state_after.session_for("2", 1))
+        matched = checker._confirm_node(state_after, "需求设计", "2", 1, ev_after)
+        self.assertIsNotNone(matched)
+        self.assertEqual(matched["key"], recovery["key"])
+        self.assertTrue(checker._unit_done(state_after, "2")[0])
+        self.assertEqual(checker._design_state(state_after)[1], {"需求设计": "d1", "测试期望": "t1"})
+        f.write(recovery, ["loop", "confirm", "--issue", f.ref], f.directory(role="调度"))
+        f.next(f.out([f.action("3.1")]))
+
+        g = self.fixture()
+        g.plan(["2", "3.1"], confirm={"需求设计": "关", "合并进基线": "关"})
+        g.brief("2")
+        g.add("design", "design:v1", "2", 1, by="阶段", hash="h1", design_hash="d1", te_hash="t1", missing=[])
+        g.receipt("2", status="待确认", after_confirm="完成", question="请确认收口", stop=True)
+        g_q = g.add("ask", "ask:回执提问:2#1", "2", 1, topic="回执提问", refs=["receipt:2#1"])
+        g.add("confirm", "confirm:" + g_q["key"], "2", 1, by="用户", decision="同意", refs=[g_q["key"]])
+        g_ev_cid = g.i
+        g.plan(["2", "3.1"], n=2, confirm={"需求设计": "开", "合并进基线": "关"})
+        g_rec = g.add("confirm", f"confirm:自动:需求设计:2#1:b{g_ev_cid}", "2", 1, by="偏好", decision="同意")
+        g_state = _Issue(g.ref, g.issue, OWNER)
+        g_ev = checker._completion_evidence(g_state, g_state.session_for("2", 1))
+        self.assertIsNone(checker._confirm_node(g_state, "需求设计", "2", 1, g_ev))
+        self.bad("I5", lambda: g.write(g_rec, ["loop", "confirm", "--issue", g.ref], g.directory(role="调度")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
