@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -67,6 +68,21 @@ def _wait_pid_dead(pid: int, timeout: float = 3.0) -> bool:
             return True
         time.sleep(0.05)
     return not _pid_alive(pid)
+
+
+def _resolve_distinct_dash_shell(primary_shell: str) -> str | None:
+    dash_exe = shutil.which("dash")
+    if not dash_exe and Path("/bin/dash").is_file() and os.access("/bin/dash", os.X_OK):
+        dash_exe = "/bin/dash"
+    if not dash_exe or not os.access(dash_exe, os.X_OK):
+        return None
+    try:
+        if os.path.samefile(dash_exe, primary_shell):
+            return None
+    except OSError:
+        if os.path.realpath(dash_exe) == os.path.realpath(primary_shell):
+            return None
+    return dash_exe
 
 
 class TestC1PayloadClassificationAndC8Scope(unittest.TestCase):
@@ -345,64 +361,8 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             self.assertEqual((r_bo.returncode, r_bo.stdout, r_bo.stderr), (0, b"", b""), bad_to)
 
         # 4. Layer-2 outer timeout kills multi-level hanging tree (parent -> child -> grandchild ignoring SIGTERM)
-        pid_dir = self.root / "tree-pids"
-        pid_dir.mkdir()
-        tree_py = self.root / "hang_tree.py"
-        tree_py.write_text(
-            "import os, pathlib, signal, subprocess, sys, time\n"
-            "n = int(os.environ.get('TREE_LVL', '0'))\n"
-            "if n == 2:\n"
-            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-            "pathlib.Path(os.environ['TREE_DIR'], str(n)).write_text(str(os.getpid()), encoding='utf-8')\n"
-            "if n < 2:\n"
-            "    subprocess.Popen([sys.executable, __file__], env=dict(os.environ, TREE_LVL=str(n + 1)))\n"
-            "while True:\n"
-            "    time.sleep(1)\n",
-            encoding="utf-8",
-        )
-        hang_stub = self.root / "hang-loop-stub"
-        hang_stub.write_text(f'#!/bin/sh\nprintf "partial hang\\n"\nexec "{sys.executable}" "{tree_py}"\n', encoding="utf-8")
-        hang_stub.chmod(hang_stub.stat().st_mode | stat.S_IXUSR)
-
-        for scope_name, work_dir in (("inside", self.dirs["stage"]), ("outside", self.dirs["outside"])):
-            for proto in ("exit-code", "decision-json", "cli"):
-                for f in pid_dir.iterdir():
-                    f.unlink()
-                t_env = base_env(
-                    self.dirs["loop_home"],
-                    loop_bin=str(hang_stub),
-                    extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "1.2", "TREE_DIR": str(pid_dir)},
-                )
-                with self.subTest(timeout_scope=scope_name, proto=proto):
-                    t0 = time.monotonic()
-                    r = run_posix_hook(shell_exe, POSIX_HOOK, ["--protocol", proto, "--", "git status"], cwd=work_dir, env=t_env)
-                    elapsed = time.monotonic() - t0
-                    self.assertLess(elapsed, 6.0, f"outer timeout took too long: {elapsed:.2f}s")
-                    self.assertNotIn("partial hang", decode_utf8(r.stdout))
-                    if scope_name == "inside":
-                        self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r.stderr))
-                        if proto == "exit-code":
-                            self.assertEqual((r.returncode, r.stdout), (2, b""))
-                        elif proto == "decision-json":
-                            self.assertEqual(r.returncode, 0)
-                            self.assertEqual(json.loads(decode_utf8(r.stdout)), {"decision": "deny", "reason": DECISION_JSON_FALLBACK_REASON})
-                        else:
-                            self.assertEqual(r.returncode, 2)
-                            self.assertFalse(json.loads(decode_utf8(r.stdout))["allowed"])
-                    else:
-                        self.assertEqual(r.returncode, 0)
-                        self.assertEqual(r.stderr, b"")
-                        if proto == "exit-code":
-                            self.assertEqual(r.stdout, b"")
-                        elif proto == "decision-json":
-                            self.assertEqual(decode_utf8(r.stdout).strip(), '{"decision":"allow"}')
-                        else:
-                            self.assertTrue(json.loads(decode_utf8(r.stdout))["allowed"])
-                    for lvl in ("0", "1", "2"):
-                        pf = pid_dir / lvl
-                        if pf.is_file():
-                            pid = int(pf.read_text(encoding="utf-8").strip())
-                            self.assertTrue(_wait_pid_dead(pid), f"level {lvl} pid {pid} leaked after timeout")
+        pid_dir, hang_stub = self._create_hang_tree_stub()
+        self._assert_posix_outer_timeout_matrix(shell_exe, self.posix_shells[0][0], hang_stub, pid_dir)
 
         # 5. Unclosed stdin pipe + stalling child in `auto` mode MUST time out cleanly without blocking on fallback stdin read
         stall_in = self.root / "stall-stdin-loop"
@@ -441,6 +401,90 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+
+    def _create_hang_tree_stub(self) -> tuple[Path, Path]:
+        pid_dir = self.root / "tree-pids"
+        pid_dir.mkdir()
+        tree_py = self.root / "hang_tree.py"
+        tree_py.write_text(
+            "import os, pathlib, signal, subprocess, sys, time\n"
+            "n = int(os.environ.get('TREE_LVL', '0'))\n"
+            "if n == 2:\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "pathlib.Path(os.environ['TREE_DIR'], str(n)).write_text(str(os.getpid()), encoding='utf-8')\n"
+            "if n < 2:\n"
+            "    subprocess.Popen([sys.executable, __file__], env=dict(os.environ, TREE_LVL=str(n + 1)))\n"
+            "while True:\n"
+            "    time.sleep(1)\n",
+            encoding="utf-8",
+        )
+        hang_stub = self.root / "hang-loop-stub"
+        hang_stub.write_text(f'#!/bin/sh\nprintf "partial hang\\n"\nexec "{sys.executable}" "{tree_py}"\n', encoding="utf-8")
+        hang_stub.chmod(hang_stub.stat().st_mode | stat.S_IXUSR)
+        return pid_dir, hang_stub
+
+    def _assert_posix_outer_timeout_matrix(self, shell_exe: str, shell_label: str, hang_stub: Path, pid_dir: Path) -> None:
+        for scope_name, work_dir in (("inside", self.dirs["stage"]), ("outside", self.dirs["outside"])):
+            for proto in ("exit-code", "decision-json", "cli"):
+                for f in pid_dir.iterdir():
+                    f.unlink()
+                t_env = base_env(
+                    self.dirs["loop_home"],
+                    loop_bin=str(hang_stub),
+                    extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "1.2", "TREE_DIR": str(pid_dir)},
+                )
+                with self.subTest(shell=shell_label, timeout_scope=scope_name, proto=proto):
+                    t0 = time.monotonic()
+                    r = run_posix_hook(shell_exe, POSIX_HOOK, ["--protocol", proto, "--", "git status"], cwd=work_dir, env=t_env)
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 6.0, f"outer timeout took too long: {elapsed:.2f}s")
+                    self.assertNotIn("partial hang", decode_utf8(r.stdout))
+                    if scope_name == "inside":
+                        self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r.stderr))
+                        if proto == "exit-code":
+                            self.assertEqual((r.returncode, r.stdout), (2, b""))
+                        elif proto == "decision-json":
+                            self.assertEqual(r.returncode, 0)
+                            self.assertEqual(json.loads(decode_utf8(r.stdout)), {"decision": "deny", "reason": DECISION_JSON_FALLBACK_REASON})
+                        else:
+                            self.assertEqual(r.returncode, 2)
+                            self.assertFalse(json.loads(decode_utf8(r.stdout))["allowed"])
+                    else:
+                        self.assertEqual(r.returncode, 0)
+                        self.assertEqual(r.stderr, b"")
+                        if proto == "exit-code":
+                            self.assertEqual(r.stdout, b"")
+                        elif proto == "decision-json":
+                            self.assertEqual(decode_utf8(r.stdout).strip(), '{"decision":"allow"}')
+                        else:
+                            self.assertTrue(json.loads(decode_utf8(r.stdout))["allowed"])
+                    for lvl in ("0", "1", "2"):
+                        pf = pid_dir / lvl
+                        if pf.is_file():
+                            pid = int(pf.read_text(encoding="utf-8").strip())
+                            self.assertTrue(_wait_pid_dead(pid), f"level {lvl} pid {pid} leaked after timeout")
+
+    @unittest.skipIf(os.name == "nt", "POSIX dash timeout regression runs on macOS/Linux")
+    def test_posix_dash_outer_timeout_stderr_silence_and_tree_reaping(self) -> None:
+        dash_exe = _resolve_distinct_dash_shell(self.posix_shells[0][1])
+        if not dash_exe:
+            self.skipTest("No distinct dash shell separate from primary /bin/sh on this host")
+
+        pid_dir, hang_stub = self._create_hang_tree_stub()
+        self._assert_posix_outer_timeout_matrix(dash_exe, "dash", hang_stub, pid_dir)
+
+        deny_stub = self.root / "dash-deny-stderr-stub"
+        deny_stub.write_text('#!/bin/sh\nprintf "GUARD BLOCKED: dash stderr replay\\n" >&2\nexit 2\n', encoding="utf-8")
+        deny_stub.chmod(deny_stub.stat().st_mode | stat.S_IXUSR)
+        r_deny = run_posix_hook(
+            dash_exe,
+            POSIX_HOOK,
+            ["--protocol", "exit-code", "--", "git status"],
+            cwd=self.dirs["stage"],
+            env=base_env(self.dirs["loop_home"], loop_bin=str(deny_stub)),
+        )
+        self.assertEqual((r_deny.returncode, r_deny.stdout), (2, b""))
+        self.assertIn("GUARD BLOCKED: dash stderr replay", decode_utf8(r_deny.stderr))
 
     @unittest.skipIf(os.name == "nt", "SIGALRM deadline runs on macOS/Linux")
     def test_c6_deadline_alarm_during_git_cleanup_and_layer1_timeout(self) -> None:
