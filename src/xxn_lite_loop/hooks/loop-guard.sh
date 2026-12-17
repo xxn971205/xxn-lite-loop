@@ -572,7 +572,7 @@ if [ -n "$_SLEEP_BIN" ]; then
 fi
 
 _rc=0
-wait "$_child_pid" || _rc=$?
+wait "$_child_pid" 2>/dev/null || _rc=$?
 _child_pid=""
 if [ -n "$_wd_pid" ]; then
     kill_tree "$_wd_pid" TERM
