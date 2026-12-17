@@ -33,12 +33,12 @@ from .policies import (
     _brief_checks_all_ok,
     _completion_basis_info,
     _consecutive_lost_streak,
-    _find_direct_confirm_for_node,
     _latest_review_has_blocking,
     _merge_failures_since_last_ruling,
     _merged_pr_order,
     _review_limit_trigger_key,
     _session_waiting_item,
+    _unit_node_confirmed_record,
     _valid_merge_confirm_for_attempt,
     effective_unit_confirm_nodes,
     is_attempt_invalidated_by_design,
@@ -765,16 +765,8 @@ def _evaluate_unit(
         and att.receipt["status"] == "待确认"
         and f"ask:回执提问:{unit_id}#{att.attempt}" not in folded.asks
     )
-    need_unit_nodes = basis is not None or (
-        att.receipt is not None
-        and not att.late_delivery
-        and att.receipt["status"] == "待确认"
-        and att.receipt.get("after_confirm") == "完成"
-        and _brief_checks_all_ok(att)
-        and not rev_exceeded
-        and not _latest_review_has_blocking(att)
-        and not (unit_id == "4" and (att.receipt.get("result") == "有问题" or bool(folded.pending_problems())))
-    )
+    need_unit_nodes = basis is not None
+    active_plan = folded.plan or eff_plan
 
     ua_key = f"{unit_id}#{att.attempt}"
     pr_info = (folded.issue.get("prs") or {}).get(ua_key)
@@ -794,19 +786,21 @@ def _evaluate_unit(
                     head_full = str(pr_info["head"])
                     ptok = pr_token(pr_id)
                     h8 = head_full[:8]
-                    if is_confirm_node_off(eff_plan, "合并进基线"):
-                        b9_actions.append(
-                            _auto_confirm_action(
-                                folded,
-                                confirm_key=f"confirm:自动:合并进基线:{ua_key}:{ptok}:{h8}",
-                                unit_id=unit_id,
-                                attempt=att.attempt,
-                                refs=[basis_ref] if basis_ref else [],
-                                topic="合并进基线",
-                                pr=pr_id,
-                                head=head_full,
+                    if is_confirm_node_off(eff_plan, "合并进基线") and is_confirm_node_off(active_plan, "合并进基线"):
+                        auto_merge_key = f"confirm:自动:合并进基线:{ua_key}:{ptok}:{h8}"
+                        if auto_merge_key not in folded.by_key:
+                            b9_actions.append(
+                                _auto_confirm_action(
+                                    folded,
+                                    confirm_key=auto_merge_key,
+                                    unit_id=unit_id,
+                                    attempt=att.attempt,
+                                    refs=[basis_ref] if basis_ref else [],
+                                    topic="合并进基线",
+                                    pr=pr_id,
+                                    head=head_full,
+                                )
                             )
-                        )
                     else:
                         ask_key = f"ask:合并进基线:{ua_key}:{ptok}:{h8}"
                         if ask_key not in folded.asks:
@@ -857,27 +851,35 @@ def _evaluate_unit(
                         )
                     )
                     continue
-                if node in att.auto_confirms and is_confirm_node_off(eff_plan, node):
+                ask_key = f"ask:{node}:{ua_key}"
+                formal_conf = folded.confirms_by_ask.get(ask_key)
+                if formal_conf is not None and formal_conf.get("decision") == "拒绝":
                     continue
-                if _find_direct_confirm_for_node(
+                if _unit_node_confirmed_record(
                     folded, unit_id, att, node, eff_plan, basis_idx=basis_idx
                 ) is not None:
                     continue
-                ask_key = f"ask:{node}:{ua_key}"
-                if ask_key in folded.asks:
-                    continue
-                if is_confirm_node_off(eff_plan, node):
-                    b9_actions.append(
-                        _auto_confirm_action(
-                            folded,
-                            confirm_key=f"confirm:自动:{node}:{ua_key}",
-                            unit_id=unit_id,
-                            attempt=att.attempt,
-                            refs=[basis_ref] if basis_ref else [],
-                            topic=node,
+                can_auto_confirm = (
+                    node != "合并主分支"
+                    and is_confirm_node_off(eff_plan, node)
+                    and is_confirm_node_off(active_plan, node)
+                )
+                if can_auto_confirm:
+                    auto_key = f"confirm:自动:{node}:{ua_key}"
+                    if auto_key not in folded.by_key:
+                        b9_actions.append(
+                            _auto_confirm_action(
+                                folded,
+                                confirm_key=auto_key,
+                                unit_id=unit_id,
+                                attempt=att.attempt,
+                                refs=[basis_ref] if basis_ref else [],
+                                topic=node,
+                            )
                         )
-                    )
                 else:
+                    if ask_key in folded.asks:
+                        continue
                     b9_actions.append(
                         _ask_action(
                             folded,

@@ -348,19 +348,56 @@ class TestI3FirstRoundReworkRelaxation(unittest.TestCase):
         self.assertEqual(_locked_ruling_outcomes(b_bool.fold(), "3.1", 1, raw_attempt=True), {"超出授权"})
         self.assertEqual(_locked_ruling_outcomes(b_bool.fold(), "3.1", True), {"超出授权"})  # type: ignore[arg-type]
 
-        # Pass 4a evaluates at r_idx - 1: a valid ruling(放行) recorded BEFORE a later review hitting limit stays valid.
+        # Pass 4a & temporal at_idx: verify allowed_outcomes across time slices before/after review, receipt anchor, and plan changes.
         b_t = _LedgerBuilder()
-        b_t.plan(1, ["3.1"], confirm={"确认开工": "关", "合并进基线": "关"}, review_limit=1)
+        b_t.plan(1, ["3.1"], confirm={"确认开工": "关", "合并进基线": "关"}, review_limit=2)
         b_t.run_on()
         b_t.design(1, design_hash="d1", te_hash="t1")
         b_t.brief("3.1", 1)
-        b_t.receipt("3.1", 1, status="卡住", reason="争议", stop=True)
+        b_t.review("3.1", 1, 1, passed=False, blocking=1)
+        b_t.review("3.1", 1, 2, passed=False, blocking=1)
+        b_t.receipt("3.1", 1, status="卡住", reason="评审达上限", stop=True)
+        b_t.plan(2, ["3.1"], confirm={"确认开工": "关", "合并进基线": "关"}, review_limit=5)
         ru = "裁决:receipt:3.1#1"
         b_t.brief(ru, 1, session="裁决", refs=["receipt:3.1#1"])
-        b_t.add("ruling", f"ruling:{ru}#1", by="裁决", stage=ru, attempt=1, refs=[f"brief:{ru}#1"], outcome="放行", instructions="有效放行")
+        b_t.add("ruling", f"ruling:{ru}#1", by="裁决", stage=ru, attempt=1, refs=[f"brief:{ru}#1"], outcome="返工", instructions="首轮触限返工")
         b_t.stop(ru, 1)
+
         folded_t = b_t.fold()
+        state_t = b_t.checker_state()
+        idx_r1 = folded_t.record_index["review:3.1#1-r1"]
+        idx_r2 = folded_t.record_index["review:3.1#1-r2"]
+        idx_rcpt = folded_t.record_index["receipt:3.1#1"]
+        idx_p2 = folded_t.record_index["plan:v2"]
+        cid_r1 = folded_t.comment_id_by_key["review:3.1#1-r1"]
+        cid_r2 = folded_t.comment_id_by_key["review:3.1#1-r2"]
+        cid_rcpt = folded_t.comment_id_by_key["receipt:3.1#1"]
+        cid_p2 = folded_t.comment_id_by_key["plan:v2"]
+
+        # At r1 (under limit=2): NOT locked -> normal 4 outcomes
+        self.assertEqual(ruling_policy_for_unit(folded_t, ru, at_idx=idx_r1)["allowed_outcomes"], {"返工", "放行", "改计划", "超出授权"})
+        self.assertEqual(checker._policy(state_t, ru, until=cid_r1)[0], {"返工", "放行", "改计划", "超出授权"})
+        # At r2, receipt, and plan:v2 (raised to 5): permanently locked -> attempt=1 allows {"返工", "超出授权"}
+        for idx_cut, cid_cut in ((idx_r2, cid_r2), (idx_rcpt, cid_rcpt), (idx_p2, cid_p2)):
+            self.assertEqual(ruling_policy_for_unit(folded_t, ru, at_idx=idx_cut)["allowed_outcomes"], {"返工", "超出授权"})
+            self.assertEqual(checker._policy(state_t, ru, until=cid_cut)[0], {"返工", "超出授权"})
         self.assertEqual(folded_t.corrupted, [])
+
+        # Lowering review_limit AFTER receipt anchor does NOT retroactively lock an already-delivered attempt.
+        b_low = _LedgerBuilder()
+        b_low.plan(1, ["3.1"], confirm={"确认开工": "关", "合并进基线": "关"}, review_limit=3)
+        b_low.run_on()
+        b_low.design(1, design_hash="d1", te_hash="t1")
+        b_low.brief("3.1", 1)
+        b_low.review("3.1", 1, 1, passed=False, blocking=1)
+        b_low.receipt("3.1", 1, status="卡住", reason="普通卡住", stop=True)
+        b_low.plan(2, ["3.1"], confirm={"确认开工": "关", "合并进基线": "关"}, review_limit=1)
+        folded_low = b_low.fold()
+        state_low = b_low.checker_state()
+        idx_low_p2 = folded_low.record_index["plan:v2"]
+        cid_low_p2 = folded_low.comment_id_by_key["plan:v2"]
+        self.assertEqual(ruling_policy_for_unit(folded_low, ru, at_idx=idx_low_p2)["allowed_outcomes"], {"返工", "放行", "改计划", "超出授权"})
+        self.assertEqual(checker._policy(state_low, ru, until=cid_low_p2)[0], {"返工", "放行", "改计划", "超出授权"})
 
 
 class TestStage2SingleSwitchAndLegacyDualReplay(unittest.TestCase):
@@ -511,6 +548,113 @@ class TestStage2SingleSwitchAndLegacyDualReplay(unittest.TestCase):
         f_ver = b_ver.fold()
         self.assertFalse(has_legacy_te_split(f_ver, cutoff_idx=-1, design_ver="1"))
         self.assertTrue(has_legacy_te_split(f_ver, cutoff_idx=-1, design_ver="10"))
+
+    def test_r1_regressions_plan_switch_formal_reject_and_pending_confirm_order(self) -> None:
+        # B1: Stage 2 delivers under 需求设计=关, then plan:v2 switches 需求设计=开 before confirm.
+        # B9 MUST emit ask (NOT I5-violating auto-confirm); forged by=偏好 after plan:v2 MUST NOT finish Stage 2;
+        # user confirm MUST establish baseline so later TE-only design:v2 triggers reconfirm & stops 3.1#1.
+        b1 = _LedgerBuilder()
+        b1.plan(1, ["2", "3.1"], confirm={"需求设计": "关", "确认开工": "关", "合并进基线": "关"})
+        b1.run_on()
+        b1.brief("2", 1)
+        b1.design(1, design_hash="d1", te_hash="t1", by="阶段", stage="2", attempt=1, refs=["brief:2#1"])
+        b1.receipt("2", 1, status="完成", stop=True)
+        b1.plan(2, ["2", "3.1"], confirm={"需求设计": "开", "确认开工": "关", "合并进基线": "关"})
+
+        acts_b1, _ = evaluate_issue(b1.fold(), {"owner": OWNER, "repos": [REPO]})
+        self.assertEqual(len(acts_b1), 1)
+        self.assertEqual(acts_b1[0]["type"], "记待您确认并敲搭档")
+        self.assertEqual(acts_b1[0]["local_ask_key"], "ask:需求设计:2#1")
+
+        # Forged auto-confirm written after plan:v2 (需求设计=开) must be rejected by both is_unit_done and baseline!
+        b1_forged = _LedgerBuilder()
+        b1_forged.issue["comments"] = list(b1.issue["comments"])
+        b1_forged._cid = b1._cid
+        b1_forged.add("confirm", "confirm:自动:需求设计:2#1", by="偏好", stage="2", attempt=1, decision="同意", refs=["receipt:2#1"])
+        f_b1_forged = b1_forged.fold()
+        self.assertFalse(is_unit_done(f_b1_forged, "2"))
+        self.assertIsNone(f_b1_forged.confirmed_design_hash)
+        self.assertIsNone(f_b1_forged.confirmed_te_hash)
+
+        # Legitimate user confirm establishes baseline and subsequent TE-only design:v2 stops 3.1#1 & asks reconfirm.
+        b1.add("ask", "ask:需求设计:2#1", by="调度", stage="2", attempt=1, topic="需求设计", options=[], refs=["receipt:2#1"])
+        b1.add("confirm", "confirm:ask:需求设计:2#1", by="用户", stage="2", attempt=1, decision="同意", refs=["ask:需求设计:2#1"])
+        f_b1 = b1.fold()
+        self.assertTrue(is_unit_done(f_b1, "2"))
+        self.assertEqual((f_b1.confirmed_design_hash, f_b1.confirmed_te_hash), ("d1", "t1"))
+        b1.add("confirm", "confirm:自动:确认开工:ask:入口:3.1:p0:r1", by="偏好", stage="3.1", attempt=1, decision="同意")
+        b1.brief("3.1", 1, branch="loopwork/org+app-1-3.1-r1")
+        b1.design(2, design_hash="d1", te_hash="t2")
+        f_b1_v2 = b1.fold()
+        self.assertEqual(design_reconfirm_needed(f_b1_v2), ["需求设计"])
+        acts_stop, _ = evaluate_issue(f_b1_v2, {"owner": OWNER, "repos": [REPO]})
+        self.assertEqual(acts_stop[0]["type"], "结束会话")
+
+        # B2: Earlier direct confirm:需求设计:2#1 (同意) must NOT override a later formal rejection on ask:需求设计:2#1.
+        b2 = _LedgerBuilder()
+        b2.plan(1, ["2", "3.1"], confirm={"需求设计": "开", "确认开工": "关"})
+        b2.run_on()
+        b2.brief("2", 1)
+        b2.design(1, design_hash="d1", te_hash="t1", by="阶段", stage="2", attempt=1, refs=["brief:2#1"])
+        b2.receipt("2", 1, status="完成", stop=True)
+        b2.add("confirm", "confirm:需求设计:2#1", by="用户", stage="2", attempt=1, decision="同意")
+        b2.add("ask", "ask:需求设计:2#1", by="调度", stage="2", attempt=1, topic="需求设计", options=[], refs=["receipt:2#1"])
+        b2.add("ask", "ask:测试期望:2#1", by="调度", stage="2", attempt=1, topic="测试期望", options=[], refs=["receipt:2#1"])
+        b2.add("confirm", "confirm:ask:需求设计:2#1", by="用户", stage="2", attempt=1, decision="拒绝", answer="方案需重做", refs=["ask:需求设计:2#1"])
+        b2.add("confirm", "confirm:ask:测试期望:2#1", by="用户", stage="2", attempt=1, decision="同意", refs=["ask:测试期望:2#1"])
+        f_b2 = b2.fold()
+        self.assertFalse(is_unit_done(f_b2, "2"))
+        acts_b2, _ = evaluate_issue(f_b2, {"owner": OWNER, "repos": [REPO]})
+        self.assertEqual([(a["type"], a.get("unit"), a.get("attempt")) for a in acts_b2], [("开会话", "2", 2)])
+
+        # F1: Stage 2 待确认 + after_confirm=完成 under 需求设计=关 must ask 回执提问 FIRST (no premature auto-confirm),
+        # and an auto-confirm written BEFORE confirm:ask:回执提问:2#1 must NOT mark Stage 2 done (parity with indep_checker).
+        b_f1 = _LedgerBuilder()
+        b_f1.plan(1, ["2", "3.1"], confirm={"需求设计": "关", "确认开工": "关"})
+        b_f1.run_on()
+        b_f1.brief("2", 1)
+        b_f1.design(1, design_hash="d1", te_hash="t1", by="阶段", stage="2", attempt=1, refs=["brief:2#1"])
+        b_f1.add(
+            "receipt", "receipt:2#1", by="阶段", stage="2", attempt=1,
+            refs=["brief:2#1", "design:v1"], status="待确认",
+            checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+            question="选择方案？", options=["甲", "乙"], after_confirm="完成",
+        )
+        b_f1.stop("2", 1)
+        acts_f1, _ = evaluate_issue(b_f1.fold(), {"owner": OWNER, "repos": [REPO]})
+        self.assertEqual([a.get("local_ask_key") for a in acts_f1], ["ask:回执提问:2#1"])
+
+        # Hand-crafted out-of-order ledger: auto-confirm precedes confirm:ask:回执提问:2#1 -> NOT done in both engine & checker.
+        b_f1.add("confirm", "confirm:自动:需求设计:2#1", by="偏好", stage="2", attempt=1, decision="同意", refs=["receipt:2#1"])
+        b_f1.add("ask", "ask:回执提问:2#1", by="调度", stage="2", attempt=1, topic="回执提问", options=["甲", "乙"], refs=["receipt:2#1"])
+        b_f1.add("confirm", "confirm:ask:回执提问:2#1", by="用户", stage="2", attempt=1, choice="甲", refs=["ask:回执提问:2#1"])
+        self.assertFalse(is_unit_done(b_f1.fold(), "2"))
+        self.assertFalse(checker._unit_done(b_f1.checker_state(), "2")[0])
+
+        # F2: Stage 2 待确认 + after_confirm=完成 started under 需求设计=开, plan switches to 需求设计=关 before
+        # confirm:ask:回执提问:2#1; user reply to earlier ask:需求设计:2#1 must NOT mark Stage 2 done (parity with indep_checker).
+        b_f2 = _LedgerBuilder()
+        b_f2.plan(1, ["2", "3.1"], confirm={"需求设计": "开", "确认开工": "关"})
+        b_f2.run_on()
+        b_f2.brief("2", 1)
+        b_f2.design(1, design_hash="d1", te_hash="t1", by="阶段", stage="2", attempt=1, refs=["brief:2#1"])
+        b_f2.add(
+            "receipt", "receipt:2#1", by="阶段", stage="2", attempt=1,
+            refs=["brief:2#1", "design:v1"], status="待确认",
+            checks=[{"id": "C1", "ok": True, "evidence": "ok"}],
+            question="选择方案？", options=["甲", "乙"], after_confirm="完成",
+        )
+        b_f2.stop("2", 1)
+        b_f2.add("ask", "ask:需求设计:2#1", by="调度", stage="2", attempt=1, topic="需求设计", options=[], refs=["receipt:2#1"])
+        b_f2.add("ask", "ask:回执提问:2#1", by="调度", stage="2", attempt=1, topic="回执提问", options=["甲", "乙"], refs=["receipt:2#1"])
+        b_f2.plan(2, ["2", "3.1"], confirm={"需求设计": "关", "确认开工": "关"})
+        b_f2.add("confirm", "confirm:ask:回执提问:2#1", by="用户", stage="2", attempt=1, choice="甲", refs=["ask:回执提问:2#1"])
+        b_f2.add("confirm", "confirm:ask:需求设计:2#1", by="用户", stage="2", attempt=1, decision="同意", refs=["ask:需求设计:2#1"])
+        self.assertFalse(is_unit_done(b_f2.fold(), "2"))
+        self.assertFalse(checker._unit_done(b_f2.checker_state(), "2")[0])
+        # Engine recovers cleanly by emitting confirm:自动:需求设计:2#1 (by=偏好) rather than opening 3.1 prematurely!
+        acts_f2, _ = evaluate_issue(b_f2.fold(), {"owner": OWNER, "repos": [REPO]})
+        self.assertEqual([(a["type"], a.get("confirm_key")) for a in acts_f2], [("记确认（自动通过）", "confirm:自动:需求设计:2#1")])
 
 
 class TestLegacyConfigTeConfirmCompat(unittest.TestCase):

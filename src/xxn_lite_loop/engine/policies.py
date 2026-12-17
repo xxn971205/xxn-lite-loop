@@ -31,15 +31,6 @@ from .state import (
 )
 
 
-def _plan_effective_up_to(folded: FoldedIssue, at_idx: int) -> dict[str, Any] | None:
-    """Return the latest effective plan with `eff_idx <= at_idx` without falling back to future plans."""
-    chosen: dict[str, Any] | None = None
-    for eff_idx, pl in folded.plans:
-        if eff_idx <= at_idx:
-            chosen = pl
-    return chosen
-
-
 def _record_unit_attempt(rec: Mapping[str, Any]) -> tuple[str, int]:
     stage = str(rec.get("stage") or "")
     attempt = rec.get("attempt")
@@ -81,8 +72,28 @@ def _is_confirm_actor_allowed(
     eff_plan = plan
     if eff_plan is None:
         r_idx = folded.record_index.get(str(rec.get("key") or ""), -1)
-        eff_plan = _plan_effective_up_to(folded, r_idx) if r_idx >= 0 else None
+        eff_plan = folded.plan_effective_up_to(r_idx) if r_idx >= 0 else None
     return is_confirm_node_off(eff_plan, node)
+
+
+def _confirm_satisfies_unit_node_actor(
+    folded: FoldedIssue,
+    rec: Mapping[str, Any],
+    node: str,
+    plan_at_basis: dict[str, Any] | None,
+) -> bool:
+    """Confirm actor authorization across both completion-basis plan and confirm-write plan."""
+    r_idx = folded.record_index.get(str(rec.get("key") or ""), -1)
+    plan_at_confirm = folded.plan_effective_up_to(r_idx) if r_idx >= 0 else None
+    if plan_at_confirm is None:
+        plan_at_confirm = plan_at_basis
+    node_off_both = (
+        node != "合并主分支"
+        and is_confirm_node_off(plan_at_basis, node)
+        and is_confirm_node_off(plan_at_confirm, node)
+    )
+    allowed_by = {"偏好"} if node_off_both else {"用户", "模拟用户"}
+    return rec.get("by") in allowed_by
 
 
 def _confirm_associated_asks(folded: FoldedIssue, rec: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -179,15 +190,13 @@ def _find_direct_confirm_for_node(
     basis_idx: int,
 ) -> dict[str, Any] | None:
     """Match direct unit confirm records (with or without referenced ask) aligned with indep_checker._confirm_node."""
-    node_off = is_confirm_node_off(plan_to_use, node)
-    allowed_by = {"偏好"} if (node_off and node != "合并主分支") else {"用户", "模拟用户"}
     for c_idx in range(len(folded.records) - 1, -1, -1):
         if basis_idx >= 0 and c_idx < basis_idx:
             break
         rec = folded.records[c_idx]
         if rec.get("kind") != "confirm":
             continue
-        if rec.get("by") not in allowed_by:
+        if not _confirm_satisfies_unit_node_actor(folded, rec, node, plan_to_use):
             continue
         if rec.get("decision") != "同意" and rec.get("choice") not in {"同意", "通过"}:
             continue
@@ -207,6 +216,38 @@ def _find_direct_confirm_for_node(
         if matching:
             return rec
     return None
+
+
+def _unit_node_confirmed_record(
+    folded: FoldedIssue,
+    unit_id: str,
+    att: UnitAttempt,
+    node: str,
+    plan_to_use: dict[str, Any] | None,
+    *,
+    basis_idx: int,
+) -> dict[str, Any] | None:
+    """Return the valid approving confirm record for a non-merge unit confirm node, or None."""
+    ask_key = f"ask:{node}:{unit_id}#{att.attempt}"
+    formal_conf = folded.confirms_by_ask.get(ask_key)
+    if formal_conf is not None and formal_conf.get("decision") == "拒绝":
+        return None
+    auto_conf = att.auto_confirms.get(node)
+    if auto_conf is not None and auto_conf.get("decision") == "同意":
+        ac_idx = folded.record_index.get(str(auto_conf.get("key") or ""), -1)
+        if (basis_idx < 0 or ac_idx >= basis_idx) and _confirm_satisfies_unit_node_actor(
+            folded, auto_conf, node, plan_to_use
+        ):
+            return auto_conf
+    if formal_conf is not None and formal_conf.get("decision") == "同意":
+        fc_idx = folded.record_index.get(str(formal_conf.get("key") or ""), -1)
+        if (basis_idx < 0 or fc_idx >= basis_idx) and _confirm_satisfies_unit_node_actor(
+            folded, formal_conf, node, plan_to_use
+        ):
+            return formal_conf
+    return _find_direct_confirm_for_node(
+        folded, unit_id, att, node, plan_to_use, basis_idx=basis_idx
+    )
 
 
 def _recompute_design_baseline_state(folded: FoldedIssue) -> None:
@@ -516,7 +557,7 @@ def _review_limit_exceeded_at(
         d_idx = folded.record_index.get(att.receipt["key"], -1)
         if 0 <= d_idx <= at_idx:
             anchor_idx = d_idx
-    anchor_plan = _plan_effective_up_to(folded, anchor_idx)
+    anchor_plan = folded.plan_effective_up_to(anchor_idx)
     anchor_limit = anchor_plan.get("review_limit") if isinstance(anchor_plan, dict) else None
     anchor_lim_int = (
         anchor_limit
@@ -525,7 +566,7 @@ def _review_limit_exceeded_at(
     )
     for rev in reviews_up_to:
         r_idx = folded.record_index.get(rev["key"], -1)
-        write_plan = _plan_effective_up_to(folded, r_idx) if r_idx >= 0 else None
+        write_plan = folded.plan_effective_up_to(r_idx) if r_idx >= 0 else None
         write_limit = write_plan.get("review_limit") if isinstance(write_plan, dict) else None
         write_lim_int = (
             write_limit
@@ -808,44 +849,49 @@ def _valid_merge_confirm_for_attempt(
     pr_info = (folded.issue.get("prs") or {}).get(ua_key)
     if delivery_pr_problem(att, pr_info) is not None:
         return None
-    node_off = is_confirm_node_off(eff_plan, "合并进基线")
+    basis = _completion_basis_info(folded, unit_id, att)
+    basis_idx = folded.record_index.get(basis[1], -1) if basis is not None else -1
+
+    def _merge_confirm_ok(rec: Mapping[str, Any] | None) -> bool:
+        if rec is None or rec.get("decision") != "同意":
+            return False
+        r_idx = folded.record_index.get(str(rec.get("key") or ""), -1)
+        if basis_idx >= 0 and r_idx >= 0 and r_idx < basis_idx:
+            return False
+        return _confirm_satisfies_unit_node_actor(folded, rec, "合并进基线", eff_plan)
 
     if isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head"):
         pr_id = str(pr_info["pr"])
         head_full = str(pr_info["head"])
         ptok = pr_token(pr_id)
         h8 = head_full[:8]
-        if node_off:
-            ac = att.merge_auto_confirms.get((ptok, h8))
-            if (
-                ac is not None
-                and ac.get("decision") == "同意"
-                and str(ac.get("pr")) == pr_id
-                and str(ac.get("head")) == head_full
-            ):
-                return ac
+        ac = att.merge_auto_confirms.get((ptok, h8))
+        if (
+            ac is not None
+            and str(ac.get("pr")) == pr_id
+            and str(ac.get("head")) == head_full
+            and _merge_confirm_ok(ac)
+        ):
+            return ac
         ask_key = f"ask:合并进基线:{ua_key}:{ptok}:{h8}"
         conf = folded.confirms_by_ask.get(ask_key)
         if (
             conf is not None
-            and conf.get("decision") == "同意"
             and str(conf.get("pr")) == pr_id
             and str(conf.get("head")) == head_full
+            and _merge_confirm_ok(conf)
         ):
-            if node_off or conf.get("by") in {"用户", "模拟用户"}:
-                return conf
+            return conf
         return None
 
     # Platform has no PR right now: return any prior approved confirm so B10 runs loop merge -> 找不到 PR
-    if node_off:
-        for ac in reversed(list(att.merge_auto_confirms.values())):
-            if ac.get("decision") == "同意" and ac.get("head") and ac.get("pr"):
-                return ac
+    for ac in reversed(list(att.merge_auto_confirms.values())):
+        if ac.get("head") and ac.get("pr") and _merge_confirm_ok(ac):
+            return ac
     for _, ask_rec in reversed(list(att.merge_asks.items())):
         conf = folded.confirms_by_ask.get(ask_rec["key"])
-        if conf is not None and conf.get("decision") == "同意" and conf.get("head") and conf.get("pr"):
-            if node_off or conf.get("by") in {"用户", "模拟用户"}:
-                return conf
+        if conf is not None and conf.get("head") and conf.get("pr") and _merge_confirm_ok(conf):
+            return conf
     return None
 
 
@@ -1082,18 +1128,9 @@ def _all_confirm_nodes_approved(
             if not m or m.group(1) != f"5#{att.attempt}":
                 return False
             continue
-        node_off = is_confirm_node_off(plan_to_use, node)
-        if node_off and node in att.auto_confirms and att.auto_confirms[node].get("decision") == "同意":
-            continue
-        ask_key = f"ask:{node}:{unit_id}#{att.attempt}"
-        conf = folded.confirms_by_ask.get(ask_key)
-        if conf is not None and conf.get("decision") == "同意":
-            if node_off or conf.get("by") in {"用户", "模拟用户"}:
-                continue
-        direct_conf = _find_direct_confirm_for_node(
+        if _unit_node_confirmed_record(
             folded, unit_id, att, node, plan_to_use, basis_idx=basis_idx
-        )
-        if direct_conf is not None:
+        ) is not None:
             continue
         return False
     return True

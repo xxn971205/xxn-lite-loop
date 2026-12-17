@@ -705,15 +705,6 @@ def _fold_clean_records(
         pre_ua = (pre_state.unit_attempts.get(u_id) or {}).get(att_n)
         return has_stop_trigger_before_delivery(pre_state, u_id, pre_ua)
 
-    def _effective_plan_up_to(at_idx: int) -> dict[str, Any] | None:
-        """Return the latest *effective* plan with `eff_idx <= at_idx` (never falling back to future `folded.plan`
-        and never including `ineffective_plans`)."""
-        chosen: dict[str, Any] | None = None
-        for eff_idx, pl in folded.plans:
-            if eff_idx <= at_idx:
-                chosen = pl
-        return chosen
-
     invalid_claim_keys: set[str] = set()
 
     # Pass 3: Fold chronologically
@@ -815,8 +806,8 @@ def _fold_clean_records(
                 brief_rec = folded.by_key.get(bkey)
                 claim_repo_err: str | None = None
                 if brief_rec is not None and brief_rec.get("kind") == "brief":
-                    plan_at_brief = _effective_plan_up_to(brief_idx) if brief_idx >= 0 else None
-                    plan_at_claim = _effective_plan_up_to(idx)
+                    plan_at_brief = folded.plan_effective_up_to(brief_idx) if brief_idx >= 0 else None
+                    plan_at_claim = folded.plan_effective_up_to(idx)
                     parent_claim = rec.get("parent_claim")
                     if parent_claim is None:
                         expected_repo = _claim_target_repo_from_context(

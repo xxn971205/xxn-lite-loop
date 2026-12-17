@@ -428,12 +428,17 @@ class FoldedIssue:
     def record_order(self, key: str) -> tuple[int, int]:
         return (self.comment_id_by_key.get(key, -1), 0)
 
-    def plan_effective_at(self, at_idx: int) -> dict[str, Any] | None:
-        """5.2 I2 (R4-N6): Return the effective plan at record index `at_idx`."""
+    def plan_effective_up_to(self, at_idx: int) -> dict[str, Any] | None:
+        """Return the latest effective plan with `eff_idx <= at_idx` without falling back to future plans."""
         chosen: dict[str, Any] | None = None
         for eff_idx, pl in self.plans:
             if eff_idx <= at_idx:
                 chosen = pl
+        return chosen
+
+    def plan_effective_at(self, at_idx: int) -> dict[str, Any] | None:
+        """5.2 I2 (R4-N6): Return the effective plan at record index `at_idx`."""
+        chosen = self.plan_effective_up_to(at_idx)
         return chosen if chosen is not None else self.plan
 
     def cutoff_for(self, unit_id: str) -> int:
