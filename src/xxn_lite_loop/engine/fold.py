@@ -51,6 +51,7 @@ from .state import (
     collect_merge_evidence_errors,
 )
 from .policies import (
+    _UNIT_AUTO_CONFIRM_TARGET_RE,
     _recompute_design_baseline_state,
     _review_limit_trigger_key,
     evaluate_reviews_against_limit,
@@ -971,10 +972,10 @@ def _fold_clean_records(
                     rest = key.split("confirm:自动:", 1)[1]
                     if ":" in rest:
                         node_name, target_part = rest.split(":", 1)
-                        if not target_part.startswith("ask:入口:") and "#" in target_part:
-                            u_part, a_part = target_part.rsplit("#", 1)
-                            if a_part.isdigit():
-                                _ensure_attempt(u_part, int(a_part), idx).auto_confirms[node_name] = rec
+                        if not target_part.startswith("ask:入口:"):
+                            m_uac = _UNIT_AUTO_CONFIRM_TARGET_RE.fullmatch(target_part)
+                            if m_uac:
+                                _ensure_attempt(m_uac.group(1), int(m_uac.group(2)), idx).auto_confirms[node_name] = rec
 
     if invalid_claim_keys:
         clean_after_claims = [r for r in records if r["key"] not in invalid_claim_keys]
