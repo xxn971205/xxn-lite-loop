@@ -2403,6 +2403,312 @@ class TestTE9StoplossCloseAndPureBaselineAutoVoid(unittest.TestCase):
                             write_log_entries=fx["wl"].load_all_entries(),
                         )
 
+    def test_te9_b1_tampered_voided_mixed_patrol_never_auto_voids_bell(self) -> None:
+        """B1 regression: editing a voided mixed patrol's remote body to pure baseline MUST NOT auto-void its bell."""
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            baseline = "loop/org+app-1-main"
+            fx = _seed_issue_fixture(root, with_stage5=False)
+            forge: FakeForge = fx["forge"]
+            ref: str = fx["ref"]
+
+            mixed_patrol_cid = _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "patrol",
+                    "key": "patrol:issue:对账不符:1",
+                    "by": "巡检",
+                    "stage": "",
+                    "refs": [],
+                    "finding": "对账不符",
+                    "target": "issue",
+                    "evidence": [
+                        {"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"},
+                        {"category": "body_hash", "target": "body", "reason": "tampered"},
+                    ],
+                },
+                at="2026-12-12T10:01:00Z",
+            )
+            bell_cid = _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "bell",
+                    "key": f"bell:reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                    "by": "调度",
+                    "stage": "",
+                    "refs": ["patrol:issue:对账不符:1"],
+                    "to": "搭档",
+                    "for": f"reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                },
+                at="2026-12-12T10:01:01Z",
+            )
+            _append_logged_record(
+                forge,
+                fx["wl"],
+                ref,
+                fx["title"],
+                {
+                    "kind": "void",
+                    "key": f"void:{mixed_patrol_cid}",
+                    "by": "搭档",
+                    "stage": "",
+                    "refs": [],
+                    "comment": mixed_patrol_cid,
+                    "reason": "作废巡检",
+                },
+                at="2026-12-12T10:01:02Z",
+            )
+
+            # Tamper the voided remote patrol comment to look like pure baseline_commits (write_log keeps original digest)
+            tampered_body = render_record_comment(
+                fx["title"],
+                {
+                    "v": 1,
+                    "kind": "patrol",
+                    "key": "patrol:issue:对账不符:1",
+                    "by": "巡检",
+                    "stage": "",
+                    "refs": [],
+                    "finding": "对账不符",
+                    "target": "issue",
+                    "evidence": [
+                        {"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"}
+                    ],
+                    "at": "2026-12-12T10:01:00Z",
+                },
+                "patrol",
+            )
+            for c in forge.data["repos"][REPO]["issues"]["1"]["comments"]:
+                if int(c["id"]) == mixed_patrol_cid:
+                    c["body"] = tampered_body
+            forge.save()
+
+            rc, out, err = _run_cli(
+                fx["partner_dir"],
+                fx["store_path"],
+                fx["config_path"],
+                ["close", "--issue", ref, "--result", "暂停", "--reason", "止损", "--all-steps"],
+                env_home=td,
+            )
+            self.assertEqual(rc, 0, (out, err))
+            payload = json.loads(out)
+            self.assertIs(payload["ended"], False)
+            self.assertEqual(payload["next_required"], "blocked")
+            self.assertNotIn("voided_baseline_reconcile_comments", payload)
+            forge.refresh()
+            iss = forge.get_issue(ref)
+            self.assertEqual(iss["state"], "open")
+            self.assertFalse(any(f'"void:{bell_cid}"' in c["body"] for c in iss["comments"]))
+
+    def test_te9_b2_sent_timeout_readback_binds_send_time_title(self) -> None:
+        """B2 regression: when issue title changes A -> B between POST and timeout re-read, original comment A recovers
+        while foreign comment with title B is rejected rc=4 without logging."""
+        orig_add = FakeForge.add_comment
+        new_title = "S2-Test-Renamed-B"
+
+        for target_kind in ("close", "void"):
+            for remote_matches_sent in (True, False):
+                with self.subTest(target_kind=target_kind, remote_matches_sent=remote_matches_sent):
+                    with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                        os.environ, {"XXN_LOOP_HOME": td}, clear=False
+                    ):
+                        root = Path(td)
+                        baseline = "loop/org+app-1-main"
+                        fx = _seed_issue_fixture(root, with_stage5=False)
+                        forge: FakeForge = fx["forge"]
+                        ref: str = fx["ref"]
+                        old_title: str = fx["title"]
+
+                        bell_cid = _append_logged_record(
+                            forge,
+                            fx["wl"],
+                            ref,
+                            old_title,
+                            {
+                                "kind": "bell",
+                                "key": f"bell:reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                                "by": "调度",
+                                "stage": "",
+                                "refs": [],
+                                "to": "搭档",
+                                "for": f"reconcile-mismatch:{ref}:close:{REPO}_{baseline}",
+                            },
+                            at="2026-12-12T10:01:00Z",
+                        )
+
+                        saved_cid_holder: dict[str, int | None] = {"cid": None}
+
+                        def _rename_on_timeout(
+                            self_ff: Any, issue_ref: str, body: str, **kwargs: Any
+                        ) -> Any:
+                            if f'"kind":"{target_kind}"' in body:
+                                stored_body = body if remote_matches_sent else body.replace(old_title, new_title, 1)
+                                created = orig_add(self_ff, issue_ref, stored_body, **kwargs)
+                                saved_cid_holder["cid"] = int(created["id"])
+                                self_ff.data["repos"][REPO]["issues"]["1"]["title"] = new_title
+                                self_ff.save()
+                                raise ForgeNetworkError("simulated timeout with concurrent title rename", sent=True)
+                            return orig_add(self_ff, issue_ref, body, **kwargs)
+
+                        with mock.patch.object(FakeForge, "add_comment", _rename_on_timeout):
+                            rc, out, err = _run_cli(
+                                fx["partner_dir"],
+                                fx["store_path"],
+                                fx["config_path"],
+                                ["close", "--issue", ref, "--result", "暂停", "--reason", "标题变更超时测试", "--all-steps"],
+                                env_home=td,
+                            )
+
+                        if remote_matches_sent:
+                            self.assertEqual(rc, 0, (out, err))
+                            payload = json.loads(out)
+                            self.assertIs(payload["ended"], True)
+                            self.assertEqual(
+                                [v["comment_id"] for v in payload.get("voided_baseline_reconcile_comments", [])],
+                                [bell_cid],
+                            )
+                            forge.refresh()
+                            rep = reconcile_issue(
+                                forge.get_issue(ref),
+                                OWNER,
+                                write_log=fx["wl"],
+                                forge=forge,
+                                config={"owner": OWNER, "repos": [REPO]},
+                            )
+                            self.assertTrue(rep.ok, rep.mismatches)
+                        else:
+                            self.assertEqual(rc, 4, (out, err))
+                            payload = json.loads(out)
+                            self.assertEqual(payload["exit_code"], 4)
+                            self.assertIn("loop reconcile", payload["recovery"])
+                            logged_cids = {
+                                int(e["comment_id"])
+                                for e in fx["wl"].load_all_entries()
+                                if e.get("comment_id") is not None
+                            }
+                            self.assertNotIn(saved_cid_holder["cid"], logged_cids)
+                            forge.refresh()
+                            self.assertEqual(forge.get_issue(ref)["state"], "open")
+
+    def test_te9_b3_undo_void_restores_pure_baseline_patrol_so_bell_auto_voids(self) -> None:
+        """B3 regression: after patrol -> void(patrol) -> void(void) -> bell, pure-baseline bell auto-voids
+        while mixed patrol bell stays blocked."""
+        for is_pure in (True, False):
+            with self.subTest(is_pure=is_pure):
+                with tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                    os.environ, {"XXN_LOOP_HOME": td}, clear=False
+                ):
+                    root = Path(td)
+                    baseline = "loop/org+app-1-main"
+                    fx = _seed_issue_fixture(root, with_stage5=False)
+                    forge: FakeForge = fx["forge"]
+                    ref: str = fx["ref"]
+
+                    evidence = [{"category": "baseline_commits", "target": f"{REPO}:{baseline}", "reason": "unlinked"}]
+                    if not is_pure:
+                        evidence.append({"category": "body_hash", "target": "body", "reason": "mismatch"})
+
+                    patrol_cid = _append_logged_record(
+                        forge,
+                        fx["wl"],
+                        ref,
+                        fx["title"],
+                        {
+                            "kind": "patrol",
+                            "key": "patrol:issue:对账不符:1",
+                            "by": "巡检",
+                            "stage": "",
+                            "refs": [],
+                            "finding": "对账不符",
+                            "target": "issue",
+                            "evidence": evidence,
+                        },
+                        at="2026-12-12T10:01:00Z",
+                    )
+                    void1_cid = _append_logged_record(
+                        forge,
+                        fx["wl"],
+                        ref,
+                        fx["title"],
+                        {
+                            "kind": "void",
+                            "key": f"void:{patrol_cid}",
+                            "by": "搭档",
+                            "stage": "",
+                            "refs": [],
+                            "comment": patrol_cid,
+                            "reason": "误作废巡检",
+                        },
+                        at="2026-12-12T10:01:01Z",
+                    )
+                    _append_logged_record(
+                        forge,
+                        fx["wl"],
+                        ref,
+                        fx["title"],
+                        {
+                            "kind": "void",
+                            "key": f"void:{void1_cid}",
+                            "by": "搭档",
+                            "stage": "",
+                            "refs": [],
+                            "comment": void1_cid,
+                            "reason": "撤销误作废",
+                        },
+                        at="2026-12-12T10:01:02Z",
+                    )
+                    bell_cid = _append_logged_record(
+                        forge,
+                        fx["wl"],
+                        ref,
+                        fx["title"],
+                        {
+                            "kind": "bell",
+                            "key": f"bell:reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                            "by": "调度",
+                            "stage": "",
+                            "refs": ["patrol:issue:对账不符:1"],
+                            "to": "搭档",
+                            "for": f"reconcile-mismatch:{ref}:patrol:issue:对账不符:1",
+                        },
+                        at="2026-12-12T10:01:03Z",
+                    )
+
+                    rc, out, err = _run_cli(
+                        fx["partner_dir"],
+                        fx["store_path"],
+                        fx["config_path"],
+                        ["close", "--issue", ref, "--result", "暂停", "--reason", "撤销作废后止损", "--all-steps"],
+                        env_home=td,
+                    )
+                    self.assertEqual(rc, 0, (out, err))
+                    payload = json.loads(out)
+                    if is_pure:
+                        self.assertIs(payload["ended"], True)
+                        voided_cids = [v["comment_id"] for v in payload.get("voided_baseline_reconcile_comments", [])]
+                        self.assertEqual(voided_cids, [bell_cid, patrol_cid])
+                        forge.refresh()
+                        indep_checker.check_final_state(
+                            forge.data,
+                            root,
+                            OWNER,
+                            issue_filter=ref,
+                            step="b3-undo-void-pure-baseline",
+                            write_log_entries=fx["wl"].load_all_entries(),
+                        )
+                    else:
+                        self.assertIs(payload["ended"], False)
+                        self.assertEqual(payload["next_required"], "blocked")
+                        self.assertNotIn("voided_baseline_reconcile_comments", payload)
+                        forge.refresh()
+                        self.assertEqual(forge.get_issue(ref)["state"], "open")
+
 
 class TestTE10StructuralBoundaryInvariants(unittest.TestCase):
     """TE-10: Timeless structural boundary checks for S-2 disjoint ownership and version format."""
