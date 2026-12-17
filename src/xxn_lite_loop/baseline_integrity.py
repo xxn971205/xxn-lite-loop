@@ -443,6 +443,13 @@ def _collect_issue_baseline_inputs(
             if landed:
                 _add_landed(pr_repo, landed)
                 seen_landed_uas.add(str(ua_key))
+            tip_sha = _clean_sha(pr.get("baseline_tip_sha"))
+            if not tip_sha and isinstance(prs_map.get(ua_key), Mapping):
+                tip_sha = _clean_sha(prs_map[ua_key].get("baseline_tip_sha"))
+            if not tip_sha and pr.get("squash") is True:
+                tip_sha = _clean_sha(pr.get("merge_commit_sha"))
+            if _is_full_sha40(tip_sha):
+                _add_landed(pr_repo, tip_sha)
 
     for ua_key, raw_pr in prs_map.items():
         for pr in _iter_hydrated_pr_entries(raw_pr):
@@ -455,6 +462,11 @@ def _collect_issue_baseline_inputs(
                 if str(ua_key) not in seen_landed_uas:
                     if landed := _extract_actual_landed_sha(pr):
                         _add_landed(pr_repo, landed)
+                tip_sha = _clean_sha(pr.get("baseline_tip_sha"))
+                if not tip_sha and pr.get("squash") is True:
+                    tip_sha = _clean_sha(pr.get("merge_commit_sha"))
+                if _is_full_sha40(tip_sha):
+                    _add_landed(pr_repo, tip_sha)
 
     # 2. Receipt-claimed PRs and source commits from `receipt.outputs` routed via `resolve_unit_target_repo`
     for unit_id, attempts in folded.unit_attempts.items():
