@@ -10,11 +10,27 @@ checks:
     ok: false
     evidence: "<请填入真实命令输出或产物链接>"
 # 交付小阶段（3.x）与修复批次（3.修-B<k>）随回执一次附带逐轮评审/非作者实证结论（非迟到 status=完成 必填）：
+# 凡 blocking > 0 必须附等长 blocking_items（每项必填 anchor/trigger_surface/scope_origin，可选单行 summary）：
+# - anchor 须绑定契约或高危面标识：AC-N / TE-N / CN / HR-1..5 / 高危面#1..5 / I1..I8
+# - trigger_surface 仅允许：public_cli_or_api / external_untrusted_payload / normal_repo_workflow（排除面禁入 blocking）
+# - scope_origin：R1 允许 r1_initial / r1_unfixed / r1_fix_regression / normal_entry_contract_miss；
+#   round >= 2 或沿用原分支返工（attempt >= 2）启动限域锁，仅允许后三者（禁填 r1_initial）
 # reviews:
 #   - round: 1
+#     pass: false
+#     blocking: 1
+#     blocking_items:
+#       - anchor: AC-1
+#         trigger_surface: public_cli_or_api
+#         scope_origin: r1_initial
+#         summary: "阻塞事实与复现摘要"
+#     summary: "第 1 轮评审发现 1 项阻塞"
+#   - round: 2
 #     pass: true
 #     blocking: 0
-#     summary: "非作者独立实证验收零阻塞通过"
+#     summary: "第 2 轮复核清零通过"
+# R1 申诉通道：路线 review_limit >= 2（或未设上限）且 round=1 遇违背设计/明确不防的阻塞项时，
+# 可推分支并执行 loop pr create 锁定候选 PR，再填 status: 卡住、reason: 争议 并附 round=1 真实评审与反证直达完整权限独立裁决。
 # 阶段 1/2 随回执附带设计正文（或改用 CLI 参数 --design-file）：
 # design:
 #   origin: "design.md"

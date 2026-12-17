@@ -709,7 +709,9 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
         self.assertEqual(messages.validate_receipt_markdown(missing_reviews, unit_id="3.1", latest_review=pass_rev), [])
         failing_reviews = (
             "---\nstatus: 完成\nchecks:\n  - {id: C1, ok: true, evidence: 'pytest 10 passed'}\n"
-            "reviews:\n  - {round: 1, pass: false, blocking: 1, summary: '存在阻塞缺陷'}\n---\n正文\n"
+            "reviews:\n  - {round: 1, pass: false, blocking: 1, "
+            "blocking_items: [{anchor: AC-1, trigger_surface: public_cli_or_api, scope_origin: r1_initial}], "
+            "summary: '存在阻塞缺陷'}\n---\n正文\n"
         )
         self.assertNotEqual(messages.validate_receipt_markdown(failing_reviews, unit_id="3.1", latest_review=pass_rev), [])
         two_pass_reviews = (

@@ -830,6 +830,11 @@ def _receipt_with_reviews_md(reviews: int = 2) -> str:
             rev_lines.append(f"  - round: {r}")
             rev_lines.append(f"    pass: {'true' if is_last else 'false'}")
             rev_lines.append(f"    blocking: {0 if is_last else 1}")
+            if not is_last:
+                scope_origin = "r1_initial" if r == 1 else "r1_unfixed"
+                rev_lines.append(
+                    f"    blocking_items: [{{anchor: AC-1, trigger_surface: public_cli_or_api, scope_origin: {scope_origin}}}]"
+                )
             rev_lines.append(f"    summary: 第 {r} 轮评审{'通过' if is_last else '发现阻塞项'}")
     rev_block = ("\n".join(rev_lines) + "\n") if rev_lines else ""
     return (

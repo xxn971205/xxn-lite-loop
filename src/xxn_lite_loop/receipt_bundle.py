@@ -13,6 +13,7 @@ from .engine import (
     compute_branch_lineage,
     default_work_branch,
     evaluate_reviews_against_limit,
+    is_carry_over_rework_attempt,
     is_merge_unit,
     review_limit_exceeded,
 )
@@ -224,6 +225,7 @@ def _build_planned_bundle(
             validate_record({"v": 1, "kind": "design", "by": ctx.role, "at": now_iso(), **design_fields}, design_body_msg)
 
     eff_limit = int(base_folded.plan["review_limit"]) if (base_folded.plan and base_folded.plan.get("review_limit")) else None
+    carry_over_locked = is_carry_over_rework_attempt(base_folded, unit_id, attempt)
     review_items: list[tuple[dict[str, Any], str]] = []
     if reviews_raw is not None:
         if not isinstance(reviews_raw, list):
@@ -240,6 +242,8 @@ def _build_planned_bundle(
                 "stage": unit_id, "attempt": attempt, "refs": [bkey], "round": rnd,
                 "pass": item.get("pass"), "blocking": item.get("blocking"), "at": now_iso(),
             }
+            if "blocking_items" in item:
+                r_fields["blocking_items"] = item["blocking_items"]
             if validate_live:
                 record_entry(
                     forge, config, issue_ref, "review",
@@ -247,7 +251,7 @@ def _build_planned_bundle(
                     r_summary, cwd=cwd, claim_id=claim_id, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
                 )
             else:
-                validate_record(r_fields, r_summary)
+                validate_record(r_fields, r_summary, carry_over_rework=carry_over_locked)
             review_items.append((r_fields, r_summary))
 
     problem_items: list[tuple[dict[str, Any], str]] = []

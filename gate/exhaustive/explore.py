@@ -1350,7 +1350,16 @@ class Position:
                         events.append(self.receipt(key, result="有问题", problems=problems))
                 continue
             if unit.startswith("3.") and focus in {"host", "race", "review"} and unit == "3.1":
-                reviews = [{"round": 1, "pass": False, "blocking": 1}]
+                reviews = [{
+                    "round": 1,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{
+                        "anchor": "AC-1",
+                        "trigger_surface": "public_cli_or_api",
+                        "scope_origin": "r1_initial" if brief["attempt"] == 1 else "r1_unfixed",
+                    }],
+                }]
                 events.append(replace(self.receipt(key, "卡住", reviews=reviews),
                                       name="会话/评审超限"))
                 if focus == "review":
@@ -1897,8 +1906,24 @@ def select(position, selector, retro):
         count, status, outcome = args
         count = int(count)
         reviews = [
-            {"round": i, "pass": i == count and outcome == "通过",
-             "blocking": int(i != count or outcome != "通过")}
+            {
+                "round": i,
+                "pass": i == count and outcome == "通过",
+                "blocking": int(i != count or outcome != "通过"),
+                **(
+                    {
+                        "blocking_items": [
+                            {
+                                "anchor": "AC-1",
+                                "trigger_surface": "public_cli_or_api",
+                                "scope_origin": "r1_initial" if i == 1 else "r1_unfixed",
+                            }
+                        ]
+                    }
+                    if (i != count or outcome != "通过")
+                    else {}
+                ),
+            }
             for i in range(1, count + 1)
         ]
         event = position.receipt("brief:3.1#1", status, reviews=reviews,
