@@ -46,6 +46,8 @@ from gate.cli_worker import (
     CliBudgetExceededError,
     RotatingCliWorker,
     get_shared_worker,
+    _sync_environ,
+    scrub_hermetic_env,
     is_cold_spawn_enabled,
     resolve_max_calls,
 )
@@ -3773,6 +3775,15 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(str(exc))
 
+    original = dict(os.environ)
+    try:
+        _sync_environ(scrub_hermetic_env(original))
+        return _run_selected(args, cold_spawn, max_calls, budget_scale)
+    finally:
+        _sync_environ(original)
+
+
+def _run_selected(args: argparse.Namespace, cold_spawn: bool, max_calls: int | None, budget_scale: float) -> int:
     all_scenarios = build_all_scenarios()
     from gate.scenarios.doctor_scenarios import DOCTOR_SCENARIOS
     from gate.scenarios.r2_scenarios import R2_SCENARIOS

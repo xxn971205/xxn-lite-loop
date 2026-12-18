@@ -16,6 +16,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from xxn_lite_loop.config_schema import (
     CONCURRENCY_FIELDS,
     DEFAULT_CONFIRM,

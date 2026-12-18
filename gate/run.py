@@ -23,6 +23,11 @@ else:
     import fcntl
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gate.cli_worker import scrub_hermetic_env
+
 CHECKER_DIR = REPO_ROOT / "gate" / "checker"
 SCENARIOS_SCRIPT = REPO_ROOT / "gate" / "scenarios" / "run_scenarios.py"
 EXHAUSTIVE_SCRIPT = REPO_ROOT / "gate" / "exhaustive" / "explore.py"
@@ -252,7 +257,7 @@ def _configure_utf8_stdio() -> None:
 
 
 def _subprocess_env(*, cold_spawn: bool = False) -> dict[str, str]:
-    env = os.environ.copy()
+    env = scrub_hermetic_env(os.environ)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -454,8 +459,6 @@ def _resolve_unit_jobs(
     env: Mapping[str, str] | None = None,
     check_env: bool = True,
 ) -> int | None:
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
     from gate.unit_runner import resolve_unit_jobs
 
     if cli_jobs is not None:
@@ -586,8 +589,6 @@ def _run_lane(
 def _emit_fast_health_observe(total_s: float) -> None:
     """Emit offline non-blocking health observation at the tail of `fast` (never changes exit code)."""
     try:
-        if str(REPO_ROOT) not in sys.path:
-            sys.path.insert(0, str(REPO_ROOT))
         from gate.health_gate import observe_health
 
         _, _, line = observe_health(repo_root=REPO_ROOT, fast_seconds=total_s)

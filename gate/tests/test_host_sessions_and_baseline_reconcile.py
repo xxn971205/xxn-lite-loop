@@ -22,6 +22,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from xxn_lite_loop import loop as loop_cli  # noqa: E402
 from xxn_lite_loop.commands_merge import cmd_merge  # noqa: E402
 from xxn_lite_loop.baseline_integrity import (  # noqa: E402

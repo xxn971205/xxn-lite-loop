@@ -147,6 +147,19 @@ class TestCliWorkerBoundaryAndConfig(unittest.TestCase):
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertNotEqual(node.module.split(".", 1)[0], "xxn_lite_loop")
 
+    def test_only_ambient_runtime_overrides_are_scrubbed(self) -> None:
+        controls = {"LOOP_UNIT_JOBS": "3", "LOOP_GATE_COLD_SPAWN": "1", "_LOOP_GATE_HELD_LOCK": "held"}
+        polluted = dict.fromkeys(("xxn_Loop_future", "loop_store", "Loop_Config", "LOOP_FORGE", "LOOP_CWD"), "x")
+        self.assertEqual(cli_worker.scrub_hermetic_env({**controls, **polluted}), controls)
+        with mock.patch.dict(os.environ, XXN_LOOP_HOME="ambient"):
+            for cold in (False, True):
+                with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, cold_spawn=cold) as worker:
+                    explicit = {**os.environ, "XXN_LOOP_HOME": "fixture"}
+                    for env, expected in ((None, None), (explicit, "fixture"), (None, None)):
+                        reply = worker.run(["echo"], env=env)
+                        self.assertEqual(reply.returncode, 0, reply.stderr)
+                        self.assertEqual(json.loads(reply.stdout)["env_subset"]["XXN_LOOP_HOME"], expected)
+
     def test_config_parsers(self) -> None:
         self.assertFalse(cli_worker.is_cold_spawn_enabled(False, env={}))
         self.assertTrue(cli_worker.is_cold_spawn_enabled(True, env={}))

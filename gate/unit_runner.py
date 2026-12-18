@@ -23,6 +23,11 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gate.cli_worker import scrub_hermetic_env
+
 DEFAULT_TESTS_DIR = REPO_ROOT / "gate" / "tests"
 
 MIN_UNIT_JOBS = 1
@@ -427,7 +432,7 @@ def build_worker_env(
     uv_python_install_dir: str | None = None,
 ) -> dict[str, str]:
     """Construct an isolated per-bucket subprocess environment while preserving OS and UV essentials."""
-    env = dict(base_env)
+    env = scrub_hermetic_env(base_env)
 
     bucket_home = bucket_root / "home"
     bucket_tmp = bucket_root / "tmp"
@@ -444,10 +449,6 @@ def build_worker_env(
     env["TMPDIR"] = str(bucket_tmp)
     env["TEMP"] = str(bucket_tmp)
     env["TMP"] = str(bucket_tmp)
-    # Clear any inherited XXN_LOOP_HOME so tests run against isolated <bucket_home>/.xxn-loop
-    # without breaking default_workdir()'s "~/.xxn-loop" contract.
-    env.pop("XXN_LOOP_HOME", None)
-
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
