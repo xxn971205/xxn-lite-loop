@@ -25,7 +25,13 @@ if str(SRC_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from claim_git_helpers import init_offline_repo, run_git as _git  # noqa: E402
+from claim_git_helpers import (  # noqa: E402
+    _main_template,
+    _offline_template,
+    init_main_checkout,
+    init_offline_repo,
+    run_git as _git,
+)
 from gate.checker.indep_checker import check_after_write  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.claim_marker import MARKER_FILENAME, inspect_linked_worktree  # noqa: E402
@@ -78,6 +84,27 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_git_template_copies_disable_auto_maintenance_and_skip_transient_files(self) -> None:
+        url = (self.root / "maintenance.git").as_uri()
+        offline = _offline_template(url, None)
+        for git_dir in (_main_template(url) / ".git", offline / "main/.git", offline / "bare.git"):
+            (git_dir / "objects/maintenance.lock").touch()
+            (git_dir / "gc.pid").touch()
+            (git_dir / "index.lock").touch()
+
+        checkout = init_main_checkout(self.root / "checkout", url, None)
+        main, bare = init_offline_repo(self.root, "offline", remote_url=url)
+        for repo in (checkout, main, bare):
+            git_dir = repo if repo == bare else repo / ".git"
+            with self.subTest(repo=repo.name, check="copy"):
+                self.assertFalse((git_dir / "objects/maintenance.lock").exists())
+                self.assertFalse((git_dir / "gc.pid").exists())
+                self.assertTrue((git_dir / "index.lock").is_file())
+            with self.subTest(repo=repo.name, check="config"):
+                config = _git(repo, "config", "--local", "--list").stdout.splitlines()
+                self.assertIn("maintenance.auto=false", config)
+                self.assertIn("gc.auto=0", config)
 
     def test_offline_origins_are_isolated_for_identical_repositories(self) -> None:
         url = (self.root / "shared.git").as_uri()
