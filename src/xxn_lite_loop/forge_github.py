@@ -1086,7 +1086,13 @@ class GitHubForge:
             prev_ep: str | None = None
             for page_idx in range(1, self._max_pages + 1):
                 if validate_cache_chain and page_idx > 1 and prev_cached and prev_ep is not None:
-                    validate_cached_pagination_step("github", prev_ep, current, page_index=page_idx)
+                    validate_cached_pagination_step(
+                        "github",
+                        prev_ep,
+                        current,
+                        page_index=page_idx,
+                        verified_github_repo_id=self._client.verified_github_repo_id_for_endpoint(prev_ep),
+                    )
                 if scope is not None and validate_cache_chain:
                     target = self._client._resolve_etag_cache_target(current)
                     if target is not None:

@@ -1087,6 +1087,270 @@ class TestHttpEtagCache(unittest.TestCase):
                     self.assertTrue(all(inm is None for _, inm in calls[1:]), calls)
                     self.assertEqual(len(calls[1:]), 3, calls)
 
+    def test_r2_numeric_pagination_cursor_injection_and_unverified_repo_id_switch_fallback(self) -> None:
+        """Numeric pagination must not skip pages via added cursor; repositories/<id> switch requires same-repo proof."""
+        repo = "acme/demo"
+        token = "ghp_r2_page_and_repo_id"
+        calls: list[tuple[str, str | None]] = []
+        server_uses_repo_id: list[str | None] = [None]
+
+        def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            del kwargs
+            _, _, headers, ep = _parse_cli_api_cmd(cmd)
+            inm = headers.get("if-none-match")
+            calls.append((ep, inm))
+            if ep == f"repos/{repo}":
+                return subprocess.CompletedProcess(
+                    list(cmd),
+                    0,
+                    stdout=_http_resp("HTTP/2.0 200 OK", {"id": 42, "full_name": repo}, headers={"ETag": '"repo42"'}),
+                    stderr=b"",
+                )
+            if ep.startswith("repositories/999/"):
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", [{"id": 999}], headers={"ETag": '"evil999"'}), stderr=b""
+                )
+            if "page=3" in ep:
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", [{"id": 3}], headers={"ETag": '"p3"'}), stderr=b""
+                )
+            if "page=2" in ep:
+                base_prefix = f"repositories/{server_uses_repo_id[0]}" if server_uses_repo_id[0] else f"repos/{repo}"
+                hdrs = {
+                    "ETag": '"p2"',
+                    "Link": f'<https://api.github.com/{base_prefix}/issues/1/comments?per_page=1&page=3>; rel="next"',
+                }
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", [{"id": 2}], headers=hdrs), stderr=b""
+                )
+            if inm == '"p1"':
+                return subprocess.CompletedProcess(
+                    list(cmd), 1, stdout=_http_resp("HTTP/2.0 304 Not Modified", None, headers={"ETag": '"p1"'}), stderr=b"gh: HTTP 304\n"
+                )
+            base_prefix = f"repositories/{server_uses_repo_id[0]}" if server_uses_repo_id[0] else f"repos/{repo}"
+            hdrs = {
+                "ETag": '"p1"',
+                "Link": f'<https://api.github.com/{base_prefix}/issues/1/comments?per_page=1&page=2>; rel="next"',
+            }
+            return subprocess.CompletedProcess(
+                list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", [{"id": 1}], headers=hdrs), stderr=b""
+            )
+
+        ep1 = f"repos/{repo}/issues/1/comments?per_page=1"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / ".xxn-loop"
+            home.mkdir()
+            ckey1 = build_etag_cache_key(
+                platform="github",
+                normalized_host="github.com",
+                identity_fingerprint=compute_identity_fingerprint(token) or "",
+                repo_slug=repo,
+                canonical_full_url=canonicalize_full_url("github", "https", "api.github.com", ep1),
+            )
+            cache_file1 = home / "cache" / "http-etag" / f"{ckey1}.json"
+
+            def _seed_page1_cache(link_header: str) -> None:
+                cache_file1.parent.mkdir(parents=True, exist_ok=True)
+                cache_file1.write_text(
+                    json.dumps(
+                        {
+                            "v": 1,
+                            "etag": '"p1"',
+                            "body_b64": base64.b64encode(b'[{"id": 1}]').decode("ascii"),
+                            "headers_subset": {"etag": '"p1"', "link": link_header},
+                            "list_len": 1,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            # 1) R2 #3 & R2 #4 negative cases on a fresh client (no verified numeric repo id):
+            #    MUST reject tampered link BEFORE requesting it, evict cache, and re-read full [1, 2, 3] once unconditionally.
+            tampered_cases = [
+                ("page_skip_with_cursor", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=3&cursor=abc>; rel="next"'),
+                ("page2_with_injected_cursor", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=2&cursor=abc>; rel="next"'),
+                ("invalid_page_with_cursor", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=bad&cursor=abc>; rel="next"'),
+                ("unverified_numeric_repo_id", '<https://api.github.com/repositories/999/issues/1/comments?per_page=1&page=2>; rel="next"'),
+            ]
+            for label, bad_link in tampered_cases:
+                with self.subTest(case=label):
+                    _seed_page1_cache(bad_link)
+                    calls.clear()
+                    client = CliHttpClient("github", "github.com", pinned_token=token, runner=_runner, base_env={}, retry_sleep=lambda _: None)
+                    with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                        items = client.paginate_list(ep1)
+                    self.assertEqual([x["id"] for x in items], [1, 2, 3])
+                    self.assertEqual(calls[0], (ep1, '"p1"'))
+                    self.assertFalse(any("cursor=" in ep or "repositories/999/" in ep for ep, _ in calls), calls)
+                    self.assertTrue(all(inm is None for _, inm in calls[1:]), calls)
+                    self.assertEqual(len(calls[1:]), 3, calls)
+
+            # 2) Verified same-repo numeric ID (learned from fresh 200 OK Link or GET repos/{repo}):
+            #    legitimate repositories/42 succeeds on 304; tampered repositories/999 is rejected before request.
+            cache_file1.unlink(missing_ok=True)
+            server_uses_repo_id[0] = "42"
+            client_verified = CliHttpClient("github", "github.com", pinned_token=token, runner=_runner, base_env={}, retry_sleep=lambda _: None)
+            calls.clear()
+            with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                warm = client_verified.paginate_list(ep1)
+            self.assertEqual([x["id"] for x in warm], [1, 2, 3])
+
+            # 304 hit reusing confirmed repositories/42 succeeds with zero fallback!
+            calls.clear()
+            with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                cached_ok = client_verified.paginate_list(ep1)
+            self.assertEqual([x["id"] for x in cached_ok], [1, 2, 3])
+            self.assertEqual(calls[0], (ep1, '"p1"'))
+            self.assertEqual(len(calls), 3, calls)
+            self.assertTrue(calls[1][0].startswith("repositories/42/"), calls)
+
+            # Same client with cache tampered to OTHER repo ID 999 -> rejected before requesting 999!
+            _seed_page1_cache('<https://api.github.com/repositories/999/issues/1/comments?per_page=1&page=2>; rel="next"')
+            calls.clear()
+            with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                recovered = client_verified.paginate_list(ep1)
+            self.assertEqual([x["id"] for x in recovered], [1, 2, 3])
+            self.assertFalse(any("repositories/999/" in ep for ep, _ in calls), calls)
+            self.assertEqual(calls[0], (ep1, '"p1"'))
+            self.assertTrue(all(inm is None for _, inm in calls[1:]), calls)
+
+            # 3) Verified via fresh GET repos/{repo} metadata on a new client also authorizes repositories/42 on 304
+            client_meta = CliHttpClient("github", "github.com", pinned_token=token, runner=_runner, base_env={}, retry_sleep=lambda _: None)
+            _seed_page1_cache('<https://api.github.com/repositories/42/issues/1/comments?per_page=1&page=2>; rel="next"')
+            calls.clear()
+            with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                meta = client_meta.get_json(f"repos/{repo}")
+                self.assertEqual(meta["id"], 42)
+                cached_meta_ok = client_meta.paginate_list(ep1)
+            self.assertEqual([x["id"] for x in cached_meta_ok], [1, 2, 3])
+            self.assertTrue(any(ep.startswith("repositories/42/") for ep, _ in calls), calls)
+            self.assertEqual(sum(1 for ep, _ in calls if ep == ep1), 1, calls)
+
+    def test_r2_pure_cursor_pagination_preserved_and_numeric_to_cursor_switch_rejected(self) -> None:
+        """Pure cursor pagination stays valid on 304, while switching from numeric page=2 to cursor mid-stream fails closed."""
+        from xxn_lite_loop.forge import ForgeError
+        from xxn_lite_loop.forge_http import validate_cached_pagination_step
+
+        # Legitimate pure cursor pagination: page 1 (no page/cursor) -> page 2 (after=c1) -> page 3 (after=c2)
+        validate_cached_pagination_step(
+            "github",
+            "repos/acme/demo/issues?per_page=50",
+            "repos/acme/demo/issues?per_page=50&after=c1",
+            page_index=2,
+        )
+        validate_cached_pagination_step(
+            "github",
+            "repos/acme/demo/issues?per_page=50&after=c1",
+            "repos/acme/demo/issues?per_page=50&after=c2",
+            page_index=3,
+        )
+
+        # Switching from numeric page=2 to cursor mid-stream MUST be rejected
+        with self.assertRaises(ForgeError) as ctx_mid:
+            validate_cached_pagination_step(
+                "github",
+                "repos/acme/demo/issues?per_page=50&page=2",
+                "repos/acme/demo/issues?per_page=50&cursor=c3",
+                page_index=3,
+            )
+        self.assertEqual(ctx_mid.exception.code, "etag_pagination_mismatch")
+
+        # Explicit page=1 switching to cursor MUST be rejected
+        with self.assertRaises(ForgeError) as ctx_p1:
+            validate_cached_pagination_step(
+                "github",
+                "repos/acme/demo/issues?per_page=50&page=1",
+                "repos/acme/demo/issues?per_page=50&cursor=c2",
+                page_index=2,
+            )
+        self.assertEqual(ctx_p1.exception.code, "etag_pagination_mismatch")
+
+    def test_r2_github_paginate_pages_rejects_unverified_repo_id_and_cursor_skip_before_request(self) -> None:
+        """GitHubForge._paginate_pages shares the same cached-link guards and falls back once unconditionally."""
+        repo = "acme/demo"
+        owner = "alice"
+        token = "ghp_r2_gh_paginate_pages"
+        calls: list[tuple[str, str | None]] = []
+
+        def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            del kwargs
+            _, _, headers, ep = _parse_cli_api_cmd(cmd)
+            inm = headers.get("if-none-match")
+            calls.append((ep, inm))
+            if ep.startswith("repositories/999/"):
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"check_runs": [{"id": 999}]}), stderr=b""
+                )
+            if "page=3" in ep:
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"check_runs": [{"id": 3}]}, headers={"ETag": '"cr3"'}), stderr=b""
+                )
+            if "page=2" in ep:
+                hdrs = {
+                    "ETag": '"cr2"',
+                    "Link": f'<https://api.github.com/repos/{repo}/commits/abc/check-runs?per_page=1&page=3>; rel="next"',
+                }
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"check_runs": [{"id": 2}]}, headers=hdrs), stderr=b""
+                )
+            if inm == '"cr1"':
+                return subprocess.CompletedProcess(
+                    list(cmd), 1, stdout=_http_resp("HTTP/2.0 304 Not Modified", None, headers={"ETag": '"cr1"'}), stderr=b"gh: HTTP 304\n"
+                )
+            hdrs = {
+                "ETag": '"cr1"',
+                "Link": f'<https://api.github.com/repos/{repo}/commits/abc/check-runs?per_page=1&page=2>; rel="next"',
+            }
+            return subprocess.CompletedProcess(
+                list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"check_runs": [{"id": 1}]}, headers=hdrs), stderr=b""
+            )
+
+        ep1 = f"repos/{repo}/commits/abc/check-runs?per_page=1"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / ".xxn-loop"
+            home.mkdir()
+            ckey1 = build_etag_cache_key(
+                platform="github",
+                normalized_host="github.com",
+                identity_fingerprint=compute_identity_fingerprint(token) or "",
+                repo_slug=repo,
+                canonical_full_url=canonicalize_full_url("github", "https", "api.github.com", ep1),
+            )
+            cache_file1 = home / "cache" / "http-etag" / f"{ckey1}.json"
+            cache_file1.parent.mkdir(parents=True, exist_ok=True)
+            for label, bad_link in (
+                ("cursor_page_skip", f'<https://api.github.com/repos/{repo}/commits/abc/check-runs?per_page=1&page=3&cursor=x>; rel="next"'),
+                ("unverified_repo_id", '<https://api.github.com/repositories/999/commits/abc/check-runs?per_page=1&page=2>; rel="next"'),
+            ):
+                with self.subTest(case=label):
+                    cache_file1.write_text(
+                        json.dumps(
+                            {
+                                "v": 1,
+                                "etag": '"cr1"',
+                                "body_b64": base64.b64encode(b'{"check_runs": [{"id": 1}]}').decode("ascii"),
+                                "headers_subset": {"etag": '"cr1"', "link": bad_link},
+                                "list_len": None,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    calls.clear()
+                    forge = GitHubForge(host="github.com", owner=owner, pinned_token=token, runner=_runner, base_env={}, retry_sleep=lambda _: None)
+                    with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                        items, err_resp = forge._paginate_pages(
+                            ep1,
+                            lambda body: body.get("check_runs") if isinstance(body, dict) and isinstance(body.get("check_runs"), list) else None,
+                            "check-runs",
+                        )
+                    self.assertIsNone(err_resp)
+                    assert items is not None
+                    self.assertEqual([x["id"] for x in items], [1, 2, 3])
+                    self.assertFalse(any("cursor=" in ep or "repositories/999/" in ep for ep, _ in calls), calls)
+                    self.assertEqual(calls[0], (ep1, '"cr1"'))
+                    self.assertTrue(all(inm is None for _, inm in calls[1:]), calls)
+                    self.assertEqual(len(calls[1:]), 3, calls)
+
 
 if __name__ == "__main__":
     unittest.main()

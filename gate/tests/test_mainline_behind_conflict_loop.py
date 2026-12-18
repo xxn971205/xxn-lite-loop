@@ -1499,6 +1499,139 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
         self.assertEqual(bad_issue_cross["status"], "mismatch", bad_issue_cross)
         self.assertTrue(len(bad_issue_cross["unlinked_commits"]) > 0, bad_issue_cross)
 
+    def test_r2_fake_baseline_integrity_cross_checks_sha_against_unindexed_and_borrowed_merged_pr(self) -> None:
+        """FakeForge must reject fork/cross-repo SHAs even when the commit entry carries an unindexed or borrowed same-repo merged_pr."""
+        from xxn_lite_loop.baseline_probe import inspect_fake_baseline_integrity
+
+        anchor = _sha("r2-anchor")
+        s1 = _sha("r2-s1")
+        v_merge = _sha("r2-v-merge")
+        baseline = "loop/org+app-8"
+
+        def _make_single_commit_data(
+            *,
+            pr_is_fork: bool,
+            pr_same_repo: bool,
+            pr_repo: str,
+            commit_merged_pr: str,
+            store_in_issue: bool = False,
+            include_valid_s1_pr: bool = False,
+        ) -> dict[str, Any]:
+            pr_rec = {
+                "pr": f"{pr_repo}#15",
+                "repo": pr_repo,
+                "state": "merged",
+                "merged": True,
+                "is_fork": pr_is_fork,
+                "same_repo": pr_same_repo,
+                "head": v_merge,
+                "merge_commit_sha": v_merge,
+                "landed_sha": v_merge,
+                "base_branch": baseline,
+            }
+            extra_prs: list[dict[str, Any]] = []
+            issues: dict[str, Any] = {}
+            if store_in_issue:
+                issues["1"] = {"repo": REPO, "prs": {"3.修-B1#1": pr_rec}}
+            else:
+                extra_prs.append(pr_rec)
+            commits: list[dict[str, Any]] = []
+            if include_valid_s1_pr:
+                extra_prs.append(
+                    {
+                        "pr": f"{REPO}#10",
+                        "repo": REPO,
+                        "state": "merged",
+                        "merged": True,
+                        "is_fork": False,
+                        "same_repo": True,
+                        "head": s1,
+                        "merge_commit_sha": s1,
+                        "landed_sha": s1,
+                        "base_branch": baseline,
+                    }
+                )
+                commits.append({"sha": s1, "merged_pr": f"{REPO}#10", "base_branch": baseline, "parents": [anchor]})
+            commits.append(
+                {
+                    "sha": v_merge,
+                    "merged_pr": commit_merged_pr,
+                    "base_branch": baseline,
+                    "via_pr": True,
+                    "parents": [s1 if include_valid_s1_pr else anchor],
+                }
+            )
+            return {
+                "repos": {
+                    REPO: {
+                        "default_branch": "main",
+                        "default_branch_head": anchor,
+                        "default_branch_commits": [anchor],
+                        "branch_heads": {"main": anchor, baseline: v_merge},
+                        "issues": issues,
+                        "extra_prs": extra_prs,
+                        "baselines": {
+                            baseline: {
+                                "anchor_sha": anchor,
+                                "tip": v_merge,
+                                "head": v_merge,
+                                "commits": commits,
+                            }
+                        },
+                    }
+                }
+            }
+
+        # Negative 1: fork PR with unindexed same-repo merged_pr -> mismatch
+        bad_fork = inspect_fake_baseline_integrity(
+            _make_single_commit_data(
+                pr_is_fork=True, pr_same_repo=False, pr_repo=REPO, commit_merged_pr=f"{REPO}#999"
+            ),
+            REPO, baseline, anchor_sha=anchor, expected_landed_commits=(v_merge,), require_anchor=True,
+        )
+        self.assertEqual(bad_fork["status"], "mismatch", bad_fork)
+        self.assertEqual([u["sha"] for u in bad_fork["unlinked_commits"]], [v_merge])
+
+        # Negative 2: cross-repo PR (in extra_prs and in issues.prs) with unindexed same-repo merged_pr -> mismatch
+        for in_issue in (False, True):
+            with self.subTest(cross_repo_in_issue=in_issue):
+                bad_cross = inspect_fake_baseline_integrity(
+                    _make_single_commit_data(
+                        pr_is_fork=False,
+                        pr_same_repo=False,
+                        pr_repo="other/app",
+                        commit_merged_pr=f"{REPO}#999",
+                        store_in_issue=in_issue,
+                    ),
+                    REPO, baseline, anchor_sha=anchor, expected_landed_commits=(v_merge,), require_anchor=True,
+                )
+                self.assertEqual(bad_cross["status"], "mismatch", bad_cross)
+                self.assertEqual([u["sha"] for u in bad_cross["unlinked_commits"]], [v_merge])
+
+        # Negative 3: fork PR borrowing an existing valid same-repo merged_pr belonging to another SHA -> mismatch
+        bad_borrowed = inspect_fake_baseline_integrity(
+            _make_single_commit_data(
+                pr_is_fork=True,
+                pr_same_repo=False,
+                pr_repo=REPO,
+                commit_merged_pr=f"{REPO}#10",
+                include_valid_s1_pr=True,
+            ),
+            REPO, baseline, anchor_sha=anchor, expected_landed_commits=(s1, v_merge), require_anchor=True,
+        )
+        self.assertEqual(bad_borrowed["status"], "mismatch", bad_borrowed)
+        self.assertEqual([u["sha"] for u in bad_borrowed["unlinked_commits"]], [v_merge])
+
+        # Positive: genuine same-repo merged PR witness remains ok
+        ok_res = inspect_fake_baseline_integrity(
+            _make_single_commit_data(
+                pr_is_fork=False, pr_same_repo=True, pr_repo=REPO, commit_merged_pr=f"{REPO}#15"
+            ),
+            REPO, baseline, anchor_sha=anchor, expected_landed_commits=(v_merge,), require_anchor=True,
+        )
+        self.assertEqual(ok_res["status"], "ok", ok_res)
+        self.assertEqual(ok_res["unlinked_commits"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

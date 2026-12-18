@@ -366,7 +366,10 @@ def _parse_paginated_endpoint(
         if k == "page":
             page_vals.append(v)
         elif k in _CURSOR_PAGINATION_KEYS:
-            has_cursor = True
+            if v.strip():
+                has_cursor = True
+            else:
+                page_invalid = True
         else:
             fixed_buckets.setdefault(k, []).append(v)
     fixed_map = {k: tuple(sorted(vs)) for k, vs in fixed_buckets.items()}
@@ -389,6 +392,7 @@ def validate_cached_pagination_step(
     next_ep: str,
     *,
     page_index: int,
+    verified_github_repo_id: str | None = None,
 ) -> None:
     """Validate that a next-page URL emitted by a cached page preserves path, fixed query params, and numeric page continuity."""
     p_path, p_gh, p_fixed, p_page, p_bad, p_cursor = _parse_paginated_endpoint(platform, prev_ep)
@@ -397,7 +401,7 @@ def validate_cached_pagination_step(
     path_ok = n_path == p_path
     if not path_ok and platform == "github" and p_gh is not None and n_gh is not None:
         if page_index == 2 and p_gh[0] == "repos" and n_gh[0] == "repositories" and p_gh[2] == n_gh[2]:
-            path_ok = True
+            path_ok = verified_github_repo_id is not None and n_gh[1] == verified_github_repo_id
         elif p_gh[0] == n_gh[0] and p_gh[1] == n_gh[1] and p_gh[2] == n_gh[2]:
             path_ok = True
     if not path_ok:
@@ -429,13 +433,22 @@ def validate_cached_pagination_step(
             retryable=False,
         )
 
-    if not (p_cursor or n_cursor):
-        if p_bad or n_bad:
-            raise ForgeError(
-                "cached pagination encountered invalid numeric page parameter",
-                code="etag_pagination_mismatch",
-                retryable=False,
-            )
+    if p_bad or n_bad:
+        raise ForgeError(
+            "cached pagination encountered invalid numeric page parameter",
+            code="etag_pagination_mismatch",
+            retryable=False,
+        )
+    if (p_page is not None and p_cursor) or (n_page is not None and n_cursor):
+        raise ForgeError(
+            "cached pagination mixed numeric page and cursor parameters",
+            code="etag_pagination_mismatch",
+            retryable=False,
+        )
+    is_cursor_step = (p_cursor and n_cursor) or (
+        page_index == 2 and p_page is None and not p_cursor and n_cursor and n_page is None
+    )
+    if not is_cursor_step:
         prev_num = p_page if p_page is not None else (1 if page_index == 2 else None)
         if prev_num is None or n_page is None or n_page != prev_num + 1:
             raise ForgeError(
@@ -644,6 +657,8 @@ class CliHttpClient:
         self._cli_token_lock = threading.Lock()
         self._cli_token_resolved: bool = False
         self._cli_token_cached: str | None = None
+        self._verified_repo_id_lock = threading.Lock()
+        self._verified_github_repo_ids: dict[str, str] = {}
 
     @property
     def expected_api_host(self) -> str:
@@ -879,6 +894,50 @@ class CliHttpClient:
             ),
         )
 
+    def verified_github_repo_id_for_endpoint(self, endpoint: str) -> str | None:
+        if self.platform != "github":
+            return None
+        _, gh_tail, _, _, _, _ = _parse_paginated_endpoint("github", endpoint)
+        if gh_tail is None or gh_tail[0] != "repos":
+            return None
+        with self._verified_repo_id_lock:
+            return self._verified_github_repo_ids.get(gh_tail[1])
+
+    def _record_verified_github_repo_id(self, endpoint: str, resp: HttpApiResponse) -> None:
+        if (
+            self.platform != "github"
+            or resp.from_etag_cache
+            or resp.timed_out
+            or resp.cli_not_found
+            or resp.status != 200
+            or resp.returncode != 0
+        ):
+            return
+        norm_path, p_gh, _, _, _, _ = _parse_paginated_endpoint("github", endpoint)
+        parts = [p for p in norm_path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "repos" and isinstance(resp.body_json, Mapping):
+            raw_id = resp.body_json.get("id")
+            req_slug = f"{parts[1]}/{parts[2]}".lower()
+            full_name = str(resp.body_json.get("full_name") or "").strip().lower()
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0 and full_name == req_slug:
+                with self._verified_repo_id_lock:
+                    self._verified_github_repo_ids[req_slug] = str(raw_id)
+            return
+        if resp.body_json is None or p_gh is None or p_gh[0] != "repos" or not _hdr(resp.headers, "link"):
+            return
+        try:
+            next_ep = extract_next_page_path(
+                "github", resp.headers, self.expected_api_host, endpoint, expected_scheme=self.scheme
+            )
+        except ForgeError:
+            return
+        if not next_ep:
+            return
+        _, n_gh, _, _, _, _ = _parse_paginated_endpoint("github", next_ep)
+        if n_gh is not None and n_gh[0] == "repositories" and p_gh[2] == n_gh[2]:
+            with self._verified_repo_id_lock:
+                self._verified_github_repo_ids[p_gh[1]] = n_gh[1]
+
     def request(
         self, method: str, endpoint: str, *, json_body: Any | None = None,
         headers: Mapping[str, str] | None = None, timeout: float | None = None,
@@ -896,7 +955,7 @@ class CliHttpClient:
             else None
         )
         if cache_target is None:
-            return self._run_raw_request(
+            resp = self._run_raw_request(
                 method_upper,
                 endpoint,
                 json_body=json_body,
@@ -905,6 +964,9 @@ class CliHttpClient:
                 before_retry=before_retry,
                 pinned_token_override=pinned_token_override,
             )
+            if method_upper == "GET":
+                self._record_verified_github_repo_id(endpoint, resp)
+            return resp
 
         scope, cache_key = cache_target
         cached = None if skip_if_none_match else scope.get(cache_key)
@@ -946,6 +1008,7 @@ class CliHttpClient:
                     before_retry=before_retry,
                     pinned_token_override=pinned_token_override,
                 )
+                self._record_verified_github_repo_id(endpoint, fresh)
                 self._update_cache_from_response(scope, cache_key, fresh)
                 return fresh
             assert restored_text is not None
@@ -976,6 +1039,7 @@ class CliHttpClient:
                 etag_cache_key=cache_key,
             )
 
+        self._record_verified_github_repo_id(endpoint, resp)
         self._update_cache_from_response(scope, cache_key, resp)
         return resp
 
@@ -1014,7 +1078,13 @@ class CliHttpClient:
             nonlocal used_cache, prev_page_cached, prev_ep, page_index
             page_index += 1
             if page_index > 1 and prev_page_cached and prev_ep is not None:
-                validate_cached_pagination_step(self.platform, prev_ep, ep, page_index=page_index)
+                validate_cached_pagination_step(
+                    self.platform,
+                    prev_ep,
+                    ep,
+                    page_index=page_index,
+                    verified_github_repo_id=self.verified_github_repo_id_for_endpoint(prev_ep),
+                )
             skip_cond = False
             target = self._resolve_etag_cache_target(ep)
             if target is not None:

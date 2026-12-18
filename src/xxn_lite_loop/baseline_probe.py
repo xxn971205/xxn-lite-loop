@@ -3297,13 +3297,20 @@ def inspect_fake_baseline_integrity(
                     or item.get("same_repo") is False
                     or (bool(linked_pr_repo) and linked_pr_repo != repo)
                 )
+                matched_by_sha = pr_records_by_sha.get(sha.lower())
+                sha_has_valid_merged = bool(
+                    matched_by_sha
+                    and any(_is_valid_same_repo_merged_pr(p, fallback_repo=fb) for p, fb in matched_by_sha)
+                )
                 linked_pr_ok = False
                 if linked_pr and linked_base == baseline_branch and not item_fork_or_cross:
                     matched_by_id = pr_records_by_id.get(linked_pr)
                     if matched_by_id:
                         linked_pr_ok = any(
                             _is_valid_same_repo_merged_pr(p, fallback_repo=fb) for p, fb in matched_by_id
-                        )
+                        ) and (not matched_by_sha or sha_has_valid_merged)
+                    elif matched_by_sha:
+                        linked_pr_ok = sha_has_valid_merged
                     else:
                         linked_pr_ok = True
                 via_pr_ok = False
@@ -3313,7 +3320,6 @@ def inspect_fake_baseline_integrity(
                     and linked_base == baseline_branch
                     and not item_fork_or_cross
                 ):
-                    matched_by_sha = pr_records_by_sha.get(sha.lower())
                     if matched_by_sha:
                         def _is_same_repo_open_preseed(p: Mapping[str, Any], fb: str) -> bool:
                             pid_repo = extract_pr_repo(str(p.get("pr") or "").strip())
@@ -3328,9 +3334,9 @@ def inspect_fake_baseline_integrity(
                                 and p.get("state") == "open"
                             )
 
-                        via_pr_ok = any(
-                            _is_valid_same_repo_merged_pr(p, fallback_repo=fb) for p, fb in matched_by_sha
-                        ) or all(_is_same_repo_open_preseed(p, fb) for p, fb in matched_by_sha)
+                        via_pr_ok = sha_has_valid_merged or all(
+                            _is_same_repo_open_preseed(p, fb) for p, fb in matched_by_sha
+                        )
                     else:
                         via_pr_ok = True
                 is_linked = (not item_fork_or_cross) and (
