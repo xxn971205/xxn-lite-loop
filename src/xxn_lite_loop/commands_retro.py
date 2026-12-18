@@ -18,7 +18,12 @@ from .engine import issue_lifecycle
 from .host_sessions import FileHostSessionStore
 from .retro_apply import _atomic_write_text, apply_retro_plan
 from .retro_domains import forge_private_hosts
-from .retro_metrics import _readonly_forge_guard, aggregate_retro_metrics, collect_issue_retro_metrics
+from .retro_metrics import (
+    _readonly_forge_guard,
+    _resolve_host_snapshot,
+    aggregate_retro_metrics,
+    collect_issue_retro_metrics,
+)
 from .retro_redact import (
     _canonical_fs_path,
     extract_sensitive_terms,
@@ -308,8 +313,11 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
                     if ref not in target_refs:
                         target_refs.append(ref)
 
+        resolved_snapshot = _resolve_host_snapshot(forge, host_store, None)
         collected = [
-            collect_issue_retro_metrics(forge, config, ref, host_store=host_store, write_log=write_log)
+            collect_issue_retro_metrics(
+                forge, config, ref, host_store=host_store, host_sessions=resolved_snapshot, write_log=write_log
+            )
             for ref in target_refs
         ]
 
@@ -319,7 +327,7 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
         payload = {
             "schema_version": 1,
             "issues": collected,
-            "summary": aggregate_retro_metrics(collected),
+            "summary": aggregate_retro_metrics(collected, host_sessions=resolved_snapshot),
         }
 
     if getattr(args, "json", False):

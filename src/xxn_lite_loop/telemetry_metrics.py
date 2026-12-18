@@ -60,6 +60,8 @@ _TOKEN_COMPONENT_FIELDS: tuple[str, ...] = (
 )
 _GLOBAL_SCOPE_TOKENS: frozenset[str] = frozenset({"*", "global", "all"})
 _ISSUE_REF_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+#[1-9]\d*$")
+_VALID_MGMT_STATES: frozenset[str] = frozenset({"running", "exited"})
+_CI_MERGE_FAILURE_REASONS: frozenset[str] = frozenset({"CI 不过", "缺必需的 CI 结果", "CI 运行中"})
 
 
 def parse_iso_dt_tz(value: Any) -> datetime | None:
@@ -234,7 +236,8 @@ def sanitize_management_sessions(raw: Any) -> dict[str, dict[str, Any]]:
         sanitized = sanitize_session_telemetry(val, require_management_role=True)
         if sanitized is None:
             continue
-        if "state" in sanitized and sanitized["state"] not in {"running", "exited"}:
+        raw_state = sanitized.get("state")
+        if "state" in sanitized and (not isinstance(raw_state, str) or raw_state not in _VALID_MGMT_STATES):
             sanitized.pop("state", None)
         cleaned[key] = sanitized
     return cleaned
@@ -328,94 +331,178 @@ def _extract_session_total_tokens(entry: Mapping[str, Any]) -> int | None:
     return None
 
 
-def _scope_matches_issue(scope: Any, issue_ref: str) -> bool:
+def _scope_matches_any_issue(scope: Any, target_issues_low: set[str]) -> bool:
     norm = _sanitize_issue_scope(scope)
-    if norm is None:
+    if norm is None or not target_issues_low:
         return False
     if norm == "*":
         return True
-    target_low = issue_ref.strip().lower()
     if isinstance(norm, str):
-        return norm.lower() == target_low
-    return any(ref.lower() == target_low for ref in norm)
+        return norm.lower() in target_issues_low
+    return any(ref.lower() in target_issues_low for ref in norm)
 
 
-def _is_rework_attempt(unit_id: str, att: Any) -> bool:
+def _scope_contained_in_issues(scope: Any, target_issues_low: set[str]) -> bool:
+    """Return True iff the session's scope is strictly a subset of `target_issues_low` (exact attribution)."""
+    norm = _sanitize_issue_scope(scope)
+    if norm is None or norm == "*" or not target_issues_low:
+        return False
+    if isinstance(norm, str):
+        return norm.lower() in target_issues_low
+    refs_low = {ref.lower() for ref in norm}
+    return bool(refs_low) and refs_low.issubset(target_issues_low)
+
+
+def _classify_attempt(unit_id: str, att: Any) -> str:
+    """Classify an attempt as `'rework'`, `'mixed_r2'`, or `'effective'`."""
     if unit_id.startswith("裁决:") or is_fix_batch_unit(unit_id):
-        return True
+        return "rework"
     if getattr(att, "attempt", 1) >= 2:
-        return True
+        return "rework"
     for rev in getattr(att, "reviews", ()) or ():
         if isinstance(rev, Mapping):
             rnd = rev.get("round")
             if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd >= 2:
-                return True
-    return False
+                return "mixed_r2"
+    return "effective"
 
 
-def _has_any_telemetry_value(entry: Mapping[str, Any]) -> bool:
-    if _extract_session_cost_usd(entry) is not None:
-        return True
-    for key in TELEMETRY_INT_FIELDS:
-        if _is_nonneg_strict_int(entry.get(key)):
-            return True
-    return False
+def _resolve_r1_split_dt(
+    att: Any,
+    b_dt: datetime | None,
+    att_end_dt: datetime | None,
+    spans: Sequence[tuple[datetime, datetime]] | None,
+) -> datetime | None:
+    """Return a provable R1 review boundary timestamp for splitting a single mixed attempt, or None."""
+    r1_dts: list[datetime] = []
+    r2_dts: list[datetime] = []
+    for rev in getattr(att, "reviews", ()) or ():
+        if not isinstance(rev, Mapping):
+            continue
+        rnd = rev.get("round")
+        if not (isinstance(rnd, int) and not isinstance(rnd, bool)):
+            continue
+        dt = parse_iso_dt_tz(rev.get("at"))
+        if dt is None:
+            continue
+        if rnd == 1:
+            r1_dts.append(dt)
+        elif rnd >= 2:
+            r2_dts.append(dt)
+    if not r1_dts:
+        return None
+    split_dt = max(r1_dts)
+    if b_dt is not None and split_dt < b_dt:
+        return None
+    has_later_bound = False
+    if att_end_dt is not None and split_dt < att_end_dt:
+        has_later_bound = True
+    if any(r2 > split_dt for r2 in r2_dts):
+        has_later_bound = True
+    if spans and any(e > split_dt for _, e in spans):
+        has_later_bound = True
+    return split_dt if has_later_bound else None
+
+
+def _split_intervals_at(
+    intervals: Sequence[tuple[datetime, datetime]],
+    split_dt: datetime,
+) -> tuple[list[tuple[datetime, datetime]], list[tuple[datetime, datetime]]]:
+    before: list[tuple[datetime, datetime]] = []
+    after: list[tuple[datetime, datetime]] = []
+    for s, e in intervals:
+        if e < s:
+            continue
+        if s < split_dt:
+            before.append((s, min(e, split_dt)))
+        if e > split_dt:
+            after.append((max(s, split_dt), e))
+    return before, after
+
+
+def _has_cost_or_token_telemetry(entry: Mapping[str, Any]) -> bool:
+    return _extract_session_cost_usd(entry) is not None or _extract_session_total_tokens(entry) is not None
 
 
 def _summarize_cost_bucket(
     session_count: int,
     entries: Sequence[Mapping[str, Any]],
+    *,
+    force_unavailable: bool = False,
 ) -> dict[str, Any]:
-    covered = sum(1 for e in entries if _has_any_telemetry_value(e))
+    covered = sum(1 for e in entries if _has_cost_or_token_telemetry(e))
 
-    def _sum_int_field(field_name: str) -> int | str:
+    def _sum_complete_int_field(field_name: str) -> int | str:
+        if force_unavailable or session_count <= 0:
+            return NOT_PROVIDED
         vals = [int(e[field_name]) for e in entries if _is_nonneg_strict_int(e.get(field_name))]
-        return sum(vals) if vals else NOT_PROVIDED
+        return sum(vals) if len(vals) == session_count else NOT_PROVIDED
 
-    tot_tokens_vals = [
-        tok for e in entries if (tok := _extract_session_total_tokens(e)) is not None
-    ]
-    cost_vals = [c for e in entries if (c := _extract_session_cost_usd(e)) is not None]
+    if force_unavailable or session_count <= 0:
+        total_tokens: int | str = NOT_PROVIDED
+        cost_usd: float | str = NOT_PROVIDED
+    else:
+        tot_tokens_vals = [
+            tok for e in entries if (tok := _extract_session_total_tokens(e)) is not None
+        ]
+        cost_vals = [c for e in entries if (c := _extract_session_cost_usd(e)) is not None]
+        total_tokens = sum(tot_tokens_vals) if len(tot_tokens_vals) == session_count else NOT_PROVIDED
+        cost_usd = round(sum(cost_vals), 6) if len(cost_vals) == session_count else NOT_PROVIDED
 
     return {
         "sessions": session_count,
         "covered_sessions": covered,
-        "child_sessions_count": _sum_int_field("child_sessions_count"),
-        "turns": _sum_int_field("turns"),
-        "input_tokens": _sum_int_field("input_tokens"),
-        "cache_read_tokens": _sum_int_field("cache_read_tokens"),
-        "cache_write_tokens": _sum_int_field("cache_write_tokens"),
-        "output_tokens": _sum_int_field("output_tokens"),
-        "reasoning_tokens": _sum_int_field("reasoning_tokens"),
-        "total_tokens": sum(tot_tokens_vals) if tot_tokens_vals else NOT_PROVIDED,
-        "cost_usd": round(sum(cost_vals), 6) if cost_vals else NOT_PROVIDED,
+        "child_sessions_count": _sum_complete_int_field("child_sessions_count"),
+        "turns": _sum_complete_int_field("turns"),
+        "input_tokens": _sum_complete_int_field("input_tokens"),
+        "cache_read_tokens": _sum_complete_int_field("cache_read_tokens"),
+        "cache_write_tokens": _sum_complete_int_field("cache_write_tokens"),
+        "output_tokens": _sum_complete_int_field("output_tokens"),
+        "reasoning_tokens": _sum_complete_int_field("reasoning_tokens"),
+        "total_tokens": total_tokens,
+        "cost_usd": cost_usd,
     }
 
 
-def _summarize_role_cost(entries: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def _summarize_role_cost(
+    entries: Sequence[Mapping[str, Any]],
+    *,
+    force_unavailable: bool = False,
+) -> dict[str, Any]:
+    n = len(entries)
+    if force_unavailable or n == 0:
+        return {
+            "sessions": n,
+            "turns": NOT_PROVIDED,
+            "total_tokens": NOT_PROVIDED,
+            "cost_usd": NOT_PROVIDED,
+        }
     turns_vals = [int(e["turns"]) for e in entries if _is_nonneg_strict_int(e.get("turns"))]
     tok_vals = [tok for e in entries if (tok := _extract_session_total_tokens(e)) is not None]
     cost_vals = [c for e in entries if (c := _extract_session_cost_usd(e)) is not None]
     return {
-        "sessions": len(entries),
-        "turns": sum(turns_vals) if turns_vals else NOT_PROVIDED,
-        "total_tokens": sum(tok_vals) if tok_vals else NOT_PROVIDED,
-        "cost_usd": round(sum(cost_vals), 6) if cost_vals else NOT_PROVIDED,
+        "sessions": n,
+        "turns": sum(turns_vals) if len(turns_vals) == n else NOT_PROVIDED,
+        "total_tokens": sum(tok_vals) if len(tok_vals) == n else NOT_PROVIDED,
+        "cost_usd": round(sum(cost_vals), 6) if len(cost_vals) == n else NOT_PROVIDED,
     }
 
 
-def _collect_matching_management_entries(
+def _collect_matching_management_map(
     host_snapshot: HostSessionSnapshot | None,
-    issue_ref: str,
-) -> list[dict[str, Any]]:
-    """Collect deduplicated management sessions (from top-level `management_sessions` and role-tagged `sessions`)."""
+    target_issues: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Collect deduplicated management sessions matching any ref in `target_issues`, keyed by session id."""
     if host_snapshot is None or not host_snapshot.trusted:
-        return []
+        return {}
+    target_low = {ref.strip().lower() for ref in target_issues if isinstance(ref, str) and ref.strip()}
+    if not target_low:
+        return {}
 
     by_key: dict[str, dict[str, Any]] = {}
     raw_mgmt = getattr(host_snapshot, "management_sessions", None)
     for key, entry in sanitize_management_sessions(raw_mgmt).items():
-        if _scope_matches_issue(entry.get("issue_scope"), issue_ref):
+        if _scope_matches_any_issue(entry.get("issue_scope"), target_low):
             by_key[key] = entry
 
     raw_sessions = getattr(host_snapshot, "sessions", None)
@@ -424,20 +511,79 @@ def _collect_matching_management_entries(
             if not isinstance(key, str) or key in by_key or not isinstance(val, Mapping):
                 continue
             sanitized = sanitize_session_telemetry(val, require_management_role=True)
-            if sanitized is not None and _scope_matches_issue(sanitized.get("issue_scope"), issue_ref):
+            if sanitized is not None and _scope_matches_any_issue(sanitized.get("issue_scope"), target_low):
                 by_key[key] = sanitized
 
-    return [by_key[k] for k in sorted(by_key)]
+    return {k: by_key[k] for k in sorted(by_key)}
 
 
-def _sum_optional_ints(values: Sequence[Any]) -> int | str:
-    nums = [int(v) for v in values if isinstance(v, int) and not isinstance(v, bool)]
-    return sum(nums) if nums else NOT_PROVIDED
+def _is_strict_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
 
 
-def _sum_optional_floats(values: Sequence[Any], *, digits: int = 6) -> float | str:
-    nums = [float(v) for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
-    return round(sum(nums), digits) if nums else NOT_PROVIDED
+def _is_strict_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool)
+
+
+def _sum_complete_bucket_ints(buckets: Sequence[Mapping[str, Any]], field: str) -> int | str:
+    active = [b for b in buckets if int(b.get("sessions", 0)) > 0]
+    if not active:
+        return NOT_PROVIDED
+    vals = [int(b[field]) for b in active if _is_strict_int(b.get(field))]
+    return sum(vals) if len(vals) == len(active) else NOT_PROVIDED
+
+
+def _sum_complete_bucket_floats(
+    buckets: Sequence[Mapping[str, Any]], field: str, *, digits: int = 6
+) -> float | str:
+    active = [b for b in buckets if int(b.get("sessions", 0)) > 0]
+    if not active:
+        return NOT_PROVIDED
+    vals = [float(b[field]) for b in active if _is_strict_num(b.get(field))]
+    return round(sum(vals), digits) if len(vals) == len(active) else NOT_PROVIDED
+
+
+def _sum_strict_floats(values: Sequence[Any], *, digits: int = 3) -> float | str:
+    if not values:
+        return NOT_PROVIDED
+    if any(not _is_strict_num(v) for v in values):
+        return NOT_PROVIDED
+    return round(sum(float(v) for v in values), digits)
+
+
+def _extract_provable_ci_intervals(
+    folded: Any,
+    att: Any,
+    unit_id: str,
+    att_n: int,
+    rcpt_dt: datetime | None,
+    close_dt: datetime | None,
+) -> list[tuple[datetime, datetime]]:
+    """Extract only provable CI wait intervals (never attributing conflict or missing-PR failures to CI)."""
+    out: list[tuple[datetime, datetime]] = []
+    if rcpt_dt is not None and att.merge_failure is not None:
+        raw_reason = att.merge_failure.get("reason")
+        if isinstance(raw_reason, str) and raw_reason in _CI_MERGE_FAILURE_REASONS:
+            fail_dt = parse_iso_dt_tz(att.merge_failure.get("at"))
+            if fail_dt is not None and fail_dt >= rcpt_dt and (close_dt is None or fail_dt <= close_dt):
+                out.append((rcpt_dt, fail_dt))
+
+    ua_key = f"{unit_id}#{att_n}"
+    pr_candidates: list[Mapping[str, Any]] = []
+    merged_info = folded.merged_prs.get(ua_key)
+    if isinstance(merged_info, Mapping):
+        pr_candidates.append(merged_info)
+    prs_map = folded.issue.get("prs") if isinstance(folded.issue.get("prs"), Mapping) else None
+    pr_info = prs_map.get(ua_key) if isinstance(prs_map, Mapping) else None
+    if isinstance(pr_info, Mapping):
+        pr_candidates.append(pr_info)
+    for info in pr_candidates:
+        ci_s = parse_iso_dt_tz(info.get("ci_started_at"))
+        ci_e = parse_iso_dt_tz(info.get("ci_finished_at"))
+        if ci_s is not None and ci_e is not None and ci_e >= ci_s and (close_dt is None or ci_e <= close_dt):
+            out.append((ci_s, ci_e))
+            break
+    return out
 
 
 def compute_issue_telemetry(
@@ -455,15 +601,27 @@ def compute_issue_telemetry(
 
     effective_unit_brief_count = 0
     rework_unit_brief_count = 0
+    mixed_unit_brief_count = 0
     effective_entries: list[dict[str, Any]] = []
     rework_entries: list[dict[str, Any]] = []
+    mixed_entries: list[dict[str, Any]] = []
 
     effective_ledger_iv: list[tuple[datetime, datetime]] = []
     rework_ledger_iv: list[tuple[datetime, datetime]] = []
+    effective_ledger_expected = 0
+    effective_ledger_covered = 0
+    rework_ledger_expected = 0
+    rework_ledger_covered = 0
+
     effective_active_iv: list[tuple[datetime, datetime]] = []
     rework_active_iv: list[tuple[datetime, datetime]] = []
-    effective_has_spans = False
-    rework_has_spans = False
+    effective_span_expected = 0
+    effective_span_covered = 0
+    rework_span_expected = 0
+    rework_span_covered = 0
+    effective_unsplit = False
+    rework_unsplit = False
+
     ci_wait_iv: list[tuple[datetime, datetime]] = []
 
     dated = [dt for rec in folded.records if (dt := parse_iso_dt_tz(rec.get("at"))) is not None]
@@ -480,26 +638,9 @@ def compute_issue_telemetry(
                 continue
             bkey = str(att.brief.get("key") or f"brief:{unit_id}#{att_n}")
             fq_key = f"{folded.ref}:{bkey}"
-            is_rework = _is_rework_attempt(unit_id, att)
-            if is_rework:
-                rework_unit_brief_count += 1
-            else:
-                effective_unit_brief_count += 1
-
+            kind = _classify_attempt(unit_id, att)
             sess_entry = trusted_sessions.get(fq_key)
-            if sess_entry is not None:
-                if is_rework:
-                    rework_entries.append(sess_entry)
-                else:
-                    effective_entries.append(sess_entry)
-                spans = _parse_spans_from_entry(sess_entry)
-                if spans is not None:
-                    if is_rework:
-                        rework_has_spans = True
-                        rework_active_iv.extend(spans)
-                    else:
-                        effective_has_spans = True
-                        effective_active_iv.extend(spans)
+            spans = _parse_spans_from_entry(sess_entry) if sess_entry is not None else None
 
             b_dt = parse_iso_dt_tz(att.brief.get("at"))
             att_end_dt = (
@@ -507,50 +648,94 @@ def compute_issue_telemetry(
                 if (unit_id.startswith("裁决:") and att.ruling)
                 else (parse_iso_dt_tz(att.receipt.get("at")) if att.receipt else None)
             ) or (parse_iso_dt_tz(att.stopped.get("at")) if att.stopped else None)
-            if b_dt is not None and att_end_dt is not None and att_end_dt >= b_dt:
-                if is_rework:
+            has_ledger_iv = b_dt is not None and att_end_dt is not None and att_end_dt >= b_dt
+
+            if kind == "rework":
+                rework_unit_brief_count += 1
+                rework_span_expected += 1
+                rework_ledger_expected += 1
+                if sess_entry is not None:
+                    rework_entries.append(sess_entry)
+                if spans is not None:
+                    rework_span_covered += 1
+                    rework_active_iv.extend(spans)
+                if has_ledger_iv:
+                    rework_ledger_covered += 1
+                    assert b_dt is not None and att_end_dt is not None
                     rework_ledger_iv.append((b_dt, att_end_dt))
-                else:
+            elif kind == "effective":
+                effective_unit_brief_count += 1
+                effective_span_expected += 1
+                effective_ledger_expected += 1
+                if sess_entry is not None:
+                    effective_entries.append(sess_entry)
+                if spans is not None:
+                    effective_span_covered += 1
+                    effective_active_iv.extend(spans)
+                if has_ledger_iv:
+                    effective_ledger_covered += 1
+                    assert b_dt is not None and att_end_dt is not None
                     effective_ledger_iv.append((b_dt, att_end_dt))
+            else:
+                mixed_unit_brief_count += 1
+                if sess_entry is not None:
+                    mixed_entries.append(sess_entry)
+                split_dt = _resolve_r1_split_dt(att, b_dt, att_end_dt, spans)
+                effective_span_expected += 1
+                rework_span_expected += 1
+                effective_ledger_expected += 1
+                rework_ledger_expected += 1
+                if split_dt is None:
+                    effective_unsplit = True
+                    rework_unsplit = True
+                    if has_ledger_iv:
+                        assert b_dt is not None and att_end_dt is not None
+                        effective_ledger_iv.append((b_dt, att_end_dt))
+                else:
+                    if spans is not None:
+                        effective_span_covered += 1
+                        rework_span_covered += 1
+                        sp_eff, sp_rew = _split_intervals_at(spans, split_dt)
+                        effective_active_iv.extend(sp_eff)
+                        rework_active_iv.extend(sp_rew)
+                    if has_ledger_iv:
+                        effective_ledger_covered += 1
+                        rework_ledger_covered += 1
+                        assert b_dt is not None and att_end_dt is not None
+                        lg_eff, lg_rew = _split_intervals_at([(b_dt, att_end_dt)], split_dt)
+                        effective_ledger_iv.extend(lg_eff)
+                        rework_ledger_iv.extend(lg_rew)
 
-            # Optional external CI wait observable from ledger receipt -> merge failure / merged_at
             rcpt_dt = parse_iso_dt_tz(att.receipt.get("at")) if att.receipt else None
-            if rcpt_dt is not None:
-                ua_key = f"{unit_id}#{att_n}"
-                ci_end_dt: datetime | None = None
-                if att.merge_failure is not None:
-                    ci_end_dt = parse_iso_dt_tz(att.merge_failure.get("at"))
-                if ci_end_dt is None:
-                    merged_info = folded.merged_prs.get(ua_key)
-                    if isinstance(merged_info, Mapping):
-                        cand = parse_iso_dt_tz(merged_info.get("merged_at"))
-                        if cand is not None and (close_dt is None or cand <= close_dt):
-                            ci_end_dt = cand
-                if ci_end_dt is None:
-                    prs_map = folded.issue.get("prs") if isinstance(folded.issue.get("prs"), Mapping) else None
-                    pr_info = prs_map.get(ua_key) if isinstance(prs_map, Mapping) else None
-                    if isinstance(pr_info, Mapping):
-                        cand = parse_iso_dt_tz(pr_info.get("merged_at"))
-                        if cand is not None and (close_dt is None or cand <= close_dt):
-                            ci_end_dt = cand
-                if ci_end_dt is not None and ci_end_dt >= rcpt_dt:
-                    ci_wait_iv.append((rcpt_dt, ci_end_dt))
+            ci_wait_iv.extend(_extract_provable_ci_intervals(folded, att, unit_id, att_n, rcpt_dt, close_dt))
 
-    mgmt_entries = _collect_matching_management_entries(host_snapshot, folded.ref)
+    issue_scope_target = {folded.ref.strip().lower()}
+    mgmt_map = _collect_matching_management_map(host_snapshot, [folded.ref])
+    mgmt_entries = list(mgmt_map.values())
+    mgmt_has_shared_overflow = any(
+        not _scope_contained_in_issues(e.get("issue_scope"), issue_scope_target)
+        for e in mgmt_entries
+    )
     mgmt_active_iv: list[tuple[datetime, datetime]] = []
-    mgmt_has_spans = False
+    mgmt_spans_covered = 0
     for entry in mgmt_entries:
         spans = _parse_spans_from_entry(entry)
         if spans is not None:
-            mgmt_has_spans = True
+            mgmt_spans_covered += 1
             mgmt_active_iv.extend(spans)
+    mgmt_spans_complete = (
+        bool(mgmt_entries)
+        and mgmt_spans_covered == len(mgmt_entries)
+        and not mgmt_has_shared_overflow
+    )
 
-    # Human wait intervals from ledger ask -> confirm
     human_wait_iv: list[tuple[datetime, datetime]] = []
     unparseable_wait = False
+    has_open_ask = False
     for ask_key, ask_rec in folded.asks.items():
         conf_rec = folded.confirms_by_ask.get(ask_key)
         if conf_rec is None:
+            has_open_ask = True
             continue
         a_dt = parse_iso_dt_tz(ask_rec.get("at"))
         c_dt = parse_iso_dt_tz(conf_rec.get("at"))
@@ -559,68 +744,111 @@ def compute_issue_telemetry(
             continue
         human_wait_iv.append((a_dt, c_dt))
 
-    # Exclude human-wait overlap from CI wait so human wait and CI wait partition cleanly
+    human_wait_unknown = has_open_ask or unparseable_wait
     pure_ci_iv = _subtract_intervals(ci_wait_iv, human_wait_iv)
     all_external_wait_iv = _merge_intervals([*human_wait_iv, *pure_ci_iv])
 
     window_iv: list[tuple[datetime, datetime]] = []
     window_s: float | str = NOT_PROVIDED
-    if start_dt is not None and end_dt is not None and end_dt >= start_dt:
+    if (
+        not human_wait_unknown
+        and start_dt is not None
+        and end_dt is not None
+        and end_dt >= start_dt
+    ):
         occupied_iv = [*effective_ledger_iv, *rework_ledger_iv, *all_external_wait_iv]
         window_iv = _subtract_intervals([(start_dt, end_dt)], occupied_iv)
         window_s = merge_intervals_seconds(window_iv)
 
-    eff_ledger_s: float | str = (
-        merge_intervals_seconds(effective_ledger_iv)
-        if effective_ledger_iv
-        else (0.0 if effective_unit_brief_count == 0 else NOT_PROVIDED)
-    )
-    eff_active_s: float | str = merge_intervals_seconds(effective_active_iv) if effective_has_spans else NOT_PROVIDED
+    if effective_unsplit:
+        eff_ledger_s: float | str = NOT_PROVIDED
+        eff_active_s: float | str = NOT_PROVIDED
+    else:
+        if effective_ledger_expected == 0:
+            eff_ledger_s = 0.0
+        elif effective_ledger_covered == effective_ledger_expected:
+            eff_ledger_s = merge_intervals_seconds(effective_ledger_iv)
+        else:
+            eff_ledger_s = NOT_PROVIDED
+        eff_active_s = (
+            merge_intervals_seconds(effective_active_iv)
+            if (effective_span_expected > 0 and effective_span_covered == effective_span_expected)
+            else NOT_PROVIDED
+        )
     eff_seconds: float | str = eff_active_s if eff_active_s != NOT_PROVIDED else eff_ledger_s
 
-    rew_ledger_s: float | str = (
-        merge_intervals_seconds(rework_ledger_iv)
-        if rework_ledger_iv
-        else (0.0 if rework_unit_brief_count == 0 else NOT_PROVIDED)
-    )
-    rew_active_s: float | str = merge_intervals_seconds(rework_active_iv) if rework_has_spans else NOT_PROVIDED
+    if rework_unsplit:
+        rew_ledger_s: float | str = NOT_PROVIDED
+        rew_active_s: float | str = NOT_PROVIDED
+    else:
+        if rework_ledger_expected == 0:
+            rew_ledger_s = 0.0
+        elif rework_ledger_covered == rework_ledger_expected:
+            rew_ledger_s = merge_intervals_seconds(rework_ledger_iv)
+        else:
+            rew_ledger_s = NOT_PROVIDED
+        rew_active_s = (
+            merge_intervals_seconds(rework_active_iv)
+            if (rework_span_expected > 0 and rework_span_covered == rework_span_expected)
+            else NOT_PROVIDED
+        )
     rew_seconds: float | str = rew_active_s if rew_active_s != NOT_PROVIDED else rew_ledger_s
 
-    ctrl_active_s: float | str = merge_intervals_seconds(mgmt_active_iv) if mgmt_has_spans else NOT_PROVIDED
-    if mgmt_has_spans and window_s != NOT_PROVIDED:
+    ctrl_active_s: float | str = (
+        merge_intervals_seconds(mgmt_active_iv) if mgmt_spans_complete else NOT_PROVIDED
+    )
+    if mgmt_spans_complete and window_s != NOT_PROVIDED:
         silent_iv = _subtract_intervals(window_iv, mgmt_active_iv)
         ctrl_silent_s: float | str = merge_intervals_seconds(silent_iv)
     else:
         ctrl_silent_s = NOT_PROVIDED
     ctrl_seconds: float | str = ctrl_active_s if ctrl_active_s != NOT_PROVIDED else window_s
 
-    if human_wait_iv:
-        human_wait_s: float | str = merge_intervals_seconds(human_wait_iv)
-    elif unparseable_wait:
-        human_wait_s = NOT_PROVIDED
+    if human_wait_unknown:
+        human_wait_s: float | str = NOT_PROVIDED
+    elif human_wait_iv:
+        human_wait_s = merge_intervals_seconds(human_wait_iv)
     else:
         human_wait_s = 0.0
     ci_wait_s: float | str = merge_intervals_seconds(pure_ci_iv) if pure_ci_iv else 0.0
-    if all_external_wait_iv:
-        ext_wait_s: float | str = merge_intervals_seconds(all_external_wait_iv)
-    elif unparseable_wait:
-        ext_wait_s = NOT_PROVIDED
+    if human_wait_unknown:
+        ext_wait_s: float | str = NOT_PROVIDED
+    elif all_external_wait_iv:
+        ext_wait_s = merge_intervals_seconds(all_external_wait_iv)
     else:
         ext_wait_s = 0.0
 
-    # Cost 3-bucket breakdown
-    eff_bucket = _summarize_cost_bucket(effective_unit_brief_count, effective_entries)
-    rew_bucket = _summarize_cost_bucket(rework_unit_brief_count, rework_entries)
-    ctrl_bucket = _summarize_cost_bucket(len(mgmt_entries), mgmt_entries)
-    ctrl_bucket["by_role"] = {
-        role: _summarize_role_cost([e for e in mgmt_entries if e.get("role") == role])
-        for role in MANAGEMENT_ROLES
-    }
+    has_mixed_cost = mixed_unit_brief_count > 0
+    eff_bucket = _summarize_cost_bucket(
+        effective_unit_brief_count + mixed_unit_brief_count,
+        [*effective_entries, *mixed_entries],
+        force_unavailable=has_mixed_cost,
+    )
+    rew_bucket = _summarize_cost_bucket(
+        rework_unit_brief_count + mixed_unit_brief_count,
+        [*rework_entries, *mixed_entries],
+        force_unavailable=has_mixed_cost,
+    )
+    ctrl_bucket = _summarize_cost_bucket(
+        len(mgmt_entries),
+        mgmt_entries,
+        force_unavailable=mgmt_has_shared_overflow,
+    )
+    by_role: dict[str, dict[str, Any]] = {}
+    for role in MANAGEMENT_ROLES:
+        r_entries = [e for e in mgmt_entries if e.get("role") == role]
+        r_overflow = any(
+            not _scope_contained_in_issues(e.get("issue_scope"), issue_scope_target)
+            for e in r_entries
+        )
+        by_role[role] = _summarize_role_cost(r_entries, force_unavailable=r_overflow)
+    ctrl_bucket["by_role"] = by_role
 
-    all_entries = [*effective_entries, *rework_entries, *mgmt_entries]
+    all_entries = [*effective_entries, *rework_entries, *mixed_entries, *mgmt_entries]
     total_bucket = _summarize_cost_bucket(
-        effective_unit_brief_count + rework_unit_brief_count + len(mgmt_entries),
+        effective_unit_brief_count + rework_unit_brief_count + mixed_unit_brief_count + len(mgmt_entries),
         all_entries,
+        force_unavailable=mgmt_has_shared_overflow,
     )
 
     return {
@@ -660,40 +888,71 @@ def _aggregate_cost_bucket(buckets: Sequence[Mapping[str, Any]]) -> dict[str, An
     return {
         "sessions": sum(int(b.get("sessions", 0)) for b in buckets),
         "covered_sessions": sum(int(b.get("covered_sessions", 0)) for b in buckets),
-        "child_sessions_count": _sum_optional_ints([b.get("child_sessions_count") for b in buckets]),
-        "turns": _sum_optional_ints([b.get("turns") for b in buckets]),
-        "input_tokens": _sum_optional_ints([b.get("input_tokens") for b in buckets]),
-        "cache_read_tokens": _sum_optional_ints([b.get("cache_read_tokens") for b in buckets]),
-        "cache_write_tokens": _sum_optional_ints([b.get("cache_write_tokens") for b in buckets]),
-        "output_tokens": _sum_optional_ints([b.get("output_tokens") for b in buckets]),
-        "reasoning_tokens": _sum_optional_ints([b.get("reasoning_tokens") for b in buckets]),
-        "total_tokens": _sum_optional_ints([b.get("total_tokens") for b in buckets]),
-        "cost_usd": _sum_optional_floats([b.get("cost_usd") for b in buckets], digits=6),
+        "child_sessions_count": _sum_complete_bucket_ints(buckets, "child_sessions_count"),
+        "turns": _sum_complete_bucket_ints(buckets, "turns"),
+        "input_tokens": _sum_complete_bucket_ints(buckets, "input_tokens"),
+        "cache_read_tokens": _sum_complete_bucket_ints(buckets, "cache_read_tokens"),
+        "cache_write_tokens": _sum_complete_bucket_ints(buckets, "cache_write_tokens"),
+        "output_tokens": _sum_complete_bucket_ints(buckets, "output_tokens"),
+        "reasoning_tokens": _sum_complete_bucket_ints(buckets, "reasoning_tokens"),
+        "total_tokens": _sum_complete_bucket_ints(buckets, "total_tokens"),
+        "cost_usd": _sum_complete_bucket_floats(buckets, "cost_usd", digits=6),
     }
 
 
-def aggregate_cost_breakdowns(breakdowns: Sequence[Mapping[str, Any] | None]) -> dict[str, Any]:
-    """Pool 3-bucket `cost_breakdown` dicts across multiple issues."""
+def _combine_disjoint_cost_buckets(buckets: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Sum disjoint cost buckets (e.g. effective + rework + deduped control plane) preserving completeness."""
+    return _aggregate_cost_bucket(buckets)
+
+
+def aggregate_cost_breakdowns(
+    breakdowns: Sequence[Mapping[str, Any] | None],
+    *,
+    host_snapshot: HostSessionSnapshot | None = None,
+    issue_refs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Pool 3-bucket `cost_breakdown` dicts across multiple issues with management-session deduplication."""
     valid = [b for b in breakdowns if isinstance(b, Mapping)]
     eff = _aggregate_cost_bucket([b["有效交付"] for b in valid if isinstance(b.get("有效交付"), Mapping)])
     rew = _aggregate_cost_bucket([b["审稿返工"] for b in valid if isinstance(b.get("审稿返工"), Mapping)])
     ctrl_list = [b["控制面"] for b in valid if isinstance(b.get("控制面"), Mapping)]
-    ctrl = _aggregate_cost_bucket(ctrl_list)
-    by_role: dict[str, dict[str, Any]] = {}
-    for role in MANAGEMENT_ROLES:
-        r_list = [
-            c["by_role"][role]
-            for c in ctrl_list
-            if isinstance(c.get("by_role"), Mapping) and isinstance(c["by_role"].get(role), Mapping)
-        ]
-        by_role[role] = {
-            "sessions": sum(int(r.get("sessions", 0)) for r in r_list),
-            "turns": _sum_optional_ints([r.get("turns") for r in r_list]),
-            "total_tokens": _sum_optional_ints([r.get("total_tokens") for r in r_list]),
-            "cost_usd": _sum_optional_floats([r.get("cost_usd") for r in r_list], digits=6),
-        }
-    ctrl["by_role"] = by_role
-    total = _aggregate_cost_bucket([b["total"] for b in valid if isinstance(b.get("total"), Mapping)])
+
+    if host_snapshot is not None and host_snapshot.trusted and issue_refs:
+        target_low = {r.strip().lower() for r in issue_refs if isinstance(r, str) and r.strip()}
+        dedup_mgmt = list(_collect_matching_management_map(host_snapshot, issue_refs).values())
+        mgmt_overflow = any(
+            not _scope_contained_in_issues(e.get("issue_scope"), target_low)
+            for e in dedup_mgmt
+        )
+        ctrl = _summarize_cost_bucket(len(dedup_mgmt), dedup_mgmt, force_unavailable=mgmt_overflow)
+        by_role: dict[str, dict[str, Any]] = {}
+        for role in MANAGEMENT_ROLES:
+            r_entries = [e for e in dedup_mgmt if e.get("role") == role]
+            r_overflow = any(
+                not _scope_contained_in_issues(e.get("issue_scope"), target_low)
+                for e in r_entries
+            )
+            by_role[role] = _summarize_role_cost(r_entries, force_unavailable=r_overflow)
+        ctrl["by_role"] = by_role
+        total = _combine_disjoint_cost_buckets([eff, rew, ctrl])
+    else:
+        ctrl = _aggregate_cost_bucket(ctrl_list)
+        by_role = {}
+        for role in MANAGEMENT_ROLES:
+            r_list = [
+                c["by_role"][role]
+                for c in ctrl_list
+                if isinstance(c.get("by_role"), Mapping) and isinstance(c["by_role"].get(role), Mapping)
+            ]
+            by_role[role] = {
+                "sessions": sum(int(r.get("sessions", 0)) for r in r_list),
+                "turns": _sum_complete_bucket_ints(r_list, "turns"),
+                "total_tokens": _sum_complete_bucket_ints(r_list, "total_tokens"),
+                "cost_usd": _sum_complete_bucket_floats(r_list, "cost_usd", digits=6),
+            }
+        ctrl["by_role"] = by_role
+        total = _aggregate_cost_bucket([b["total"] for b in valid if isinstance(b.get("total"), Mapping)])
+
     return {
         "有效交付": eff,
         "审稿返工": rew,
@@ -702,34 +961,74 @@ def aggregate_cost_breakdowns(breakdowns: Sequence[Mapping[str, Any] | None]) ->
     }
 
 
-def aggregate_duration_breakdowns(breakdowns: Sequence[Mapping[str, Any] | None]) -> dict[str, Any]:
-    """Pool 4-segment `duration_breakdown` dicts across multiple issues."""
+def aggregate_duration_breakdowns(
+    breakdowns: Sequence[Mapping[str, Any] | None],
+    *,
+    host_snapshot: HostSessionSnapshot | None = None,
+    issue_refs: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Pool 4-segment `duration_breakdown` dicts across multiple issues with management-session deduplication."""
     valid = [b for b in breakdowns if isinstance(b, Mapping)]
     eff_list = [b["有效施工"] for b in valid if isinstance(b.get("有效施工"), Mapping)]
     rew_list = [b["审稿返工"] for b in valid if isinstance(b.get("审稿返工"), Mapping)]
     ctrl_list = [b["控制面调度"] for b in valid if isinstance(b.get("控制面调度"), Mapping)]
     ext_list = [b["外部 CI 与人工等待"] for b in valid if isinstance(b.get("外部 CI 与人工等待"), Mapping)]
 
+    ctrl_window_s = _sum_strict_floats([x.get("window_seconds") for x in ctrl_list], digits=3)
+    if host_snapshot is not None and host_snapshot.trusted and issue_refs:
+        target_low = {r.strip().lower() for r in issue_refs if isinstance(r, str) and r.strip()}
+        dedup_mgmt = list(_collect_matching_management_map(host_snapshot, issue_refs).values())
+        mgmt_overflow = any(
+            not _scope_contained_in_issues(e.get("issue_scope"), target_low)
+            for e in dedup_mgmt
+        )
+        mgmt_iv: list[tuple[datetime, datetime]] = []
+        covered = 0
+        for e in dedup_mgmt:
+            spans = _parse_spans_from_entry(e)
+            if spans is not None:
+                covered += 1
+                mgmt_iv.extend(spans)
+        if dedup_mgmt and covered == len(dedup_mgmt) and not mgmt_overflow:
+            ctrl_active_s: float | str = merge_intervals_seconds(mgmt_iv)
+        else:
+            ctrl_active_s = NOT_PROVIDED
+        has_any_multi_issue_mgmt = any(
+            isinstance(e.get("issue_scope"), list) and len(e["issue_scope"]) > 1
+            or e.get("issue_scope") == "*"
+            for e in dedup_mgmt
+        )
+        ctrl_silent_s: float | str = (
+            NOT_PROVIDED
+            if has_any_multi_issue_mgmt
+            else _sum_strict_floats([x.get("silent_idle_seconds") for x in ctrl_list], digits=3)
+        )
+        ctrl_seconds: float | str = ctrl_active_s if ctrl_active_s != NOT_PROVIDED else ctrl_window_s
+    else:
+        ctrl_active_s = _sum_strict_floats([x.get("active_seconds") for x in ctrl_list], digits=3)
+        ctrl_silent_s = _sum_strict_floats([x.get("silent_idle_seconds") for x in ctrl_list], digits=3)
+        ctrl_seconds = _sum_strict_floats([x.get("seconds") for x in ctrl_list], digits=3)
+
     return {
         "有效施工": {
-            "seconds": _sum_optional_floats([x.get("seconds") for x in eff_list], digits=3),
-            "active_seconds": _sum_optional_floats([x.get("active_seconds") for x in eff_list], digits=3),
-            "ledger_seconds": _sum_optional_floats([x.get("ledger_seconds") for x in eff_list], digits=3),
+            "seconds": _sum_strict_floats([x.get("seconds") for x in eff_list], digits=3),
+            "active_seconds": _sum_strict_floats([x.get("active_seconds") for x in eff_list], digits=3),
+            "ledger_seconds": _sum_strict_floats([x.get("ledger_seconds") for x in eff_list], digits=3),
         },
         "审稿返工": {
-            "seconds": _sum_optional_floats([x.get("seconds") for x in rew_list], digits=3),
-            "active_seconds": _sum_optional_floats([x.get("active_seconds") for x in rew_list], digits=3),
-            "ledger_seconds": _sum_optional_floats([x.get("ledger_seconds") for x in rew_list], digits=3),
+            "seconds": _sum_strict_floats([x.get("seconds") for x in rew_list], digits=3),
+            "active_seconds": _sum_strict_floats([x.get("active_seconds") for x in rew_list], digits=3),
+            "ledger_seconds": _sum_strict_floats([x.get("ledger_seconds") for x in rew_list], digits=3),
         },
         "控制面调度": {
-            "seconds": _sum_optional_floats([x.get("seconds") for x in ctrl_list], digits=3),
-            "active_seconds": _sum_optional_floats([x.get("active_seconds") for x in ctrl_list], digits=3),
-            "silent_idle_seconds": _sum_optional_floats([x.get("silent_idle_seconds") for x in ctrl_list], digits=3),
-            "window_seconds": _sum_optional_floats([x.get("window_seconds") for x in ctrl_list], digits=3),
+            "seconds": ctrl_seconds,
+            "active_seconds": ctrl_active_s,
+            "silent_idle_seconds": ctrl_silent_s,
+            "window_seconds": ctrl_window_s,
         },
         "外部 CI 与人工等待": {
-            "seconds": _sum_optional_floats([x.get("seconds") for x in ext_list], digits=3),
-            "human_wait_seconds": _sum_optional_floats([x.get("human_wait_seconds") for x in ext_list], digits=3),
-            "ci_wait_seconds": _sum_optional_floats([x.get("ci_wait_seconds") for x in ext_list], digits=3),
+            "seconds": _sum_strict_floats([x.get("seconds") for x in ext_list], digits=3),
+            "human_wait_seconds": _sum_strict_floats([x.get("human_wait_seconds") for x in ext_list], digits=3),
+            "ci_wait_seconds": _sum_strict_floats([x.get("ci_wait_seconds") for x in ext_list], digits=3),
         },
     }

@@ -102,8 +102,8 @@ def _run_cli_inproc(
     return rc, out_buf.getvalue(), err_buf.getvalue()
 
 
-def _seed_telemetry_issue(forge: FakeForge) -> str:
-    """Seed one issue covering Stage 2, 3.1#1 (effective), 3.1#2 (rework), 3.2#1 (R2 rework),
+def _seed_telemetry_issue(forge: FakeForge, *, include_mixed_r2: bool = False) -> str:
+    """Seed one issue covering Stage 2, 3.1#1 (effective), 3.1#2 (rework), optional 3.2#1 (mixed R2),
     3.修-B1#1 (fix batch), 裁决:3.1#1#1 (ruling), human ask/confirm, CI wait, and close."""
     iss = forge.create_issue(repo=REPO, title="遥测与复盘交付", body="init", assignee=OWNER, labels=["loop"])
     ref = iss["ref"]
@@ -117,14 +117,13 @@ def _seed_telemetry_issue(forge: FakeForge) -> str:
         "at": "2026-12-01T00:01:00Z", "version": 1, "hash": "a" * 64, "design_hash": "a" * 64,
         "te_hash": "b" * 64, "origin": "现成", "missing": [],
     })
+    stages = [{"id": "2", "name": "规划"}, {"id": "3.1", "name": "交付一"}]
+    if include_mixed_r2:
+        stages.append({"id": "3.2", "name": "交付二"})
     _add_rec(forge, ref, {
         "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": ["intake"],
         "at": "2026-12-01T00:02:00Z", "version": 1, "tier": "定型", "review_limit": 2,
-        "stages": [
-            {"id": "2", "name": "规划"},
-            {"id": "3.1", "name": "交付一"},
-            {"id": "3.2", "name": "交付二"},
-        ],
+        "stages": stages,
         "gates": {"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
         "confirm": {"需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
         "retro": True,
@@ -215,34 +214,37 @@ def _seed_telemetry_issue(forge: FakeForge) -> str:
         ref, "3.1#2", repo=REPO, pr_id="team/api#12",
         expected_head="22222222aaaa", expected_base_branch="loop/team+api-1-main",
     )
-    # Stage 3.2#1 with R2 review -> classified as rework: [01:50, 02:10] -> 1200s rework
-    _add_rec(forge, ref, {
-        "v": 1, "kind": "brief", "key": "brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
-        "refs": ["receipt:3.1#2"], "at": "2026-12-01T01:50:00Z", "session": "阶段", "done_when": ["C1"],
-        "branch": "loopwork/team+api-1-3.2-r1",
-    })
-    _add_rec(forge, ref, {
-        "v": 1, "kind": "review", "key": "review:3.2#1-r1", "by": "阶段", "stage": "3.2", "attempt": 1,
-        "refs": ["brief:3.2#1"], "at": "2026-12-01T02:00:00Z", "round": 1, "pass": False, "blocking": 1,
-        "blocking_items": [{"anchor": "AC-2", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
-    })
-    _add_rec(forge, ref, {
-        "v": 1, "kind": "review", "key": "review:3.2#1-r2", "by": "阶段", "stage": "3.2", "attempt": 1,
-        "refs": ["brief:3.2#1"], "at": "2026-12-01T02:08:00Z", "round": 2, "pass": True, "blocking": 0,
-    })
-    _add_rec(forge, ref, {
-        "v": 1, "kind": "receipt", "key": "receipt:3.2#1", "by": "阶段", "stage": "3.2", "attempt": 1,
-        "refs": ["brief:3.2#1"], "at": "2026-12-01T02:10:00Z", "status": "完成",
-        "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
-    })
-    _add_rec(forge, ref, {
-        "v": 1, "kind": "stopped", "key": "stopped:brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
-        "refs": ["brief:3.2#1", "receipt:3.2#1"], "at": "2026-12-01T02:10:00Z", "brief": "brief:3.2#1", "reason": "正常交回",
-    })
+    prev_ref = "receipt:3.1#2"
+    if include_mixed_r2:
+        # Stage 3.2#1 mixed session: [01:50, 02:10] with R1 at 02:00 (600s effective + 600s rework)
+        _add_rec(forge, ref, {
+            "v": 1, "kind": "brief", "key": "brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
+            "refs": ["receipt:3.1#2"], "at": "2026-12-01T01:50:00Z", "session": "阶段", "done_when": ["C1"],
+            "branch": "loopwork/team+api-1-3.2-r1",
+        })
+        _add_rec(forge, ref, {
+            "v": 1, "kind": "review", "key": "review:3.2#1-r1", "by": "阶段", "stage": "3.2", "attempt": 1,
+            "refs": ["brief:3.2#1"], "at": "2026-12-01T02:00:00Z", "round": 1, "pass": False, "blocking": 1,
+            "blocking_items": [{"anchor": "AC-2", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+        })
+        _add_rec(forge, ref, {
+            "v": 1, "kind": "review", "key": "review:3.2#1-r2", "by": "阶段", "stage": "3.2", "attempt": 1,
+            "refs": ["brief:3.2#1"], "at": "2026-12-01T02:08:00Z", "round": 2, "pass": True, "blocking": 0,
+        })
+        _add_rec(forge, ref, {
+            "v": 1, "kind": "receipt", "key": "receipt:3.2#1", "by": "阶段", "stage": "3.2", "attempt": 1,
+            "refs": ["brief:3.2#1"], "at": "2026-12-01T02:10:00Z", "status": "完成",
+            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+        })
+        _add_rec(forge, ref, {
+            "v": 1, "kind": "stopped", "key": "stopped:brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
+            "refs": ["brief:3.2#1", "receipt:3.2#1"], "at": "2026-12-01T02:10:00Z", "brief": "brief:3.2#1", "reason": "正常交回",
+        })
+        prev_ref = "receipt:3.2#1"
     # Fix batch 3.修-B1#1: [02:20, 02:30] -> 600s rework
     _add_rec(forge, ref, {
         "v": 1, "kind": "brief", "key": "brief:3.修-B1#1", "by": "调度", "stage": "3.修-B1", "attempt": 1,
-        "refs": ["receipt:3.2#1"], "at": "2026-12-01T02:20:00Z", "session": "修复", "done_when": ["C1"],
+        "refs": [prev_ref], "at": "2026-12-01T02:20:00Z", "session": "修复", "done_when": ["C1"],
         "branch": "loopwork/team+api-1-fix-b1-r1",
     })
     _add_rec(forge, ref, {
@@ -265,14 +267,6 @@ def _seed_telemetry_issue(forge: FakeForge) -> str:
         "v": 1, "kind": "confirm", "key": "confirm:ask:合并主分支:v1", "by": "用户", "stage": "5",
         "refs": ["ask:合并主分支:v1"], "at": "2026-12-01T02:50:00Z", "decision": "同意",
     })
-    # Close at 03:00:00Z (e2e = 10800s = 3h)
-    # Ledger occupied:
-    #   effective = 600 + 1800 = 2400s ([00:10,00:20], [00:30,01:00])
-    #   rework    = 300 + 1200 + 1200 + 600 = 3300s ([01:10,01:15], [01:20,01:40], [01:50,02:10], [02:20,02:30])
-    #   ext wait  = 300 (CI [01:00,01:05]) + 1200 (human [02:30,02:50]) = 1500s
-    #   window    = 10800 - (2400 + 3300 + 1500) = 3600s
-    #     ([00:00,00:10]=600, [00:20,00:30]=600, [01:05,01:10]=300, [01:15,01:20]=300,
-    #      [01:40,01:50]=600, [02:10,02:20]=600, [02:50,03:00]=600)
     _add_rec(forge, ref, {
         "v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "",
         "refs": ["confirm:ask:合并主分支:v1"], "at": "2026-12-01T03:00:00Z",
@@ -379,7 +373,7 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                         {"start": "2026-12-01T00:40:00Z", "end": "2026-12-01T00:55:00Z"},  # overlaps -> union 1500s
                     ],
                 },
-                # Rework sessions: 3.1#2 (attempt=2), 3.2#1 (R2), 3.修-B1#1 (fix), 裁决:3.1#1#1 (ruling)
+                # Rework sessions: 3.1#2 (attempt=2), 3.修-B1#1 (fix), 裁决:3.1#1#1 (ruling)
                 f"{ref}:brief:3.1#2": {
                     "state": "exited",
                     "turns": 6,
@@ -389,17 +383,6 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                     "child_sessions_count": 1,
                     "active_spans": [
                         {"start": "2026-12-01T01:20:00Z", "end": "2026-12-01T01:30:00Z"},  # 600s
-                    ],
-                },
-                f"{ref}:brief:3.2#1": {
-                    "state": "exited",
-                    "turns": 8,
-                    "input_tokens": 3000,
-                    "output_tokens": 600,
-                    "cost_usd": 0.30,
-                    "child_sessions_count": 1,
-                    "active_spans": [
-                        {"start": "2026-12-01T01:50:00Z", "end": "2026-12-01T02:05:00Z"},  # 900s
                     ],
                 },
                 f"{ref}:brief:3.修-B1#1": {
@@ -424,11 +407,11 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                         {"start": "2026-12-01T01:10:00Z", "end": "2026-12-01T01:13:00Z"},  # 180s
                     ],
                 },
-                # Role-tagged inline management session inside `sessions` (compatibility)
+                # Role-tagged inline management session inside `sessions` (single-issue exclusive)
                 "inline-patrol-1": {
                     "state": "running",
                     "role": "patrol",
-                    "issue_scope": "*",
+                    "issue_scope": ref,
                     "turns": 2,
                     "input_tokens": 300,
                     "output_tokens": 100,
@@ -452,7 +435,7 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                 },
                 "mgmt-scheduler": {
                     "role": "scheduler",
-                    "issue_scope": [ref, "team/api#998"],
+                    "issue_scope": [ref],
                     "turns": 7,
                     "input_tokens": 1200,
                     "output_tokens": 500,
@@ -530,10 +513,10 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.assertEqual(cb_m["有效交付"]["total_tokens"], 7750)
         self.assertEqual(cb_m["有效交付"]["cost_usd"], 0.6)
 
-        self.assertEqual(cb_m["审稿返工"]["sessions"], 4)
-        self.assertEqual(cb_m["审稿返工"]["child_sessions_count"], 2)
-        self.assertEqual(cb_m["审稿返工"]["turns"], 21)
-        self.assertEqual(cb_m["审稿返工"]["cost_usd"], 0.75)
+        self.assertEqual(cb_m["审稿返工"]["sessions"], 3)
+        self.assertEqual(cb_m["审稿返工"]["child_sessions_count"], 1)
+        self.assertEqual(cb_m["审稿返工"]["turns"], 13)
+        self.assertEqual(cb_m["审稿返工"]["cost_usd"], 0.45)
 
         self.assertEqual(cb_m["控制面"]["sessions"], 3)  # partner + scheduler + inline patrol
         self.assertEqual(cb_m["控制面"]["turns"], 14)
@@ -541,33 +524,33 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.assertEqual(cb_m["控制面"]["by_role"]["partner"]["cost_usd"], 0.1)
         self.assertEqual(cb_m["控制面"]["by_role"]["scheduler"]["cost_usd"], 0.13)
         self.assertEqual(cb_m["控制面"]["by_role"]["patrol"]["cost_usd"], 0.02)
-        self.assertEqual(cb_m["total"]["cost_usd"], 1.6)
+        self.assertEqual(cb_m["total"]["cost_usd"], 1.3)
 
         # Exact 4-segment duration assertions (deduplicated unions + silent idle)
         self.assertEqual(db_m["有效施工"]["active_seconds"], 1980.0)  # 480 + union(900,900->1500)
         self.assertEqual(db_m["有效施工"]["ledger_seconds"], 2400.0)
         self.assertEqual(db_m["有效施工"]["seconds"], 1980.0)
 
-        self.assertEqual(db_m["审稿返工"]["active_seconds"], 1980.0)  # 600 + 900 + 300 + 180
-        self.assertEqual(db_m["审稿返工"]["ledger_seconds"], 3300.0)
-        self.assertEqual(db_m["审稿返工"]["seconds"], 1980.0)
+        self.assertEqual(db_m["审稿返工"]["active_seconds"], 1080.0)  # 600 + 300 + 180
+        self.assertEqual(db_m["审稿返工"]["ledger_seconds"], 2100.0)  # 300 + 1200 + 600
+        self.assertEqual(db_m["审稿返工"]["seconds"], 1080.0)
 
         # Control plane:
         #   union of mgmt spans = [00:00,00:10]=600 + [00:40,00:42]=120 + [02:50,02:55]=300 = 1020.0s
-        #   ledger scheduling window = 3600.0s; mgmt overlap inside window = 600 + 300 = 900.0s
-        #   silent_idle_seconds = 3600.0 - 900.0 = 2700.0s
+        #   ledger scheduling window = 10800 - (2400 + 2100 + 1500) = 4800.0s; mgmt overlap inside window = 900.0s
+        #   silent_idle_seconds = 4800.0 - 900.0 = 3900.0s
         self.assertEqual(db_m["控制面调度"]["active_seconds"], 1020.0)
-        self.assertEqual(db_m["控制面调度"]["window_seconds"], 3600.0)
-        self.assertEqual(db_m["控制面调度"]["silent_idle_seconds"], 2700.0)
+        self.assertEqual(db_m["控制面调度"]["window_seconds"], 4800.0)
+        self.assertEqual(db_m["控制面调度"]["silent_idle_seconds"], 3900.0)
         self.assertEqual(db_m["控制面调度"]["seconds"], 1020.0)
 
         self.assertEqual(db_m["外部 CI 与人工等待"]["human_wait_seconds"], 1200.0)
         self.assertEqual(db_m["外部 CI 与人工等待"]["ci_wait_seconds"], 300.0)
         self.assertEqual(db_m["外部 CI 与人工等待"]["seconds"], 1500.0)
 
-        # Multi-issue aggregation preserves breakdowns
+        # Multi-issue aggregation without shared snapshot pools disjoint issues accurately
         agg = aggregate_retro_metrics([m_data, m_data])
-        self.assertEqual(agg["cost_efficiency"]["cost_breakdown"]["total"]["cost_usd"], 3.2)
+        self.assertEqual(agg["cost_efficiency"]["cost_breakdown"]["total"]["cost_usd"], 2.6)
         self.assertEqual(agg["duration_bottlenecks"]["duration_breakdown"]["控制面调度"]["active_seconds"], 2040.0)
 
     def test_te5_missing_snapshot_missing_fields_and_dirty_fields_graceful_not_provided(self) -> None:
@@ -662,9 +645,10 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                     "good-partner-dirty-spans": {
                         "role": "partner",
                         "issue_scope": ref,
-                        "cost_usd": 0.11,               # valid -> preserved!
-                        "turns": False,                 # invalid bool -> stripped
-                        "active_spans": "not-a-list",   # invalid -> stripped
+                        "state": ["unhashable", "list"],  # invalid non-string state -> stripped without TypeError
+                        "cost_usd": 0.11,                 # valid -> preserved!
+                        "turns": False,                   # invalid bool -> stripped
+                        "active_spans": "not-a-list",     # invalid -> stripped
                     },
                 },
             }),
@@ -678,12 +662,17 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         m2 = json.loads(out_m2)
         cb2 = m2["cost_efficiency"]["cost_breakdown"]
         db2 = m2["duration_bottlenecks"]["duration_breakdown"]
-        self.assertEqual(cb2["有效交付"]["turns"], 6)
+        # Partial coverage across 2 effective sessions must never present partial sums as complete totals
+        self.assertEqual(cb2["有效交付"]["sessions"], 2)
+        self.assertEqual(cb2["有效交付"]["covered_sessions"], 1)
+        self.assertEqual(cb2["有效交付"]["turns"], NOT_PROVIDED)
         self.assertEqual(cb2["有效交付"]["input_tokens"], NOT_PROVIDED)
-        self.assertEqual(cb2["有效交付"]["output_tokens"], 250)
-        self.assertEqual(cb2["有效交付"]["cost_usd"], 0.42)
+        self.assertEqual(cb2["有效交付"]["output_tokens"], NOT_PROVIDED)
+        self.assertEqual(cb2["有效交付"]["cost_usd"], NOT_PROVIDED)
         self.assertEqual(cb2["有效交付"]["child_sessions_count"], NOT_PROVIDED)
+        # Complete single control-plane session preserves its valid cost_usd while stripping invalid turns/state
         self.assertEqual(cb2["控制面"]["sessions"], 1)
+        self.assertEqual(cb2["控制面"]["covered_sessions"], 1)
         self.assertEqual(cb2["控制面"]["cost_usd"], 0.11)
         self.assertEqual(cb2["控制面"]["turns"], NOT_PROVIDED)
         self.assertEqual(db2["有效施工"]["active_seconds"], NOT_PROVIDED)
@@ -699,6 +688,220 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         assert_valid_status_v1(s2)
         self.assertEqual(s2["issues"][0]["cost_breakdown"], cb2)
         self.assertEqual(s2["issues"][0]["duration_breakdown"], db2)
+
+        rc_s2_list, out_s2_list, err_s2_list = _run_cli_inproc(
+            [*base_cli, "--host-sessions", str(snap_dirty), "status", "--issue", ref],
+            cwd=self.root, home=self.home,
+        )
+        self.assertEqual(rc_s2_list, 0, err_s2_list)
+        self.assertEqual(json.loads(out_s2_list)[0]["cost_breakdown"], cb2)
+
+    def test_r1_regressions_partial_coverage_mixed_r2_open_ask_non_ci_and_shared_mgmt_dedup(self) -> None:
+        # 1) Mixed R2 inside attempt=1 splits duration at provable R1 timestamp without fabricating cost buckets
+        ref_mix = _seed_telemetry_issue(self.forge, include_mixed_r2=True)
+        snap_mix = self.root / "snap-mix.json"
+        snap_mix.write_text(
+            json.dumps({
+                "v": 1,
+                "trusted": True,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "sessions": {
+                    f"{ref_mix}:brief:2#1": {
+                        "state": "exited", "turns": 4, "cost_usd": 1.0,
+                        "active_spans": [{"start": "2026-12-01T00:10:00Z", "end": "2026-12-01T00:18:00Z"}],
+                    },
+                    f"{ref_mix}:brief:3.1#1": {
+                        "state": "exited", "turns": 6, "cost_usd": 2.0,
+                        "active_spans": [{"start": "2026-12-01T00:30:00Z", "end": "2026-12-01T00:40:00Z"}],
+                    },
+                    f"{ref_mix}:brief:3.1#2": {
+                        "state": "exited", "turns": 5, "cost_usd": 3.0,
+                        "active_spans": [{"start": "2026-12-01T01:20:00Z", "end": "2026-12-01T01:30:00Z"}],
+                    },
+                    f"{ref_mix}:brief:裁决:3.1#1#1": {
+                        "state": "exited", "turns": 2, "cost_usd": 0.5,
+                        "active_spans": [{"start": "2026-12-01T01:10:00Z", "end": "2026-12-01T01:13:00Z"}],
+                    },
+                    f"{ref_mix}:brief:3.修-B1#1": {
+                        "state": "exited", "turns": 3, "cost_usd": 1.5,
+                        "active_spans": [{"start": "2026-12-01T02:20:00Z", "end": "2026-12-01T02:25:00Z"}],
+                    },
+                    # Mixed R2 session: [01:50, 02:05] with R1 at 02:00 -> 600s effective + 300s rework
+                    f"{ref_mix}:brief:3.2#1": {
+                        "state": "exited", "turns": 8, "cost_usd": 10.0,
+                        "active_spans": [{"start": "2026-12-01T01:50:00Z", "end": "2026-12-01T02:05:00Z"}],
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        m_mix = collect_issue_retro_metrics(
+            self.forge, self.config, ref_mix, host_store=FileHostSessionStore(snap_mix)
+        )
+        db_mix = m_mix["duration_bottlenecks"]["duration_breakdown"]
+        cb_mix = m_mix["cost_efficiency"]["cost_breakdown"]
+        # Effective active = 480 + 600 + 600 (pre-R1 part of 3.2#1) = 1680.0
+        # Rework active    = 600 + 180 + 300 + 300 (post-R1 part of 3.2#1) = 1380.0
+        self.assertEqual(db_mix["有效施工"]["active_seconds"], 1680.0)
+        self.assertEqual(db_mix["审稿返工"]["active_seconds"], 1380.0)
+        # Cost buckets cannot fabricate split for mixed session, while total remains exact (18.0)
+        self.assertEqual(cb_mix["有效交付"]["cost_usd"], NOT_PROVIDED)
+        self.assertEqual(cb_mix["审稿返工"]["cost_usd"], NOT_PROVIDED)
+        self.assertEqual(cb_mix["total"]["cost_usd"], 18.0)
+
+        # 2) Partial active_spans (only 1 of 2 effective sessions has spans) must degrade active_seconds
+        snap_partial_span = self.root / "snap-partial-span.json"
+        snap_partial_span.write_text(
+            json.dumps({
+                "v": 1,
+                "trusted": True,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "sessions": {
+                    f"{ref_mix}:brief:2#1": {
+                        "state": "exited", "cost_usd": 1.0,
+                        "active_spans": [{"start": "2026-12-01T00:10:00Z", "end": "2026-12-01T00:18:00Z"}],
+                    },
+                    f"{ref_mix}:brief:3.1#1": {
+                        "state": "exited", "turns": 5,
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        m_ps = collect_issue_retro_metrics(
+            self.forge, self.config, ref_mix, host_store=FileHostSessionStore(snap_partial_span)
+        )
+        self.assertEqual(m_ps["duration_bottlenecks"]["duration_breakdown"]["有效施工"]["active_seconds"], NOT_PROVIDED)
+        self.assertEqual(m_ps["cost_efficiency"]["cost_breakdown"]["有效交付"]["cost_usd"], NOT_PROVIDED)
+        self.assertEqual(m_ps["cost_efficiency"]["cost_breakdown"]["有效交付"]["covered_sessions"], 1)
+
+        # 3) Open (unanswered) ask -> human_wait_seconds & window_seconds must be NOT_PROVIDED, never 0
+        iss_open = self.forge.create_issue(repo=REPO, title="未答复人工确认", body="init", assignee=OWNER, labels=["loop"])
+        ref_open = iss_open["ref"]
+        _add_rec(self.forge, ref_open, {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "at": "2026-12-01T00:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+            "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        })
+        _add_rec(self.forge, ref_open, {
+            "v": 1, "kind": "ask", "key": "ask:需求设计:v1", "by": "调度", "stage": "2",
+            "refs": ["intake"], "at": "2026-12-01T00:10:00Z", "topic": "需求设计", "options": ["同意", "拒绝"],
+        })
+        _add_rec(self.forge, ref_open, {
+            "v": 1, "kind": "patrol", "key": "patrol:1", "by": "巡检", "stage": "2",
+            "refs": ["ask:需求设计:v1"], "at": "2026-12-01T01:10:00Z", "finding": "失联", "target": "brief:2#1",
+        })
+        m_open = collect_issue_retro_metrics(self.forge, self.config, ref_open)
+        db_open = m_open["duration_bottlenecks"]["duration_breakdown"]
+        self.assertEqual(db_open["外部 CI 与人工等待"]["human_wait_seconds"], NOT_PROVIDED)
+        self.assertEqual(db_open["外部 CI 与人工等待"]["seconds"], NOT_PROVIDED)
+        self.assertEqual(db_open["控制面调度"]["window_seconds"], NOT_PROVIDED)
+        self.assertEqual(db_open["控制面调度"]["silent_idle_seconds"], NOT_PROVIDED)
+
+        # 4) Non-CI merge failures ("冲突", "找不到 PR") must NOT be attributed to ci_wait_seconds
+        for reason_val, expected_ci in (("CI 不过", 300.0), ("冲突", 0.0), ("找不到 PR", 0.0)):
+            iss_mf = self.forge.create_issue(repo=REPO, title=f"合并失败-{reason_val}", body="init", assignee=OWNER, labels=["loop"])
+            ref_mf = iss_mf["ref"]
+            _add_rec(self.forge, ref_mf, {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T00:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+                "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            })
+            _add_rec(self.forge, ref_mf, {
+                "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                "refs": ["intake"], "at": "2026-12-01T00:10:00Z", "session": "阶段", "done_when": ["C1"],
+            })
+            _add_rec(self.forge, ref_mf, {
+                "v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                "refs": ["brief:3.1#1"], "at": "2026-12-01T00:20:00Z", "status": "完成",
+                "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            })
+            _add_rec(self.forge, ref_mf, {
+                "v": 1, "kind": "merge", "key": "merge:3.1#1:失败", "by": "调度", "stage": "3.1", "attempt": 1,
+                "refs": ["receipt:3.1#1"], "at": "2026-12-01T00:25:00Z", "unit": "3.1",
+                "pr": "team/api#99", "reason": reason_val,
+            })
+            m_mf = collect_issue_retro_metrics(self.forge, self.config, ref_mf)
+            self.assertEqual(
+                m_mf["duration_bottlenecks"]["duration_breakdown"]["外部 CI 与人工等待"]["ci_wait_seconds"],
+                expected_ci,
+                f"reason={reason_val}",
+            )
+
+        # 5) Shared management session deduplication across multi-issue aggregation
+        iss_a = self.forge.create_issue(repo=REPO, title="共享管理会话A", body="init", assignee=OWNER, labels=["loop"])
+        iss_b = self.forge.create_issue(repo=REPO, title="共享管理会话B", body="init", assignee=OWNER, labels=["loop"])
+        ref_a, ref_b = iss_a["ref"], iss_b["ref"]
+        for ref_x in (ref_a, ref_b):
+            _add_rec(self.forge, ref_x, {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T00:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+                "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            })
+            _add_rec(self.forge, ref_x, {
+                "v": 1, "kind": "brief", "key": "brief:2#1", "by": "调度", "stage": "2", "attempt": 1,
+                "refs": ["intake"], "at": "2026-12-01T00:10:00Z", "session": "阶段", "done_when": ["C1"],
+            })
+            _add_rec(self.forge, ref_x, {
+                "v": 1, "kind": "receipt", "key": "receipt:2#1", "by": "阶段", "stage": "2", "attempt": 1,
+                "refs": ["brief:2#1"], "at": "2026-12-01T00:20:00Z", "status": "完成",
+                "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            })
+            _add_rec(self.forge, ref_x, {
+                "v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "",
+                "refs": ["receipt:2#1"], "at": "2026-12-01T00:30:00Z", "result": "完成", "reason": "done",
+            })
+
+        snap_shared = self.root / "snap-shared.json"
+        snap_shared.write_text(
+            json.dumps({
+                "v": 1,
+                "trusted": True,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "sessions": {
+                    f"{ref_a}:brief:2#1": {"state": "exited", "turns": 2, "cost_usd": 1.0},
+                    f"{ref_b}:brief:2#1": {"state": "exited", "turns": 3, "cost_usd": 2.0},
+                },
+                "management_sessions": {
+                    "shared-sched": {
+                        "role": "scheduler",
+                        "issue_scope": [ref_a, ref_b],
+                        "turns": 10,
+                        "cost_usd": 10.0,
+                        "active_spans": [{"start": "2026-12-01T00:00:00Z", "end": "2026-12-01T00:05:00Z"}],
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        base_cli = [
+            "--forge", "fake",
+            "--store", str(self.store_path),
+            "--config", str(self.config_path),
+            "--host-sessions", str(snap_shared),
+        ]
+        # Single-issue query cannot fabricate per-issue split for a multi-issue management session
+        rc_a, out_a, err_a = _run_cli_inproc(
+            [*base_cli, "retro", "metrics", "--issue", ref_a, "--json"], cwd=self.root, home=self.home
+        )
+        self.assertEqual(rc_a, 0, err_a)
+        ma = json.loads(out_a)
+        self.assertEqual(ma["cost_efficiency"]["cost_breakdown"]["控制面"]["sessions"], 1)
+        self.assertEqual(ma["cost_efficiency"]["cost_breakdown"]["控制面"]["cost_usd"], NOT_PROVIDED)
+        self.assertEqual(ma["cost_efficiency"]["cost_breakdown"]["total"]["cost_usd"], NOT_PROVIDED)
+        self.assertEqual(ma["duration_bottlenecks"]["duration_breakdown"]["控制面调度"]["active_seconds"], NOT_PROVIDED)
+
+        # Multi-issue query covering full issue_scope deduplicates shared session cleanly (1 session, $10 not $20)
+        rc_ab, out_ab, err_ab = _run_cli_inproc(
+            [*base_cli, "retro", "metrics", "--issue", ref_a, "--issue", ref_b, "--json"],
+            cwd=self.root, home=self.home,
+        )
+        self.assertEqual(rc_ab, 0, err_ab)
+        ab = json.loads(out_ab)["summary"]
+        self.assertEqual(ab["cost_efficiency"]["cost_breakdown"]["控制面"]["sessions"], 1)
+        self.assertEqual(ab["cost_efficiency"]["cost_breakdown"]["控制面"]["cost_usd"], 10.0)
+        self.assertEqual(ab["cost_efficiency"]["cost_breakdown"]["total"]["cost_usd"], 13.0)
+        self.assertEqual(ab["duration_bottlenecks"]["duration_breakdown"]["控制面调度"]["active_seconds"], 300.0)
 
 
 class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
@@ -890,15 +1093,96 @@ class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
             self.assertEqual(under["ruling_rate"]["unit_attempts"], 4)
             self.assertEqual(under["ruling_rate"]["rate"], 0.5)
             self.assertEqual(under["ruling_rate"]["repeat_rate"], 0.25)
+            self.assertEqual(under["blocking_reviews_total"], 3)
             self.assertEqual(under["override_pass_ratio"]["overridden"], 1)
             self.assertEqual(under["override_pass_ratio"]["total"], 2)
             self.assertEqual(under["override_pass_ratio"]["rate"], 0.5)
+            # 3.1#1 had r1_initial blocking and was sent to rework (not overridden); no cost snapshot -> NOT_PROVIDED
+            self.assertEqual(under["r1_initial_override_ratio"], {"overridden": 0, "total": 1, "rate": 0.0})
+            self.assertEqual(under["cost_per_blocking_round_usd"], NOT_PROVIDED)
+
+            # With cost snapshot on all rework sessions (3.1#2 + rulings), cost_per_blocking_round_usd is exact
+            snap_with_rework_cost = HostSessionSnapshot(
+                trusted=True,
+                sessions={
+                    f"{ref}:brief:3.1#2": {"state": "exited", "cost_usd": 2.0},
+                    f"{ref}:brief:裁决:review:3.1#1-r2#1": {"state": "exited", "cost_usd": 0.5},
+                    f"{ref}:brief:裁决:receipt:3.1#2#1": {"state": "exited", "cost_usd": 0.5},
+                },
+            )
+            m_with_cost = collect_issue_retro_metrics(forge, cfg, ref, host_sessions=snap_with_rework_cost)
+            self.assertEqual(
+                m_with_cost["review_containment_balance"]["under_containment_signals"]["cost_per_blocking_round_usd"],
+                NOT_PROVIDED,  # 3.1#1 is a mixed_r2 session so rework bucket cost is intentionally NOT_PROVIDED
+            )
 
             over = rcb["over_containment_signals"]
             self.assertEqual(over["stage4_defect_count"], 1)
             self.assertEqual(over["post_merge_escape_count"], 1)
             self.assertEqual(over["total_escaped_defects"], 2)
             self.assertEqual(over["normal_entry_contract_miss_count"], 1)
+
+            # Separate pure-rework + r1_initial override fixture verifies exact rate=1.0 and cost_per_blocking_round_usd
+            iss_ov = forge.create_issue(repo=REPO, title="R1初始放行与单轮拦截成本", body="init", assignee=OWNER, labels=["loop"])
+            ref_ov = iss_ov["ref"]
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T00:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+                "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            })
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": ["intake"],
+                "at": "2026-12-01T00:02:00Z", "version": 1, "hash": "a" * 64, "design_hash": "a" * 64,
+                "te_hash": "b" * 64, "origin": "现成", "missing": [],
+            })
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": ["intake"],
+                "at": "2026-12-01T00:05:00Z", "version": 1, "tier": "定型", "review_limit": 2,
+                "stages": [{"id": "3.1", "name": "交付1"}],
+                "gates": {"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                "confirm": {"需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+                "retro": True,
+            })
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                "refs": ["plan:v1"], "at": "2026-12-01T00:10:00Z", "session": "阶段", "done_when": ["C1"],
+            })
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "review", "key": "review:3.1#1-r1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                "refs": ["brief:3.1#1"], "at": "2026-12-01T00:20:00Z", "round": 1, "pass": False, "blocking": 1,
+                "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+            })
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+                "refs": ["brief:3.1#1"], "at": "2026-12-01T00:25:00Z", "status": "卡住", "reason": "争议",
+                "checks": [{"id": "C1", "ok": False, "evidence": "disputed"}],
+            })
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                "refs": ["brief:3.1#1", "receipt:3.1#1"], "at": "2026-12-01T00:26:00Z",
+                "brief": "brief:3.1#1", "reason": "正常交回",
+            })
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "brief", "key": "brief:裁决:receipt:3.1#1#1", "by": "调度",
+                "stage": "裁决:receipt:3.1#1", "attempt": 1, "refs": ["receipt:3.1#1"],
+                "at": "2026-12-01T00:30:00Z", "session": "裁决", "done_when": ["R1"],
+            })
+            _add_rec(forge, ref_ov, {
+                "v": 1, "kind": "ruling", "key": "ruling:裁决:receipt:3.1#1#1", "by": "裁决",
+                "stage": "裁决:receipt:3.1#1", "attempt": 1, "refs": ["brief:裁决:receipt:3.1#1#1"],
+                "at": "2026-12-01T00:35:00Z", "outcome": "放行",
+            })
+            snap_ov = HostSessionSnapshot(
+                trusted=True,
+                sessions={
+                    f"{ref_ov}:brief:3.1#1": {"state": "exited", "cost_usd": 1.0},
+                    f"{ref_ov}:brief:裁决:receipt:3.1#1#1": {"state": "exited", "cost_usd": 0.6},
+                },
+            )
+            m_ov = collect_issue_retro_metrics(forge, cfg, ref_ov, host_sessions=snap_ov)
+            u_ov = m_ov["review_containment_balance"]["under_containment_signals"]
+            self.assertEqual(u_ov["r1_initial_override_ratio"], {"overridden": 1, "total": 1, "rate": 1.0})
+            self.assertEqual(u_ov["cost_per_blocking_round_usd"], 0.6)
 
             # Verify zero host/model bindings in serialized metrics JSON
             self.assertEqual(check_no_host_or_model_binding(json.dumps(metrics, ensure_ascii=False)), [])
@@ -942,6 +1226,11 @@ class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
             rcb = m["review_containment_balance"]
             self.assertTrue(rcb["legacy_degraded"], f"#{iss_num} should be legacy_degraded")
             self.assertEqual(rcb["under_containment_signals"]["by_scope_origin"], NOT_PROVIDED)
+            self.assertEqual(
+                rcb["under_containment_signals"]["r1_initial_override_ratio"],
+                {"overridden": NOT_PROVIDED, "total": NOT_PROVIDED, "rate": NOT_PROVIDED},
+            )
+            self.assertEqual(rcb["under_containment_signals"]["cost_per_blocking_round_usd"], NOT_PROVIDED)
             self.assertEqual(rcb["over_containment_signals"]["normal_entry_contract_miss_count"], NOT_PROVIDED)
 
         agg = aggregate_retro_metrics(collected)
@@ -1045,34 +1334,61 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
             bad_cal["review_containment_balance"]["calibration"] = "加倍严控"
             _assert_rejected("bad-calibration", bad_cal, "calibration")
 
-            # 4) Local machine path leak
-            bad_path = _valid_scientific_report()
-            bad_path["problem_framing"]["essential_problem"] = "见 /Users/alice/secret/repo/log.txt"
-            _assert_rejected("local-path", bad_path, "未脱敏本机路径")
+            # 4) Local machine path leaks (POSIX /Users, /opt, ~/, and Windows D:\...)
+            for p_tag, p_val in (
+                ("local-path-users", "见 /Users/alice/secret/repo/log.txt"),
+                ("local-path-opt", "产物位于 /opt/company/project/result.json"),
+                ("local-path-win", r"产物位于 D:\work\private-project\result.json"),
+                ("local-path-tilde", "配置见 ~/private/notes.md"),
+            ):
+                bad_path = _valid_scientific_report()
+                bad_path["problem_framing"]["essential_problem"] = p_val
+                _assert_rejected(p_tag, bad_path, "未脱敏本机路径")
 
-            # 5) Decision #18 host/model/pricing-table bindings
-            for tag, text_val in (
-                ("host-name", "切换 Claude Code 宿主参数"),
-                ("model-name", "固定绑定 gpt-5 模型"),
-                ("pricing-table", "按 $3.0/1M 价格表折算费用"),
+            # Verify legitimate repo-relative paths and web URLs still pass
+            ok_rel = _valid_scientific_report()
+            ok_rel["problem_framing"]["essential_problem"] = (
+                "见 src/xxn_lite_loop/retro_validate.py 与 https://github.com/xxn971205/xxn-lite-loop"
+            )
+            ok_rel_p = root / "ok-rel.json"
+            ok_rel_p.write_text(json.dumps(ok_rel, ensure_ascii=False), encoding="utf-8")
+            rc_rel, out_rel, _ = _run_cli_inproc(
+                ["retro", "validate", "--file", str(ok_rel_p), "--json"], cwd=root, home=home
+            )
+            self.assertEqual(rc_rel, 0, out_rel)
+
+            # 5) Decision #18 host/model/pricing-table bindings (including expanded variants)
+            for tag, text_val, expected_err in (
+                ("host-name", "切换 Claude Code 宿主参数", "宿主/模型"),
+                ("model-name", "固定绑定 gpt-5 模型", "宿主/模型"),
+                ("model-qwen", "模型固定使用 Qwen3-32B", "决定清单第 18 条"),
+                ("model-phrase", "建议强制指定模型执行全部阶段", "决定清单第 18 条"),
+                ("pricing-slash", "按 $3.0/1M 价格表折算费用", "决定清单第 18 条"),
+                ("pricing-per-1m", "输入 $5 per 1M tokens 估算成本", "决定清单第 18 条"),
+                ("pricing-cn", "输入单价 10 元/百万 token", "决定清单第 18 条"),
             ):
                 bad_bind = _valid_scientific_report()
                 bad_bind["next_experiment"]["success_criteria"] = text_val
-                _assert_rejected(tag, bad_bind, "决定清单第 18 条" if tag == "pricing-table" else "宿主/模型")
+                _assert_rejected(tag, bad_bind, expected_err)
 
-            # 6) Markdown prose outside JSON block with host binding is also blocked
-            md_leak = root / "bad-prose.md"
-            md_leak.write_text(
-                "# 复盘\n使用 Claude Code 跑的\n\n<!-- retro:v1\n"
-                + json.dumps(_valid_scientific_report(), ensure_ascii=False)
-                + "\n-->\n",
-                encoding="utf-8",
-            )
-            rc_ml, out_ml, _ = _run_cli_inproc(
-                ["retro", "validate", "--file", str(md_leak), "--json"], cwd=root, home=home
-            )
-            self.assertEqual(rc_ml, 1, out_ml)
-            self.assertFalse(json.loads(out_ml)["ok"])
+            # 6) Markdown prose outside JSON block with host binding or local path is also blocked
+            for md_tag, md_line in (
+                ("host-prose", "使用 Claude Code 跑的"),
+                ("opt-prose", "产物在 /opt/company/project/result.json"),
+                ("win-prose", r"产物在 D:\work\private-project\result.json"),
+            ):
+                md_leak = root / f"bad-{md_tag}.md"
+                md_leak.write_text(
+                    f"# 复盘\n{md_line}\n\n<!-- retro:v1\n"
+                    + json.dumps(_valid_scientific_report(), ensure_ascii=False)
+                    + "\n-->\n",
+                    encoding="utf-8",
+                )
+                rc_ml, out_ml, _ = _run_cli_inproc(
+                    ["retro", "validate", "--file", str(md_leak), "--json"], cwd=root, home=home
+                )
+                self.assertEqual(rc_ml, 1, f"{md_tag}: {out_ml}")
+                self.assertFalse(json.loads(out_ml)["ok"])
 
     def test_te7_legacy_v1_report_readonly_and_retro_apply_backward_compatible(self) -> None:
         legacy_plan = {

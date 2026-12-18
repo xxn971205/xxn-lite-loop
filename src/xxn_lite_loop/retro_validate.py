@@ -11,7 +11,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from .remote_path_guard import find_local_machine_path_leaks
+from .remote_path_guard import _mask_web_url_paths, find_local_machine_path_leaks
 from .skills_catalog import check_no_host_or_model_binding
 
 __all__ = [
@@ -45,9 +45,52 @@ SCIENTIFIC_RETRO_SECTIONS: tuple[str, ...] = (
     "next_experiment",
 )
 
+_STOP = r"\s\"'`<>)\]}*，。；：、"
+_POSIX_SEP = r"(?:\\/|/)"
+_ANY_SEP = r"(?:\\\\|\\/|\\|/)"
+_POSIX_LOCAL_ROOTS = (
+    "Users|home|root|opt|var|etc|tmp|private|Volumes|mnt|srv|usr|"
+    "Applications|Library|System|media|proc|sys|dev|run|boot|bin|sbin|lib|lib64|cygdrive|wsl"
+)
+_EXTRA_LOCAL_ABS_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        rf"(?<![A-Za-z0-9_])(?:(?:\\\\\\\\|\\\\)\?{_ANY_SEP})?[A-Za-z]:{_ANY_SEP}[^{_STOP}]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}(?:{_POSIX_LOCAL_ROOTS}){_POSIX_SEP}[^{_STOP}]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9._/\-])~{_POSIX_SEP}[^{_STOP}]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9._/\-])(?:\\\\\\\\|\\\\)[A-Za-z0-9._-]+(?:\\\\|\\)[^{_STOP}]+",
+        re.IGNORECASE,
+    ),
+)
+
 _PRICING_TABLE_RE = re.compile(
-    r"(?:\$\s*\d+(?:\.\d+)?\s*/\s*1[kKmM]\b|"
-    r"\b(?:price_per_1[km]|usd_per_1[km]|pricing_table|token_price_table|model_pricing|price_table)\b)",
+    r"(?:"
+    r"(?:\$|USD|¥|￥|RMB|CNY)\s*\d+(?:\.\d+)?\s*(?:/|\bper\s+|每\s*)(?:1\s*[kKmM]\b|million\b|thousand\b|百万|千|token\b)|"
+    r"\d+(?:\.\d+)?\s*(?:USD|美元|元|RMB|CNY)\s*(?:/|\bper\s+|每\s*)(?:1\s*[kKmM]\b|million\b|thousand\b|百万|千|token\b)|"
+    r"\b(?:price_per_1[km]|usd_per_1[km]|cost_per_1[km]|pricing_table|token_price_table|model_pricing|price_table)\b|"
+    r"(?:输入|输出|缓存|token)\s*(?:单价|价格)\s*(?:[:=：为是]\s*)?(?:\$|USD|¥|￥|RMB|CNY)?\s*\d+(?:\.\d+)?"
+    r")",
+    re.IGNORECASE,
+)
+
+_EXTRA_MODEL_BINDING_RE = re.compile(
+    r"(?:"
+    r"\bqwen(?:\d+(?:\.\d+)?(?:[-_ ]?[a-z0-9.]+)*)?\b|"
+    r"\bllama[-_ ]?\d+(?:\.\d+)?(?:[-_ ]?[a-z0-9.]+)?\b|"
+    r"\b(?:mistral|mixtral)(?:[-_ ]?\d+(?:\.\d+)?[a-z]?)?\b|"
+    r"\b(?:grok|glm|yi|internlm|baichuan|minimax)[-_ ]?\d+(?:\.\d+)?(?:[-_ ]?[a-z0-9.]+)?\b|"
+    r"\b(?:kimi[-_ ]?k\d+|doubao[-_ ]?(?:pro|lite|\d+(?:\.\d+)?)|seed[-_ ]?\d+\.\d+)\b|"
+    r"\b(?:pin_model|fixed_model|hardcoded_model)\b|"
+    r"(?<![不禁止零无非])(?:模型固定使用|固定使用模型|强制指定模型|固定绑定模型|固定选用模型|锁定模型为|切换至指定模型)"
+    r")",
     re.IGNORECASE,
 )
 
@@ -94,17 +137,30 @@ def _iter_strings(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
     return found
 
 
+def _find_extra_local_abs_paths(text: str) -> list[str]:
+    masked = _mask_web_url_paths(text)
+    found: list[str] = []
+    for pat in _EXTRA_LOCAL_ABS_PATH_PATTERNS:
+        m = pat.search(masked)
+        if m:
+            found.append(text[m.start():m.end()])
+    return found
+
+
 def check_retro_text_hygiene(text: str, *, label: str = "") -> list[str]:
     """Check one text value against local machine path leaks and Decision #18 host/model/pricing bindings."""
     if not isinstance(text, str) or not text:
         return []
     errs: list[str] = []
     prefix = f"{label}: " if label else ""
-    leaks = find_local_machine_path_leaks(text)
+    leaks = find_local_machine_path_leaks(text) or _find_extra_local_abs_paths(text)
     if leaks:
         errs.append(f"{prefix}包含未脱敏本机路径（{leaks[0]}）")
     binding_errs = check_no_host_or_model_binding(text, label=label)
     errs.extend(binding_errs)
+    m_model = _EXTRA_MODEL_BINDING_RE.search(text)
+    if m_model:
+        errs.append(f"{prefix}禁止写入固定模型绑定（命中 {m_model.group(0)!r}，决定清单第 18 条）")
     m_price = _PRICING_TABLE_RE.search(text)
     if m_price:
         errs.append(f"{prefix}禁止写入模型/Token 价格表绑定（命中 {m_price.group(0)!r}，决定清单第 18 条）")

@@ -717,11 +717,14 @@ def _collect_cost_efficiency(
 def _collect_review_containment_balance(
     folded: FoldedIssue,
     quality_defects: Mapping[str, Any],
+    *,
+    cost_breakdown: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute bilateral long-term review containment balance (under- vs over-containment signals)."""
     blocking_reviews_total = 0
     reviews_with_blocking_items = 0
     missing_blocking_items_reviews = 0
+    r1_missing_blocking_items_reviews = 0
 
     r2_plus_blocking_rounds = 0
     r2_plus_blocking_items = 0
@@ -735,6 +738,8 @@ def _collect_review_containment_balance(
     unit_attempts_total = 0
     blocked_or_ruled_attempts = 0
     override_passed_attempts = 0
+    r1_initial_blocked_attempts = 0
+    r1_initial_overridden_attempts = 0
 
     for unit_id, by_att in sorted(folded.unit_attempts.items()):
         if unit_id == "跟进" or unit_id.startswith("裁决:"):
@@ -744,6 +749,7 @@ def _collect_review_containment_balance(
                 continue
             unit_attempts_total += 1
             att_had_blocking = False
+            att_had_r1_initial = False
 
             for rev in att.reviews:
                 raw_blk = rev.get("blocking", 0)
@@ -761,6 +767,8 @@ def _collect_review_containment_balance(
                         reviews_with_blocking_items += 1
                     elif blk > 0:
                         missing_blocking_items_reviews += 1
+                        if rnd == 1:
+                            r1_missing_blocking_items_reviews += 1
 
                     if rnd >= 2:
                         r2_plus_blocking_rounds += 1
@@ -779,6 +787,8 @@ def _collect_review_containment_balance(
                         origin = str(item.get("scope_origin") or "").strip()
                         if not origin:
                             continue
+                        if is_blocking_rev and rnd == 1 and origin == "r1_initial":
+                            att_had_r1_initial = True
                         if is_blocking_rev and (rnd >= 2 or att_n >= 2):
                             r2_or_rework_scope_origins[origin] += 1
                         if origin == "normal_entry_contract_miss":
@@ -807,6 +817,10 @@ def _collect_review_containment_balance(
                 blocked_or_ruled_attempts += 1
                 if is_overridden:
                     override_passed_attempts += 1
+            if att_had_r1_initial:
+                r1_initial_blocked_attempts += 1
+                if is_overridden:
+                    r1_initial_overridden_attempts += 1
 
     # Ruling and repeat-ruling counts grouped by parent unit
     parent_by_ruling_unit: dict[str, str] = {}
@@ -874,11 +888,35 @@ def _collect_review_containment_balance(
         NOT_PROVIDED if legacy_all_missing else dict(sorted(r2_or_rework_scope_origins.items()))
     )
     nec_miss: int | str = NOT_PROVIDED if legacy_all_missing else normal_entry_contract_miss_count
+    r1_ratio_degraded = legacy_all_missing or r1_missing_blocking_items_reviews > 0
+    r1_initial_override_ratio: dict[str, Any] = (
+        {"overridden": NOT_PROVIDED, "total": NOT_PROVIDED, "rate": NOT_PROVIDED}
+        if r1_ratio_degraded
+        else {
+            "overridden": r1_initial_overridden_attempts,
+            "total": r1_initial_blocked_attempts,
+            "rate": _ratio_or_not_provided(r1_initial_overridden_attempts, r1_initial_blocked_attempts),
+        }
+    )
+    rework_cost_raw = (
+        (cost_breakdown.get("审稿返工") or {}).get("cost_usd")
+        if isinstance(cost_breakdown, Mapping) and isinstance(cost_breakdown.get("审稿返工"), Mapping)
+        else None
+    )
+    if (
+        isinstance(rework_cost_raw, (int, float))
+        and not isinstance(rework_cost_raw, bool)
+        and blocking_reviews_total > 0
+    ):
+        cost_per_blocking_round_usd: float | str = round(float(rework_cost_raw) / blocking_reviews_total, 6)
+    else:
+        cost_per_blocking_round_usd = NOT_PROVIDED
 
     return {
         "legacy_degraded": legacy_degraded,
         "degraded_reason": "历史旧台账缺少 blocking_items 结构化明细" if legacy_degraded else None,
         "under_containment_signals": {
+            "blocking_reviews_total": blocking_reviews_total,
             "r2_plus_blocking_rounds": r2_plus_blocking_rounds,
             "r2_plus_blocking_items": r2_plus_blocking_items,
             "rework_attempt_blocking_rounds": rework_attempt_blocking_rounds,
@@ -898,6 +936,8 @@ def _collect_review_containment_balance(
                 "total": blocked_or_ruled_attempts,
                 "rate": _ratio_or_not_provided(override_passed_attempts, blocked_or_ruled_attempts),
             },
+            "r1_initial_override_ratio": r1_initial_override_ratio,
+            "cost_per_blocking_round_usd": cost_per_blocking_round_usd,
         },
         "over_containment_signals": {
             "stage4_defect_count": stage4_defect_count,
@@ -910,6 +950,8 @@ def _collect_review_containment_balance(
 
 def _aggregate_review_containment_balance(
     balances: Sequence[Mapping[str, Any]],
+    *,
+    aggregated_cost_breakdown: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     under_list = [b.get("under_containment_signals") or {} for b in balances]
     over_list = [b.get("over_containment_signals") or {} for b in balances]
@@ -939,11 +981,47 @@ def _aggregate_review_containment_balance(
     nec_has_missing = any(o.get("normal_entry_contract_miss_count") == NOT_PROVIDED for o in over_list)
     nec_out: int | str = sum(nec_vals) if nec_vals else (NOT_PROVIDED if nec_has_missing else 0)
 
+    blocking_reviews_sum = sum(int(u.get("blocking_reviews_total", 0)) for u in under_list)
     rulings_sum = sum(int((u.get("ruling_rate") or {}).get("rulings", 0)) for u in under_list)
     repeat_sum = sum(int((u.get("ruling_rate") or {}).get("repeat_rulings", 0)) for u in under_list)
     att_sum = sum(int((u.get("ruling_rate") or {}).get("unit_attempts", 0)) for u in under_list)
     ov_passed = sum(int((u.get("override_pass_ratio") or {}).get("overridden", 0)) for u in under_list)
     ov_total = sum(int((u.get("override_pass_ratio") or {}).get("total", 0)) for u in under_list)
+
+    r1_ratios = [u.get("r1_initial_override_ratio") for u in under_list if isinstance(u.get("r1_initial_override_ratio"), Mapping)]
+    if r1_ratios and all(
+        isinstance(r.get("overridden"), int)
+        and not isinstance(r.get("overridden"), bool)
+        and isinstance(r.get("total"), int)
+        and not isinstance(r.get("total"), bool)
+        for r in r1_ratios
+    ) and len(r1_ratios) == len(under_list):
+        r1_ov_sum = sum(int(r["overridden"]) for r in r1_ratios)
+        r1_tot_sum = sum(int(r["total"]) for r in r1_ratios)
+        r1_ov_out: dict[str, Any] = {
+            "overridden": r1_ov_sum,
+            "total": r1_tot_sum,
+            "rate": _ratio_or_not_provided(r1_ov_sum, r1_tot_sum),
+        }
+    elif not under_list:
+        r1_ov_out = {"overridden": 0, "total": 0, "rate": NOT_PROVIDED}
+    else:
+        r1_ov_out = {"overridden": NOT_PROVIDED, "total": NOT_PROVIDED, "rate": NOT_PROVIDED}
+
+    agg_rework_cost = (
+        (aggregated_cost_breakdown.get("审稿返工") or {}).get("cost_usd")
+        if isinstance(aggregated_cost_breakdown, Mapping)
+        and isinstance(aggregated_cost_breakdown.get("审稿返工"), Mapping)
+        else None
+    )
+    if (
+        isinstance(agg_rework_cost, (int, float))
+        and not isinstance(agg_rework_cost, bool)
+        and blocking_reviews_sum > 0
+    ):
+        agg_cost_per_blk: float | str = round(float(agg_rework_cost) / blocking_reviews_sum, 6)
+    else:
+        agg_cost_per_blk = NOT_PROVIDED
 
     st4_sum = sum(int(o.get("stage4_defect_count", 0)) for o in over_list)
     pm_sum = sum(int(o.get("post_merge_escape_count", 0)) for o in over_list)
@@ -952,6 +1030,7 @@ def _aggregate_review_containment_balance(
         "legacy_degraded": any_degraded,
         "degraded_reason": "历史旧台账缺少 blocking_items 结构化明细" if any_degraded else None,
         "under_containment_signals": {
+            "blocking_reviews_total": blocking_reviews_sum,
             "r2_plus_blocking_rounds": sum(int(u.get("r2_plus_blocking_rounds", 0)) for u in under_list),
             "r2_plus_blocking_items": sum(int(u.get("r2_plus_blocking_items", 0)) for u in under_list),
             "rework_attempt_blocking_rounds": sum(int(u.get("rework_attempt_blocking_rounds", 0)) for u in under_list),
@@ -971,6 +1050,8 @@ def _aggregate_review_containment_balance(
                 "total": ov_total,
                 "rate": _ratio_or_not_provided(ov_passed, ov_total),
             },
+            "r1_initial_override_ratio": r1_ov_out,
+            "cost_per_blocking_round_usd": agg_cost_per_blk,
         },
         "over_containment_signals": {
             "stage4_defect_count": st4_sum,
@@ -1101,7 +1182,9 @@ def collect_issue_retro_metrics(
         duration_bottlenecks["duration_breakdown"] = telemetry["duration_breakdown"]
         cost_efficiency = _collect_cost_efficiency(folded, host_snapshot, forge=forge)
         cost_efficiency["cost_breakdown"] = telemetry["cost_breakdown"]
-        review_containment_balance = _collect_review_containment_balance(folded, quality_defects)
+        review_containment_balance = _collect_review_containment_balance(
+            folded, quality_defects, cost_breakdown=telemetry["cost_breakdown"]
+        )
 
     return {
         "schema_version": 1,
@@ -1141,9 +1224,15 @@ def _merge_host_field(items: Sequence[Mapping[str, Any]], *, integer_total: bool
     }
 
 
-def aggregate_retro_metrics(issue_metrics: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def aggregate_retro_metrics(
+    issue_metrics: Sequence[Mapping[str, Any]],
+    *,
+    host_sessions: HostSessionSnapshot | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Aggregate multiple single-issue retro metrics by pooling numerators and denominators."""
     issues = list(issue_metrics)
+    issue_refs = [str(m["issue"]) for m in issues if isinstance(m.get("issue"), str) and m["issue"]]
+    resolved_snap = _resolve_host_snapshot(None, None, host_sessions) if host_sessions is not None else None
     q_list = [m["quality_defects"] for m in issues]
     r_list = [m["rework_rejections"] for m in issues]
     d_list = [m["duration_bottlenecks"] for m in issues]
@@ -1188,6 +1277,17 @@ def aggregate_retro_metrics(issue_metrics: Sequence[Mapping[str, Any]]) -> dict[
         for role_name, cnt in (c.get("sessions_by_role") or {}).items():
             role_merged[role_name] += int(cnt)
 
+    agg_cost_breakdown = aggregate_cost_breakdowns(
+        [c.get("cost_breakdown") for c in c_list],
+        host_snapshot=resolved_snap,
+        issue_refs=issue_refs,
+    )
+    agg_duration_breakdown = aggregate_duration_breakdowns(
+        [d.get("duration_breakdown") for d in d_list],
+        host_snapshot=resolved_snap,
+        issue_refs=issue_refs,
+    )
+
     return {
         "schema_version": 1,
         "issue_count": len(issues),
@@ -1221,7 +1321,7 @@ def aggregate_retro_metrics(issue_metrics: Sequence[Mapping[str, Any]]) -> dict[
             "gate_wait_ratio": wait_ratio,
             "long_waits_over_3d_count": sum(len(d["long_waits_over_3d"]) for d in d_list),
             "patrol_effectiveness": _merge_rate_pair([d["patrol_effectiveness"] for d in d_list], passed_key="effective", total_key="total"),
-            "duration_breakdown": aggregate_duration_breakdowns([d.get("duration_breakdown") for d in d_list]),
+            "duration_breakdown": agg_duration_breakdown,
         },
         "cost_efficiency": {
             "sessions_started": sum(int(c["sessions_started"]) for c in c_list),
@@ -1231,10 +1331,11 @@ def aggregate_retro_metrics(issue_metrics: Sequence[Mapping[str, Any]]) -> dict[
             "tokens": _merge_host_field([c["tokens"] for c in c_list], integer_total=True),
             "cost": _merge_host_field([c["cost"] for c in c_list], integer_total=False),
             "wasted_attempt_ratio": _merge_rate_pair([c["wasted_attempt_ratio"] for c in c_list], passed_key="wasted", total_key="total"),
-            "cost_breakdown": aggregate_cost_breakdowns([c.get("cost_breakdown") for c in c_list]),
+            "cost_breakdown": agg_cost_breakdown,
         },
         "review_containment_balance": _aggregate_review_containment_balance(
-            [m["review_containment_balance"] for m in issues if isinstance(m.get("review_containment_balance"), Mapping)]
+            [m["review_containment_balance"] for m in issues if isinstance(m.get("review_containment_balance"), Mapping)],
+            aggregated_cost_breakdown=agg_cost_breakdown,
         ),
         "anomaly_clusters": {
             "high_reopen_issues": [m["issue"] for m in issues if m["rework_rejections"]["reopen_ge_2_units"]],
