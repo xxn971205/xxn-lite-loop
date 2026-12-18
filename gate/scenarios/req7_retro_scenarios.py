@@ -471,6 +471,27 @@ def scenario_req7_retro_1(h: Harness) -> None:
         "plan_id": "retro-req7-1",
         "source_issues": [ref1, ref2],
         "summary": "四维指标复盘摘要",
+        "problem_framing": {
+            "essential_problem": "首轮交付缺少前置预检导致验收阶段逃逸 1 项缺陷与额外返工。",
+            "hypotheses": ["补充交付前预检提示并固化检查项可减少验收逃逸"],
+            "excluded_confounders": ["剔除人工超 3 天审批等待窗口对纯施工耗时的干扰"],
+        },
+        "baseline_comparison": {
+            "comparison_type": "同档位前后对照",
+            "baseline_anchor": f"{ref1} -> {ref2}",
+            "breakdown_comparison": "有效交付与审稿返工分账清晰，缺失宿主费用字段如实标未提供",
+        },
+        "review_containment_balance": {
+            "under_containment_signals": "R2+/返工阻塞 0 轮，裁决率 0.0",
+            "over_containment_signals": "阶段 5 逃逸 1 项，旧台账 normal_entry_contract_miss 标未提供",
+            "calibration": "保持",
+        },
+        "next_experiment": {
+            "metric": "阶段 5 验收逃逸数与首轮 CI 首过率",
+            "baseline_anchor": f"{ref1}（逃逸 1 项，CI 首过 0/1）",
+            "success_criteria": "下 2 个同档位需求验收逃逸数归零且 CI 首过率达 100%",
+            "rollback_criteria": "若 R2+ 无效阻塞轮数上升超过 20% 则回收冗余提醒",
+        },
         "repeated_noncompliance": [
             {
                 "rule_name": "先校验后提交",

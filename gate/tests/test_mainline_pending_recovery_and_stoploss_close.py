@@ -549,7 +549,7 @@ def _make_gitlab_http_forge(
             return _gl_resp(200, issue_payload)
         if method == "GET" and ep.startswith(f"projects/{enc_repo}/issues/1/notes"):
             return _gl_resp(200, notes_payload)
-        if method == "GET" and ep == f"projects/{enc_repo}/merge_requests/{mr_iid}":
+        if method == "GET" and ep.split("?", 1)[0] == f"projects/{enc_repo}/merge_requests/{mr_iid}":
             return _gl_resp(200, mr_payload)
         if method == "GET" and ep.startswith(f"projects/{enc_repo}/merge_requests?state=merged"):
             return _gl_resp(200, [mr_payload])

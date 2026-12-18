@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Sequence
 
@@ -16,6 +17,7 @@ from .forge import (
     validate_baseline_branch, validate_create_mainline_pr_args, validate_create_pr_args,
 )
 from .forge_http import is_loop_label
+from .forge_merge import classify_mainline_pr_merge_state, make_merge_result
 
 _OPTIONAL_PR_FLAGS = (
     "merge_no_effect", "close_fail", "lookup_fail",
@@ -65,11 +67,35 @@ def _copy_pr(entry: dict[str, Any], *, default_repo: str = "") -> dict[str, Any]
     for map_field in ("required_ci", "other_checks", "checks"):
         if isinstance(entry.get(map_field), dict):
             copied[map_field] = dict(entry[map_field])
+    if isinstance(entry.get("conflict_files"), list):
+        copied["conflict_files"] = [str(f) for f in entry["conflict_files"] if isinstance(f, str) and f.strip()]
     if not copied.get("repo"):
         copied["repo"] = extract_pr_repo(str(copied.get("pr") or "")) or default_repo
     copied.setdefault("merged", copied.get("state") == "merged")
     for key, default in _PR_DEFAULTS:
         copied.setdefault(key, default)
+    copied.setdefault("behind", False)
+    if "merge_state" not in copied:
+        if copied.get("conflict") is True:
+            copied["merge_state"] = "conflict"
+            copied["behind"] = False
+        elif copied.get("behind") is True:
+            copied["merge_state"] = "behind"
+        elif "mergeable" in copied and copied.get("mergeable") is None and copied.get("state") == "open":
+            copied["merge_state"] = "unknown"
+        else:
+            copied["merge_state"] = "clean"
+    return copied
+
+
+def _copy_pr_for_list(entry: dict[str, Any], *, default_repo: str = "") -> dict[str, Any]:
+    copied = _copy_pr(entry, default_repo=default_repo)
+    if entry.get("list_omits_merge_state") is True:
+        copied["conflict"] = False
+        copied["behind"] = False
+        copied["merge_state"] = "unknown"
+        copied["mergeable"] = None
+        copied.pop("conflict_files", None)
     return copied
 
 
@@ -537,7 +563,10 @@ class FakeForge:
                 return
             if state != "all" and entry.get("state") != state:
                 return
-            seen.setdefault(pr_identity(entry_repo, entry_pr), _copy_pr(entry, default_repo=entry_repo))
+            seen.setdefault(
+                pr_identity(entry_repo, entry_pr),
+                _copy_pr_for_list(entry, default_repo=entry_repo),
+            )
 
         for repo_name, repo_obj in (self.data.get("repos") or {}).items():
             if not isinstance(repo_obj, dict):
@@ -685,6 +714,185 @@ class FakeForge:
             raise _build_fault_error(fault)
         return _copy_pr(entry, default_repo=repo)
 
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
+    ) -> dict[str, Any]:
+        if not isinstance(repo, str) or not repo.strip() or repo != repo.strip() or "/" not in repo:
+            raise ValueError(f"invalid repo slug for update_mainline_pr_branch: {repo!r}")
+        clean_head = (expected_head or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", clean_head):
+            raise ValueError(f"expected_head 必须为 40 位完整提交号，收到 {expected_head!r}")
+        clean_base = (expected_base_branch or "").strip()
+        if not clean_base or clean_base.startswith("loop/"):
+            raise ValueError(f"expected_base_branch 必须为非 loop/* 默认主干分支，收到 {expected_base_branch!r}")
+
+        fault = self._consume_fault("update_mainline_pr_branch", target=pr_id)
+        if fault and not fault.get("persist_before_raise"):
+            raise _build_fault_error(fault)
+
+        repo_obj = self._ensure_repo(repo)
+        default_branch = str(repo_obj.get("default_branch") or "main")
+        if clean_base != default_branch:
+            raise ForgeConflictError(
+                f"FakeForge update_mainline_pr_branch 目标分支 {clean_base!r} != 默认分支 {default_branch!r}"
+            )
+        if repo_obj.get("platform") == "gitlab":
+            raise ForgeError(
+                f"GitLab REST API 无非变基双亲 MR update-branch 接口（严禁调用改写 loop/* 历史的 /rebase，{pr_id}）；"
+                "请由搭档记问题（triage: 修）转入 3.修 独立工作树正向合并最新默认主干，并以 --merge-method merge 合回 loop/*",
+                code="unsupported_update_branch",
+                retryable=False,
+            )
+
+        pr_entry: dict[str, Any] | None = None
+        for entry in repo_obj.get("extra_prs") or []:
+            if isinstance(entry, dict) and str(entry.get("pr") or "") == pr_id:
+                pr_entry = entry
+                break
+        if pr_entry is None:
+            for iss in (repo_obj.get("issues") or {}).values():
+                if not isinstance(iss, dict):
+                    continue
+                for entry in (iss.get("prs") or {}).values():
+                    if isinstance(entry, dict) and str(entry.get("pr") or "") == pr_id:
+                        pr_entry = entry
+                        break
+                if pr_entry is not None:
+                    break
+        if pr_entry is None or pr_entry.get("is_fork") is True or pr_entry.get("same_repo") is False:
+            raise ForgeNotFoundError(f"PR not found: {repo} {pr_id}")
+        if pr_entry.get("state") != "open" or pr_entry.get("merged") is True:
+            raise ForgeConflictError(f"PR {pr_id} is not open")
+        head_branch = str(pr_entry.get("head_branch") or "")
+        if not head_branch.startswith("loop/"):
+            raise ForgeConflictError(f"主干 PR {pr_id} 源分支必须以 loop/ 开头，收到 {head_branch!r}")
+        if str(pr_entry.get("base_branch") or "") != clean_base:
+            raise ForgeConflictError(f"PR {pr_id} base_branch mismatch")
+        if str(pr_entry.get("head") or "") != clean_head:
+            raise ForgeConflictError(f"PR {pr_id} head {pr_entry.get('head')!r} != {clean_head!r}")
+        if pr_entry.get("draft") is True:
+            raise ForgeConflictError(f"PR {pr_id} is draft")
+        if pr_entry.get("auto_merge") is True or pr_entry.get("queued") is True or pr_entry.get("merge_queued") is True:
+            raise ForgeConflictError(f"PR {pr_id} has auto_merge or merge queue enabled")
+        hit_ac = find_pr_auto_close_match(str(pr_entry.get("title") or "")) or find_pr_auto_close_match(str(pr_entry.get("body") or ""))
+        if hit_ac is not None:
+            raise ForgeConflictError(f"PR {pr_id} title/body contains auto-close keyword {hit_ac!r}")
+        cur_state, _ = classify_mainline_pr_merge_state(pr_entry)
+        if cur_state == "conflict":
+            raise ForgeConflictError(f"PR {pr_id} has merge conflicts")
+        if cur_state == "unknown":
+            return {
+                "updated": False,
+                "accepted": False,
+                "merge_state": "unknown",
+                "repo": repo,
+                "pr": pr_id,
+                "previous_head": clean_head,
+                "new_head": "",
+                "base_branch": clean_base,
+                "message": f"PR {pr_id} mergeability is unknown",
+            }
+        if cur_state != "behind":
+            raise ForgeConflictError(f"PR {pr_id} is not behind {clean_base}")
+
+        ml_cfg = repo_obj.get("mainline") if isinstance(repo_obj.get("mainline"), dict) else {}
+        branch_heads = repo_obj.setdefault("branch_heads", {})
+        default_head = str(
+            (ml_cfg or {}).get("default_branch_head")
+            or repo_obj.get("default_branch_head")
+            or branch_heads.get(default_branch)
+            or ""
+        ).strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", default_head):
+            default_head = hashlib.sha1(f"{repo}:{default_branch}:tip".encode("utf-8")).hexdigest()
+            repo_obj["default_branch_head"] = default_head
+
+        override_sync = str(pr_entry.get("next_sync_head_override") or "").strip()
+        if re.fullmatch(r"[0-9a-fA-F]{40}", override_sync) and override_sync != clean_head:
+            h_sync = override_sync
+        else:
+            h_sync = hashlib.sha1(f"sync:{repo}:{pr_id}:{clean_head}:{default_head}".encode("utf-8")).hexdigest()
+
+        ancestry = repo_obj.setdefault("ancestry", {})
+        ancestry[h_sync] = [clean_head, default_head]
+
+        # Synthesize clean 3-way merged tree for FakeForge anti-evil-merge proof when parent trees are seeded.
+        trees = repo_obj.get("trees")
+        if isinstance(trees, dict) and h_sync not in trees:
+            p1_tree = trees.get(clean_head)
+            p2_tree = trees.get(default_head)
+            if isinstance(p1_tree, dict) and isinstance(p2_tree, dict):
+                anchor_guess = ""
+                bl_map = repo_obj.get("baselines")
+                if isinstance(bl_map, dict) and isinstance(bl_map.get(head_branch), dict):
+                    anchor_guess = str(bl_map[head_branch].get("anchor_sha") or "").strip()
+                base_tree = trees.get(anchor_guess) if anchor_guess and isinstance(trees.get(anchor_guess), dict) else {}
+                merged_tree: dict[str, Any] = dict(base_tree)
+                for k, v in p1_tree.items():
+                    if k not in base_tree or base_tree[k] != v:
+                        merged_tree[k] = v
+                for k in list(merged_tree.keys()):
+                    if k in base_tree and k not in p1_tree:
+                        merged_tree.pop(k, None)
+                for k, v in p2_tree.items():
+                    if k not in base_tree or base_tree[k] != v:
+                        merged_tree[k] = v
+                for k in list(merged_tree.keys()):
+                    if k in base_tree and k not in p2_tree:
+                        merged_tree.pop(k, None)
+                trees[h_sync] = merged_tree
+
+        branch_heads[head_branch] = h_sync
+        bl_map = repo_obj.setdefault("baselines", {})
+        bl_entry = bl_map.get(head_branch)
+        if isinstance(bl_entry, dict):
+            bl_entry["tip"] = h_sync
+            bl_entry["head"] = h_sync
+            commits_list = bl_entry.setdefault("commits", [])
+            existing_shas = {
+                str(c.get("sha") if isinstance(c, dict) else c).lower()
+                for c in commits_list
+            }
+            if default_head.lower() not in existing_shas and default_head.lower() != str(bl_entry.get("anchor_sha") or "").lower():
+                commits_list.append({"sha": default_head, "parents": ancestry.get(default_head, [])})
+            if h_sync.lower() not in existing_shas:
+                commits_list.append({"sha": h_sync, "parents": [clean_head, default_head]})
+
+        pr_entry["head"] = h_sync
+        pr_entry["behind"] = False
+        pr_entry["conflict"] = False
+        pr_entry["merge_state"] = "clean"
+        post_ci = pr_entry.get("post_sync_required_ci")
+        if isinstance(post_ci, dict):
+            pr_entry["required_ci"] = dict(post_ci)
+        else:
+            existing_req = pr_entry.get("required_ci")
+            if isinstance(existing_req, dict) and existing_req:
+                pr_entry["required_ci"] = {k: "pending" for k in existing_req}
+            else:
+                pr_entry["required_ci"] = {"ci": "pending"}
+        if "ci_head" in pr_entry:
+            pr_entry["ci_head"] = h_sync
+        self.save()
+        if fault and fault.get("persist_before_raise"):
+            raise _build_fault_error(fault)
+        return {
+            "updated": True,
+            "accepted": True,
+            "merge_state": "behind",
+            "repo": repo,
+            "pr": pr_id,
+            "previous_head": clean_head,
+            "new_head": h_sync,
+            "base_branch": clean_base,
+            "message": "FakeForge branch updated via forward-sync merge",
+        }
+
     def merge_mainline_pr(
         self,
         issue_ref: str,
@@ -763,8 +971,6 @@ class FakeForge:
             return _res("base_mismatch", f"PR base_branch {actual_base!r} != {expected_base_branch!r}", head=actual_head, base=actual_base)
         if actual_head != expected_head:
             return _res("head_mismatch", f"PR head {actual_head!r} != {expected_head!r}", head=actual_head, base=actual_base)
-        if pr_entry.get("conflict"):
-            return _res("conflict", "PR has merge conflicts", head=actual_head, base=actual_base)
         if pr_entry.get("draft") or pr_entry.get("altered"):
             return _res("failed", "PR is draft or altered", head=actual_head, base=actual_base)
         if pr_entry.get("merge_rejected_queue"):
@@ -774,6 +980,24 @@ class FakeForge:
         hit_ac = find_pr_auto_close_match(str(pr_entry.get("title") or "")) or find_pr_auto_close_match(str(pr_entry.get("body") or ""))
         if hit_ac is not None:
             return _res("failed", f"PR 标题/正文包含自动关单关键词 {hit_ac!r}", head=actual_head, base=actual_base)
+        final_state, final_cf = classify_mainline_pr_merge_state(pr_entry)
+        if final_state == "conflict":
+            return make_merge_result(
+                "conflict", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail="PR has merge conflicts", merge_state="conflict", conflict_files=final_cf,
+            )
+        if final_state == "behind":
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 PR {pr_id} 落后于默认主干 {expected_base_branch}（merge_state=behind），禁止发送合并请求",
+                merge_state="behind",
+            )
+        if final_state == "unknown":
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 PR {pr_id} 可合并状态仍在平台异步计算中（merge_state=unknown），禁止发送合并请求",
+                merge_state="unknown",
+            )
 
         merged_ts = str(pr_entry.get("merge_timestamp_override") or now_iso())
         landed = str(pr_entry.get("merge_landed_sha_override") or "")
@@ -1335,7 +1559,17 @@ class FakeForge:
         raw = self.data.get("sessions")
         if not isinstance(raw, dict):
             return HostSessionSnapshot(trusted=False, sessions={}, error="host session snapshot missing or null")
-        return HostSessionSnapshot(trusted=True, sessions={str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)})
+        raw_mgmt = self.data.get("management_sessions")
+        mgmt = (
+            {str(k): dict(v) for k, v in raw_mgmt.items() if isinstance(v, dict)}
+            if isinstance(raw_mgmt, dict)
+            else {}
+        )
+        return HostSessionSnapshot(
+            trusted=True,
+            sessions={str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)},
+            management_sessions=mgmt,
+        )
 
     def register_session(self, fq_brief_key: str) -> dict[str, Any]:
         """Test-double helper: register host session as running when brief is created."""

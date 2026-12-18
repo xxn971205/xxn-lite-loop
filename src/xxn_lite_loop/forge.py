@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator, Literal, Protocol, Sequence, runtime_checkable
 
@@ -328,6 +328,8 @@ class MergeResult:
     baseline_tip_sha: str = ""
     merge_method: str = ""
     merged_at: str = ""
+    merge_state: str = ""
+    conflict_files: tuple[str, ...] = ()
 
 
 ClosePrStatus = Literal["closed", "already_closed", "already_merged", "not_found"]
@@ -460,6 +462,15 @@ class Forge(Protocol):
         body: str = "",
     ) -> dict[str, Any]: ...
 
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
+    ) -> dict[str, Any]: ...
+
     def merge_mainline_pr(
         self,
         issue_ref: str,
@@ -553,6 +564,7 @@ class HostSessionSnapshot:
     sessions: dict[str, dict[str, Any]]
     error: str = ""
     updated_at: str | None = None
+    management_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @runtime_checkable

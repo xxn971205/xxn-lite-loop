@@ -51,6 +51,291 @@
       "type": "integer",
       "minimum": 0
     },
+    "OptionalNonNegativeInt": {
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "const": "未提供"
+        }
+      ]
+    },
+    "OptionalNonNegativeNumber": {
+      "oneOf": [
+        {
+          "type": "number",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "const": "未提供"
+        }
+      ]
+    },
+    "CostBucket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sessions",
+        "covered_sessions",
+        "child_sessions_count",
+        "turns",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+        "cost_usd"
+      ],
+      "properties": {
+        "sessions": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "covered_sessions": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "child_sessions_count": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "turns": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "input_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "cache_read_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "cache_write_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "output_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "reasoning_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "total_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "cost_usd": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        }
+      }
+    },
+    "ControlPlaneRoleCost": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sessions",
+        "turns",
+        "total_tokens",
+        "cost_usd"
+      ],
+      "properties": {
+        "sessions": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "turns": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "total_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "cost_usd": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        }
+      }
+    },
+    "ControlPlaneCostBucket": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "sessions",
+        "covered_sessions",
+        "child_sessions_count",
+        "turns",
+        "input_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "output_tokens",
+        "reasoning_tokens",
+        "total_tokens",
+        "cost_usd",
+        "by_role"
+      ],
+      "properties": {
+        "sessions": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "covered_sessions": {
+          "$ref": "#/$defs/NonNegativeInt"
+        },
+        "child_sessions_count": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "turns": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "input_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "cache_read_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "cache_write_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "output_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "reasoning_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "total_tokens": {
+          "$ref": "#/$defs/OptionalNonNegativeInt"
+        },
+        "cost_usd": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        },
+        "by_role": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "partner",
+            "scheduler",
+            "patrol"
+          ],
+          "properties": {
+            "partner": {
+              "$ref": "#/$defs/ControlPlaneRoleCost"
+            },
+            "scheduler": {
+              "$ref": "#/$defs/ControlPlaneRoleCost"
+            },
+            "patrol": {
+              "$ref": "#/$defs/ControlPlaneRoleCost"
+            }
+          }
+        }
+      }
+    },
+    "CostBreakdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "有效交付",
+        "审稿返工",
+        "控制面",
+        "total"
+      ],
+      "properties": {
+        "有效交付": {
+          "$ref": "#/$defs/CostBucket"
+        },
+        "审稿返工": {
+          "$ref": "#/$defs/CostBucket"
+        },
+        "控制面": {
+          "$ref": "#/$defs/ControlPlaneCostBucket"
+        },
+        "total": {
+          "$ref": "#/$defs/CostBucket"
+        }
+      }
+    },
+    "ExecDurationSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seconds",
+        "active_seconds",
+        "ledger_seconds"
+      ],
+      "properties": {
+        "seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        },
+        "active_seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        },
+        "ledger_seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        }
+      }
+    },
+    "ControlPlaneDurationSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seconds",
+        "active_seconds",
+        "silent_idle_seconds",
+        "window_seconds"
+      ],
+      "properties": {
+        "seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        },
+        "active_seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        },
+        "silent_idle_seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        },
+        "window_seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        }
+      }
+    },
+    "ExternalWaitDurationSegment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "seconds",
+        "human_wait_seconds",
+        "ci_wait_seconds"
+      ],
+      "properties": {
+        "seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        },
+        "human_wait_seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        },
+        "ci_wait_seconds": {
+          "$ref": "#/$defs/OptionalNonNegativeNumber"
+        }
+      }
+    },
+    "DurationBreakdown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "有效施工",
+        "审稿返工",
+        "控制面调度",
+        "外部 CI 与人工等待"
+      ],
+      "properties": {
+        "有效施工": {
+          "$ref": "#/$defs/ExecDurationSegment"
+        },
+        "审稿返工": {
+          "$ref": "#/$defs/ExecDurationSegment"
+        },
+        "控制面调度": {
+          "$ref": "#/$defs/ControlPlaneDurationSegment"
+        },
+        "外部 CI 与人工等待": {
+          "$ref": "#/$defs/ExternalWaitDurationSegment"
+        }
+      }
+    },
     "Workdir": {
       "oneOf": [
         {
@@ -894,7 +1179,9 @@
         "open_problems",
         "problems_summary",
         "closed",
-        "history"
+        "history",
+        "cost_breakdown",
+        "duration_breakdown"
       ],
       "properties": {
         "issue": {
@@ -1030,6 +1317,12 @@
         },
         "history": {
           "$ref": "#/$defs/HistorySummary"
+        },
+        "cost_breakdown": {
+          "$ref": "#/$defs/CostBreakdown"
+        },
+        "duration_breakdown": {
+          "$ref": "#/$defs/DurationBreakdown"
         }
       }
     }

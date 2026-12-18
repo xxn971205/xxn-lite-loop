@@ -1253,7 +1253,12 @@ def _hydrate_mainline_landing(
         repo_verified = bool(res.get("verified") is True)
         repo_err = str(res.get("error") or "")
         default_br = str(res.get("default_branch") or "").strip()
-        evidence_expected_tip = res.get("expected_baseline_tip")
+        baseline_deleted = bool(res.get("baseline_deleted"))
+        evidence_expected_tip = (
+            stage_baseline_tip
+            if (promoted_locked_base is not None and not baseline_deleted)
+            else res.get("expected_baseline_tip")
+        )
         if promoted_locked_base is not None and default_br != promoted_locked_base:
             repo_verified = False
             repo_err = f"仓库 {repo} 锁定主干分支 {promoted_locked_base!r} 与远端默认分支 {default_br!r} 不一致（fail-closed）"

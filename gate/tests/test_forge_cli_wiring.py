@@ -878,7 +878,7 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
                 self.assertEqual(loop_mod.main(["--forge", "gitlab", "--config", str(cfg), "status", "--json"]), 0, err.getvalue())
 
         self.assertEqual(json.loads(out.getvalue())["owner"], "alice")
-        self.assertEqual(
+        self.assertCountEqual(
             [(call["host"], call["method"], call["endpoint"].split("?")[0]) for call in gl_srv.calls],
             [(host, "GET", "projects/acme%2Fmain/issues"), (host, "GET", "projects/acme%2Fsub/issues")],
         )

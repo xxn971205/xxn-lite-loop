@@ -386,6 +386,24 @@ class MultiRepoForge:
             body=body,
         )
 
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
+    ) -> dict[str, Any]:
+        canonical_repo = self.assert_configured_write_repo(
+            repo, "update_mainline_pr_branch", case_insensitive=(os.name == "nt")
+        )
+        return self._repo_adapters[canonical_repo].update_mainline_pr_branch(
+            canonical_repo,
+            pr_id,
+            expected_head=expected_head,
+            expected_base_branch=expected_base_branch,
+        )
+
     def merge_mainline_pr(
         self,
         issue_ref: str,

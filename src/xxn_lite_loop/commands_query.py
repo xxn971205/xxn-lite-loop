@@ -7,7 +7,7 @@ import json
 import os
 from typing import Any
 
-from .action_recheck import collect_eval_inputs_with_faults
+from .action_recheck import collect_eval_inputs_with_faults, query_trusted_host_snapshot
 from .commit_errors import format_takeover_recovery_guidance
 from .engine import current_stage_obj, fold_issue, issue_lifecycle, loop_next, loop_status
 from .forge import (
@@ -21,6 +21,8 @@ from .forge import (
     readonly_forge_guard,
 )
 from .forge_http import run_readonly_bounded
+from .host_sessions import FileHostSessionStore
+from .http_etag_cache import readonly_etag_cache_scope
 from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings, hydrate_issue_prs
 from .schema import (
     CorruptedRecord,
@@ -31,6 +33,7 @@ from .schema import (
     validate_record_core_schema,
     validate_unit_brief_refs,
 )
+from .telemetry_metrics import compute_issue_telemetry
 from .wakeup import build_wakeup_signals
 from .write_log import (
     WriteLogStore,
@@ -659,8 +662,15 @@ def cmd_status(
     include_ended = bool(getattr(args, "include_ended", False))
     wl_store = _resolve_write_log(write_log, forge=forge)
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=(not as_json))
+    explicit_hs = getattr(args, "host_sessions", None)
+    eff_host_store = (
+        FileHostSessionStore(explicit_hs.strip())
+        if isinstance(explicit_hs, str) and explicit_hs.strip()
+        else (host_store if host_store is not None else forge)
+    )
+    host_snapshot = query_trusted_host_snapshot(eff_host_store)
 
-    with readonly_forge_guard(forge):
+    with readonly_forge_guard(forge), readonly_etag_cache_scope():
         if as_json:
             issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
                 forge,
@@ -670,7 +680,7 @@ def cmd_status(
                 allow_ended_explicit=True,
                 write_log=wl_store,
                 write_log_entries=wl_entries,
-                host_store=host_store,
+                host_store=eff_host_store,
                 ignore_corrupt_log=True,
                 readonly_skip_merged_prs=True,
             )
@@ -679,6 +689,7 @@ def cmd_status(
                 config,
                 issue_filter=args.issue,
                 host_sessions=host_sessions,
+                host_snapshot=host_snapshot,
                 inflight_by_issue=inflight_by_issue,
                 include_ended=include_ended,
                 incomplete_repos=incomplete_repos,
@@ -713,6 +724,7 @@ def cmd_status(
             if folded.intake is None:
                 continue
             st = current_stage_obj(folded)
+            telemetry = compute_issue_telemetry(folded, host_snapshot)
             out.append(
                 {
                     "issue": folded.ref,
@@ -730,6 +742,8 @@ def cmd_status(
                         for pid, p in sorted(folded.problems.items())
                     },
                     "closed": folded.close["result"] if folded.close else None,
+                    "cost_breakdown": telemetry["cost_breakdown"],
+                    "duration_breakdown": telemetry["duration_breakdown"],
                 }
             )
         print(json.dumps(out, ensure_ascii=False, indent=2))
@@ -744,17 +758,18 @@ def cmd_next(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
-        forge,
-        config,
-        issue_ref=args.issue,
-        include_ended=False,
-        allow_ended_explicit=False,
-        write_log=write_log,
-        host_store=host_store,
-        ignore_corrupt_log=False,
-        readonly_skip_merged_prs=True,
-    )
+    with readonly_etag_cache_scope():
+        issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
+            forge,
+            config,
+            issue_ref=args.issue,
+            include_ended=False,
+            allow_ended_explicit=False,
+            write_log=write_log,
+            host_store=host_store,
+            ignore_corrupt_log=False,
+            readonly_skip_merged_prs=True,
+        )
     result = loop_next(
         issues,
         config,

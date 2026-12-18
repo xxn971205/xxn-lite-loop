@@ -16,7 +16,7 @@ import threading
 from typing import Any, Callable
 from urllib.parse import quote
 
-from .forge import ForgeError, ForgeNotFoundError, is_valid_git_branch_name
+from .forge import ForgeError, ForgeNotFoundError, extract_pr_repo, is_valid_git_branch_name
 from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, run_readonly_bounded, validate_repo_slug
 
 __all__ = [
@@ -935,6 +935,34 @@ def _extract_gitlab_commit_parents(item: Mapping[str, Any]) -> list[str] | None:
     return out
 
 
+def _find_pr_ancestor_witnesses(
+    compare_shas: Sequence[str],
+    pr_verified_lower: set[str],
+    parents_by_sha: Mapping[str, list[str] | None],
+) -> dict[str, str]:
+    """Return `{unlinked_sha_lower: witness_pr_sha_lower}` for commits in `compare_shas` that are
+    provable ancestors (via immutable commit parent pointers inside `compare_shas`) of at least
+    one verified same-repo baseline PR commit `V in pr_verified_lower`."""
+    if not pr_verified_lower:
+        return {}
+    compare_low = {s.lower() for s in compare_shas}
+    witness_by_u: dict[str, str] = {}
+    for v_low in sorted(pr_verified_lower & compare_low):
+        visited: set[str] = {v_low}
+        stack: list[str] = [v_low]
+        while stack:
+            cur = stack.pop()
+            for raw_p in parents_by_sha.get(cur) or ():
+                p_low = _clean_sha(raw_p).lower()
+                if not p_low or p_low in visited or p_low not in compare_low:
+                    continue
+                visited.add(p_low)
+                if p_low not in pr_verified_lower:
+                    witness_by_u.setdefault(p_low, v_low)
+                stack.append(p_low)
+    return witness_by_u
+
+
 def _resolve_github_forward_sync(
     client: CliHttpClient,
     repo: str,
@@ -965,7 +993,7 @@ def _resolve_github_forward_sync(
                     parents_by_sha[sha.lower()] = p_list
 
     unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
-    missing_parent_shas = [s for s in unlinked_shas if s.lower() not in parents_by_sha]
+    missing_parent_shas = [s for s in compare_shas if s.lower() not in parents_by_sha]
 
     def _fetch_gh_parents(sha: str) -> tuple[str, Any]:
         try:
@@ -989,7 +1017,8 @@ def _resolve_github_forward_sync(
         isinstance(parents_by_sha.get(s.lower()), list) and len(parents_by_sha[s.lower()] or ()) == 2
         for s in unlinked_shas
     )
-    if not has_two_parent:
+    fix_pr_witnesses = _find_pr_ancestor_witnesses(compare_shas, pr_verified_lower, parents_by_sha)
+    if not has_two_parent and not fix_pr_witnesses:
         fallback_unlinked = [
             {"sha": s, "reason": f"基线提交 {s[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推或跨 fork PR）"}
             for s in unlinked_shas
@@ -1509,6 +1538,27 @@ def _resolve_github_forward_sync(
         if not progressed:
             break
 
+    # Controlled conflict-fix PR upstream-ancestor exemption:
+    # A commit U in compare(anchor_sha...loop/*) is exempted iff U is BOTH an ancestor of a
+    # verified same-repo baseline PR commit V (in pr_verified_lower) AND a verified upstream
+    # default_branch ancestor (subject to the same post-mainline anti-self-reference guard).
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        witness_v = fix_pr_witnesses.get(sha_low)
+        if not witness_v:
+            continue
+        ok_up, up_trunc, up_rej, up_unavail = _verify_gh_p2_on_protected_default(witness_v, sha)
+        if up_unavail:
+            return [], sync_truncated, sync_merges, default_branch, up_unavail
+        if up_trunc:
+            sync_truncated = True
+        if ok_up:
+            sync_upstream_exempted.add(sha_low)
+        elif up_rej:
+            rejection_reasons.setdefault(sha_low, up_rej)
+
     remaining_unlinked: list[dict[str, Any]] = []
     unlinked_low_set: set[str] = set()
     for sha in compare_shas:
@@ -1566,7 +1616,7 @@ def _resolve_gitlab_forward_sync(
                     parents_by_sha[sha.lower()] = p_list
 
     unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
-    missing_parent_shas = [s for s in unlinked_shas if s.lower() not in parents_by_sha]
+    missing_parent_shas = [s for s in compare_shas if s.lower() not in parents_by_sha]
 
     def _fetch_gl_parents(sha: str) -> tuple[str, Any]:
         try:
@@ -1590,7 +1640,8 @@ def _resolve_gitlab_forward_sync(
         isinstance(parents_by_sha.get(s.lower()), list) and len(parents_by_sha[s.lower()] or ()) == 2
         for s in unlinked_shas
     )
-    if not has_two_parent:
+    fix_pr_witnesses = _find_pr_ancestor_witnesses(compare_shas, pr_verified_lower, parents_by_sha)
+    if not has_two_parent and not fix_pr_witnesses:
         fallback_unlinked = [
             {"sha": s, "reason": f"基线提交 {s[:12]} 未关联任何已合入 {baseline_branch} 的同仓 MR（疑似私推）"}
             for s in unlinked_shas
@@ -2013,6 +2064,24 @@ def _resolve_gitlab_forward_sync(
         if not progressed:
             break
 
+    # Controlled conflict-fix MR upstream-ancestor exemption (symmetric with GitHub).
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        witness_v = fix_pr_witnesses.get(sha_low)
+        if not witness_v:
+            continue
+        ok_up, up_trunc, up_rej, up_unavail = _verify_gl_p2_on_protected_default(witness_v, sha)
+        if up_unavail:
+            return [], sync_truncated, sync_merges, default_branch, up_unavail
+        if up_trunc:
+            sync_truncated = True
+        if ok_up:
+            sync_upstream_exempted.add(sha_low)
+        elif up_rej:
+            rejection_reasons.setdefault(sha_low, up_rej)
+
     remaining_unlinked: list[dict[str, Any]] = []
     unlinked_low_set: set[str] = set()
     for sha in compare_shas:
@@ -2145,7 +2214,14 @@ def _resolve_fake_forward_sync(
     )
     unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
     has_two_parent = any(len(ancestry_map.get(s.lower()) or ()) == 2 for s in unlinked_shas)
-    if not has_two_parent or not _is_full_sha40(clean_anchor):
+    fix_pr_witnesses: dict[str, str] = {}
+    if pr_verified_lower and ancestry_map:
+        unlinked_low_lookup = {s.lower() for s in unlinked_shas}
+        for v_low in sorted(pr_verified_lower):
+            anc_v = _fake_ancestors_set(ancestry_map, v_low) - {v_low}
+            for u_low in sorted(anc_v & unlinked_low_lookup):
+                fix_pr_witnesses.setdefault(u_low, v_low)
+    if (not has_two_parent and not fix_pr_witnesses) or not _is_full_sha40(clean_anchor):
         return (
             [{"sha": s, "reason": f"基线提交 {s[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"} for s in unlinked_shas],
             {},
@@ -2209,7 +2285,11 @@ def _resolve_fake_forward_sync(
 
     all_extra_prs = [
         p for p in (list((ml_cfg or {}).get("prs") or []) + list(repo_obj.get("extra_prs") or []))
-        if isinstance(p, Mapping) and p.get("state") == "merged" and p.get("merged") is True and p.get("is_fork") is not True
+        if isinstance(p, Mapping)
+        and p.get("state") == "merged"
+        and p.get("merged") is True
+        and p.get("is_fork") is not True
+        and p.get("same_repo") is not False
     ]
 
     def _verify_fake_p2_on_default(h_sha: str, p2_sha: str) -> tuple[bool, str]:
@@ -2319,6 +2399,19 @@ def _resolve_fake_forward_sync(
                 rejection_reasons[sha_low] = outcome.reason
         if not progressed:
             break
+
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        witness_v = fix_pr_witnesses.get(sha_low)
+        if not witness_v:
+            continue
+        ok_up, up_rej = _verify_fake_p2_on_default(witness_v, sha)
+        if ok_up:
+            sync_upstream_exempted.add(sha_low)
+        elif up_rej:
+            rejection_reasons.setdefault(sha_low, up_rej)
 
     remaining_unlinked: list[dict[str, Any]] = []
     unlinked_low: set[str] = set()
@@ -3084,39 +3177,68 @@ def inspect_fake_baseline_integrity(
     baselines = repo_obj.get("baselines") if isinstance(repo_obj, Mapping) and isinstance(repo_obj.get("baselines"), Mapping) else {}
     bl_entry = baselines.get(baseline_branch) if isinstance(baselines, Mapping) else None
 
+    def _is_same_repo_pr(pr: Mapping[str, Any], *, fallback_repo: str) -> bool:
+        pid_repo = extract_pr_repo(str(pr.get("pr") or "").strip())
+        pr_repo = str(pr.get("repo") or pid_repo or fallback_repo or "").strip()
+        return (
+            (not pr_repo or pr_repo == repo)
+            and (not pid_repo or pid_repo == repo)
+            and pr.get("is_fork") is not True
+            and pr.get("same_repo") is not False
+        )
+
+    def _is_valid_same_repo_merged_pr(pr: Mapping[str, Any], *, fallback_repo: str) -> bool:
+        if not _is_same_repo_pr(pr, fallback_repo=fallback_repo):
+            return False
+        if pr.get("state") != "merged" or pr.get("merged") is not True:
+            return False
+        pr_base = str(pr.get("base_branch") or "").strip()
+        return not pr_base or pr_base == baseline_branch
+
+    def _contradicts_same_repo_merged_baseline(pr: Mapping[str, Any], *, fallback_repo: str) -> bool:
+        if not _is_same_repo_pr(pr, fallback_repo=fallback_repo):
+            return True
+        pr_base = str(pr.get("base_branch") or "").strip()
+        if (not pr_base or pr_base == baseline_branch) and pr.get("state") != "open":
+            return not _is_valid_same_repo_merged_pr(pr, fallback_repo=fallback_repo)
+        return False
+
     known_pr_shas: set[str] = set()
     merged_pr_shas_on_baseline: set[str] = set()
+    pr_records_by_id: dict[str, list[tuple[Mapping[str, Any], str]]] = {}
+    pr_records_by_sha: dict[str, list[tuple[Mapping[str, Any], str]]] = {}
+
+    def _index_fake_pr(pr: Mapping[str, Any], *, fallback_repo: str) -> None:
+        pid = str(pr.get("pr") or "").strip()
+        if pid:
+            pr_records_by_id.setdefault(pid, []).append((pr, fallback_repo))
+        valid_merged = _is_valid_same_repo_merged_pr(pr, fallback_repo=fallback_repo)
+        same_repo_match = _is_same_repo_pr(pr, fallback_repo=fallback_repo)
+        for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
+            if s := _clean_sha(pr.get(fld)):
+                pr_records_by_sha.setdefault(s.lower(), []).append((pr, fallback_repo))
+                if same_repo_match:
+                    known_pr_shas.add(s)
+                if valid_merged:
+                    merged_pr_shas_on_baseline.add(s)
+
     all_repos = forge_data.get("repos") if isinstance(forge_data.get("repos"), Mapping) else {}
-    for _, r_data in all_repos.items():
+    for r_name, r_data in all_repos.items():
         if not isinstance(r_data, Mapping):
             continue
+        r_slug = str(r_name or "").strip()
         for iss in (r_data.get("issues") or {}).values():
             if not isinstance(iss, Mapping):
                 continue
+            iss_repo = str(iss.get("repo") or r_slug or "").strip()
             for pr in (iss.get("prs") or {}).values():
                 if not isinstance(pr, Mapping):
                     continue
-                if str(pr.get("repo") or iss.get("repo") or "") != repo:
-                    continue
-                for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
-                    if s := _clean_sha(pr.get(fld)):
-                        known_pr_shas.add(s)
-                pr_base = str(pr.get("base_branch") or "")
-                if pr.get("state") == "merged" and pr.get("merged") is True and (not pr_base or pr_base == baseline_branch):
-                    for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
-                        if s := _clean_sha(pr.get(fld)):
-                            merged_pr_shas_on_baseline.add(s)
-    if isinstance(repo_obj, Mapping):
-        for pr in repo_obj.get("extra_prs") or []:
+                _index_fake_pr(pr, fallback_repo=iss_repo)
+        for pr in r_data.get("extra_prs") or []:
             if not isinstance(pr, Mapping):
                 continue
-            for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
-                if s := _clean_sha(pr.get(fld)):
-                    known_pr_shas.add(s)
-            if pr.get("state") == "merged" and pr.get("merged") is True and str(pr.get("base_branch") or "") == baseline_branch:
-                for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
-                    if s := _clean_sha(pr.get(fld)):
-                        merged_pr_shas_on_baseline.add(s)
+            _index_fake_pr(pr, fallback_repo=r_slug)
 
     if isinstance(bl_entry, Mapping):
         if bl_entry.get("unavailable") is True:
@@ -3174,12 +3296,57 @@ def inspect_fake_baseline_integrity(
                 if clean_anchor and sha == clean_anchor:
                     continue
                 compare_shas_ordered.append(sha)
-                linked_pr = str(item.get("merged_pr") or "")
+                linked_pr = str(item.get("merged_pr") or "").strip()
+                linked_pr_repo = extract_pr_repo(linked_pr) if linked_pr else ""
                 linked_base = str(item.get("base_branch") or baseline_branch)
-                is_linked = (
-                    (bool(linked_pr) and linked_base == baseline_branch)
-                    or (item.get("via_pr") is True and linked_base == baseline_branch)
-                    or (sha in merged_pr_shas_on_baseline)
+                item_fork_or_cross = (
+                    item.get("is_fork") is True
+                    or item.get("same_repo") is False
+                    or (bool(linked_pr_repo) and linked_pr_repo != repo)
+                )
+                matched_by_sha = pr_records_by_sha.get(sha.lower())
+                sha_has_valid_merged = bool(
+                    matched_by_sha
+                    and any(_is_valid_same_repo_merged_pr(p, fallback_repo=fb) for p, fb in matched_by_sha)
+                )
+                sha_contradicted = bool(
+                    matched_by_sha
+                    and not sha_has_valid_merged
+                    and any(_contradicts_same_repo_merged_baseline(p, fallback_repo=fb) for p, fb in matched_by_sha)
+                )
+                linked_pr_ok = False
+                if linked_pr and linked_base == baseline_branch and not item_fork_or_cross:
+                    matched_by_id = pr_records_by_id.get(linked_pr)
+                    if matched_by_id:
+                        linked_pr_ok = (
+                            any(_is_valid_same_repo_merged_pr(p, fallback_repo=fb) for p, fb in matched_by_id)
+                            and not sha_contradicted
+                        )
+                    else:
+                        linked_pr_ok = not sha_contradicted
+                via_pr_ok = False
+                if (
+                    not linked_pr
+                    and item.get("via_pr") is True
+                    and linked_base == baseline_branch
+                    and not item_fork_or_cross
+                ):
+                    if matched_by_sha:
+                        def _is_same_repo_open_preseed(p: Mapping[str, Any], fb: str) -> bool:
+                            pr_base = str(p.get("base_branch") or "").strip()
+                            return (
+                                _is_same_repo_pr(p, fallback_repo=fb)
+                                and (not pr_base or pr_base == baseline_branch)
+                                and p.get("state") == "open"
+                            )
+
+                        via_pr_ok = sha_has_valid_merged or all(
+                            _is_same_repo_open_preseed(p, fb) for p, fb in matched_by_sha
+                        )
+                    else:
+                        via_pr_ok = True
+                is_linked = (not item_fork_or_cross) and (
+                    linked_pr_ok or via_pr_ok or (sha in merged_pr_shas_on_baseline)
                 )
                 if is_linked:
                     verified.append(sha)

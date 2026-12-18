@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -20,11 +21,12 @@ from .forge_http import (
     SubprocessRunner, assert_authenticated_owner, classify_http_error,
     compute_loop_label_delta, extract_next_page_path, parse_server_date_second,
     create_baseline_ref, read_branch_head, read_default_branch_head, redact_secrets,
-    run_readonly_bounded, validate_repo_slug,
+    run_readonly_bounded, validate_cached_pagination_step, validate_repo_slug,
 )
 from .forge_merge import (
     _QUEUE_OR_AUTO_RE,
     assert_final_get_after_critical_second,
+    classify_mainline_pr_merge_state,
     classify_merge_rejection,
     decode_get_json_response,
     extract_error_message,
@@ -36,6 +38,7 @@ from .forge_merge import (
     validate_mainline_merge_local_invariants,
     validate_merge_local_invariants,
 )
+from .http_etag_cache import bypass_etag_cache_scope, current_etag_cache_scope
 from .forge import format_issue_ref, issue_visible_to_owner, parse_issue_ref
 
 _CHECK_RUN_PASS = frozenset({"success", "neutral", "skipped"})
@@ -181,18 +184,47 @@ def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     base_obj = raw.get("base") if isinstance(raw.get("base"), Mapping) else {}
     merged = bool(raw.get("merged") is True or bool(raw.get("merged_at")))
     state = "merged" if merged else ("open" if str(raw.get("state") or "").lower() == "open" else "closed")
-    conflict = bool(raw.get("mergeable") is False or str(raw.get("mergeable_state") or "").lower() == "dirty")
-    return {
+    has_mergeable_key = "mergeable" in raw
+    raw_mergeable = raw.get("mergeable")
+    mergeable_state = str(raw.get("mergeable_state") or "").strip().lower()
+    conflict = bool(raw_mergeable is False or mergeable_state == "dirty")
+    is_unknown = bool(
+        state == "open"
+        and not conflict
+        and (
+            (has_mergeable_key and raw_mergeable is None)
+            or mergeable_state == "unknown"
+            or (not has_mergeable_key and not mergeable_state)
+        )
+    )
+    behind = bool((not conflict) and (not is_unknown) and mergeable_state == "behind")
+    if conflict:
+        merge_state = "conflict"
+    elif is_unknown:
+        merge_state = "unknown"
+    elif behind:
+        merge_state = "behind"
+    else:
+        merge_state = "clean"
+    out: dict[str, Any] = {
         "repo": repo, "pr": format_issue_ref(repo, number),
         "head": str(head_obj.get("sha") or ""), "head_branch": str(head_obj.get("ref") or ""),
         "base_branch": str(base_obj.get("ref") or ""), "base_sha": str(base_obj.get("sha") or "") or None,
         "state": state, "merged": merged, "merged_at": raw.get("merged_at") if merged else None,
         "merge_commit_sha": str(raw.get("merge_commit_sha") or "") or None,
-        "conflict": conflict, "draft": bool(raw.get("draft")), "altered": False,
+        "conflict": conflict, "behind": behind, "merge_state": merge_state,
+        "mergeable": raw_mergeable if has_mergeable_key else None,
+        "mergeable_state": mergeable_state,
+        "draft": bool(raw.get("draft")), "altered": False,
         "auto_merge": raw.get("auto_merge") is not None, "queued": _extract_raw_queued(raw),
         "url": str(raw.get("html_url") or raw.get("url") or ""),
+        "title": str(raw.get("title") or ""),
         "body": "" if raw.get("body") is None else str(raw["body"]),
     }
+    raw_cf = raw.get("conflict_files")
+    if isinstance(raw_cf, list):
+        out["conflict_files"] = [str(f) for f in raw_cf if isinstance(f, str) and f.strip()]
+    return out
 
 
 def _pr_matches_filters(
@@ -734,10 +766,13 @@ class GitHubForge:
                     before_retry()
             if token_provider is not None:
                 resp = self._client.request(
-                    "GET", endpoint, before_retry=before_retry, pinned_token_override=token_provider
+                    "GET", endpoint, before_retry=before_retry,
+                    pinned_token_override=token_provider, expected_json_type=Mapping,
                 )
             else:
-                resp = self._client.request("GET", endpoint, before_retry=before_retry)
+                resp = self._client.request(
+                    "GET", endpoint, before_retry=before_retry, expected_json_type=Mapping,
+                )
             if resp.status == 404:
                 return None, resp.headers
             raw, last_headers = decode_get_json_response(
@@ -756,7 +791,9 @@ class GitHubForge:
         raw, _ = self._fetch_pr_detail_with_headers(repo, number, retry_mergeable=retry_mergeable)
         return raw
 
-    def _hydrate_open_prs_queued(self, repo: str, prs: Sequence[dict[str, Any]]) -> None:
+    def _hydrate_open_prs_queued(
+        self, repo: str, prs: Sequence[dict[str, Any]], *, pinned_token_override: Any = None,
+    ) -> None:
         """Hydrate GitHub merge-queue membership for open PRs via read-only GraphQL `mergeQueueEntry`.
 
         GitHub REST `/pulls` omits merge-queue state (and `auto_merge` can be null while queued).
@@ -774,7 +811,11 @@ class GitHubForge:
             return
 
         owner_name, repo_name = repo.split("/", 1)
-        secrets = self._client._secrets()
+        secrets = (
+            self._client._secrets(pinned_token_override)
+            if pinned_token_override is not None
+            else self._client._secrets()
+        )
         batch_size = 50
         for start in range(0, len(targets), batch_size):
             chunk = targets[start : start + batch_size]
@@ -789,11 +830,19 @@ class GitHubForge:
                 "  }\n"
                 "}"
             )
-            resp = self._client.request(
-                "POST",
-                "graphql",
-                json_body={"query": query, "variables": {"owner": owner_name, "name": repo_name}},
-            )
+            if pinned_token_override is not None:
+                resp = self._client.request(
+                    "POST",
+                    "graphql",
+                    json_body={"query": query, "variables": {"owner": owner_name, "name": repo_name}},
+                    pinned_token_override=pinned_token_override,
+                )
+            else:
+                resp = self._client.request(
+                    "POST",
+                    "graphql",
+                    json_body={"query": query, "variables": {"owner": owner_name, "name": repo_name}},
+                )
             if resp.status is None or not (200 <= resp.status < 300):
                 err = classify_http_error("github", resp, secrets=secrets)
                 if isinstance(err, ForgeRateLimitError):
@@ -986,36 +1035,106 @@ class GitHubForge:
         pr = _normalize_pr(target_repo, raw)
         if not _pr_matches_filters(pr, head_branch=branch, base_branch=base_branch):
             return None
+        self._enrich_blocked_behind_state(target_repo, pr)
         self._hydrate_open_prs_queued(target_repo, [pr])
         return pr
+
+    def _enrich_blocked_behind_state(
+        self, repo: str, pr: dict[str, Any], *, pinned_token_override: Any = None,
+    ) -> None:
+        """When GitHub reports `mergeable_state == 'blocked'` on a definitively mergeable (`mergeable is True`)
+        open PR, compare `base_branch...head` to detect whether the PR is also behind the base branch."""
+        if (
+            pr.get("state") != "open"
+            or pr.get("conflict") is True
+            or pr.get("behind") is True
+            or pr.get("mergeable") is not True
+            or str(pr.get("mergeable_state") or "").lower() != "blocked"
+        ):
+            return
+        base_ref = str(pr.get("base_branch") or "").strip()
+        head_sha = str(pr.get("head") or "").strip()
+        if not base_ref or not head_sha:
+            return
+        ep = f"repos/{repo}/compare/{quote(base_ref, safe='')}...{quote(head_sha, safe='')}"
+        try:
+            if pinned_token_override is not None:
+                cmp_data = self._client.get_json(ep, pinned_token_override=pinned_token_override)
+            else:
+                cmp_data = self._client.get_json(ep)
+        except ForgeNotFoundError:
+            return
+        if not isinstance(cmp_data, Mapping):
+            return
+        behind_by = cmp_data.get("behind_by")
+        if isinstance(behind_by, int) and not isinstance(behind_by, bool) and behind_by > 0:
+            pr["behind"] = True
+            pr["conflict"] = False
+            pr["merge_state"] = "behind"
 
     def _paginate_pages(
         self, endpoint: str, extract_items: Callable[[Any], list[Any] | None], desc: str, *, optional_first_page: bool = False,
     ) -> tuple[list[Any] | None, HttpApiResponse | None]:
-        seen, collected, current, secrets = {endpoint.strip("/")}, [], endpoint, self._client._secrets()
-        for page_idx in range(1, self._max_pages + 1):
-            resp = self._client.request("GET", current)
-            if resp.status is None or not (200 <= resp.status < 300):
-                err = classify_http_error("github", resp, secrets=secrets)
-                if optional_first_page and page_idx == 1 and resp.status in (403, 404) and isinstance(err, (ForgeAuthError, ForgeNotFoundError)):
-                    return None, resp
-                raise err
-            if resp.returncode != 0:
-                raise ForgeNetworkError(redact_secrets(f"github {desc} HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
-            page_items = extract_items(resp.body_json)
-            if page_items is None:
-                raise ForgeNetworkError(redact_secrets(f"github {desc} HTTP {resp.status} returned invalid payload on page {page_idx}", secrets), sent=True)
-            collected.extend(page_items)
-            next_ep = extract_next_page_path(
-                "github", resp.headers, self._client.expected_api_host, current,
-                expected_scheme=self._client.scheme, seen_endpoints=seen,
-            )
-            if next_ep is None:
-                return collected, None
-            if page_idx >= self._max_pages:
-                raise ForgeError(f"github {desc} pagination exceeded max_pages={self._max_pages} at {redact_secrets(next_ep, secrets)!r}", code="pagination_limit", retryable=False)
-            current = next_ep
-        return collected, None
+        scope = current_etag_cache_scope()
+        touched_keys: list[str] = []
+        used_cache = False
+
+        def _run_once(*, validate_cache_chain: bool) -> tuple[list[Any] | None, HttpApiResponse | None]:
+            nonlocal used_cache
+            seen, collected, current, secrets = {endpoint.strip("/")}, [], endpoint, self._client._secrets()
+            prev_cached = False
+            prev_ep: str | None = None
+            for page_idx in range(1, self._max_pages + 1):
+                if validate_cache_chain and page_idx > 1 and prev_cached and prev_ep is not None:
+                    validate_cached_pagination_step(
+                        "github",
+                        prev_ep,
+                        current,
+                        page_index=page_idx,
+                        verified_github_repo_id=self._client.verified_github_repo_id_for_endpoint(prev_ep),
+                    )
+                if scope is not None and validate_cache_chain:
+                    target = self._client._resolve_etag_cache_target(current)
+                    if target is not None:
+                        touched_keys.append(target[1])
+                resp = self._client.request("GET", current)
+                if resp.from_etag_cache:
+                    used_cache = True
+                if resp.status is None or not (200 <= resp.status < 300):
+                    err = classify_http_error("github", resp, secrets=secrets)
+                    if optional_first_page and page_idx == 1 and resp.status in (403, 404) and isinstance(err, (ForgeAuthError, ForgeNotFoundError)):
+                        return None, resp
+                    raise err
+                if resp.returncode != 0:
+                    raise ForgeNetworkError(redact_secrets(f"github {desc} HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
+                page_items = extract_items(resp.body_json)
+                if page_items is None:
+                    raise ForgeNetworkError(redact_secrets(f"github {desc} HTTP {resp.status} returned invalid payload on page {page_idx}", secrets), sent=True)
+                collected.extend(page_items)
+                next_ep = extract_next_page_path(
+                    "github", resp.headers, self._client.expected_api_host, current,
+                    expected_scheme=self._client.scheme, seen_endpoints=seen,
+                )
+                if next_ep is None:
+                    return collected, None
+                if page_idx >= self._max_pages:
+                    raise ForgeError(f"github {desc} pagination exceeded max_pages={self._max_pages} at {redact_secrets(next_ep, secrets)!r}", code="pagination_limit", retryable=False)
+                prev_cached = resp.from_etag_cache
+                prev_ep = current
+                current = next_ep
+            return collected, None
+
+        if scope is None:
+            return _run_once(validate_cache_chain=False)
+        try:
+            return _run_once(validate_cache_chain=True)
+        except ForgeError:
+            if not used_cache:
+                raise
+            for ckey in dict.fromkeys(touched_keys):
+                scope.evict(ckey)
+            with bypass_etag_cache_scope():
+                return _run_once(validate_cache_chain=False)
 
     def _is_free_private_rules_403(self, repo: str, resp: HttpApiResponse | None) -> bool:
         if resp is None or resp.status != 403 or not isinstance(resp.body_json, Mapping):
@@ -1027,7 +1146,7 @@ class GitHubForge:
         return not repo_unreadable and isinstance(repo_obj, Mapping) and repo_obj.get("private") is True
 
     def _optional_get_dict(self, endpoint: str, desc: str) -> tuple[Mapping[str, Any] | None, bool]:
-        resp = self._client.request("GET", endpoint)
+        resp = self._client.request("GET", endpoint, expected_json_type=Mapping)
         if resp.status is not None and 200 <= resp.status < 300:
             if resp.returncode != 0 or not isinstance(resp.body_json, Mapping):
                 raise ForgeNetworkError(f"github {desc} returned invalid JSON", sent=True)
@@ -1158,6 +1277,186 @@ class GitHubForge:
             )
         return pr
 
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
+    ) -> dict[str, Any]:
+        validate_repo_slug("github", repo)
+        parsed = _try_parse_github_pr_id(pr_id)
+        if parsed is None or parsed[0] != repo:
+            raise ForgeConflictError(f"GitHub update_mainline_pr_branch PR 标识非法或跨仓：{pr_id!r} (repo={repo!r})")
+        pr_num = parsed[1]
+        clean_head = (expected_head or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", clean_head):
+            raise ValueError(f"expected_head 必须为 40 位完整提交号，收到 {expected_head!r}")
+        clean_base = (expected_base_branch or "").strip()
+        if not clean_base or clean_base.startswith("loop/"):
+            raise ValueError(f"expected_base_branch 必须为非 loop/* 默认主干分支，收到 {expected_base_branch!r}")
+
+        owner, verified_tok = run_stage1_read(self._ensure_write_owner_with_token)
+        active_token: list[str | None] = [verified_tok]
+        recheck_owner = self._make_merge_owner_recheck(owner, active_token)
+        repo_meta = run_stage1_read(lambda: self._client.get_json(f"repos/{repo}", pinned_token_override=active_token[0]))
+        default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        if not default_branch or clean_base != default_branch:
+            raise ForgeConflictError(
+                f"GitHub update_mainline_pr_branch 目标分支 {clean_base!r} != 默认分支 {default_branch!r}"
+            )
+
+        raw_pr, _ = run_stage1_read(
+            lambda: self._fetch_pr_detail_with_headers(
+                repo, pr_num, retry_mergeable=True, before_retry=recheck_owner,
+                token_provider=lambda: active_token[0],
+            )
+        )
+        if raw_pr is None or not _is_same_repo_pr(raw_pr, repo):
+            raise ForgeNotFoundError(f"GitHub 未找到同仓主干 PR：{pr_id}")
+        pr = _normalize_pr(repo, raw_pr)
+        if pr["state"] != "open" or pr["merged"] is True:
+            raise ForgeConflictError(f"主干 PR {pr_id} 当前状态为 {pr['state']!r}，无法更新分支")
+        if not str(pr.get("head_branch") or "").startswith("loop/"):
+            raise ForgeConflictError(f"主干 PR {pr_id} 源分支必须以 loop/ 开头，收到 {pr.get('head_branch')!r}")
+        if str(pr.get("base_branch") or "") != clean_base:
+            raise ForgeConflictError(
+                f"主干 PR {pr_id} 目标分支 {pr.get('base_branch')!r} != {clean_base!r}"
+            )
+        if str(pr.get("head") or "") != clean_head:
+            raise ForgeConflictError(
+                f"主干 PR {pr_id} 当前 head {pr.get('head')!r} != expected_head {clean_head!r}"
+            )
+        if pr.get("draft") is True:
+            raise ForgeConflictError(f"主干 PR {pr_id} 处于草稿状态（draft=true），禁止执行 update-branch")
+        if pr.get("auto_merge") is True:
+            raise ForgeConflictError(
+                f"主干 PR {pr_id} 已启用自动合并（auto_merge），禁止执行 update-branch（防平台在新 head 未重确认前自动合入）"
+            )
+        run_stage1_read(lambda: self._hydrate_open_prs_queued(repo, [pr], pinned_token_override=active_token[0]))
+        if pr.get("queued") is True:
+            raise ForgeConflictError(f"主干 PR {pr_id} 已进入合并队列（queued=true），禁止执行 update-branch")
+        hit_ac = find_pr_auto_close_match(str(pr.get("title") or "")) or find_pr_auto_close_match(str(pr.get("body") or ""))
+        if hit_ac is not None:
+            raise ForgeConflictError(f"主干 PR {pr_id} 标题/正文包含自动关单关键词 {hit_ac!r}，禁止执行 update-branch")
+
+        run_stage1_read(lambda: self._enrich_blocked_behind_state(repo, pr, pinned_token_override=active_token[0]))
+        merge_state, _ = classify_mainline_pr_merge_state(pr)
+        if merge_state == "conflict":
+            raise ForgeConflictError(f"主干 PR {pr_id} 存在代码冲突，禁止执行 update-branch")
+        if merge_state == "unknown":
+            return {
+                "updated": False,
+                "accepted": False,
+                "merge_state": "unknown",
+                "repo": repo,
+                "pr": pr_id,
+                "previous_head": clean_head,
+                "new_head": "",
+                "base_branch": clean_base,
+                "message": f"主干 PR {pr_id} 写前可合并状态仍在平台异步计算中（merge_state=unknown），未发送 update-branch，请稍后重试",
+            }
+        if merge_state != "behind":
+            raise ForgeConflictError(
+                f"主干 PR {pr_id} 写前状态为 merge_state={merge_state!r}（非 behind），禁止执行 update-branch"
+            )
+
+        put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))
+        secrets = self._client._secrets(put_token)
+        resp = self._client.request(
+            "PUT",
+            f"repos/{repo}/pulls/{pr_num}/update-branch",
+            json_body={"expected_head_sha": clean_head},
+            pinned_token_override=put_token,
+        )
+        if resp.status not in (200, 202):
+            raise classify_http_error("github", resp, secrets=secrets)
+        if resp.returncode != 0:
+            raise ForgeNetworkError(
+                redact_secrets(
+                    f"github update_mainline_pr_branch HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}",
+                    secrets,
+                ),
+                sent=True,
+            )
+        message = str(resp.body_json.get("message") or "") if isinstance(resp.body_json, Mapping) else ""
+        cand_head = ""
+        if isinstance(resp.body_json, Mapping):
+            raw_sha = str(resp.body_json.get("sha") or resp.body_json.get("head_sha") or "").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{40}", raw_sha) and raw_sha.lower() != clean_head.lower():
+                cand_head = raw_sha
+        if not cand_head:
+            for idx in range(3):
+                if idx > 0:
+                    self._retry_sleep(0.25 * idx)
+                try:
+                    post_raw, _ = self._fetch_pr_detail_with_headers(
+                        repo, pr_num, retry_mergeable=False, token_provider=lambda: put_token,
+                    )
+                except ForgeError:
+                    break
+                if isinstance(post_raw, Mapping) and _is_same_repo_pr(post_raw, repo):
+                    post_pr = _normalize_pr(repo, post_raw)
+                    post_head = str(post_pr.get("head") or "").strip()
+                    if re.fullmatch(r"[0-9a-fA-F]{40}", post_head) and post_head.lower() != clean_head.lower():
+                        cand_head = post_head
+                        break
+
+        if not cand_head:
+            return {
+                "updated": False,
+                "accepted": True,
+                "merge_state": "behind",
+                "repo": repo,
+                "pr": pr_id,
+                "previous_head": clean_head,
+                "new_head": "",
+                "base_branch": clean_base,
+                "message": message or "GitHub 已受理 update-branch（HTTP 202），新 head 尚未观测到，请稍后回读确认",
+            }
+
+        try:
+            commit_obj = self._client.get_json(
+                f"repos/{repo}/commits/{quote(cand_head, safe='')}",
+                pinned_token_override=put_token,
+            )
+        except (ForgeNotFoundError, ForgeNetworkError, ForgeRateLimitError):
+            return {
+                "updated": False,
+                "accepted": True,
+                "merge_state": "behind",
+                "repo": repo,
+                "pr": pr_id,
+                "previous_head": clean_head,
+                "new_head": "",
+                "base_branch": clean_base,
+                "message": message or f"GitHub 已受理 update-branch，新 head {cand_head[:12]} 提交对象尚未可读，请稍后回读核验",
+            }
+        raw_parents = commit_obj.get("parents") if isinstance(commit_obj, Mapping) else None
+        parents = [
+            str(p.get("sha") or "").strip()
+            for p in (raw_parents if isinstance(raw_parents, list) else [])
+            if isinstance(p, Mapping) and re.fullmatch(r"[0-9a-fA-F]{40}", str(p.get("sha") or "").strip())
+        ]
+        if len(parents) != 2 or parents[0].lower() != clean_head.lower() or parents[1].lower() == clean_head.lower():
+            raise ForgeConflictError(
+                f"主干 PR {pr_id} 更新后观测到非预期新 head {cand_head[:12]}（parents={[p[:12] for p in parents]}，"
+                f"期望以原授权 head {clean_head[:12]} 为第一父的双亲正向同步提交），拒绝视为同步结果"
+            )
+        return {
+            "updated": True,
+            "accepted": True,
+            "merge_state": "behind",
+            "repo": repo,
+            "pr": pr_id,
+            "previous_head": clean_head,
+            "new_head": cand_head,
+            "sync_parents": parents,
+            "base_branch": clean_base,
+            "message": message or "GitHub update-branch confirmed",
+        }
+
     def merge_mainline_pr(
         self,
         issue_ref: str,
@@ -1229,8 +1528,6 @@ class GitHubForge:
             return _res("base_mismatch", f"PR base_branch {actual_base!r} != {expected_base_branch!r}", head=actual_head, base=actual_base)
         if actual_head != expected_head:
             return _res("head_mismatch", f"PR head {actual_head!r} != {expected_head!r}", head=actual_head, base=actual_base)
-        if pr["conflict"]:
-            return _res("conflict", "PR has merge conflicts", head=actual_head, base=actual_base)
         if pr["draft"]:
             return _res("failed", "PR is draft", head=actual_head, base=actual_base)
         if pr["auto_merge"] or pr["queued"]:
@@ -1238,6 +1535,25 @@ class GitHubForge:
         hit_ac = find_pr_auto_close_match(str(pr.get("title") or "")) or find_pr_auto_close_match(str(pr.get("body") or ""))
         if hit_ac is not None:
             return _res("failed", f"PR 标题/正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干", head=actual_head, base=actual_base)
+        run_stage1_read(lambda: self._enrich_blocked_behind_state(repo, pr, pinned_token_override=active_token[0]))
+        final_merge_state, final_conflict_files = classify_mainline_pr_merge_state(pr)
+        if final_merge_state == "conflict":
+            return make_merge_result(
+                "conflict", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail="PR has merge conflicts", merge_state="conflict", conflict_files=final_conflict_files,
+            )
+        if final_merge_state == "behind":
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 PR {pr_id} 落后于默认主干 {expected_base_branch}（merge_state=behind），禁止发送合并请求",
+                merge_state="behind",
+            )
+        if final_merge_state == "unknown":
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 PR {pr_id} 可合并状态仍在平台异步计算中（merge_state=unknown），禁止发送合并请求",
+                merge_state="unknown",
+            )
 
         put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))
         secrets = self._client._secrets(put_token)
@@ -1342,7 +1658,7 @@ class GitHubForge:
 
     def _probe_server_date_for_pr(self, repo: str, pr_num: int) -> tuple[int | None, bool]:
         """Return `(server_date_sec, pr_exists)` via a single GET before the final pre-merge GET."""
-        resp = self._client.request("GET", f"repos/{repo}/pulls/{pr_num}")
+        resp = self._client.request("GET", f"repos/{repo}/pulls/{pr_num}", expected_json_type=Mapping)
         if resp.status == 404:
             return parse_server_date_second(resp.headers), False
         raw, headers = decode_get_json_response(

@@ -227,6 +227,9 @@ def cmd_merge(
     host_store: Any | None = None,
 ) -> int:
     """5.1, 5.2 B10, 5.10, B2 & B4: Atomic loop merge (`--action` stage merge or `--mainline` controlled mainline merge)."""
+    if getattr(args, "update_branch", False):
+        if not getattr(args, "mainline", False) or getattr(args, "action", None):
+            raise ValidationError("loop merge --update-branch 必须与 --mainline 同用，且与 --action 互斥")
     if getattr(args, "mainline", False):
         from .commands_merge_mainline import cmd_merge_mainline
 

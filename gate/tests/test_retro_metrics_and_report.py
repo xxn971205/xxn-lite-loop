@@ -1884,6 +1884,27 @@ class TestRetroReportValidation(unittest.TestCase):
             "v": 1,
             "plan_id": "retro-2026-12-07-v1",
             "source_issues": ["team/api#1"],
+            "problem_framing": {
+                "essential_problem": "首轮 CI 失败与重复漏守导致多轮返工",
+                "hypotheses": ["补充本地预检与接口契约单测可降低 CI 失败率"],
+                "excluded_confounders": ["剔除人工审批等待窗口差异"],
+            },
+            "baseline_comparison": {
+                "comparison_type": "首次建基线",
+                "baseline_anchor": "team/api#1",
+                "breakdown_comparison": "CI 首过 0/1，缺失费用快照标未提供",
+            },
+            "review_containment_balance": {
+                "under_containment_signals": "R2+/返工阻塞 0 轮，裁决率 0.0",
+                "over_containment_signals": "阶段 4 与合入后漏网 0 项，normal_entry_contract_miss 0 项",
+                "calibration": "保持",
+            },
+            "next_experiment": {
+                "metric": "CI 首过率与重开率",
+                "baseline_anchor": "team/api#1 (CI首过 0/1)",
+                "success_criteria": "下 2 单 CI 首过率达 100%",
+                "rollback_criteria": "若误拦增加超过 20% 则回退规则",
+            },
             "items": [
                 {
                     "id": "R-1",

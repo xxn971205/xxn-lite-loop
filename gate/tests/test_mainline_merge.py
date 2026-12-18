@@ -700,7 +700,7 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"commit": {"id": ANCHOR}, "protected": False}, returncode=0, stderr="")
             if method == "GET" and path == "projects/org%2Fapp/protected_branches/main":
                 return HttpApiResponse(status=404, headers={}, body_text="{}", body_json={"message": "404 Not found"}, returncode=0, stderr="")
-            if method == "GET" and path == "projects/org%2Fapp/merge_requests/12":
+            if method == "GET" and path.split("?", 1)[0] == "projects/org%2Fapp/merge_requests/12":
                 return HttpApiResponse(status=200, headers={"date": "Sat, 12 Dec 2026 10:05:00 GMT"}, body_text="{}", body_json=mr_raw, returncode=0, stderr="")
             if method == "GET" and path.startswith("projects/org%2Fapp/merge_requests/12/pipelines"):
                 return HttpApiResponse(status=200, headers={}, body_text="[]", body_json=[], returncode=0, stderr="")

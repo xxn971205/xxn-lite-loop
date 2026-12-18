@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Collection
 from typing import Any
 
-from ..forge import format_fq_key
+from ..forge import HostSessionSnapshot, format_fq_key
 from ..paths import FIX_BATCH_RE, is_fix_batch_unit
+from ..telemetry_metrics import compute_issue_telemetry
 from .actions import _unit_task_and_done_when
 from .evaluate import evaluate_all_issues
 from .policies import (
@@ -501,11 +502,23 @@ def build_issue_status(
     waiting: list[dict[str, Any]],
     *,
     host_sessions: dict[str, Any] | None = None,
+    host_snapshot: HostSessionSnapshot | None = None,
 ) -> dict[str, Any]:
     """Build Schema v1 status object for a single folded issue."""
     ref = folded.ref
+    eff_sessions = (
+        host_sessions
+        if host_sessions is not None
+        else (host_snapshot.sessions if (host_snapshot is not None and host_snapshot.trusted) else None)
+    )
+    eff_snapshot = (
+        host_snapshot
+        if host_snapshot is not None
+        else (HostSessionSnapshot(trusted=True, sessions=host_sessions) if host_sessions is not None else None)
+    )
     lifecycle = issue_lifecycle(folded)
-    blockers = _collect_blockers(folded, lifecycle, actions, waiting, host_sessions)
+    blockers = _collect_blockers(folded, lifecycle, actions, waiting, eff_sessions)
+    telemetry = compute_issue_telemetry(folded, eff_snapshot)
 
     plan_info: dict[str, Any] | None = None
     if folded.plan is not None:
@@ -572,7 +585,7 @@ def build_issue_status(
                 "brief_key": bkey,
                 "fq_brief_key": fq_bkey,
                 "git_state": git_state,
-                "host_state": _host_state_for_brief(fq_bkey, host_sessions),
+                "host_state": _host_state_for_brief(fq_bkey, eff_sessions),
                 "stop_fail": bool(att.stop_fail_bell is not None and att.stopped is None),
                 "workdir": att.brief.get("workdir"),
                 "branch": att.brief.get("branch") if isinstance(att.brief.get("branch"), str) else None,
@@ -735,6 +748,8 @@ def build_issue_status(
         },
         "closed": closed_info,
         "history": history,
+        "cost_breakdown": telemetry["cost_breakdown"],
+        "duration_breakdown": telemetry["duration_breakdown"],
     }
 
 
@@ -744,15 +759,21 @@ def loop_status(
     *,
     issue_filter: str | None = None,
     host_sessions: dict[str, Any] | None = None,
+    host_snapshot: HostSessionSnapshot | None = None,
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     include_ended: bool = False,
     incomplete_repos: Collection[str] | None = None,
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> Schema v1 JSON status output."""
+    eff_sessions = (
+        host_sessions
+        if host_sessions is not None
+        else (host_snapshot.sessions if (host_snapshot is not None and host_snapshot.trusted) else None)
+    )
     ordered_refs, folded_map, lc_map, eval_actions, eval_waiting = evaluate_all_issues(
         issues,
         config,
-        host_sessions=host_sessions,
+        host_sessions=eff_sessions,
         inflight_by_issue=inflight_by_issue,
         incomplete_repos=incomplete_repos,
     )
@@ -777,7 +798,13 @@ def loop_status(
         lc = lc_map[ref]
         iss_actions = eval_actions[ref]
         iss_waiting = eval_waiting[ref]
-        item = build_issue_status(folded, iss_actions, iss_waiting, host_sessions=host_sessions)
+        item = build_issue_status(
+            folded,
+            iss_actions,
+            iss_waiting,
+            host_sessions=eff_sessions,
+            host_snapshot=host_snapshot,
+        )
         issue_items.append(item)
         if lc in by_lifecycle:
             by_lifecycle[lc] += 1
@@ -788,7 +815,7 @@ def loop_status(
                 any_non_ended_has_action = True
             if all_unstopped_briefs(folded):
                 any_session_running = True
-            elif host_sessions is not None and _host_running_briefs_for_issue(folded, host_sessions):
+            elif eff_sessions is not None and _host_running_briefs_for_issue(folded, eff_sessions):
                 any_session_running = True
 
     any_patrol_wait = any(w.get("on") == "巡检" for w in all_target_waiting)

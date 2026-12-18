@@ -660,7 +660,7 @@ class TestGitLab14EmbeddedFixtures(unittest.TestCase):
                 if "page=2" in endpoint:
                     return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_NOTES_PAGE_2_HTTP.encode("utf-8"), stderr=b"")
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_NOTES_PAGE_1_HTTP.encode("utf-8"), stderr=b"")
-            if method == "GET" and endpoint == "projects/acme%2Fdemo-repo/merge_requests/1":
+            if method == "GET" and endpoint.split("?", 1)[0] == "projects/acme%2Fdemo-repo/merge_requests/1":
                 mr_calls += 1
                 if mr_calls < 3:
                     return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_MR_OPEN_CHECKING_HTTP.encode("utf-8"), stderr=b"")
@@ -754,7 +754,7 @@ class TestGitLab14EmbeddedFixtures(unittest.TestCase):
                         {"id": 13, "body": "p2", "author": {"username": "alice"}, "system": False},
                     ], headers={"X-Next-Page": ""}), stderr=b""
                 )
-            if method == "GET" and ep == "projects/g%2Fr/merge_requests/8":
+            if method == "GET" and ep.split("?", 1)[0] == "projects/g%2Fr/merge_requests/8":
                 return subprocess.CompletedProcess(
                     list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
                         "iid": 8, "state": "opened", "sha": head_sha,
@@ -833,7 +833,7 @@ class TestGitLab16And17AndCloseRaces(unittest.TestCase):
                     _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
                     if method == "GET" and ep == "user":
                         return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
-                    if method == "GET" and ep == "projects/g%2Fr/merge_requests/5":
+                    if method == "GET" and ep.split("?", 1)[0] == "projects/g%2Fr/merge_requests/5":
                         get_count += 1
                         st = "opened" if get_count == 1 else concurrent_state
                         return subprocess.CompletedProcess(
@@ -1134,7 +1134,7 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
         def pending_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
             called_eps.append(f"{method} {ep}")
-            if ep == "projects/g%2Fr/merge_requests/9":
+            if ep.split("?", 1)[0] == "projects/g%2Fr/merge_requests/9":
                 return subprocess.CompletedProcess(
                     list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
                         "iid": 9, "state": "opened", "sha": sha,
@@ -1176,7 +1176,7 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
         def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
             called_endpoints.append(f"{method} {ep}")
-            if ep == "projects/g%2Fr/merge_requests/7":
+            if ep.split("?", 1)[0] == "projects/g%2Fr/merge_requests/7":
                 # head_pipeline omits `source`, triggering GET pipelines/701 hydration
                 return subprocess.CompletedProcess(
                     list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
@@ -1242,7 +1242,7 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
             def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
                 _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
                 called.append(f"{method} {ep}")
-                if ep == "projects/acme%2Fdemo-repo/merge_requests/7":
+                if ep.split("?", 1)[0] == "projects/acme%2Fdemo-repo/merge_requests/7":
                     hp: dict[str, Any] = {"id": 701, "sha": merged_sha, "ref": pipe_ref, "status": "success"}
                     return subprocess.CompletedProcess(
                         list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
@@ -1348,7 +1348,7 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
             with self.subTest(target_branch=target_branch, prot_status=prot_status, req_ci=req_ci):
                 def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
                     _, _, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
-                    if ep == "projects/g%2Fr/merge_requests/3":
+                    if ep.split("?", 1)[0] == "projects/g%2Fr/merge_requests/3":
                         return subprocess.CompletedProcess(
                             list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
                                 "iid": 3, "state": "opened", "sha": "a" * 40,
@@ -1658,7 +1658,7 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
                     "web_url": "http://gitlab.example.local/acme/demo-repo/-/merge_requests/14",
                 }
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 201 Created", body), stderr=b"")
-            if method == "GET" and endpoint == "projects/acme%2Fdemo-repo/merge_requests/14":
+            if method == "GET" and endpoint.split("?", 1)[0] == "projects/acme%2Fdemo-repo/merge_requests/14":
                 get_count["n"] += 1
                 hydrated_sha = "b" * 40 if get_count["n"] >= 2 else None
                 body = {
@@ -1828,7 +1828,7 @@ class TestGitLabRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
                             return subprocess.CompletedProcess(
                                 list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
                             )
-                        if m == "GET" and ep == "projects/g%2Fr/merge_requests/91":
+                        if m == "GET" and ep.split("?", 1)[0] == "projects/g%2Fr/merge_requests/91":
                             mr_get_count += 1
                             if mr_get_count == 1:
                                 return subprocess.CompletedProcess(
@@ -1972,7 +1972,7 @@ class TestGitLabRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
                             return subprocess.CompletedProcess(
                                 list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
                             )
-                        if m == "GET" and ep == "projects/g%2Fr/merge_requests/71":
+                        if m == "GET" and ep.split("?", 1)[0] == "projects/g%2Fr/merge_requests/71":
                             mr_gets += 1
                             if mr_gets == 1:
                                 return subprocess.CompletedProcess(
@@ -2026,7 +2026,7 @@ class TestGitLabRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
                             return subprocess.CompletedProcess(
                                 list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b""
                             )
-                        if fault_armed and m == "GET" and ep == flaky_ep and fault_hits == 0:
+                        if fault_armed and m == "GET" and (ep == flaky_ep or ep.split("?", 1)[0] == flaky_ep) and fault_hits == 0:
                             fault_hits += 1
                             return subprocess.CompletedProcess(
                                 list(cmd), 1, stdout=_http_bytes("HTTP/1.1 503 Service Unavailable", {"message": "retry"}), stderr=b""
