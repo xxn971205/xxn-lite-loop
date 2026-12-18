@@ -863,6 +863,230 @@ class TestHttpEtagCache(unittest.TestCase):
                 self.assertEqual(server.http_304_count, 0)
                 self.assertEqual([c for c in server.calls if c["if_none_match"] is not None], [])
 
+    def test_r1_corrupt_utf8_cache_file_recovers_in_status_next_and_patrol_dry_run(self) -> None:
+        """Corrupt non-UTF-8 cache file must never crash; patrol --dry-run keeps disk untouched, status/next evict & heal."""
+        repo = "acme/demo"
+        owner = "alice"
+        token = "ghp_r1_utf8_corrupt"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / ".xxn-loop"
+            (home / "roles" / "巡检").mkdir(parents=True, exist_ok=True)
+            server = _MockGitHubEtagServer(repo, owner)
+            wl = JsonlWriteLogStore(home / "write-log.jsonl")
+            for c in server.comments:
+                key = "intake:1" if c["id"] == 101 else "plan:v1"
+                kind = "intake" if c["id"] == 101 else "plan"
+                wl.append(f"{repo}#1", c, {"key": key, "kind": kind})
+            forge = GitHubForge(
+                host="github.com", owner=owner, pinned_token=token,
+                runner=server.runner, base_env={}, retry_sleep=lambda _: None,
+            )
+            config = {"owner": owner, "repos": [repo]}
+
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        cmd_status(argparse.Namespace(issue=f"{repo}#1", json=True, include_ended=False), forge, config, write_log=wl),
+                        0,
+                    )
+                cache_files = sorted((home / "cache" / "http-etag").glob("*.json"))
+                self.assertGreaterEqual(len(cache_files), 2)
+                for cf in cache_files:
+                    cf.write_bytes(b"\xff\xfe\x00invalid-utf8")
+
+                # 1) patrol --dry-run must recover cleanly AND keep disk bytes untouched (zero write/delete)
+                server.calls.clear()
+                prev_cwd = os.getcwd()
+                os.chdir(home / "roles" / "巡检")
+                try:
+                    with redirect_stdout(io.StringIO()):
+                        rc_p = cmd_patrol(
+                            argparse.Namespace(issue=f"{repo}#1", dry_run=True, ignore_grace=False, record_finding=None, host_sessions=None),
+                            forge, config, write_log=wl,
+                        )
+                finally:
+                    os.chdir(prev_cwd)
+                self.assertEqual(rc_p, 0)
+                self.assertGreaterEqual(len(server.calls), 2)
+                for cf in cache_files:
+                    self.assertEqual(cf.read_bytes(), b"\xff\xfe\x00invalid-utf8")
+
+                # 2) status and next must evict/heal corrupt UTF-8 cache and succeed
+                server.calls.clear()
+                with redirect_stdout(io.StringIO()):
+                    rc_s = cmd_status(argparse.Namespace(issue=f"{repo}#1", json=True, include_ended=False), forge, config, write_log=wl)
+                self.assertEqual(rc_s, 0)
+                self.assertGreaterEqual(len(server.calls), 2)
+                for cf in cache_files:
+                    self.assertIsInstance(json.loads(cf.read_text(encoding="utf-8")), dict)
+
+                # Re-corrupt and verify `cmd_next` heals too
+                for cf in cache_files:
+                    cf.write_bytes(b"\xff\xfe")
+                with redirect_stdout(io.StringIO()):
+                    rc_n = cmd_next(argparse.Namespace(issue=f"{repo}#1", json=True, include_ended=False), forge, config, write_log=wl)
+                self.assertEqual(rc_n, 0)
+
+    def test_r1_direct_request_304_corrupt_json_or_wrong_type_falls_back_once_on_get_pr(self) -> None:
+        """Direct request() consumers like GitHubForge.get_pr must fall back once unconditionally on corrupt/wrong-type 304 cache."""
+        repo = "acme/demo"
+        owner = "alice"
+        token = "ghp_r1_get_pr_304"
+        calls: list[tuple[str, str | None]] = []
+        valid_pr = {
+            "number": 7,
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "mergeable": True,
+            "mergeable_state": "clean",
+            "head": {"sha": "a" * 40, "ref": "loop/acme+demo-1", "repo": {"full_name": repo}},
+            "base": {"sha": "b" * 40, "ref": "main", "repo": {"full_name": repo}},
+            "title": "PR 7",
+            "body": f"Loop: {repo}#1",
+        }
+
+        def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            del kwargs
+            _, method, headers, ep = _parse_cli_api_cmd(cmd)
+            inm = headers.get("if-none-match")
+            if method == "POST" and ep == "graphql":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"data": {"repository": {"pr_7": {"mergeQueueEntry": None}}}}), stderr=b""
+                )
+            calls.append((ep, inm))
+            if ep == f"repos/{repo}/pulls/7":
+                if inm == '"pr7-etag"':
+                    return subprocess.CompletedProcess(
+                        list(cmd), 1, stdout=_http_resp("HTTP/2.0 304 Not Modified", None, headers={"ETag": '"pr7-etag"'}), stderr=b"gh: HTTP 304\n"
+                    )
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", valid_pr, headers={"ETag": '"pr7-etag"'}), stderr=b""
+                )
+            raise AssertionError(f"unexpected call: {method} {ep}")
+
+        forge = GitHubForge(host="github.com", owner=owner, pinned_token=token, runner=_runner, base_env={}, retry_sleep=lambda _: None)
+        ep = f"repos/{repo}/pulls/7"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / ".xxn-loop"
+            home.mkdir()
+            ckey = build_etag_cache_key(
+                platform="github",
+                normalized_host="github.com",
+                identity_fingerprint=compute_identity_fingerprint(token) or "",
+                repo_slug=repo,
+                canonical_full_url=canonicalize_full_url("github", "https", "api.github.com", ep),
+            )
+            cache_file = home / "cache" / "http-etag" / f"{ckey}.json"
+            with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                warm = forge.get_pr(f"{repo}#1", "3.1#1", repo=repo, pr_id=f"{repo}#7")
+                self.assertIsNotNone(warm)
+                self.assertTrue(cache_file.is_file())
+
+            for label, bad_bytes in (("invalid_json", b"{not-valid-json"), ("wrong_json_type_array", b"[1, 2, 3]")):
+                with self.subTest(case=label):
+                    cache_file.write_text(
+                        json.dumps(
+                            {
+                                "v": 1,
+                                "etag": '"pr7-etag"',
+                                "body_b64": base64.b64encode(bad_bytes).decode("ascii"),
+                                "headers_subset": {"etag": '"pr7-etag"'},
+                                "list_len": None,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    calls.clear()
+                    with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                        pr = forge.get_pr(f"{repo}#1", "3.1#1", repo=repo, pr_id=f"{repo}#7")
+                    self.assertIsNotNone(pr)
+                    assert pr is not None
+                    self.assertEqual(pr["pr"], f"{repo}#7")
+                    self.assertEqual(calls, [(ep, '"pr7-etag"'), (ep, None)])
+
+    def test_r1_numeric_pagination_page_skip_and_path_tamper_triggers_full_fresh_fallback(self) -> None:
+        """Corrupted cached page-1 Link jumping to page=3 (or another resource/query) must evict and fall back once fresh."""
+        repo = "acme/demo"
+        token = "ghp_r1_page_skip"
+        calls: list[tuple[str, str | None]] = []
+
+        def _runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            del kwargs
+            _, _, headers, ep = _parse_cli_api_cmd(cmd)
+            inm = headers.get("if-none-match")
+            calls.append((ep, inm))
+            if "page=3" in ep:
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", [{"id": 3}], headers={"ETag": '"p3"'}), stderr=b""
+                )
+            if "page=2" in ep:
+                hdrs = {
+                    "ETag": '"p2"',
+                    "Link": f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=3>; rel="next"',
+                }
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", [{"id": 2}], headers=hdrs), stderr=b""
+                )
+            if inm == '"p1"':
+                return subprocess.CompletedProcess(
+                    list(cmd), 1, stdout=_http_resp("HTTP/2.0 304 Not Modified", None, headers={"ETag": '"p1"'}), stderr=b"gh: HTTP 304\n"
+                )
+            hdrs = {
+                "ETag": '"p1"',
+                "Link": f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=2>; rel="next"',
+            }
+            return subprocess.CompletedProcess(
+                list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", [{"id": 1}], headers=hdrs), stderr=b""
+            )
+
+        client = CliHttpClient("github", "github.com", pinned_token=token, runner=_runner, base_env={}, retry_sleep=lambda _: None)
+        ep1 = f"repos/{repo}/issues/1/comments?per_page=1"
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / ".xxn-loop"
+            home.mkdir()
+            ckey1 = build_etag_cache_key(
+                platform="github",
+                normalized_host="github.com",
+                identity_fingerprint=compute_identity_fingerprint(token) or "",
+                repo_slug=repo,
+                canonical_full_url=canonicalize_full_url("github", "https", "api.github.com", ep1),
+            )
+            cache_file1 = home / "cache" / "http-etag" / f"{ckey1}.json"
+            with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                warm = client.paginate_list(ep1)
+                self.assertEqual([x["id"] for x in warm], [1, 2, 3])
+
+            tampered_links = [
+                ("page_skip_1_to_3", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=3>; rel="next"'),
+                ("wrong_resource_path", f'<https://api.github.com/repos/{repo}/issues/2/comments?per_page=1&page=2>; rel="next"'),
+                ("mutated_fixed_query", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=50&page=2>; rel="next"'),
+            ]
+            for label, bad_link in tampered_links:
+                with self.subTest(case=label):
+                    cache_file1.write_text(
+                        json.dumps(
+                            {
+                                "v": 1,
+                                "etag": '"p1"',
+                                "body_b64": base64.b64encode(b'[{"id": 1}]').decode("ascii"),
+                                "headers_subset": {"etag": '"p1"', "link": bad_link},
+                                "list_len": 1,
+                            }
+                        ),
+                        encoding="utf-8",
+                    )
+                    calls.clear()
+                    with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
+                        items = client.paginate_list(ep1)
+                    self.assertEqual([x["id"] for x in items], [1, 2, 3])
+                    self.assertEqual(calls[0], (ep1, '"p1"'))
+                    # Fallback runs a single full unconditional pass (p1 -> p2 -> p3) with zero If-None-Match
+                    self.assertTrue(all(inm is None for _, inm in calls[1:]), calls)
+                    self.assertEqual(len(calls[1:]), 3, calls)
+
 
 if __name__ == "__main__":
     unittest.main()

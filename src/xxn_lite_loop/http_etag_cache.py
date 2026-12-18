@@ -81,7 +81,7 @@ class ReadonlyEtagCacheScope:
             raw_text = target.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             self.evict(key)
             return None
 

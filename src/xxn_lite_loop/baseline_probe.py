@@ -2285,7 +2285,11 @@ def _resolve_fake_forward_sync(
 
     all_extra_prs = [
         p for p in (list((ml_cfg or {}).get("prs") or []) + list(repo_obj.get("extra_prs") or []))
-        if isinstance(p, Mapping) and p.get("state") == "merged" and p.get("merged") is True and p.get("is_fork") is not True
+        if isinstance(p, Mapping)
+        and p.get("state") == "merged"
+        and p.get("merged") is True
+        and p.get("is_fork") is not True
+        and p.get("same_repo") is not False
     ]
 
     def _verify_fake_p2_on_default(h_sha: str, p2_sha: str) -> tuple[bool, str]:
@@ -3173,8 +3177,37 @@ def inspect_fake_baseline_integrity(
     baselines = repo_obj.get("baselines") if isinstance(repo_obj, Mapping) and isinstance(repo_obj.get("baselines"), Mapping) else {}
     bl_entry = baselines.get(baseline_branch) if isinstance(baselines, Mapping) else None
 
+    def _is_valid_same_repo_merged_pr(pr: Mapping[str, Any], *, fallback_repo: str) -> bool:
+        pr_repo = str(pr.get("repo") or fallback_repo or "").strip()
+        if pr_repo and pr_repo != repo:
+            return False
+        if pr.get("is_fork") is True or pr.get("same_repo") is False:
+            return False
+        if pr.get("state") != "merged" or pr.get("merged") is not True:
+            return False
+        pr_base = str(pr.get("base_branch") or "").strip()
+        return not pr_base or pr_base == baseline_branch
+
     known_pr_shas: set[str] = set()
     merged_pr_shas_on_baseline: set[str] = set()
+    pr_records_by_id: dict[str, list[tuple[Mapping[str, Any], str]]] = {}
+    pr_records_by_sha: dict[str, list[tuple[Mapping[str, Any], str]]] = {}
+
+    def _index_fake_pr(pr: Mapping[str, Any], *, fallback_repo: str) -> None:
+        pid = str(pr.get("pr") or "").strip()
+        if pid:
+            pr_records_by_id.setdefault(pid, []).append((pr, fallback_repo))
+        valid_merged = _is_valid_same_repo_merged_pr(pr, fallback_repo=fallback_repo)
+        pr_repo = str(pr.get("repo") or fallback_repo or "").strip()
+        same_repo_match = (not pr_repo or pr_repo == repo) and pr.get("is_fork") is not True and pr.get("same_repo") is not False
+        for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
+            if s := _clean_sha(pr.get(fld)):
+                pr_records_by_sha.setdefault(s.lower(), []).append((pr, fallback_repo))
+                if same_repo_match:
+                    known_pr_shas.add(s)
+                if valid_merged:
+                    merged_pr_shas_on_baseline.add(s)
+
     all_repos = forge_data.get("repos") if isinstance(forge_data.get("repos"), Mapping) else {}
     for _, r_data in all_repos.items():
         if not isinstance(r_data, Mapping):
@@ -3182,30 +3215,18 @@ def inspect_fake_baseline_integrity(
         for iss in (r_data.get("issues") or {}).values():
             if not isinstance(iss, Mapping):
                 continue
+            iss_repo = str(iss.get("repo") or "")
             for pr in (iss.get("prs") or {}).values():
                 if not isinstance(pr, Mapping):
                     continue
-                if str(pr.get("repo") or iss.get("repo") or "") != repo:
+                if str(pr.get("repo") or iss_repo or "") != repo:
                     continue
-                for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
-                    if s := _clean_sha(pr.get(fld)):
-                        known_pr_shas.add(s)
-                pr_base = str(pr.get("base_branch") or "")
-                if pr.get("state") == "merged" and pr.get("merged") is True and (not pr_base or pr_base == baseline_branch):
-                    for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
-                        if s := _clean_sha(pr.get(fld)):
-                            merged_pr_shas_on_baseline.add(s)
+                _index_fake_pr(pr, fallback_repo=iss_repo)
     if isinstance(repo_obj, Mapping):
         for pr in repo_obj.get("extra_prs") or []:
             if not isinstance(pr, Mapping):
                 continue
-            for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
-                if s := _clean_sha(pr.get(fld)):
-                    known_pr_shas.add(s)
-            if pr.get("state") == "merged" and pr.get("merged") is True and str(pr.get("base_branch") or "") == baseline_branch:
-                for fld in ("head", "merge_commit_sha", "squash_commit_sha", "landed_sha"):
-                    if s := _clean_sha(pr.get(fld)):
-                        merged_pr_shas_on_baseline.add(s)
+            _index_fake_pr(pr, fallback_repo=repo)
 
     if isinstance(bl_entry, Mapping):
         if bl_entry.get("unavailable") is True:
@@ -3263,12 +3284,40 @@ def inspect_fake_baseline_integrity(
                 if clean_anchor and sha == clean_anchor:
                     continue
                 compare_shas_ordered.append(sha)
-                linked_pr = str(item.get("merged_pr") or "")
+                linked_pr = str(item.get("merged_pr") or "").strip()
                 linked_base = str(item.get("base_branch") or baseline_branch)
-                is_linked = (
-                    (bool(linked_pr) and linked_base == baseline_branch)
-                    or (item.get("via_pr") is True and linked_base == baseline_branch)
-                    or (sha in merged_pr_shas_on_baseline)
+                item_fork_or_cross = item.get("is_fork") is True or item.get("same_repo") is False
+                linked_pr_ok = False
+                if linked_pr and linked_base == baseline_branch and not item_fork_or_cross:
+                    matched_by_id = pr_records_by_id.get(linked_pr)
+                    if matched_by_id:
+                        linked_pr_ok = any(
+                            _is_valid_same_repo_merged_pr(p, fallback_repo=fb) for p, fb in matched_by_id
+                        )
+                    else:
+                        linked_pr_ok = True
+                via_pr_ok = False
+                if item.get("via_pr") is True and linked_base == baseline_branch and not item_fork_or_cross:
+                    matched_by_sha = pr_records_by_sha.get(sha.lower())
+                    if matched_by_sha:
+                        def _is_same_repo_open_preseed(p: Mapping[str, Any], fb: str) -> bool:
+                            pr_repo = str(p.get("repo") or fb or "").strip()
+                            pr_base = str(p.get("base_branch") or "").strip()
+                            return (
+                                (not pr_repo or pr_repo == repo)
+                                and p.get("is_fork") is not True
+                                and p.get("same_repo") is not False
+                                and (not pr_base or pr_base == baseline_branch)
+                                and p.get("state") == "open"
+                            )
+
+                        via_pr_ok = any(
+                            _is_valid_same_repo_merged_pr(p, fallback_repo=fb) for p, fb in matched_by_sha
+                        ) or all(_is_same_repo_open_preseed(p, fb) for p, fb in matched_by_sha)
+                    else:
+                        via_pr_ok = True
+                is_linked = (not item_fork_or_cross) and (
+                    linked_pr_ok or via_pr_ok or (sha in merged_pr_shas_on_baseline)
                 )
                 if is_linked:
                     verified.append(sha)

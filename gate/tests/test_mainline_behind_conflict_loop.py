@@ -29,13 +29,13 @@ from xxn_lite_loop.baseline_probe import (  # noqa: E402
     inspect_github_baseline_integrity,
     inspect_gitlab_baseline_integrity,
 )
-from xxn_lite_loop.forge import ForgeError  # noqa: E402
+from xxn_lite_loop.forge import ForgeConflictError, ForgeError  # noqa: E402
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.forge_http import CliHttpClient  # noqa: E402
 from xxn_lite_loop.pr_hydration import MergeWitnessStore, hydrate_issue_prs  # noqa: E402
 from xxn_lite_loop.reconcile import reconcile_issue  # noqa: E402
-from xxn_lite_loop.schema import render_record_comment  # noqa: E402
+from xxn_lite_loop.schema import ValidationError, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
@@ -442,19 +442,40 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
     def test_te8_github_and_gitlab_adapter_merge_state_and_update_branch(self) -> None:
         head_sha = _sha("gh-pr-head")
         new_head = _sha("gh-pr-hsync")
+        main_tip = _sha("gh-main-tip")
 
-        # 1) GitHub: dirty -> conflict, behind -> behind, blocked+behind_by>0 -> behind, mergeable=None -> unknown, PUT update-branch -> new_head
+        # 1) GitHub: dirty -> conflict, behind -> behind, blocked+behind_by>0 -> behind,
+        #    mergeable=None+blocked -> unknown, pre-write guards, 202 pending vs confirmed 2-parent new_head
         gh_calls: list[tuple[str, str, Any]] = []
-        pr_state = {"mergeable": True, "mergeable_state": "blocked", "head": head_sha}
+        pr_state: dict[str, Any] = {
+            "mergeable": True,
+            "mergeable_state": "blocked",
+            "head": head_sha,
+            "draft": False,
+            "auto_merge": None,
+            "queued_gql": None,
+            "default_branch": "main",
+            "update_behavior": "advance_two_parent",
+        }
+        commit_parents: dict[str, list[str]] = {
+            new_head: [head_sha, main_tip],
+        }
 
         def _gh_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             method, ep, body = _parse_api_cmd(cmd, kwargs.get("input"))
             gh_calls.append((method, ep, body))
             if method == "GET" and ep == "user":
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"login": OWNER}), stderr=b"")
+            if method == "GET" and ep == f"repos/{REPO}":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"default_branch": pr_state["default_branch"]}), stderr=b""
+                )
             if method == "POST" and ep == "graphql":
                 return subprocess.CompletedProcess(
-                    list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"data": {"repository": {"pr_0": {"mergeQueueEntry": None}}}}), stderr=b""
+                    list(cmd),
+                    0,
+                    stdout=_http_resp("HTTP/2.0 200 OK", {"data": {"repository": {"pr_30": {"mergeQueueEntry": pr_state["queued_gql"]}}}}),
+                    stderr=b"",
                 )
             if method == "GET" and ep == f"repos/{REPO}/pulls/30":
                 return subprocess.CompletedProcess(
@@ -466,7 +487,8 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                             "number": 30,
                             "state": "open",
                             "merged": False,
-                            "draft": False,
+                            "draft": pr_state["draft"],
+                            "auto_merge": pr_state["auto_merge"],
                             "mergeable": pr_state["mergeable"],
                             "mergeable_state": pr_state["mergeable_state"],
                             "head": {"sha": pr_state["head"], "ref": "loop/org+app-1", "repo": {"full_name": REPO}},
@@ -481,22 +503,47 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"status": "diverged", "ahead_by": 1, "behind_by": 2}), stderr=b""
                 )
+            if method == "GET" and ep.startswith(f"repos/{REPO}/commits/"):
+                csha = ep.rsplit("/", 1)[1]
+                ps = commit_parents.get(csha)
+                if ps is None:
+                    return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_resp("HTTP/2.0 404 Not Found", {"message": "Not Found"}), stderr=b"")
+                return subprocess.CompletedProcess(
+                    list(cmd),
+                    0,
+                    stdout=_http_resp("HTTP/2.0 200 OK", {"sha": csha, "parents": [{"sha": p} for p in ps]}),
+                    stderr=b"",
+                )
             if method == "PUT" and ep == f"repos/{REPO}/pulls/30/update-branch":
                 self.assertEqual(body, {"expected_head_sha": head_sha})
-                pr_state["head"] = new_head
-                pr_state["mergeable_state"] = "clean"
+                beh = pr_state["update_behavior"]
+                if beh == "advance_two_parent":
+                    pr_state["head"] = new_head
+                    pr_state["mergeable_state"] = "clean"
+                elif beh == "advance_foreign_single_parent":
+                    foreign_sha = _sha("gh-foreign-push")
+                    commit_parents[foreign_sha] = [head_sha]
+                    pr_state["head"] = foreign_sha
+                # "pending_202" leaves head unchanged across all polls
                 return subprocess.CompletedProcess(
                     list(cmd), 0, stdout=_http_resp("HTTP/2.0 202 Accepted", {"message": "Updating pull request branch."}), stderr=b""
                 )
             raise AssertionError(f"unexpected gh call: {method} {ep}")
 
         gh = GitHubForge(host="github.com", owner=OWNER, pinned_token="ghp_test", runner=_gh_runner, base_env={}, retry_sleep=lambda _: None)
-        # blocked + behind_by=2 -> behind
+        # blocked + mergeable=True + behind_by=2 -> behind
         pr_blk = gh.get_pr(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}#30")
         assert pr_blk is not None
         self.assertTrue(pr_blk["behind"])
         self.assertFalse(pr_blk["conflict"])
         self.assertEqual(pr_blk["merge_state"], "behind")
+
+        # blocked + mergeable=None + behind_by=2 -> MUST stay unknown (never misclassified as behind!)
+        pr_state["mergeable"], pr_state["mergeable_state"] = None, "blocked"
+        pr_blk_unk = gh.get_pr(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}#30")
+        assert pr_blk_unk is not None
+        self.assertFalse(pr_blk_unk["behind"])
+        self.assertEqual(pr_blk_unk["merge_state"], "unknown")
 
         # dirty -> conflict
         pr_state["mergeable"], pr_state["mergeable_state"] = False, "dirty"
@@ -506,22 +553,57 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
         self.assertFalse(pr_cf["behind"])
         self.assertEqual(pr_cf["merge_state"], "conflict")
 
-        # mergeable=None -> unknown
+        # mergeable=None -> unknown, and update_mainline_pr_branch MUST NOT send PUT
         pr_state["mergeable"], pr_state["mergeable_state"] = None, "unknown"
         pr_unk = gh.get_pr(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}#30")
         assert pr_unk is not None
         self.assertEqual(pr_unk["merge_state"], "unknown")
+        gh_calls.clear()
+        upd_unk = gh.update_mainline_pr_branch(REPO, f"{REPO}#30", expected_head=head_sha, expected_base_branch="main")
+        self.assertFalse(upd_unk["updated"])
+        self.assertFalse(upd_unk["accepted"])
+        self.assertEqual(upd_unk["merge_state"], "unknown")
+        self.assertEqual([c for c in gh_calls if c[0] == "PUT"], [])
 
-        # behind -> update_mainline_pr_branch PUT .../update-branch returns new_head
-        pr_state["mergeable"], pr_state["mergeable_state"] = True, "behind"
+        # Pre-write guards: draft, auto_merge, queued (via GraphQL), default_branch drift MUST all refuse with 0 PUTs
+        for label, patch in (
+            ("draft", {"mergeable": True, "mergeable_state": "behind", "draft": True}),
+            ("auto_merge", {"mergeable": True, "mergeable_state": "behind", "auto_merge": {"merge_method": "squash"}}),
+            ("queued", {"mergeable": True, "mergeable_state": "behind", "queued_gql": {"state": "QUEUED"}}),
+            ("default_branch_drift", {"mergeable": True, "mergeable_state": "behind", "default_branch": "trunk"}),
+        ):
+            with self.subTest(guard=label):
+                pr_state.update({"draft": False, "auto_merge": None, "queued_gql": None, "default_branch": "main", **patch})
+                gh_calls.clear()
+                with self.assertRaises(ForgeConflictError):
+                    gh.update_mainline_pr_branch(REPO, f"{REPO}#30", expected_head=head_sha, expected_base_branch="main")
+                self.assertEqual([c for c in gh_calls if c[0] == "PUT"], [])
+        pr_state.update({"draft": False, "auto_merge": None, "queued_gql": None, "default_branch": "main"})
+
+        # 202 Accepted where polls still show old head -> accepted=True, updated=False, new_head=""
+        pr_state.update({"mergeable": True, "mergeable_state": "behind", "head": head_sha, "update_behavior": "pending_202"})
+        upd_202 = gh.update_mainline_pr_branch(REPO, f"{REPO}#30", expected_head=head_sha, expected_base_branch="main")
+        self.assertFalse(upd_202["updated"])
+        self.assertTrue(upd_202["accepted"])
+        self.assertEqual(upd_202["new_head"], "")
+
+        # 202 Accepted where an unrelated single-parent commit appears -> ForgeConflictError!
+        pr_state.update({"mergeable": True, "mergeable_state": "behind", "head": head_sha, "update_behavior": "advance_foreign_single_parent"})
+        with self.assertRaises(ForgeConflictError):
+            gh.update_mainline_pr_branch(REPO, f"{REPO}#30", expected_head=head_sha, expected_base_branch="main")
+
+        # behind -> confirmed 2-parent sync commit [head_sha, main_tip] -> updated=True, new_head=new_head
+        pr_state.update({"mergeable": True, "mergeable_state": "behind", "head": head_sha, "update_behavior": "advance_two_parent"})
         upd = gh.update_mainline_pr_branch(REPO, f"{REPO}#30", expected_head=head_sha, expected_base_branch="main")
         self.assertTrue(upd["updated"])
+        self.assertTrue(upd["accepted"])
         self.assertEqual(upd["previous_head"], head_sha)
         self.assertEqual(upd["new_head"], new_head)
+        self.assertEqual(upd["sync_parents"], [head_sha, main_tip])
 
-        # 2) GitLab: single MR detail sends include_diverged_commits_count=true; update_mainline_pr_branch refuses /rebase!
+        # 2) GitLab: single MR detail sends include_diverged_commits_count=true; checking -> unknown; update_mainline_pr_branch refuses /rebase!
         gl_calls: list[tuple[str, str]] = []
-        gl_mr_state = {"has_conflicts": False, "detailed_merge_status": "mergeable", "diverged_commits_count": 3}
+        gl_mr_state = {"has_conflicts": False, "detailed_merge_status": "mergeable", "merge_status": "can_be_merged", "diverged_commits_count": 3}
 
         def _gl_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             method, ep, _ = _parse_api_cmd(cmd, kwargs.get("input"))
@@ -544,7 +626,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                             "has_conflicts": gl_mr_state["has_conflicts"],
                             "detailed_merge_status": gl_mr_state["detailed_merge_status"],
                             "diverged_commits_count": gl_mr_state["diverged_commits_count"],
-                            "merge_status": "can_be_merged",
+                            "merge_status": gl_mr_state["merge_status"],
                             "web_url": "https://gitlab.example.com/org/app/-/merge_requests/12",
                             "title": "Mainline MR",
                             "description": f"Loop: {REPO}#1",
@@ -561,7 +643,13 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
         self.assertFalse(gl_behind["conflict"])
         self.assertEqual(gl_behind["merge_state"], "behind")
 
-        gl_mr_state.update({"has_conflicts": True, "detailed_merge_status": "conflict", "diverged_commits_count": 3})
+        gl_mr_state.update({"merge_status": "checking", "detailed_merge_status": "checking", "diverged_commits_count": 3})
+        gl_chk = gl.get_pr(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}!12")
+        assert gl_chk is not None
+        self.assertFalse(gl_chk["behind"])
+        self.assertEqual(gl_chk["merge_state"], "unknown")
+
+        gl_mr_state.update({"has_conflicts": True, "detailed_merge_status": "conflict", "merge_status": "cannot_be_merged", "diverged_commits_count": 3})
         gl_cf = gl.get_pr(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}!12")
         assert gl_cf is not None
         self.assertTrue(gl_cf["conflict"])
@@ -808,6 +896,595 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
             else:
                 self.assertEqual(res["status"], "mismatch", res)
                 self.assertTrue(any(u["sha"] == x_priv for u in res["unlinked_commits"]), res)
+
+    def test_r1_adapter_final_get_race_blocks_behind_and_unknown_before_put(self) -> None:
+        """If default branch advances between command re-read and adapter final GET, both GitHub & GitLab MUST NOT send PUT merge."""
+        head_sha = _sha("race-head")
+
+        # 1) GitHub final GET returns behind / blocked+behind / unknown -> 0 PUTs
+        for label, gh_m, gh_ms, exp_state in (
+            ("gh_behind", True, "behind", "behind"),
+            ("gh_blocked_behind", True, "blocked", "behind"),
+            ("gh_unknown", None, "unknown", "unknown"),
+        ):
+            with self.subTest(case=label):
+                gh_puts: list[str] = []
+
+                def _gh_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    method, ep, _ = _parse_api_cmd(cmd, kwargs.get("input"))
+                    if method == "PUT":
+                        gh_puts.append(ep)
+                    if method == "GET" and ep == "user":
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"login": OWNER}), stderr=b"")
+                    if method == "GET" and ep == f"repos/{REPO}":
+                        return subprocess.CompletedProcess(
+                            list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"default_branch": "main", "allow_squash_merge": True}), stderr=b""
+                        )
+                    if method == "GET" and ep == f"repos/{REPO}/issues/1":
+                        return subprocess.CompletedProcess(
+                            list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"number": 1, "title": "T", "body": "", "state": "open", "assignees": [{"login": OWNER}], "labels": [{"name": "loop"}]}), stderr=b""
+                        )
+                    if method == "GET" and ep.startswith(f"repos/{REPO}/issues/1/comments"):
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", []), stderr=b"")
+                    if method == "GET" and ep == f"repos/{REPO}/pulls/30":
+                        return subprocess.CompletedProcess(
+                            list(cmd),
+                            0,
+                            stdout=_http_resp(
+                                "HTTP/2.0 200 OK",
+                                {
+                                    "number": 30,
+                                    "state": "open",
+                                    "merged": False,
+                                    "draft": False,
+                                    "mergeable": gh_m,
+                                    "mergeable_state": gh_ms,
+                                    "head": {"sha": head_sha, "ref": "loop/org+app-1", "repo": {"full_name": REPO}},
+                                    "base": {"sha": _sha("b"), "ref": "main", "repo": {"full_name": REPO}},
+                                    "title": "Mainline",
+                                    "body": f"Loop: {REPO}#1",
+                                },
+                                headers={"Date": "Fri, 01 Jan 2027 00:00:10 GMT"},
+                            ),
+                            stderr=b"",
+                        )
+                    if method == "GET" and ep.startswith(f"repos/{REPO}/compare/main..."):
+                        return subprocess.CompletedProcess(
+                            list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"status": "diverged", "ahead_by": 1, "behind_by": 1}), stderr=b""
+                        )
+                    raise AssertionError(f"unexpected gh call: {method} {ep}")
+
+                gh = GitHubForge(host="github.com", owner=OWNER, pinned_token="ghp_race", runner=_gh_runner, base_env={}, retry_sleep=lambda _: None)
+                mres = gh.merge_mainline_pr(f"{REPO}#1", repo=REPO, pr_id=f"{REPO}#30", expected_head=head_sha, expected_base_branch="main", merge_method="squash")
+                self.assertFalse(mres.merged)
+                self.assertEqual(mres.merge_state, exp_state)
+                self.assertEqual(gh_puts, [], f"{label} must send ZERO PUT merge requests")
+
+        # 2) GitLab final GET returns diverged_commits_count=1 / need_rebase / checking -> 0 PUTs
+        for label, gl_div, gl_dms, gl_ms, exp_state in (
+            ("gl_diverged", 1, "mergeable", "can_be_merged", "behind"),
+            ("gl_need_rebase", 0, "need_rebase", "can_be_merged", "behind"),
+            ("gl_checking", 1, "checking", "checking", "unknown"),
+        ):
+            with self.subTest(case=label):
+                gl_puts: list[str] = []
+
+                def _gl_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    method, ep, _ = _parse_api_cmd(cmd, kwargs.get("input"))
+                    if method == "PUT":
+                        gl_puts.append(ep)
+                    if method == "GET" and ep == "user":
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", {"username": OWNER}), stderr=b"")
+                    if method == "GET" and ep == "projects/org%2Fapp":
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", {"id": 7, "default_branch": "main"}), stderr=b"")
+                    if method == "GET" and ep == "projects/org%2Fapp/issues/1":
+                        return subprocess.CompletedProcess(
+                            list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", {"iid": 1, "title": "T", "description": "", "state": "opened", "assignees": [{"username": OWNER}], "labels": ["loop"]}), stderr=b""
+                        )
+                    if method == "GET" and ep.startswith("projects/org%2Fapp/issues/1/notes"):
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", []), stderr=b"")
+                    if method == "GET" and ep.split("?", 1)[0] == "projects/org%2Fapp/merge_requests/12":
+                        return subprocess.CompletedProcess(
+                            list(cmd),
+                            0,
+                            stdout=_http_resp(
+                                "HTTP/1.1 200 OK",
+                                {
+                                    "iid": 12,
+                                    "state": "opened",
+                                    "sha": head_sha,
+                                    "source_branch": "loop/org+app-1",
+                                    "target_branch": "main",
+                                    "source_project_id": 7,
+                                    "target_project_id": 7,
+                                    "has_conflicts": False,
+                                    "detailed_merge_status": gl_dms,
+                                    "merge_status": gl_ms,
+                                    "diverged_commits_count": gl_div,
+                                    "web_url": "https://gitlab.example.com/org/app/-/merge_requests/12",
+                                    "title": "Mainline MR",
+                                    "description": f"Loop: {REPO}#1",
+                                },
+                                headers={"Date": "Fri, 01 Jan 2027 00:00:10 GMT"},
+                            ),
+                            stderr=b"",
+                        )
+                    raise AssertionError(f"unexpected gl call: {method} {ep}")
+
+                gl = GitLabForge(host="gitlab.example.com", owner=OWNER, pinned_token="glpat-race", runner=_gl_runner, base_env={}, retry_sleep=lambda _: None)
+                mres = gl.merge_mainline_pr(f"{REPO}#1", repo=REPO, pr_id=f"{REPO}!12", expected_head=head_sha, expected_base_branch="main", merge_method="squash")
+                self.assertFalse(mres.merged)
+                self.assertEqual(mres.merge_state, exp_state)
+                self.assertEqual(gl_puts, [], f"{label} must send ZERO PUT merge requests")
+
+        # 3) Command layer: 202 Accepted without observed new_head emits `同步已受理待回读` (updated_branch=False, rc=3),
+        #    and adapter final-GET behind race clears pending and emits structured guidance preserving `--merge-method`.
+        from xxn_lite_loop.commands_merge import cmd_merge
+        from xxn_lite_loop.forge_merge import make_merge_result
+        from xxn_lite_loop.loop import build_parser
+        from xxn_lite_loop.pr_hydration import MergePendingStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / ".xxn-loop"
+            (home / "roles" / "搭档").mkdir(parents=True, exist_ok=True)
+            wl = JsonlWriteLogStore(home / "write-log.jsonl")
+            ff = FakeForge(root / "ff.json")
+            ref, _, _, ml_pr = _seed_mainline_ready_issue(
+                ff, wl, home, anchor=_sha("cmd-a"), stage_landed=_sha("cmd-s1"), default_head=_sha("cmd-m1"), pr_behind=True,
+            )
+            cfg = {"owner": OWNER, "repos": [REPO]}
+            parser = build_parser()
+            prev_cwd = os.getcwd()
+            os.chdir(home / "roles" / "搭档")
+            try:
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                    with mock.patch.object(
+                        ff,
+                        "update_mainline_pr_branch",
+                        return_value={"updated": False, "accepted": True, "merge_state": "behind", "new_head": "", "message": "HTTP 202 pending"},
+                    ):
+                        buf_202 = io.StringIO()
+                        with redirect_stdout(buf_202):
+                            rc_202 = cmd_merge(
+                                parser.parse_args(["merge", "--mainline", "--update-branch", "--issue", ref, "--repo", REPO, "--pr", ml_pr, "--merge-method", "squash"]),
+                                ff, cfg, write_log=wl,
+                            )
+                    self.assertEqual(rc_202, 3)
+                    p202 = json.loads(buf_202.getvalue())
+                    self.assertEqual(p202["status"], "同步已受理待回读")
+                    self.assertFalse(p202["updated_branch"])
+                    self.assertTrue(p202["accepted"])
+                    self.assertEqual(p202["new_head"], "")
+                    self.assertIn("--merge-method squash", p202["recovery_cmd"])
+
+                    # Flip PR clean for command re-read, simulate adapter final GET returning behind -> pending cleared & guidance emitted
+                    ff.refresh()
+                    for entry in ff.data["repos"][REPO]["extra_prs"]:
+                        if entry.get("pr") == ml_pr:
+                            entry["behind"] = False
+                            entry["merge_state"] = "clean"
+                    ff.save()
+                    with mock.patch.object(
+                        ff,
+                        "merge_mainline_pr",
+                        return_value=make_merge_result("failed", pr_id=ml_pr, repo=REPO, head=_sha("cmd-s1"), base_branch="main", detail="race behind", merge_state="behind"),
+                    ):
+                        buf_race = io.StringIO()
+                        with redirect_stdout(buf_race), self.assertRaises(ValidationError):
+                            cmd_merge(
+                                parser.parse_args(["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", ml_pr, "--merge-method", "squash"]),
+                                ff, cfg, write_log=wl,
+                            )
+                    prace = json.loads(buf_race.getvalue())
+                    self.assertEqual(prace["status"], "主干落后需同步")
+                    self.assertIn("--merge-method squash", prace["update_branch_cmd"])
+                    self.assertIsNone(MergePendingStore().load(ref, f"mainline:{REPO}"))
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_r1_behind_guidance_and_update_branch_preserve_merge_method_squash_on_github(self) -> None:
+        """Generated update_branch_cmd and recovery_cmd MUST preserve `--merge-method squash` so real GitHub PUT uses squash."""
+        import argparse
+        import shlex
+        from xxn_lite_loop.commands_merge import cmd_merge
+        from xxn_lite_loop.loop import build_parser
+
+        anchor = _sha("mm-anchor")
+        s1 = _sha("mm-s1")
+        m1 = _sha("mm-m1-main")
+        h_sync = _sha("mm-h-sync")
+        landed = _sha("mm-landed")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / ".xxn-loop"
+            for role in ("搭档", "调度"):
+                (home / "roles" / role).mkdir(parents=True, exist_ok=True)
+            wl = JsonlWriteLogStore(home / "write-log.jsonl")
+            # Seed comments via FakeForge into a clean list we serve from our mock GitHub server
+            seed_forge = FakeForge(root / "seed.json")
+            ref, baseline, ask_key, _ = _seed_mainline_ready_issue(
+                seed_forge, wl, home, anchor=anchor, stage_landed=s1, default_head=m1, pr_behind=True,
+            )
+            enc_bl = quote(baseline, safe="")
+            seed_issue = seed_forge.get_issue(ref)
+            gh_comments = [
+                {"id": c["id"], "body": c["body"], "user": {"login": c["author"]}, "created_at": c["created_at"]}
+                for c in seed_issue["comments"]
+            ]
+
+            state: dict[str, Any] = {
+                "pr_head": s1,
+                "pr_mergeable": True,
+                "pr_mergeable_state": "behind",
+                "pr_merged": False,
+                "pr_merged_at": None,
+                "pr_merge_commit_sha": None,
+                "merge_put_bodies": [],
+                "next_cid": 900,
+            }
+
+            def _gh_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                method, ep, body = _parse_api_cmd(cmd, kwargs.get("input"))
+                if method == "GET" and ep == "user":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"login": OWNER}), stderr=b"")
+                if method == "GET" and ep == f"repos/{REPO}":
+                    # Repo allows BOTH merge and squash (and repos_config does NOT lock merge_method)
+                    return subprocess.CompletedProcess(
+                        list(cmd),
+                        0,
+                        stdout=_http_resp("HTTP/2.0 200 OK", {"default_branch": "main", "allow_merge_commit": True, "allow_squash_merge": True}),
+                        stderr=b"",
+                    )
+                if method == "GET" and ep == f"repos/{REPO}/issues/1":
+                    return subprocess.CompletedProcess(
+                        list(cmd),
+                        0,
+                        stdout=_http_resp(
+                            "HTTP/2.0 200 OK",
+                            {
+                                "number": 1,
+                                "title": seed_issue["title"],
+                                "body": seed_issue["body"],
+                                "state": "open",
+                                "assignees": [{"login": OWNER}],
+                                "labels": [{"name": lb} for lb in seed_issue["labels"]],
+                            },
+                        ),
+                        stderr=b"",
+                    )
+                if method == "GET" and ep.startswith(f"repos/{REPO}/issues/1/comments"):
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", gh_comments), stderr=b"")
+                if method == "POST" and ep == f"repos/{REPO}/issues/1/comments":
+                    state["next_cid"] += 1
+                    cid = state["next_cid"]
+                    rec = {"id": cid, "body": body["body"], "user": {"login": OWNER}, "created_at": "2026-01-01T01:00:00Z"}
+                    gh_comments.append(rec)
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 201 Created", rec), stderr=b"")
+                if method == "POST" and ep == "graphql":
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"data": {"repository": {"pr_30": {"mergeQueueEntry": None}}}}), stderr=b""
+                    )
+                if method == "GET" and ep == f"repos/{REPO}/pulls/10":
+                    return subprocess.CompletedProcess(
+                        list(cmd),
+                        0,
+                        stdout=_http_resp(
+                            "HTTP/2.0 200 OK",
+                            {
+                                "number": 10,
+                                "state": "closed",
+                                "merged": True,
+                                "merged_at": "2026-01-01T00:08:00Z",
+                                "merge_commit_sha": s1,
+                                "head": {"sha": s1, "ref": "loopwork/org+app-1-3.1-r1", "repo": {"full_name": REPO}},
+                                "base": {"sha": anchor, "ref": baseline, "repo": {"full_name": REPO}},
+                            },
+                        ),
+                        stderr=b"",
+                    )
+                if method == "GET" and ep == f"repos/{REPO}/pulls/30":
+                    return subprocess.CompletedProcess(
+                        list(cmd),
+                        0,
+                        stdout=_http_resp(
+                            "HTTP/2.0 200 OK",
+                            {
+                                "number": 30,
+                                "state": "closed" if state["pr_merged"] else "open",
+                                "merged": state["pr_merged"],
+                                "merged_at": state["pr_merged_at"],
+                                "merge_commit_sha": state["pr_merge_commit_sha"],
+                                "draft": False,
+                                "mergeable": state["pr_mergeable"],
+                                "mergeable_state": state["pr_mergeable_state"],
+                                "head": {"sha": state["pr_head"], "ref": baseline, "repo": {"full_name": REPO}},
+                                "base": {"sha": m1, "ref": "main", "repo": {"full_name": REPO}},
+                                "title": f"[Loop] 合并主分支：{seed_issue['title']} ({ref})",
+                                "body": f"Loop: {ref}",
+                            },
+                            headers={"Date": "Fri, 01 Jan 2027 00:00:10 GMT"},
+                        ),
+                        stderr=b"",
+                    )
+                if method == "GET" and ep.startswith(f"repos/{REPO}/pulls?"):
+                    if "state=open" in ep and not state["pr_merged"]:
+                        items = [
+                            {
+                                "number": 30,
+                                "state": "open",
+                                "merged": False,
+                                "draft": False,
+                                "mergeable": state["pr_mergeable"],
+                                "mergeable_state": state["pr_mergeable_state"],
+                                "head": {"sha": state["pr_head"], "ref": baseline, "repo": {"full_name": REPO}},
+                                "base": {"sha": m1, "ref": "main", "repo": {"full_name": REPO}},
+                                "title": f"[Loop] 合并主分支：{seed_issue['title']} ({ref})",
+                                "body": f"Loop: {ref}",
+                            }
+                        ]
+                    elif "state=closed" in ep or "state=all" in ep:
+                        items = [
+                            {
+                                "number": 10,
+                                "state": "closed",
+                                "merged": True,
+                                "merged_at": "2026-01-01T00:08:00Z",
+                                "merge_commit_sha": s1,
+                                "head": {"sha": s1, "ref": "loopwork/org+app-1-3.1-r1", "repo": {"full_name": REPO}},
+                                "base": {"sha": anchor, "ref": baseline, "repo": {"full_name": REPO}},
+                            }
+                        ]
+                    else:
+                        items = []
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", items), stderr=b"")
+                if method == "GET" and ep == f"repos/{REPO}/branches/{enc_bl}":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"commit": {"sha": state["pr_head"]}, "protected": False}), stderr=b"")
+                if method == "GET" and ep == f"repos/{REPO}/branches/main":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"commit": {"sha": m1}, "protected": False}), stderr=b"")
+                if method == "GET" and ep == f"repos/{REPO}/rules/branches/main":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", []), stderr=b"")
+                if method == "GET" and ep.startswith(f"repos/{REPO}/commits/{h_sync}/check-runs"):
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"check_runs": [{"name": "CI", "status": "completed", "conclusion": "success", "head_sha": h_sync}]}), stderr=b""
+                    )
+                if method == "GET" and ep.startswith(f"repos/{REPO}/commits/{h_sync}/statuses"):
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", []), stderr=b"")
+                if method == "GET" and ep == f"repos/{REPO}/commits/{h_sync}":
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"sha": h_sync, "parents": [{"sha": s1}, {"sha": m1}]}), stderr=b""
+                    )
+                if method == "PUT" and ep == f"repos/{REPO}/pulls/30/update-branch":
+                    state["pr_head"] = h_sync
+                    state["pr_mergeable_state"] = "clean"
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 202 Accepted", {"message": "Updating pull request branch."}), stderr=b""
+                    )
+                if method == "PUT" and ep == f"repos/{REPO}/pulls/30/merge":
+                    state["merge_put_bodies"].append(body)
+                    state["pr_merged"] = True
+                    state["pr_merged_at"] = "2027-01-01T00:00:12Z"
+                    state["pr_merge_commit_sha"] = landed
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"merged": True, "sha": landed, "message": "Pull Request successfully merged"}), stderr=b""
+                    )
+                if method == "GET" and ep == f"repos/{REPO}/compare/{anchor}...{enc_bl}":
+                    commits = [{"sha": s1, "parents": [{"sha": anchor}]}]
+                    if state["pr_head"] == h_sync:
+                        commits.extend([{"sha": m1, "parents": [{"sha": anchor}]}, {"sha": h_sync, "parents": [{"sha": s1}, {"sha": m1}]}])
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"status": "ahead", "total_commits": len(commits), "commits": commits}), stderr=b""
+                    )
+                if method == "GET" and ep.startswith(f"repos/{REPO}/commits/") and "/pulls" in ep:
+                    csha = ep.split("/commits/", 1)[1].split("/pulls", 1)[0]
+                    pr_list = (
+                        [{"number": 10, "merged_at": "2026-01-01T00:08:00Z", "base": {"ref": baseline, "repo": {"full_name": REPO}}, "head": {"ref": "loopwork/org+app-1-3.1-r1", "repo": {"full_name": REPO}}}]
+                        if csha == s1
+                        else []
+                    )
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", pr_list), stderr=b"")
+                if method == "GET" and ep.startswith(f"repos/{REPO}/compare/main..."):
+                    tsha = ep.split("...", 1)[1]
+                    if tsha == m1:
+                        payload = {"status": "identical", "ahead_by": 0, "total_commits": 0, "commits": []}
+                    elif tsha == anchor:
+                        payload = {"status": "behind", "ahead_by": 0, "total_commits": 0, "commits": []}
+                    else:
+                        payload = {"status": "diverged", "ahead_by": 1, "total_commits": 1, "commits": [{"sha": tsha}]}
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", payload), stderr=b"")
+                if method == "GET" and ep.startswith(f"repos/{REPO}/compare/"):
+                    spec = ep.split("/compare/", 1)[1].split("?", 1)[0]
+                    if spec == f"{s1}...{m1}":
+                        payload = {"status": "diverged", "total_commits": 1, "commits": [{"sha": m1}], "merge_base_commit": {"sha": anchor}, "files": []}
+                    elif spec == f"{m1}...{s1}":
+                        payload = {"status": "diverged", "total_commits": 1, "commits": [{"sha": s1}], "merge_base_commit": {"sha": anchor}, "files": []}
+                    elif spec == f"{s1}...{h_sync}":
+                        payload = {"status": "ahead", "total_commits": 1, "commits": [{"sha": h_sync}], "merge_base_commit": {"sha": s1}, "files": []}
+                    elif spec == f"{m1}...{h_sync}":
+                        payload = {"status": "ahead", "total_commits": 1, "commits": [{"sha": h_sync}], "merge_base_commit": {"sha": m1}, "files": []}
+                    else:
+                        payload = {"status": "ahead", "total_commits": 1, "commits": [{"sha": h_sync}], "merge_base_commit": {"sha": anchor}, "files": []}
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", payload), stderr=b""
+                    )
+                if method == "PATCH" and ep == f"repos/{REPO}/issues/1":
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"number": 1, "title": seed_issue["title"], "body": body.get("body", ""), "state": "open", "assignees": [{"login": OWNER}], "labels": []}), stderr=b""
+                    )
+                if method == "POST" and ep == f"repos/{REPO}/issues/1/labels":
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", [{"name": lb} for lb in (body or {}).get("labels", [])]), stderr=b""
+                    )
+                if method == "DELETE" and ep.startswith(f"repos/{REPO}/issues/1/labels/"):
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 204 No Content", None), stderr=b""
+                    )
+                if method == "PATCH" and ep.startswith(f"repos/{REPO}/issues/comments/"):
+                    cid = int(ep.rsplit("/", 1)[1])
+                    return subprocess.CompletedProcess(
+                        list(cmd), 0, stdout=_http_resp("HTTP/2.0 200 OK", {"id": cid, "body": (body or {}).get("body", ""), "user": {"login": OWNER}, "created_at": "2026-01-01T01:00:00Z"}), stderr=b""
+                    )
+                raise AssertionError(f"unexpected gh call: {method} {ep}")
+
+            gh = GitHubForge(host="github.com", owner=OWNER, pinned_token="ghp_sq", runner=_gh_runner, base_env={}, retry_sleep=lambda _: None)
+            cfg = {"owner": OWNER, "repos": [REPO]}
+            parser = build_parser()
+            prev_cwd = os.getcwd()
+            os.chdir(home / "roles" / "搭档")
+            try:
+                with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                    # Step 1: initial merge --mainline --merge-method squash hits behind -> update_branch_cmd preserves --merge-method squash!
+                    buf1 = io.StringIO()
+                    with redirect_stdout(buf1), self.assertRaises(ValidationError):
+                        cmd_merge(
+                            parser.parse_args(["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", f"{REPO}#30", "--merge-method", "squash"]),
+                            gh, cfg, write_log=wl,
+                        )
+                    p1 = json.loads(buf1.getvalue())
+                    upd_cmd = p1["update_branch_cmd"]
+                    self.assertIn("--merge-method squash", upd_cmd)
+
+                    # Step 2: execute generated update_branch_cmd verbatim -> recovery_cmd preserves --merge-method squash!
+                    buf2 = io.StringIO()
+                    upd_argv = shlex.split(upd_cmd)[1:]  # strip leading "loop"
+                    with redirect_stdout(buf2):
+                        rc2 = cmd_merge(parser.parse_args(upd_argv), gh, cfg, write_log=wl)
+                    self.assertEqual(rc2, 3)
+                    p2 = json.loads(buf2.getvalue())
+                    self.assertTrue(p2["updated_branch"])
+                    self.assertEqual(p2["new_head"], h_sync)
+                    rec_cmd = p2["recovery_cmd"]
+                    self.assertIn("--merge-method squash", rec_cmd)
+
+                    # Step 3: execute generated reask_cmd verbatim & confirm new head h_sync
+                    from xxn_lite_loop.commands_partner import cmd_reask
+
+                    reask_buf = io.StringIO()
+                    reask_argv = shlex.split(p2["reask_cmd"])[1:]
+                    with redirect_stdout(reask_buf):
+                        rc_rk = cmd_reask(parser.parse_args(reask_argv), gh, cfg, write_log=wl)
+                    self.assertEqual(rc_rk, 0)
+                    ask2_key = json.loads(reask_buf.getvalue())["key"]
+                    cf2_rec = {
+                        "v": 1,
+                        "key": f"confirm:{ask2_key}",
+                        "kind": "confirm",
+                        "by": "用户",
+                        "stage": "5",
+                        "attempt": 1,
+                        "refs": [ask2_key],
+                        "at": "2026-01-01T00:16:00Z",
+                        "decision": "同意",
+                        "delegate_merge": True,
+                        "targets": {REPO: {"base_branch": "main", "head": h_sync}},
+                    }
+                    c_cf = gh.add_comment(
+                        ref,
+                        render_record_comment("Mainline Loop Demo", cf2_rec, "批准"),
+                        author=OWNER,
+                    )
+                    wl.append(ref, c_cf, cf2_rec)
+
+                    # Step 4: execute generated recovery_cmd verbatim -> real GitHub PUT body MUST use merge_method="squash"!
+                    buf4 = io.StringIO()
+                    rec_argv = shlex.split(rec_cmd)[1:]
+                    with redirect_stdout(buf4):
+                        rc4 = cmd_merge(parser.parse_args(rec_argv), gh, cfg, write_log=wl)
+                    self.assertEqual(rc4, 0)
+                    self.assertEqual(len(state["merge_put_bodies"]), 1)
+                    self.assertEqual(state["merge_put_bodies"][0]["merge_method"], "squash")
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_r1_fake_baseline_integrity_rejects_fork_and_cross_repo_fix_pr_witness(self) -> None:
+        """FakeForge 3.修 ancestor exemption must NEVER accept fork or cross-repo PRs as verified same-repo witnesses."""
+        from xxn_lite_loop.baseline_probe import inspect_fake_baseline_integrity
+
+        anchor = _sha("fk-anchor")
+        s1 = _sha("fk-s1")
+        u_main = _sha("fk-u-main")
+        f_fix = _sha("fk-f-fix")
+        v_merge = _sha("fk-v-merge")
+        baseline = "loop/org+app-7"
+
+        def _build_data(*, pr_is_fork: bool, pr_same_repo: bool, pr_repo: str, commit_with_merged_pr: bool) -> dict[str, Any]:
+            commits = [
+                {"sha": s1, "merged_pr": f"{REPO}#10", "base_branch": baseline, "via_pr": True, "parents": [anchor]},
+                {"sha": u_main, "parents": [anchor]},
+                {"sha": f_fix, "parents": [s1, u_main]},
+                (
+                    {"sha": v_merge, "merged_pr": f"{pr_repo}#15", "base_branch": baseline, "via_pr": True, "parents": [s1, f_fix]}
+                    if commit_with_merged_pr
+                    else {"sha": v_merge, "parents": [s1, f_fix]}
+                ),
+            ]
+            return {
+                "repos": {
+                    REPO: {
+                        "default_branch": "main",
+                        "default_branch_head": u_main,
+                        "default_branch_commits": [anchor, u_main],
+                        "branch_heads": {"main": u_main, baseline: v_merge},
+                        "ancestry": {
+                            s1: [anchor],
+                            u_main: [anchor],
+                            f_fix: [s1, u_main],
+                            v_merge: [s1, f_fix],
+                        },
+                        "extra_prs": [
+                            {
+                                "pr": f"{pr_repo}#15",
+                                "repo": pr_repo,
+                                "state": "merged",
+                                "merged": True,
+                                "is_fork": pr_is_fork,
+                                "same_repo": pr_same_repo,
+                                "head": f_fix,
+                                "merge_commit_sha": v_merge,
+                                "landed_sha": v_merge,
+                                "base_branch": baseline,
+                            }
+                        ],
+                        "baselines": {
+                            baseline: {
+                                "anchor_sha": anchor,
+                                "tip": v_merge,
+                                "head": v_merge,
+                                "commits": commits,
+                            }
+                        },
+                    }
+                }
+            }
+
+        # Positive: genuine same-repo merged PR witness -> ok
+        ok_res = inspect_fake_baseline_integrity(
+            _build_data(pr_is_fork=False, pr_same_repo=True, pr_repo=REPO, commit_with_merged_pr=False),
+            REPO, baseline, anchor_sha=anchor, expected_landed_commits=(s1, v_merge), require_anchor=True,
+        )
+        self.assertEqual(ok_res["status"], "ok", ok_res)
+        self.assertEqual(ok_res["unlinked_commits"], [])
+
+        # Negative A: fork PR (both without and with contradictory commit merged_pr/via_pr) -> mismatch!
+        for with_flag in (False, True):
+            with self.subTest(fork_with_commit_flag=with_flag):
+                bad_fork = inspect_fake_baseline_integrity(
+                    _build_data(pr_is_fork=True, pr_same_repo=False, pr_repo=REPO, commit_with_merged_pr=with_flag),
+                    REPO, baseline, anchor_sha=anchor, expected_landed_commits=(s1, v_merge), require_anchor=True,
+                )
+                self.assertEqual(bad_fork["status"], "mismatch", bad_fork)
+                self.assertTrue(len(bad_fork["unlinked_commits"]) > 0, bad_fork)
+
+        # Negative B: cross-repo PR -> mismatch!
+        for with_flag in (False, True):
+            with self.subTest(cross_repo_with_commit_flag=with_flag):
+                bad_cross = inspect_fake_baseline_integrity(
+                    _build_data(pr_is_fork=False, pr_same_repo=False, pr_repo="other/app", commit_with_merged_pr=with_flag),
+                    REPO, baseline, anchor_sha=anchor, expected_landed_commits=(s1, v_merge), require_anchor=True,
+                )
+                self.assertEqual(bad_cross["status"], "mismatch", bad_cross)
+                self.assertTrue(len(bad_cross["unlinked_commits"]) > 0, bad_cross)
 
 
 if __name__ == "__main__":

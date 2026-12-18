@@ -23,6 +23,7 @@ from .forge_http import (
 )
 from .forge_merge import (
     assert_final_get_after_critical_second,
+    classify_mainline_pr_merge_state,
     classify_merge_rejection,
     decode_get_json_response,
     extract_error_message,
@@ -194,14 +195,13 @@ def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
     raw_div = raw_mr.get("diverged_commits_count")
     diverged_count = raw_div if (isinstance(raw_div, int) and not isinstance(raw_div, bool) and raw_div >= 0) else 0
     conflict = bool(raw_mr.get("has_conflicts") is True or dms == "conflict")
-    behind = bool((not conflict) and (dms == "need_rebase" or diverged_count > 0))
     is_checking = (
         state == "open"
         and not conflict
-        and not behind
         and (ms in _CHECKING_MERGE_STATUSES or dms in _CHECKING_DETAILED_STATUSES)
     )
-    merge_state = "conflict" if conflict else ("behind" if behind else ("unknown" if is_checking else "clean"))
+    behind = bool((not conflict) and (not is_checking) and (dms == "need_rebase" or diverged_count > 0))
+    merge_state = "conflict" if conflict else ("unknown" if is_checking else ("behind" if behind else "clean"))
     out: dict[str, Any] = {
         "repo": repo, "pr": f"{repo}!{iid_int}", "head": str(raw_mr.get("sha") or "") or diff_head,
         "head_branch": str(raw_mr.get("source_branch") or ""), "base_branch": str(raw_mr.get("target_branch") or ""),
@@ -699,10 +699,11 @@ class GitLabForge:
                 resp = self._client.request(
                     "GET", mr_ep,
                     before_retry=before_retry, pinned_token_override=token_provider,
+                    expected_json_type=Mapping,
                 )
             else:
                 resp = self._client.request(
-                    "GET", mr_ep, before_retry=before_retry
+                    "GET", mr_ep, before_retry=before_retry, expected_json_type=Mapping,
                 )
             if resp.status == 404:
                 return None, resp.headers
@@ -1128,7 +1129,7 @@ class GitLabForge:
 
     def _probe_server_date_for_mr(self, repo: str, iid: int) -> tuple[int | None, bool]:
         enc = _encode_project(repo)
-        resp = self._client.request("GET", f"projects/{enc}/merge_requests/{iid}")
+        resp = self._client.request("GET", f"projects/{enc}/merge_requests/{iid}", expected_json_type=Mapping)
         if resp.status == 404:
             return parse_server_date_second(resp.headers), False
         raw, headers = decode_get_json_response(
@@ -1387,8 +1388,6 @@ class GitLabForge:
             return _res("base_mismatch", f"MR target_branch {actual_base!r} != {expected_base_branch!r}", head=actual_head, base=actual_base)
         if actual_head != expected_head:
             return _res("head_mismatch", f"MR sha {actual_head!r} != {expected_head!r}", head=actual_head, base=actual_base)
-        if pr["conflict"]:
-            return _res("conflict", "MR has merge conflicts", head=actual_head, base=actual_base)
         if pr["draft"]:
             return _res("failed", "MR is draft/WIP", head=actual_head, base=actual_base)
         if dms == "merge_train_must_be_used":
@@ -1398,6 +1397,24 @@ class GitLabForge:
         hit_ac = find_pr_auto_close_match(str(pr.get("title") or "")) or find_pr_auto_close_match(str(pr.get("body") or ""))
         if hit_ac is not None:
             return _res("failed", f"MR 标题/正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干", head=actual_head, base=actual_base)
+        final_merge_state, final_conflict_files = classify_mainline_pr_merge_state(pr)
+        if final_merge_state == "conflict":
+            return make_merge_result(
+                "conflict", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail="MR has merge conflicts", merge_state="conflict", conflict_files=final_conflict_files,
+            )
+        if final_merge_state == "behind":
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 MR {pr_id} 落后于默认主干 {expected_base_branch}（merge_state=behind），禁止发送合并请求",
+                merge_state="behind",
+            )
+        if final_merge_state == "unknown":
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 MR {pr_id} 可合并状态仍在平台异步计算中（merge_state=unknown），禁止发送合并请求",
+                merge_state="unknown",
+            )
 
         enc = _encode_project(repo)
         put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))

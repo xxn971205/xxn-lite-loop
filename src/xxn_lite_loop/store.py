@@ -17,6 +17,7 @@ from .forge import (
     validate_baseline_branch, validate_create_mainline_pr_args, validate_create_pr_args,
 )
 from .forge_http import is_loop_label
+from .forge_merge import classify_mainline_pr_merge_state, make_merge_result
 
 _OPTIONAL_PR_FLAGS = (
     "merge_no_effect", "close_fail", "lookup_fail",
@@ -774,9 +775,29 @@ class FakeForge:
             raise ForgeConflictError(f"PR {pr_id} base_branch mismatch")
         if str(pr_entry.get("head") or "") != clean_head:
             raise ForgeConflictError(f"PR {pr_id} head {pr_entry.get('head')!r} != {clean_head!r}")
-        if pr_entry.get("conflict") is True or pr_entry.get("merge_state") == "conflict":
+        if pr_entry.get("draft") is True:
+            raise ForgeConflictError(f"PR {pr_id} is draft")
+        if pr_entry.get("auto_merge") is True or pr_entry.get("queued") is True or pr_entry.get("merge_queued") is True:
+            raise ForgeConflictError(f"PR {pr_id} has auto_merge or merge queue enabled")
+        hit_ac = find_pr_auto_close_match(str(pr_entry.get("title") or "")) or find_pr_auto_close_match(str(pr_entry.get("body") or ""))
+        if hit_ac is not None:
+            raise ForgeConflictError(f"PR {pr_id} title/body contains auto-close keyword {hit_ac!r}")
+        cur_state, _ = classify_mainline_pr_merge_state(pr_entry)
+        if cur_state == "conflict":
             raise ForgeConflictError(f"PR {pr_id} has merge conflicts")
-        if pr_entry.get("behind") is not True and pr_entry.get("merge_state") != "behind":
+        if cur_state == "unknown":
+            return {
+                "updated": False,
+                "accepted": False,
+                "merge_state": "unknown",
+                "repo": repo,
+                "pr": pr_id,
+                "previous_head": clean_head,
+                "new_head": "",
+                "base_branch": clean_base,
+                "message": f"PR {pr_id} mergeability is unknown",
+            }
+        if cur_state != "behind":
             raise ForgeConflictError(f"PR {pr_id} is not behind {clean_base}")
 
         ml_cfg = repo_obj.get("mainline") if isinstance(repo_obj.get("mainline"), dict) else {}
@@ -862,6 +883,8 @@ class FakeForge:
             raise _build_fault_error(fault)
         return {
             "updated": True,
+            "accepted": True,
+            "merge_state": "behind",
             "repo": repo,
             "pr": pr_id,
             "previous_head": clean_head,
@@ -948,8 +971,6 @@ class FakeForge:
             return _res("base_mismatch", f"PR base_branch {actual_base!r} != {expected_base_branch!r}", head=actual_head, base=actual_base)
         if actual_head != expected_head:
             return _res("head_mismatch", f"PR head {actual_head!r} != {expected_head!r}", head=actual_head, base=actual_base)
-        if pr_entry.get("conflict"):
-            return _res("conflict", "PR has merge conflicts", head=actual_head, base=actual_base)
         if pr_entry.get("draft") or pr_entry.get("altered"):
             return _res("failed", "PR is draft or altered", head=actual_head, base=actual_base)
         if pr_entry.get("merge_rejected_queue"):
@@ -959,6 +980,24 @@ class FakeForge:
         hit_ac = find_pr_auto_close_match(str(pr_entry.get("title") or "")) or find_pr_auto_close_match(str(pr_entry.get("body") or ""))
         if hit_ac is not None:
             return _res("failed", f"PR 标题/正文包含自动关单关键词 {hit_ac!r}", head=actual_head, base=actual_base)
+        final_state, final_cf = classify_mainline_pr_merge_state(pr_entry)
+        if final_state == "conflict":
+            return make_merge_result(
+                "conflict", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail="PR has merge conflicts", merge_state="conflict", conflict_files=final_cf,
+            )
+        if final_state == "behind":
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 PR {pr_id} 落后于默认主干 {expected_base_branch}（merge_state=behind），禁止发送合并请求",
+                merge_state="behind",
+            )
+        if final_state == "unknown":
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 PR {pr_id} 可合并状态仍在平台异步计算中（merge_state=unknown），禁止发送合并请求",
+                merge_state="unknown",
+            )
 
         merged_ts = str(pr_entry.get("merge_timestamp_override") or now_iso())
         landed = str(pr_entry.get("merge_landed_sha_override") or "")

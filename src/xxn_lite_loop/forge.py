@@ -328,6 +328,8 @@ class MergeResult:
     baseline_tip_sha: str = ""
     merge_method: str = ""
     merged_at: str = ""
+    merge_state: str = ""
+    conflict_files: tuple[str, ...] = ()
 
 
 ClosePrStatus = Literal["closed", "already_closed", "already_merged", "not_found"]

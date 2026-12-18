@@ -35,7 +35,7 @@ from .forge import (
     pr_identity,
 )
 from .forge_http import PlatformKind
-from .forge_merge import lookup_repo_config, resolve_merge_method_policy
+from .forge_merge import classify_mainline_pr_merge_state, lookup_repo_config, resolve_merge_method_policy
 from .forge_remote import _infer_forge_from_host
 from .pr_hydration import (
     _parse_iso_with_precision,
@@ -316,34 +316,23 @@ def _lookup_pr_by_id(forge: Any, issue_ref: str, ml_ua_key: str, repo: str, pr_i
     return None
 
 
-def _classify_mainline_pr_merge_state(pr: Mapping[str, Any]) -> tuple[str, list[str]]:
-    """Classify single-PR detail mergeability into `('conflict'|'behind'|'unknown'|'clean', conflict_files)`."""
-    raw_cf = pr.get("conflict_files")
-    conflict_files = (
-        [str(f).strip() for f in raw_cf if isinstance(f, str) and f.strip()]
-        if isinstance(raw_cf, list)
-        else []
-    )
-    explicit_state = str(pr.get("merge_state") or "").strip().lower()
-    mergeable_state = str(pr.get("mergeable_state") or "").strip().lower()
-    if (
-        pr.get("conflict") is True
-        or explicit_state == "conflict"
-        or pr.get("mergeable") is False
-        or mergeable_state == "dirty"
-    ):
-        return "conflict", conflict_files
-    if (
-        pr.get("behind") is True
-        or explicit_state == "behind"
-        or mergeable_state == "behind"
-    ):
-        return "behind", []
-    if explicit_state == "unknown" or (
-        pr.get("state") == "open" and "mergeable" in pr and pr.get("mergeable") is None
-    ):
-        return "unknown", []
-    return "clean", []
+def _build_mainline_merge_cmd(
+    issue_ref: str,
+    target_repo: str,
+    *,
+    pr_id: str | None = None,
+    update_branch: bool = False,
+    merge_method: str | None = None,
+) -> str:
+    parts = ["loop", "merge", "--mainline"]
+    if update_branch:
+        parts.append("--update-branch")
+    parts.extend(["--issue", issue_ref, "--repo", target_repo])
+    if pr_id:
+        parts.extend(["--pr", pr_id])
+    if merge_method:
+        parts.extend(["--merge-method", merge_method])
+    return " ".join(parts)
 
 
 def _format_conflict_guidance(
@@ -371,8 +360,11 @@ def _format_behind_guidance(
     target_base: str,
     *,
     is_gitlab: bool,
+    merge_method: str | None = None,
 ) -> tuple[str, str]:
-    update_cmd = f"loop merge --mainline --update-branch --issue {issue_ref} --repo {target_repo} --pr {pr_id}"
+    update_cmd = _build_mainline_merge_cmd(
+        issue_ref, target_repo, pr_id=pr_id, update_branch=True, merge_method=merge_method,
+    )
     if is_gitlab:
         return (
             update_cmd,
@@ -802,6 +794,110 @@ def cmd_merge_mainline(
             target_platform is None and existing_pr is not None and "!" in str(existing_pr.get("pr") or "")
         )
 
+        def _handle_nonclean_merge_state(
+            merge_state: str,
+            conflict_files: list[str],
+            *,
+            pr_id_str: str,
+            recovery_cmd: str,
+            done_steps: list[str],
+            unknown_detail: str,
+            allow_behind: bool = False,
+        ) -> int | None:
+            if merge_state == "conflict":
+                guidance = _format_conflict_guidance(
+                    issue_ref, target_repo, pr_id_str, target_base, baseline_branch, conflict_files
+                )
+                if done_steps:
+                    raise CommitStageError(
+                        guidance,
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        recovery=recovery_cmd,
+                        details={
+                            "completed_steps": done_steps,
+                            "pr": pr_id_str,
+                            "merge_state": "conflict",
+                            "conflict_files": conflict_files,
+                        },
+                    )
+                _emit(
+                    {
+                        "status": "合并冲突",
+                        "merged": False,
+                        "merge_state": "conflict",
+                        "conflict": True,
+                        "behind": False,
+                        "conflict_files": conflict_files,
+                        "pr": pr_id_str,
+                        "repo": target_repo,
+                        "head": target_head,
+                        "base_branch": target_base,
+                        "guidance": guidance,
+                        "completed_steps": [],
+                    }
+                )
+                raise ValidationError(guidance)
+            if merge_state == "behind" and not allow_behind:
+                upd_cmd, guidance = _format_behind_guidance(
+                    issue_ref,
+                    target_repo,
+                    pr_id_str,
+                    target_base,
+                    is_gitlab=is_gitlab_target,
+                    merge_method=resolved_merge_method,
+                )
+                if done_steps:
+                    raise CommitStageError(
+                        guidance,
+                        exit_code=4,
+                        stage="B",
+                        issue_ref=issue_ref,
+                        recovery=upd_cmd,
+                        details={
+                            "completed_steps": done_steps,
+                            "pr": pr_id_str,
+                            "merge_state": "behind",
+                            "update_branch_cmd": upd_cmd,
+                        },
+                    )
+                _emit(
+                    {
+                        "status": "主干落后需同步",
+                        "merged": False,
+                        "merge_state": "behind",
+                        "conflict": False,
+                        "behind": True,
+                        "pr": pr_id_str,
+                        "repo": target_repo,
+                        "head": target_head,
+                        "base_branch": target_base,
+                        "update_branch_cmd": upd_cmd,
+                        "guidance": guidance,
+                        "completed_steps": [],
+                    }
+                )
+                raise ValidationError(guidance)
+            if merge_state == "unknown":
+                _emit(
+                    {
+                        "status": "待重试",
+                        "merged": False,
+                        "retryable": True,
+                        "merge_state": "unknown",
+                        "pr": pr_id_str,
+                        "repo": target_repo,
+                        "head": target_head,
+                        "base_branch": target_base,
+                        "detail": unknown_detail,
+                        "recovery_cmd": recovery_cmd,
+                        "completed_steps": done_steps,
+                    }
+                )
+                return 3
+            return None
+
         if update_branch:
             if existing_pr is None:
                 raise ValidationError(
@@ -812,46 +908,21 @@ def cmd_merge_mainline(
             state_err = _check_pr_not_blocked_state(existing_pr, pr_id=ex_pr_id, check_conflict=False)
             if state_err is not None:
                 raise ValidationError(state_err)
-            merge_state, conflict_files = _classify_mainline_pr_merge_state(existing_pr)
-            if merge_state == "conflict":
-                guidance = _format_conflict_guidance(
-                    issue_ref, target_repo, ex_pr_id, target_base, baseline_branch, conflict_files
-                )
-                _emit(
-                    {
-                        "status": "合并冲突",
-                        "merged": False,
-                        "merge_state": "conflict",
-                        "conflict": True,
-                        "behind": False,
-                        "conflict_files": conflict_files,
-                        "pr": ex_pr_id,
-                        "repo": target_repo,
-                        "head": target_head,
-                        "base_branch": target_base,
-                        "guidance": guidance,
-                        "completed_steps": [],
-                    }
-                )
-                raise ValidationError(guidance)
-            if merge_state == "unknown":
-                rec_cmd_unk = f"loop merge --mainline --update-branch --issue {issue_ref} --repo {target_repo} --pr {ex_pr_id}"
-                _emit(
-                    {
-                        "status": "待重试",
-                        "merged": False,
-                        "retryable": True,
-                        "merge_state": "unknown",
-                        "pr": ex_pr_id,
-                        "repo": target_repo,
-                        "head": target_head,
-                        "base_branch": target_base,
-                        "detail": f"主干 PR {ex_pr_id} 可合并状态仍在平台异步计算中（merge_state=unknown），请稍后重试",
-                        "recovery_cmd": rec_cmd_unk,
-                        "completed_steps": [],
-                    }
-                )
-                return 3
+            rec_cmd_upd = _build_mainline_merge_cmd(
+                issue_ref, target_repo, pr_id=ex_pr_id, update_branch=True, merge_method=resolved_merge_method,
+            )
+            merge_state, conflict_files = classify_mainline_pr_merge_state(existing_pr)
+            rc_upd_pre = _handle_nonclean_merge_state(
+                merge_state,
+                conflict_files,
+                pr_id_str=ex_pr_id,
+                recovery_cmd=rec_cmd_upd,
+                done_steps=[],
+                unknown_detail=f"主干 PR {ex_pr_id} 可合并状态仍在平台异步计算中（merge_state=unknown），请稍后重试",
+                allow_behind=True,
+            )
+            if rc_upd_pre is not None:
+                return rc_upd_pre
             if merge_state != "behind":
                 raise ValidationError(
                     f"主干 PR {ex_pr_id} 当前状态为 merge_state={merge_state!r}（未落后于 {target_base}），"
@@ -868,28 +939,76 @@ def cmd_merge_mainline(
                 if exc.code == "unsupported_update_branch":
                     raise ValidationError(str(exc)) from exc
                 raise
-            new_head = str((upd or {}).get("new_head") or "").strip()
+            upd_dict = upd if isinstance(upd, Mapping) else {}
+            upd_state = str(upd_dict.get("merge_state") or "").strip().lower()
+            upd_accepted = bool(upd_dict.get("accepted"))
+            if upd_state == "unknown" and not upd_accepted:
+                _emit(
+                    {
+                        "status": "待重试",
+                        "merged": False,
+                        "updated_branch": False,
+                        "accepted": False,
+                        "retryable": True,
+                        "merge_state": "unknown",
+                        "pr": ex_pr_id,
+                        "repo": target_repo,
+                        "head": target_head,
+                        "base_branch": target_base,
+                        "detail": str(upd_dict.get("message") or f"主干 PR {ex_pr_id} 写前可合并状态仍在平台计算中（merge_state=unknown），未发送 update-branch"),
+                        "recovery_cmd": rec_cmd_upd,
+                        "completed_steps": [],
+                    }
+                )
+                return 3
+            new_head = str(upd_dict.get("new_head") or "").strip()
             reask_cmd = f"loop reask --ask {issue_ref}:{ask_rec['key']}"
-            rec_cmd_after = f"loop merge --mainline --issue {issue_ref} --repo {target_repo} --pr {ex_pr_id}"
+            rec_cmd_after = _build_mainline_merge_cmd(
+                issue_ref, target_repo, pr_id=ex_pr_id, update_branch=False, merge_method=resolved_merge_method,
+            )
+            if upd_dict.get("updated") is True and _is_full_sha40(new_head):
+                _emit(
+                    {
+                        "status": "已更新分支待CI与重确认",
+                        "merged": False,
+                        "updated_branch": True,
+                        "accepted": True,
+                        "retryable": True,
+                        "ci_pending": True,
+                        "merge_state": "behind",
+                        "pr": ex_pr_id,
+                        "repo": target_repo,
+                        "base_branch": target_base,
+                        "previous_head": target_head,
+                        "new_head": new_head,
+                        "reask_cmd": reask_cmd,
+                        "recovery_cmd": rec_cmd_after,
+                        "detail": str(upd_dict.get("message") or f"已将 {target_base} 正向同步至 {baseline_branch}，请等待新 head CI 全绿并重确认后再合并"),
+                        "completed_steps": ["update_mainline_pr_branch"],
+                    },
+                    scheduler_reason=f"已对 {target_repo} 主干 PR {ex_pr_id} 执行正向同步（{target_head[:8]} -> {new_head[:8]}），待 CI 全绿并重确认新 head 后合入主干",
+                )
+                return 3
             _emit(
                 {
-                    "status": "已更新分支待CI与重确认",
+                    "status": "同步已受理待回读",
                     "merged": False,
-                    "updated_branch": True,
+                    "updated_branch": False,
+                    "accepted": True,
                     "retryable": True,
-                    "ci_pending": True,
+                    "ci_pending": False,
                     "merge_state": "behind",
                     "pr": ex_pr_id,
                     "repo": target_repo,
                     "base_branch": target_base,
                     "previous_head": target_head,
-                    "new_head": new_head,
+                    "new_head": "",
                     "reask_cmd": reask_cmd,
                     "recovery_cmd": rec_cmd_after,
-                    "detail": str((upd or {}).get("message") or f"已将 {target_base} 正向同步至 {baseline_branch}，请等待新 head CI 全绿并重确认后再合并"),
-                    "completed_steps": ["update_mainline_pr_branch"],
+                    "detail": str(upd_dict.get("message") or f"平台已受理 {ex_pr_id} 的 update-branch（HTTP 202），尚未观测到已证实的双亲新 head，请稍后回读确认"),
+                    "completed_steps": ["update_mainline_pr_branch_accepted"],
                 },
-                scheduler_reason=f"已对 {target_repo} 主干 PR {ex_pr_id} 执行正向同步（{target_head[:8]} -> {(new_head or 'pending')[:8]}），待 CI 全绿并重确认新 head 后合入主干",
+                scheduler_reason=f"平台已受理 {target_repo} 主干 PR {ex_pr_id} 的正向同步请求，新 head 待回读核验后再走重确认与合并",
             )
             return 3
 
@@ -898,72 +1017,24 @@ def cmd_merge_mainline(
             state_err = _check_pr_not_blocked_state(existing_pr, pr_id=ex_pr_id, check_conflict=False)
             if state_err is not None:
                 raise ValidationError(state_err)
-            merge_state, conflict_files = _classify_mainline_pr_merge_state(existing_pr)
-            if merge_state == "conflict":
-                guidance = _format_conflict_guidance(
-                    issue_ref, target_repo, ex_pr_id, target_base, baseline_branch, conflict_files
-                )
-                _emit(
-                    {
-                        "status": "合并冲突",
-                        "merged": False,
-                        "merge_state": "conflict",
-                        "conflict": True,
-                        "behind": False,
-                        "conflict_files": conflict_files,
-                        "pr": ex_pr_id,
-                        "repo": target_repo,
-                        "head": target_head,
-                        "base_branch": target_base,
-                        "guidance": guidance,
-                        "completed_steps": [],
-                    }
-                )
-                raise ValidationError(guidance)
-            if merge_state == "behind":
-                upd_cmd, guidance = _format_behind_guidance(
-                    issue_ref, target_repo, ex_pr_id, target_base, is_gitlab=is_gitlab_target
-                )
-                _emit(
-                    {
-                        "status": "主干落后需同步",
-                        "merged": False,
-                        "merge_state": "behind",
-                        "conflict": False,
-                        "behind": True,
-                        "pr": ex_pr_id,
-                        "repo": target_repo,
-                        "head": target_head,
-                        "base_branch": target_base,
-                        "update_branch_cmd": upd_cmd,
-                        "guidance": guidance,
-                        "completed_steps": [],
-                    }
-                )
-                raise ValidationError(guidance)
-            if merge_state == "unknown":
-                rec_cmd_unk = f"loop merge --mainline --issue {issue_ref} --repo {target_repo} --pr {ex_pr_id}"
-                _emit(
-                    {
-                        "status": "待重试",
-                        "merged": False,
-                        "retryable": True,
-                        "merge_state": "unknown",
-                        "pr": ex_pr_id,
-                        "repo": target_repo,
-                        "head": target_head,
-                        "base_branch": target_base,
-                        "detail": f"主干 PR {ex_pr_id} 可合并状态仍在平台异步计算中（merge_state=unknown），拒绝盲合，请稍后重试",
-                        "recovery_cmd": rec_cmd_unk,
-                        "completed_steps": [],
-                    }
-                )
-                return 3
+            rec_cmd_ex = _build_mainline_merge_cmd(
+                issue_ref, target_repo, pr_id=ex_pr_id, update_branch=False, merge_method=resolved_merge_method,
+            )
+            merge_state, conflict_files = classify_mainline_pr_merge_state(existing_pr)
+            rc_ex_state = _handle_nonclean_merge_state(
+                merge_state,
+                conflict_files,
+                pr_id_str=ex_pr_id,
+                recovery_cmd=rec_cmd_ex,
+                done_steps=[],
+                unknown_detail=f"主干 PR {ex_pr_id} 可合并状态仍在平台异步计算中（merge_state=unknown），拒绝盲合，请稍后重试",
+            )
+            if rc_ex_state is not None:
+                return rc_ex_state
             ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
                 issue_ref, ml_ua_key, repo=target_repo, pr_id=ex_pr_id, allow_no_ci=False
             )
             if not ci_ok:
-                rec_cmd_ex = f"loop merge --mainline --issue {issue_ref} --repo {target_repo} --pr {ex_pr_id}"
                 if ci_reason == CI_PENDING_REASON:
                     _emit(
                         {
@@ -1024,7 +1095,9 @@ def cmd_merge_mainline(
                 {"pr_title": pr_title, "pr_body": pr_body},
                 context=f"创建主干 PR {target_repo} ({issue_ref})",
             )
-            base_rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {target_repo}"
+            base_rec_cmd = _build_mainline_merge_cmd(
+                issue_ref, target_repo, update_branch=False, merge_method=resolved_merge_method,
+            )
             try:
                 created_pr = forge.create_mainline_pr(
                     target_repo,
@@ -1083,7 +1156,9 @@ def cmd_merge_mainline(
             completed_steps.append("create_mainline_pr")
             target_pr = created_pr
             target_pr_id = str(created_pr["pr"])
-            rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {target_repo} --pr {target_pr_id}"
+            rec_cmd = _build_mainline_merge_cmd(
+                issue_ref, target_repo, pr_id=target_pr_id, update_branch=False, merge_method=resolved_merge_method,
+            )
 
             if str(created_pr.get("head") or "") != target_head:
                 raise CommitStageError(
@@ -1147,7 +1222,9 @@ def cmd_merge_mainline(
         else:
             target_pr = existing_pr
             target_pr_id = str(existing_pr["pr"])
-            rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {target_repo} --pr {target_pr_id}"
+            rec_cmd = _build_mainline_merge_cmd(
+                issue_ref, target_repo, pr_id=target_pr_id, update_branch=False, merge_method=resolved_merge_method,
+            )
 
         # ------------------------------------------------------------------
         # Stage B Step B2: Final pre-merge PR re-read + `prepared` pending
@@ -1178,94 +1255,17 @@ def cmd_merge_mainline(
                     details={"completed_steps": completed_steps, "pr": target_pr_id},
                 )
             raise ValidationError(reread_err)
-        reread_state, reread_conflict_files = _classify_mainline_pr_merge_state(reread_pr)
-        if reread_state == "conflict":
-            guidance = _format_conflict_guidance(
-                issue_ref, target_repo, target_pr_id, target_base, baseline_branch, reread_conflict_files
-            )
-            if completed_steps:
-                raise CommitStageError(
-                    guidance,
-                    exit_code=4,
-                    stage="B",
-                    issue_ref=issue_ref,
-                    recovery=rec_cmd,
-                    details={
-                        "completed_steps": completed_steps,
-                        "pr": target_pr_id,
-                        "merge_state": "conflict",
-                        "conflict_files": reread_conflict_files,
-                    },
-                )
-            _emit(
-                {
-                    "status": "合并冲突",
-                    "merged": False,
-                    "merge_state": "conflict",
-                    "conflict": True,
-                    "behind": False,
-                    "conflict_files": reread_conflict_files,
-                    "pr": target_pr_id,
-                    "repo": target_repo,
-                    "head": target_head,
-                    "base_branch": target_base,
-                    "guidance": guidance,
-                    "completed_steps": [],
-                }
-            )
-            raise ValidationError(guidance)
-        if reread_state == "behind":
-            upd_cmd, guidance = _format_behind_guidance(
-                issue_ref, target_repo, target_pr_id, target_base, is_gitlab=is_gitlab_target
-            )
-            if completed_steps:
-                raise CommitStageError(
-                    guidance,
-                    exit_code=4,
-                    stage="B",
-                    issue_ref=issue_ref,
-                    recovery=upd_cmd,
-                    details={
-                        "completed_steps": completed_steps,
-                        "pr": target_pr_id,
-                        "merge_state": "behind",
-                        "update_branch_cmd": upd_cmd,
-                    },
-                )
-            _emit(
-                {
-                    "status": "主干落后需同步",
-                    "merged": False,
-                    "merge_state": "behind",
-                    "conflict": False,
-                    "behind": True,
-                    "pr": target_pr_id,
-                    "repo": target_repo,
-                    "head": target_head,
-                    "base_branch": target_base,
-                    "update_branch_cmd": upd_cmd,
-                    "guidance": guidance,
-                    "completed_steps": [],
-                }
-            )
-            raise ValidationError(guidance)
-        if reread_state == "unknown":
-            _emit(
-                {
-                    "status": "待重试",
-                    "merged": False,
-                    "retryable": True,
-                    "merge_state": "unknown",
-                    "pr": target_pr_id,
-                    "repo": target_repo,
-                    "head": target_head,
-                    "base_branch": target_base,
-                    "detail": f"合并前最后回读主干 PR {target_pr_id} 可合并状态仍在计算中（merge_state=unknown），拒绝盲合",
-                    "completed_steps": completed_steps,
-                    "recovery_cmd": rec_cmd,
-                }
-            )
-            return 3
+        reread_state, reread_conflict_files = classify_mainline_pr_merge_state(reread_pr)
+        rc_reread = _handle_nonclean_merge_state(
+            reread_state,
+            reread_conflict_files,
+            pr_id_str=target_pr_id,
+            recovery_cmd=rec_cmd,
+            done_steps=completed_steps,
+            unknown_detail=f"合并前最后回读主干 PR {target_pr_id} 可合并状态仍在计算中（merge_state=unknown），拒绝盲合",
+        )
+        if rc_reread is not None:
+            return rc_reread
         ci_ok_final, ci_reason_final, ci_detail_final = forge.check_pr_required_ci(
             issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=False
         )
@@ -1364,6 +1364,20 @@ def cmd_merge_mainline(
             raise ValidationError(f"主干合并失败（{target_pr_id}）：{exc}") from exc
 
         if not (merge_res.status == "merged" and merge_res.merged is True):
+            res_merge_state = str(getattr(merge_res, "merge_state", "") or "").strip().lower()
+            if res_merge_state in {"conflict", "behind", "unknown"}:
+                pending_store.clear(issue_ref, ml_ua_key)
+                res_cf = list(getattr(merge_res, "conflict_files", ()) or ())
+                rc_adapter_state = _handle_nonclean_merge_state(
+                    res_merge_state,
+                    res_cf,
+                    pr_id_str=target_pr_id,
+                    recovery_cmd=rec_cmd,
+                    done_steps=completed_steps,
+                    unknown_detail=merge_res.detail or f"合并前最终核验主干 PR {target_pr_id} 可合并状态仍在计算中（merge_state=unknown），未发送合并请求",
+                )
+                if rc_adapter_state is not None:
+                    return rc_adapter_state
             if merge_res.status in {"queued_or_deferred", "unknown_outcome"}:
                 _emit(
                     {

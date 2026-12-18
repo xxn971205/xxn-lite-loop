@@ -152,6 +152,41 @@ def resolve_merge_method_policy(
     return locked if locked is not None else requested
 
 
+def classify_mainline_pr_merge_state(pr: Mapping[str, Any]) -> tuple[str, list[str]]:
+    """Classify single-PR detail mergeability into `('conflict'|'behind'|'unknown'|'clean', conflict_files)`.
+
+    Precedence: explicit conflict > asynchronous unknown (`mergeable=None` / `checking`) > behind > clean.
+    """
+    raw_cf = pr.get("conflict_files")
+    conflict_files = (
+        [str(f).strip() for f in raw_cf if isinstance(f, str) and f.strip()]
+        if isinstance(raw_cf, list)
+        else []
+    )
+    explicit_state = str(pr.get("merge_state") or "").strip().lower()
+    mergeable_state = str(pr.get("mergeable_state") or "").strip().lower()
+    if (
+        pr.get("conflict") is True
+        or explicit_state == "conflict"
+        or pr.get("mergeable") is False
+        or mergeable_state == "dirty"
+    ):
+        return "conflict", conflict_files
+    if (
+        explicit_state == "unknown"
+        or mergeable_state == "unknown"
+        or (pr.get("state") == "open" and "mergeable" in pr and pr.get("mergeable") is None)
+    ):
+        return "unknown", []
+    if (
+        pr.get("behind") is True
+        or explicit_state == "behind"
+        or mergeable_state == "behind"
+    ):
+        return "behind", []
+    return "clean", []
+
+
 def make_merge_result(
     status: MergeStatus,
     *,
@@ -165,6 +200,8 @@ def make_merge_result(
     baseline_tip_sha: str = "",
     merge_method: str = "",
     merged_at: str = "",
+    merge_state: str = "",
+    conflict_files: Sequence[str] = (),
 ) -> MergeResult:
     return MergeResult(
         merged=merged,
@@ -178,6 +215,8 @@ def make_merge_result(
         baseline_tip_sha=baseline_tip_sha,
         merge_method=merge_method,
         merged_at=merged_at,
+        merge_state=merge_state,
+        conflict_files=tuple(str(f) for f in conflict_files if isinstance(f, str) and f.strip()),
     )
 
 

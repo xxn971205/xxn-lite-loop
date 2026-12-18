@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import timezone
 from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar
-from urllib.parse import quote, urlparse
+from urllib.parse import parse_qsl, quote, urlparse
 
 from .forge import (
     ForgeAuthError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
@@ -326,6 +326,123 @@ def _parse_link_next_url(link_header: str) -> str | None:
             raise ForgeError(f"malformed pagination Link URL for rel=next: {redact_secrets(entry)!r}", code="pagination_malformed_link", retryable=False)
         return url
     return None
+
+
+_CURSOR_PAGINATION_KEYS: frozenset[str] = frozenset({
+    "cursor", "after", "before", "since_id", "id_after", "id_before", "pagination_key",
+})
+_GITLAB_DEFAULT_PAGE_QUERY_KEYS: frozenset[str] = frozenset({
+    "order_by", "sort", "pagination", "id",
+})
+
+
+def _parse_paginated_endpoint(
+    platform: PlatformKind, endpoint: str,
+) -> tuple[str, tuple[str, str, str] | None, dict[str, tuple[str, ...]], int | None, bool, bool]:
+    """Parse relative API endpoint into `(norm_path, github_repo_tail, fixed_query_map, page_num, page_invalid, has_cursor)`."""
+    raw = endpoint.strip()
+    if "://" in raw:
+        parsed = urlparse(raw)
+        path = parsed.path.strip("/")
+        query = parsed.query
+    else:
+        path_raw, _, query = raw.partition("?")
+        path = path_raw.strip("/")
+    prefix = "api/v3/" if platform == "github" else "api/v4/"
+    if path.startswith(prefix):
+        path = path[len(prefix):]
+    gh_repo_tail: tuple[str, str, str] | None = None
+    if platform == "github":
+        parts = [p for p in path.split("/") if p]
+        if len(parts) >= 4 and parts[0] == "repos":
+            gh_repo_tail = ("repos", f"{parts[1]}/{parts[2]}".lower(), "/".join(parts[3:]))
+        elif len(parts) >= 3 and parts[0] == "repositories" and parts[1].isascii() and parts[1].isdigit():
+            gh_repo_tail = ("repositories", parts[1], "/".join(parts[2:]))
+    qsl = parse_qsl(query, keep_blank_values=True)
+    fixed_buckets: dict[str, list[str]] = {}
+    page_vals: list[str] = []
+    has_cursor = False
+    for k, v in qsl:
+        if k == "page":
+            page_vals.append(v)
+        elif k in _CURSOR_PAGINATION_KEYS:
+            has_cursor = True
+        else:
+            fixed_buckets.setdefault(k, []).append(v)
+    fixed_map = {k: tuple(sorted(vs)) for k, vs in fixed_buckets.items()}
+    page_num: int | None = None
+    page_invalid = False
+    if len(page_vals) > 1:
+        page_invalid = True
+    elif len(page_vals) == 1:
+        pv = page_vals[0].strip()
+        if pv.isascii() and pv.isdigit() and int(pv) >= 1:
+            page_num = int(pv)
+        else:
+            page_invalid = True
+    return path, gh_repo_tail, fixed_map, page_num, page_invalid, has_cursor
+
+
+def validate_cached_pagination_step(
+    platform: PlatformKind,
+    prev_ep: str,
+    next_ep: str,
+    *,
+    page_index: int,
+) -> None:
+    """Validate that a next-page URL emitted by a cached page preserves path, fixed query params, and numeric page continuity."""
+    p_path, p_gh, p_fixed, p_page, p_bad, p_cursor = _parse_paginated_endpoint(platform, prev_ep)
+    n_path, n_gh, n_fixed, n_page, n_bad, n_cursor = _parse_paginated_endpoint(platform, next_ep)
+
+    path_ok = n_path == p_path
+    if not path_ok and platform == "github" and p_gh is not None and n_gh is not None:
+        if page_index == 2 and p_gh[0] == "repos" and n_gh[0] == "repositories" and p_gh[2] == n_gh[2]:
+            path_ok = True
+        elif p_gh[0] == n_gh[0] and p_gh[1] == n_gh[1] and p_gh[2] == n_gh[2]:
+            path_ok = True
+    if not path_ok:
+        raise ForgeError(
+            f"cached pagination path mismatch: {p_path!r} -> {n_path!r}",
+            code="etag_pagination_mismatch",
+            retryable=False,
+        )
+
+    if platform == "gitlab" and page_index == 2:
+        for k, vals in p_fixed.items():
+            if n_fixed.get(k) != vals:
+                raise ForgeError(
+                    f"cached pagination query mismatch on {k!r}",
+                    code="etag_pagination_mismatch",
+                    retryable=False,
+                )
+        extra_keys = set(n_fixed) - set(p_fixed)
+        if not extra_keys.issubset(_GITLAB_DEFAULT_PAGE_QUERY_KEYS):
+            raise ForgeError(
+                f"cached pagination injected unexpected query keys: {sorted(extra_keys)}",
+                code="etag_pagination_mismatch",
+                retryable=False,
+            )
+    elif n_fixed != p_fixed:
+        raise ForgeError(
+            "cached pagination fixed query parameters changed",
+            code="etag_pagination_mismatch",
+            retryable=False,
+        )
+
+    if not (p_cursor or n_cursor):
+        if p_bad or n_bad:
+            raise ForgeError(
+                "cached pagination encountered invalid numeric page parameter",
+                code="etag_pagination_mismatch",
+                retryable=False,
+            )
+        prev_num = p_page if p_page is not None else (1 if page_index == 2 else None)
+        if prev_num is None or n_page is None or n_page != prev_num + 1:
+            raise ForgeError(
+                f"cached pagination page number discontinuity: {prev_num!r} -> {n_page!r}",
+                code="etag_pagination_mismatch",
+                retryable=False,
+            )
 
 
 def _canonical_endpoint_key(endpoint: str) -> str:
@@ -768,6 +885,7 @@ class CliHttpClient:
         before_retry: Callable[[], Any] | None = None,
         pinned_token_override: Any = _USE_CLIENT_TOKEN,
         skip_if_none_match: bool = False,
+        expected_json_type: type[Any] | tuple[type[Any], ...] | None = None,
     ) -> HttpApiResponse:
         method_upper = method.upper()
         req_headers = dict(headers or {})
@@ -804,9 +922,20 @@ class CliHttpClient:
         )
 
         if cached is not None and not resp.timed_out and not resp.cli_not_found and resp.status == 304:
+            restored_text: str | None = None
+            restored_json: Any = None
             try:
                 restored_text = cached.raw_bytes.decode("utf-8")
+                restored_json = parse_json_safe(restored_text)
             except UnicodeDecodeError:
+                restored_text = None
+                restored_json = None
+            json_valid = (
+                restored_text is not None
+                and restored_json is not None
+                and (expected_json_type is None or isinstance(restored_json, expected_json_type))
+            )
+            if not json_valid:
                 scope.evict(cache_key)
                 fresh = self._run_raw_request(
                     method_upper,
@@ -819,6 +948,7 @@ class CliHttpClient:
                 )
                 self._update_cache_from_response(scope, cache_key, fresh)
                 return fresh
+            assert restored_text is not None
             merged_headers = dict(cached.headers_subset)
             for k, v in resp.headers.items():
                 if v:
@@ -838,7 +968,7 @@ class CliHttpClient:
                 status=200,
                 headers=merged_headers,
                 body_text=restored_text,
-                body_json=parse_json_safe(restored_text),
+                body_json=restored_json,
                 returncode=0,
                 stderr="",
                 raw_body_bytes=cached.raw_bytes,
@@ -858,15 +988,6 @@ class CliHttpClient:
             "GET", endpoint, headers=headers, timeout=timeout,
             pinned_token_override=pinned_token_override,
         )
-        if resp.from_etag_cache and resp.body_json is None:
-            scope = current_etag_cache_scope()
-            if scope is not None and resp.etag_cache_key:
-                scope.evict(resp.etag_cache_key)
-            with bypass_etag_cache_scope():
-                resp = self.request(
-                    "GET", endpoint, headers=headers, timeout=timeout,
-                    pinned_token_override=pinned_token_override,
-                )
         if resp.status is None or not (200 <= resp.status < 300):
             raise classify_http_error(self.platform, resp, secrets=secrets)
         if resp.returncode != 0:
@@ -886,11 +1007,14 @@ class CliHttpClient:
         touched_keys: list[str] = []
         used_cache = False
         prev_page_cached = False
+        prev_ep: str | None = None
         page_index = 0
 
         def _fetch_page(ep: str) -> HttpApiResponse:
-            nonlocal used_cache, prev_page_cached, page_index
+            nonlocal used_cache, prev_page_cached, prev_ep, page_index
             page_index += 1
+            if page_index > 1 and prev_page_cached and prev_ep is not None:
+                validate_cached_pagination_step(self.platform, prev_ep, ep, page_index=page_index)
             skip_cond = False
             target = self._resolve_etag_cache_target(ep)
             if target is not None:
@@ -899,12 +1023,16 @@ class CliHttpClient:
                 existing = scope.get(ckey)
                 if existing is not None and self._entry_is_full_tail_page(ep, existing):
                     skip_cond = True
-            resp = self.request("GET", ep, headers=headers, timeout=timeout, skip_if_none_match=skip_cond)
+            resp = self.request(
+                "GET", ep, headers=headers, timeout=timeout,
+                skip_if_none_match=skip_cond, expected_json_type=list,
+            )
             if resp.from_etag_cache:
                 used_cache = True
             if page_index > 1 and prev_page_cached and resp.status == 200 and resp.returncode == 0 and isinstance(resp.body_json, list) and len(resp.body_json) == 0:
                 raise ForgeError("cached pagination next link pointed to an empty trailing page", code="etag_pagination_mismatch", retryable=False)
             prev_page_cached = resp.from_etag_cache
+            prev_ep = ep
             return resp
 
         try:
