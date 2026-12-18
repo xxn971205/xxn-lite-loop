@@ -1747,6 +1747,15 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
                 ("neg-jinzhi-yanjin", "规范要求禁止固定使用模型，严禁强制指定模型"),
                 ("neg-buneng-bimian", "流程不能固定绑定模型，避免固定选用模型，切勿锁定模型为单一版本"),
                 ("neg-purpose-clause", "不得强制指定模型以防配置失效，也不应固定使用模型以免校验缺失"),
+                ("neg-parallel-qie", "不得强制指定模型且不得删除配置"),
+                ("neg-parallel-bingqie", "不得强制指定模型并且不能忽略审批"),
+                ("neg-parallel-dunhao-huo", "不得强制指定模型、硬编码价格表或跳过校验"),
+                ("neg-parallel-huo-bypass", "不得强制指定模型或绕过守门检查"),
+                ("neg-parallel-yanjin-relax", "严禁固定使用模型、禁用门禁或放宽校验"),
+                ("neg-shared-model-phrases", "不得强制指定模型或固定使用模型"),
+                ("neg-shared-pricing-then-model", "不得硬编码价格表或强制指定模型"),
+                ("neg-shared-multi-zero-binding", "严禁写入本机路径、绑定私有宿主或强制指定模型"),
+                ("neg-serial-verb-contract", "禁止强制指定模型破坏零宿主绑定契约"),
             ):
                 rep = _valid_scientific_report()
                 rep["next_experiment"]["success_criteria"] = ok_text
@@ -1763,9 +1772,10 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
                 ("neg-then-affirmative", "复盘要求不得强制指定模型；但本阶段建议固定使用模型执行"),
                 ("neg-with-real-model", "不得强制指定模型，但实测 Qwen3-32B 更快"),
                 ("neg-other-verb", "不能漏掉强制指定模型步骤"),
-                ("double-neg-suffix", "必须避免强制指定模型环节被遗漏"),
-                ("double-neg-suffix-skip", "需要避免固定使用模型流程被跳过"),
                 ("double-neg-prefix", "关键阶段不得不强制指定模型"),
+                ("double-neg-prefix-shared", "不得不硬编码价格表或强制指定模型"),
+                ("neg-other-verb-shared", "不能漏掉硬编码价格表或强制指定模型"),
+                ("neg-shared-affirmative-modal", "不得硬编码价格表或建议强制指定模型"),
             ):
                 bad = _valid_scientific_report()
                 bad["next_experiment"]["success_criteria"] = bad_text
