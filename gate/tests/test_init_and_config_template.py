@@ -102,6 +102,7 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
         parsed = json.loads(raw_json)
         self.assertEqual(parsed["forge"], "github")
         self.assertIn("repos_config", parsed)
+        self.assertIs(parsed["repos_config"]["<owner>/<repo>"]["allow_mainline_merge"], False)
 
         loop_exe = _resolve_loop_exe()
         with tempfile.TemporaryDirectory() as tmp:
@@ -553,6 +554,8 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertEqual(res_b.returncode, 0, res_b.stderr)
             cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(cfg_after["repos"], ["team/alpha", "grp/beta", "grp/shared-lib"])
+            for repo in ("team/alpha", "grp/beta"):
+                self.assertIs(cfg_after["repos_config"][repo]["allow_mainline_merge"], False)
             self.assertTrue(cfg_after["repos_config"]["team/alpha"]["allow_no_ci"])
             self.assertFalse(cfg_after["repos_config"]["grp/beta"]["allow_no_ci"])
             self.assertEqual(cfg_after["repos_config"]["grp/beta"]["scheme"], "http")
@@ -993,6 +996,10 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertEqual(r_reenter.returncode, 0, r_reenter.stderr)
             cfg_saved = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
             self.assertIs(cfg_saved["repos_config"]["acme/demo"]["allow_no_ci"], True)
+            config_path = loop_home / ".loop-config.json"
+            flags = cfg_saved["repos_config"]["acme/demo"]
+            self.assertIs(flags.pop("allow_mainline_merge"), False)
+            config_path.write_text(json.dumps(cfg_saved), encoding="utf-8")
             # G3: existing hints.md verify block is untouched byte-for-byte when --verify-cmd is omitted
             self.assertEqual(hints_path.read_bytes(), hints_bytes_before)
 
@@ -1012,6 +1019,9 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertIn("本次无变化", r_noop_txt.stdout)
             self.assertEqual(sum(1 for ln in r_noop_txt.stdout.splitlines() if ln.startswith("下一步：")), 1)
 
+            self.assertNotIn("allow_mainline_merge", p_noop["planned_config"]["repos_config"]["acme/demo"])
+            flags["allow_mainline_merge"] = True
+            config_path.write_text(json.dumps(cfg_saved), encoding="utf-8")
             # G2 branch 1: --mode single + --extra-repo -> Stage A rc=1, zero writes
             cfg_bytes_before = (loop_home / ".loop-config.json").read_bytes()
             r_g2_err = _cli("init", "--repo-dir", str(repo_a), "--mode", "single", "--extra-repo", "acme/b", "--confirm", "--json")
@@ -1029,6 +1039,7 @@ class TestLoopInitWizard(unittest.TestCase):
             cfg_g2 = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
             self.assertEqual(cfg_g2["repos"], ["acme/demo", "acme/b"])
             self.assertIs(cfg_g2["repos_config"]["acme/demo"]["allow_no_ci"], True)
+            self.assertIs(cfg_g2["repos_config"]["acme/demo"]["allow_mainline_merge"], True)
 
             # G1 interactive protection: CI added to repo with allow_no_ci=True -> interactive without --allow-no-ci rejects rc=1
             wf = repo_a / ".github" / "workflows" / "ci.yml"

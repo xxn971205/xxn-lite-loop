@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .forge_factory import (
+    _dedupe_slugs_ci,
     _normalize_host_key,
     _normalize_real_forge_kind,
     _repo_config_map,
@@ -57,17 +58,6 @@ def _lookup_repo_entry(repos_cfg: Mapping[str, Mapping[str, Any]], slug: str) ->
         return repos_cfg[slug]
     needle = slug.strip().lower()
     return next((v for k, v in repos_cfg.items() if k.strip().lower() == needle), None)
-
-
-def _dedupe_slugs_ci(slugs: Sequence[str]) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for slug in slugs:
-        key = slug.lower()
-        if key not in seen:
-            seen.add(key)
-            result.append(slug)
-    return result
 
 
 def extract_known_repo_state(
@@ -140,7 +130,7 @@ def _merge_loop_config(
         repo_lower = repo.lower()
         unbound = [
             name for name in _repo_names(existing)
-            if name.lower() != repo_lower and not repos_config.get(name, {}).get("forge")
+            if name.lower() != repo_lower and not (_lookup_repo_entry(repos_config, name) or {}).get("forge")
         ]
         if unbound:
             raise ValidationError(f"既有仓库平台未知，请先为既有仓库显式配置 forge（{', '.join(unbound)}）")
@@ -185,7 +175,7 @@ def _merge_loop_config(
     for name in requested:
         if name != canonical_repo and name in prior:
             continue
-        entry = repos_cfg.setdefault(name, {"forge": forge, "host": host})
+        entry = repos_cfg.setdefault(name, {"forge": forge, "host": host, "allow_mainline_merge": False})
         if name != canonical_repo:
             entry["scheme"] = scheme
         elif scheme == "http" or (merged_forge == forge and top_scheme == "http"):
@@ -264,12 +254,12 @@ def compute_registration_summary(
     for name in repos_after:
         after_entry = _lookup_repo_entry(after_cfg, name) or {}
         if name.lower() in added_lower:
-            for key in ("forge", "host", "scheme", "owner", "allow_no_ci", "merge_method", "local_path"):
+            for key in ("forge", "host", "scheme", "owner", "allow_no_ci", "allow_mainline_merge", "merge_method", "local_path"):
                 if key in after_entry and after_entry[key] is not None:
                     changes.append(f"{name}.{key}: (无) → {_fmt_val(after_entry[key])}")
             continue
         before_entry = _lookup_repo_entry(before_cfg, name) or {}
-        for key in ("forge", "host", "owner", "allow_no_ci", "merge_method", "local_path"):
+        for key in ("forge", "host", "owner", "allow_no_ci", "allow_mainline_merge", "merge_method", "local_path"):
             old_v, new_v = before_entry.get(key), after_entry.get(key)
             if key == "local_path" and isinstance(old_v, str) and isinstance(new_v, str) and _paths_equal(old_v, new_v):
                 continue

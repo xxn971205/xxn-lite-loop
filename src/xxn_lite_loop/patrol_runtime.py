@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -97,6 +98,18 @@ def _elapsed_seconds_since(iso_ts: Any, *, now_dt: datetime | None = None) -> fl
         return float("inf")
     ref_now = now_dt if now_dt is not None else datetime.now(timezone.utc)
     return (ref_now - dt).total_seconds()
+
+
+def _finite_minutes(seconds: float) -> float | None:
+    return round(seconds / 60, 1) if math.isfinite(seconds) else None
+
+
+def _finite_hours(seconds: float) -> float | None:
+    return round(seconds / 3600, 2) if math.isfinite(seconds) else None
+
+
+def _duration(value: float | None, unit: str) -> str:
+    return f"{value} {unit}" if value is not None else "（耗时未知）"
 
 
 def _patrol_thresholds(config: Mapping[str, Any]) -> dict[str, int]:
@@ -265,7 +278,7 @@ def _collect_unverified_session_stale_reminders(
         rkey = f"unverified-stale:{folded.ref}:{bkey}"
         if cooldown_sec > 0 and _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < cooldown_sec:
             continue
-        elapsed_min = round(elapsed / 60.0, 1)
+        elapsed_min = _finite_minutes(elapsed)
         out.append(
             {
                 "type": "unverified_session_stale",
@@ -280,8 +293,8 @@ def _collect_unverified_session_stale_reminders(
                 "threshold_minutes": int(thresholds["stale_minutes"]),
                 "host_snapshot_available": False,
                 "message": (
-                    f"无可信宿主会话快照，简报 {fq_brief} 已运行 {elapsed_min} 分钟"
-                    f"（超阈值 {thresholds['stale_minutes']} 分钟）仍无回执或停止记录，请核查会话状态"
+                    f"无可信宿主会话快照，简报 {fq_brief} 已运行 {_duration(elapsed_min, '分钟')}"
+                    f"（阈值 {thresholds['stale_minutes']} 分钟）仍无回执或停止记录，请核查会话状态"
                 ),
             }
         )
@@ -709,6 +722,7 @@ def _collect_time_based_reminders_and_handoff(
         rkey = f"action:{iref}:{act.get('key') or act.get('type')}"
         if _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < bell_sec:
             continue
+        elapsed_min = _finite_minutes(elapsed)
         reminders.append(
             {
                 "type": "bell_reminder",
@@ -716,8 +730,8 @@ def _collect_time_based_reminders_and_handoff(
                 "issue": iref,
                 "action_key": str(act.get("key") or ""),
                 "action_type": str(act.get("type") or ""),
-                "elapsed_minutes": round(elapsed / 60.0, 1),
-                "message": f"待执行动作 {act.get('key') or act.get('type')} 已等待 {round(elapsed / 60.0, 1)} 分钟无人接，补敲调度",
+                "elapsed_minutes": elapsed_min,
+                "message": f"待执行动作 {act.get('key') or act.get('type')} 已等待 {_duration(elapsed_min, '分钟')}无人接，补敲调度",
             }
         )
         new_reminded_bells[rkey] = now_str
@@ -742,6 +756,7 @@ def _collect_time_based_reminders_and_handoff(
         rkey = f"partner:{iref}:{wref}"
         if _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < bell_sec:
             continue
+        elapsed_min = _finite_minutes(elapsed)
         reminders.append(
             {
                 "type": "bell_reminder",
@@ -749,8 +764,8 @@ def _collect_time_based_reminders_and_handoff(
                 "issue": iref,
                 "ref": wref,
                 "why": str(w.get("why") or ""),
-                "elapsed_minutes": round(elapsed / 60.0, 1),
-                "message": f"待搭档处理项 {wref} 已等待 {round(elapsed / 60.0, 1)} 分钟无人接，补敲搭档",
+                "elapsed_minutes": elapsed_min,
+                "message": f"待搭档处理项 {wref} 已等待 {_duration(elapsed_min, '分钟')}无人接，补敲搭档",
             }
         )
         new_reminded_bells[rkey] = now_str
@@ -768,7 +783,7 @@ def _collect_time_based_reminders_and_handoff(
             asked_at = ask.get("at") if isinstance(ask.get("at"), str) else None
             asked_dt = _parse_iso_dt(asked_at)
             elapsed = _elapsed_seconds_since(asked_at, now_dt=now_dt)
-            elapsed_hours = round(elapsed / 3600.0, 2) if elapsed != float("inf") else None
+            elapsed_hours = _finite_hours(elapsed)
 
             u_rkey = f"user-wait:{iref}:{fq_key}"
             if elapsed >= user_wait_sec:
@@ -782,7 +797,7 @@ def _collect_time_based_reminders_and_handoff(
                             "ref": fq_key,
                             "ask": ask_key,
                             "elapsed_hours": elapsed_hours,
-                            "message": f"等用户答复 {fq_key} 已满 {elapsed_hours} 小时（阈值 {thresholds['user_wait_reminder_hours']}h），提醒搭档转告用户",
+                            "message": f"等用户答复 {fq_key} 已等待 {_duration(elapsed_hours, '小时')}（阈值 {thresholds['user_wait_reminder_hours']}h），提醒搭档转告用户",
                         }
                     )
                     new_reminded_waits[u_rkey] = now_str
@@ -800,6 +815,7 @@ def _collect_time_based_reminders_and_handoff(
                 if not ask_is_quiet_mainline:
                     ask_bell_key = f"ask-bell:{iref}:{fq_key}"
                     if ask_bell_key not in prev_bells:
+                        elapsed_min = _finite_minutes(elapsed)
                         reminders.append(
                             {
                                 "type": "bell_reminder",
@@ -808,8 +824,8 @@ def _collect_time_based_reminders_and_handoff(
                                 "fq_key": fq_key,
                                 "ref": fq_key,
                                 "ask": ask_key,
-                                "elapsed_minutes": round(elapsed / 60.0, 1),
-                                "message": f"待您确认 {fq_key} 已落账 {round(elapsed / 60.0, 1)} 分钟无人答复，补敲搭档提醒转告",
+                                "elapsed_minutes": elapsed_min,
+                                "message": f"待您确认 {fq_key} 已落账 {_duration(elapsed_min, '分钟')}无人答复，补敲搭档提醒转告",
                             }
                         )
                         new_reminded_bells[ask_bell_key] = now_str

@@ -219,6 +219,7 @@ def _evaluate_mainline(
                         ml_refs.append(latest_ml_ask["key"])
                     ml_summary = (
                         "路线阶段已全部完成，请确认「合并主分支」：可选 ① 同意（默认人工合入主分支）或 ② 同意并授权 Loop 按当前快照受控代合"
+                        "（确认需 delegate_merge: true，目标仓需 allow_mainline_merge: true）"
                         if live_targets is not None
                         else "路线阶段已全部完成，请确认「合并主分支」"
                     )

@@ -27,9 +27,11 @@ from .forge_merge import (
     classify_merge_rejection,
     decode_get_json_response,
     extract_error_message,
+    lookup_repo_config,
     make_merge_result,
     prepare_mainline_merge_server_date_window,
     prepare_merge_server_date_window,
+    required_ci_names,
     resolve_merge_method_policy,
     run_stage1_read,
     validate_mainline_merge_local_invariants,
@@ -100,18 +102,6 @@ def _extract_labels(raw_labels: Any) -> list[str]:
         for item in raw_labels
         if (isinstance(item, str) and item) or (isinstance(item, Mapping) and isinstance(item.get("name"), str) and item["name"])
     })
-
-
-def _extract_required_ci(raw_cfg: Any) -> list[str]:
-    if not isinstance(raw_cfg, Sequence) or isinstance(raw_cfg, (str, bytes)):
-        return []
-    names = [
-        item.strip() if isinstance(item, str) else (
-            str(item.get("name") or item.get("context") or "").strip() if isinstance(item, Mapping) else ""
-        )
-        for item in raw_cfg
-    ]
-    return list(dict.fromkeys(n for n in names if n))
 
 
 def _is_same_project_mr(raw_mr: Mapping[str, Any]) -> bool:
@@ -280,7 +270,7 @@ def evaluate_gitlab_ci(
     mr_iid: int | None = None,
 ) -> tuple[bool, str | None, str]:
     """Pure 3-layer GitLab CI evaluator enforcing R2 B5 + D1=A fail-closed invariants."""
-    req_names = _extract_required_ci(required_ci)
+    req_names = required_ci_names(required_ci)
 
     # Layer 1A: No pipeline -> D1=A opt-in only when allow_no_ci=True, unprotected, and no required_ci
     if head_pipeline is None:
@@ -900,8 +890,10 @@ class GitLabForge:
         for rule in rules:
             if not isinstance(rule, Mapping):
                 return None
-            pattern = str(rule.get("name") or "")
-            if pattern and (branch_name == pattern or fnmatch.fnmatchcase(branch_name, pattern)):
+            pattern = rule.get("name")
+            if not isinstance(pattern, str) or not pattern:
+                return None
+            if branch_name == pattern or fnmatch.fnmatchcase(branch_name, pattern):
                 return True
         return False
 
@@ -930,13 +922,18 @@ class GitLabForge:
         _, iid = _parse_mr_id(resolved_pr_id)
         enc = _encode_project(resolved_repo)
         head_sha, base_branch = str(mr_norm.get("head") or ""), str(mr_norm.get("base_branch") or "")
-        repo_cfg = self._repos_config.get(resolved_repo) or {}
-        eff_allow_no_ci = False if allow_no_ci is False else (repo_cfg.get("allow_no_ci") is True)
-        req_ci = _extract_required_ci(repo_cfg.get("required_ci"))
+        repo_cfg = lookup_repo_config(self._repos_config, resolved_repo)
+        eff_allow_no_ci = allow_no_ci is not False and repo_cfg.get("allow_no_ci") is True and not repo_cfg.get("required_ci")
+        req_ci = required_ci_names(repo_cfg.get("required_ci"))
 
         head_pipeline = self._hydrate_pipeline(enc, iid, raw_mr)
         if head_pipeline is None:
-            base_prot = self._is_branch_protected(resolved_repo, base_branch) if (eff_allow_no_ci and not req_ci) else None
+            dms = mr_norm.get("_gitlab_detailed_merge_status")
+            if dms == "ci_still_running":
+                return False, CI_PENDING_REASON, f"{resolved_pr_id} CI 运行中（{dms}）"
+            if dms == "ci_must_pass":
+                return False, "缺必需的 CI 结果", f"{resolved_pr_id} 要求流水线通过（{dms}）"
+            base_prot = self._is_branch_protected(resolved_repo, base_branch) if eff_allow_no_ci else None
             return evaluate_gitlab_ci(
                 pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=None, jobs=(),
                 required_ci=req_ci, allow_no_ci=eff_allow_no_ci, base_branch_protected=base_prot,
@@ -1397,6 +1394,12 @@ class GitLabForge:
         hit_ac = find_pr_auto_close_match(str(pr.get("title") or "")) or find_pr_auto_close_match(str(pr.get("body") or ""))
         if hit_ac is not None:
             return _res("failed", f"MR 标题/正文包含自动关单关键词 {hit_ac!r}，拒绝合入主干", head=actual_head, base=actual_base)
+        if dms in {"ci_still_running", "ci_must_pass"}:
+            return make_merge_result(
+                "failed", pr_id=pr_id, repo=repo, head=actual_head, base_branch=actual_base,
+                detail=f"主干 MR {pr_id} 写前 CI 未通过（{dms}），未发送合并请求",
+                merge_state=dms,
+            )
         final_merge_state, final_conflict_files = classify_mainline_pr_merge_state(pr)
         if final_merge_state == "conflict":
             return make_merge_result(

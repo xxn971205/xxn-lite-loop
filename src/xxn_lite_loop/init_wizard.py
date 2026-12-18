@@ -252,7 +252,7 @@ def _prompt_three_questions(
         else:
             default_allow = bool(known_allow_no_ci) if known_allow_no_ci is not None else False
             prompt_hint = "[Y/n]" if default_allow else "[y/N]"
-            ans2 = input_fn(f"    无 CI 仓库是否明确开启 allow_no_ci: true？（仅无分支保护时生效）{prompt_hint}: ")
+            ans2 = input_fn(f"    无 CI 仓库是否明确开启 allow_no_ci: true？（仅无保护且无必需检查时生效，主干代合另需 allow_mainline_merge: true）{prompt_hint}: ")
             resolved_allow_no_ci = _parse_yes_no(ans2, default=default_allow)
             allow_explicit = True
     else:
