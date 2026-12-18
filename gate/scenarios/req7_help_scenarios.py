@@ -78,11 +78,13 @@ def _run_help_cli_readonly_audited(
     store_path: Path | None = None,
     watch_dirs: Sequence[Path] = (),
     step: str = "",
+    extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run real `loop help` via RotatingCliWorker with strict byte-level zero-side-effect snapshots."""
     step_label = step or f"help:{' '.join(args[:4])}"
     env = {
         **os.environ,
+        **(extra_env or {}),
         "XXN_LOOP_HOME": str(loop_home),
         "PYTHONUTF8": "1",
         "PYTHONIOENCODING": "utf-8",
@@ -178,6 +180,10 @@ def _assert_help_contract(payload: dict[str, Any], redact_paths: Sequence[Path],
         assert check_no_host_or_model_binding(scrubbed) == [], f"[{step}] host/model binding leaked: {scrubbed!r}"
 
 
+def _diagnostic(step: str, proc: subprocess.CompletedProcess[str]) -> str:
+    return f"[{step}] returncode={proc.returncode} stdout={proc.stdout!r} stderr={proc.stderr!r}"
+
+
 def scenario_req7_help_1(h: Harness) -> None:
     """REQ7-HELP-1: Cold-start zero-config + fault-injected multi-state store + skill path resolution with 0 writes."""
     # ------------------------------------------------------------------
@@ -187,16 +193,16 @@ def scenario_req7_help_1(h: Harness) -> None:
     cold_cwd = cold_root / "empty_dir"
     cold_cwd.mkdir(parents=True)
     cold_home = cold_root / "missing_home"
-    assert not cold_home.exists()
+    assert not cold_home.exists(), f"cold start expected missing home: {cold_home}"
 
     p_cold_json = _run_help_cli_readonly_audited(
         ["help", "--json"], cwd=cold_cwd, loop_home=cold_home,
         cli_worker=h.cli_worker, watch_dirs=(cold_root,), step="REQ7-HELP-1:cold-json",
     )
-    assert p_cold_json.returncode == 0, f"cold start --json failed: {p_cold_json.stderr}"
+    assert p_cold_json.returncode == 0, _diagnostic("cold_json", p_cold_json)
     cold_payload = json.loads(p_cold_json.stdout)
-    assert cold_payload["status_available"] is False
-    assert cold_payload["topic"] == "setup"
+    assert cold_payload["status_available"] is False, _diagnostic("cold_json", p_cold_json)
+    assert cold_payload["topic"] == "setup", _diagnostic("cold_json", p_cold_json)
     _assert_help_contract(cold_payload, (h.dir, cold_root), "REQ7-HELP-1:cold-json")
     assert not cold_home.exists(), "Cold start created missing loop_home!"
 
@@ -204,10 +210,10 @@ def scenario_req7_help_1(h: Harness) -> None:
         ["help"], cwd=cold_cwd, loop_home=cold_home,
         cli_worker=h.cli_worker, watch_dirs=(cold_root,), step="REQ7-HELP-1:cold-text",
     )
-    assert p_cold_txt.returncode == 0, f"cold start text failed: {p_cold_txt.stderr}"
-    assert HELP_GUARDRAIL in p_cold_txt.stdout
-    assert "发给搭档：" in p_cold_txt.stdout
-    assert _INTERNAL_CODE_LEAK_RE.search(p_cold_txt.stdout) is None
+    assert p_cold_txt.returncode == 0, _diagnostic("cold_txt", p_cold_txt)
+    assert HELP_GUARDRAIL in p_cold_txt.stdout, _diagnostic("cold_txt", p_cold_txt)
+    assert "发给搭档：" in p_cold_txt.stdout, _diagnostic("cold_txt", p_cold_txt)
+    assert _INTERNAL_CODE_LEAK_RE.search(p_cold_txt.stdout) is None, _diagnostic("cold_txt", p_cold_txt)
 
     # ------------------------------------------------------------------
     # Path 2: Real multi-state store (waiting_user, blocked, retro) via Harness + indep_checker
@@ -271,10 +277,10 @@ def scenario_req7_help_1(h: Harness) -> None:
         [*base_flags, "help", "--json"], cwd=h.outside_dir, loop_home=h.loop_home,
         cli_worker=h.cli_worker, store_path=h.store, watch_dirs=watch, step="REQ7-HELP-1:all-issues",
     )
-    assert p_all.returncode == 0, p_all.stderr
+    assert p_all.returncode == 0, _diagnostic("all", p_all)
     all_payload = json.loads(p_all.stdout)
-    assert all_payload["status_available"] is True
-    assert all_payload["topic"] == "waiting_user"
+    assert all_payload["status_available"] is True, _diagnostic("all", p_all)
+    assert all_payload["topic"] == "waiting_user", _diagnostic("all", p_all)
     _assert_help_contract(all_payload, (h.dir,), "REQ7-HELP-1:all-issues")
 
     # Targeted queries for waiting_user, blocked, retro
@@ -288,9 +294,9 @@ def scenario_req7_help_1(h: Harness) -> None:
             cwd=h.outside_dir, loop_home=h.loop_home,
             cli_worker=h.cli_worker, store_path=h.store, watch_dirs=watch, step=f"REQ7-HELP-1:{label}",
         )
-        assert proc.returncode == 0, f"{label} failed: {proc.stderr}"
+        assert proc.returncode == 0, _diagnostic(label, proc)
         pl = json.loads(proc.stdout)
-        assert pl["status_available"] is True
+        assert pl["status_available"] is True, _diagnostic(label, proc)
         assert pl["topic"] == exp_topic, f"{label}: expected topic={exp_topic}, got {pl['topic']}"
         _assert_help_contract(pl, (h.dir,), f"REQ7-HELP-1:{label}")
 
@@ -299,10 +305,10 @@ def scenario_req7_help_1(h: Harness) -> None:
         [*base_flags, "help", "--issue", iss_wait], cwd=h.outside_dir, loop_home=h.loop_home,
         cli_worker=h.cli_worker, store_path=h.store, watch_dirs=watch, step="REQ7-HELP-1:text-mode",
     )
-    assert p_txt.returncode == 0, p_txt.stderr
-    assert HELP_GUARDRAIL in p_txt.stdout
-    assert "发给搭档：" in p_txt.stdout
-    assert _INTERNAL_CODE_LEAK_RE.search(p_txt.stdout) is None
+    assert p_txt.returncode == 0, _diagnostic("txt", p_txt)
+    assert HELP_GUARDRAIL in p_txt.stdout, _diagnostic("txt", p_txt)
+    assert "发给搭档：" in p_txt.stdout, _diagnostic("txt", p_txt)
+    assert _INTERNAL_CODE_LEAK_RE.search(p_txt.stdout) is None, _diagnostic("txt", p_txt)
 
     # Skill lookups (--skill how, --skill xxn-lite-loop-help, --skills)
     for sk_name in ("how", "xxn-lite-loop-help"):
@@ -310,25 +316,25 @@ def scenario_req7_help_1(h: Harness) -> None:
             ["help", "--skill", sk_name, "--json"], cwd=cold_cwd, loop_home=cold_home,
             cli_worker=h.cli_worker, store_path=h.store, watch_dirs=(cold_root,), step=f"REQ7-HELP-1:skill-{sk_name}",
         )
-        assert p_sk.returncode == 0, p_sk.stderr
+        assert p_sk.returncode == 0, _diagnostic("sk", p_sk)
         sk_pl = json.loads(p_sk.stdout)
-        assert sk_pl["topic"] == "skills"
-        assert sk_pl["status_available"] is False
-        assert len(sk_pl["skills"]) == 1
+        assert sk_pl["topic"] == "skills", _diagnostic("sk", p_sk)
+        assert sk_pl["status_available"] is False, _diagnostic("sk", p_sk)
+        assert len(sk_pl["skills"]) == 1, _diagnostic("sk", p_sk)
         resolved_p = Path(sk_pl["skills"][0]["path"])
-        assert resolved_p.is_absolute() and resolved_p.is_file()
-        assert resolved_p == (SKILLS_REPO_DIR / sk_name / "SKILL.md").resolve()
+        assert resolved_p.is_absolute() and resolved_p.is_file(), _diagnostic("sk", p_sk)
+        assert resolved_p == (SKILLS_REPO_DIR / sk_name / "SKILL.md").resolve(), _diagnostic("sk", p_sk)
         _assert_help_contract(sk_pl, (h.dir, cold_root), f"REQ7-HELP-1:skill-{sk_name}")
 
     p_skills = _run_help_cli_readonly_audited(
         ["help", "--skills", "--json"], cwd=cold_cwd, loop_home=cold_home,
         cli_worker=h.cli_worker, store_path=h.store, watch_dirs=(cold_root,), step="REQ7-HELP-1:skills-all",
     )
-    assert p_skills.returncode == 0, p_skills.stderr
+    assert p_skills.returncode == 0, _diagnostic("skills", p_skills)
     skills_pl = json.loads(p_skills.stdout)
-    assert skills_pl["topic"] == "skills"
-    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 23
-    assert "fix-merge-conflicts" in {s["name"] for s in skills_pl["skills"]}
+    assert skills_pl["topic"] == "skills", _diagnostic("skills", p_skills)
+    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 23, _diagnostic("skills", p_skills)
+    assert "fix-merge-conflicts" in {s["name"] for s in skills_pl["skills"]}, _diagnostic("skills", p_skills)
     _assert_help_contract(skills_pl, (h.dir, cold_root), "REQ7-HELP-1:skills-all")
 
     # Missing explicit issue fails closed (rc=1) with 0 writes
@@ -336,7 +342,7 @@ def scenario_req7_help_1(h: Harness) -> None:
         [*base_flags, "help", "--issue", f"{REPO}#999", "--json"], cwd=h.outside_dir, loop_home=h.loop_home,
         cli_worker=h.cli_worker, store_path=h.store, watch_dirs=watch, step="REQ7-HELP-1:missing-issue",
     )
-    assert p_miss.returncode == 1, f"Expected rc=1 for missing issue, got {p_miss.returncode}"
+    assert p_miss.returncode == 1, _diagnostic("miss", p_miss)
 
     # Verify fault_rules in h.store stayed completely unconsumed (after_calls still 3)
     raw_store = json.loads(h.store.read_text(encoding="utf-8"))
@@ -355,6 +361,16 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
     repo_a.mkdir(parents=True)
     repo_b.mkdir(parents=True)
 
+    profile = h.dir / "offline-profile"
+    profile.mkdir()
+    gh = profile / ("gh.cmd" if os.name == "nt" else "gh")
+    gh.write_text(("@echo off" if os.name == "nt" else "#!/bin/sh") + "\necho gh version 2.0.0\n", encoding="utf-8")
+    gh.chmod(0o755)
+    offline = {
+        "HOME": str(profile),
+        "USERPROFILE": str(profile),
+        "PATH": str(profile) + os.pathsep + os.environ.get("PATH", ""),
+    }
     for repo_dir in (repo_a, repo_b):
         subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), capture_output=True, check=True)
         subprocess.run(
@@ -365,6 +381,7 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
     def _run(args: list[str], *, cwd: Path, home: Path = loop_home) -> subprocess.CompletedProcess[str]:
         env = {
             **os.environ,
+            **offline,
             "XXN_LOOP_HOME": str(home),
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
@@ -377,52 +394,52 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
     # 1. Empty loop_home + non-git dir (doctor ok) -> onboard_repo directly (no host.yaml step), zero writes
     p1 = _run_help_cli_readonly_audited(
         ["help", "--json"], cwd=non_git, loop_home=loop_home,
-        cli_worker=h.cli_worker, watch_dirs=(base_dir,), step="ONBOARD:cold",
+        cli_worker=h.cli_worker, watch_dirs=(base_dir,), extra_env=offline, step="ONBOARD:cold",
     )
-    assert p1.returncode == 0, p1.stderr
+    assert p1.returncode == 0, _diagnostic("cold", p1)
     pl1 = json.loads(p1.stdout)
-    assert pl1["onboarding_state"] == "repo_unregistered"
-    assert pl1["entry_mode"] == "onboard_repo"
-    assert "host_profiled" not in pl1["doctor_summary"]
-    assert not loop_home.exists()
+    assert pl1["onboarding_state"] == "repo_unregistered", _diagnostic("cold", p1)
+    assert pl1["entry_mode"] == "onboard_repo", _diagnostic("cold", p1)
+    assert "host_profiled" not in pl1["doctor_summary"], _diagnostic("cold", p1)
+    assert not loop_home.exists(), _diagnostic("cold", p1)
     _assert_help_contract(pl1, (h.dir,), "ONBOARD:cold")
 
     # 2. Read-only `doctor --format text` ends with 下一步：loop help and writes zero files
     p_doc = _run(["doctor", "--format", "text"], cwd=non_git)
-    assert p_doc.returncode == 0, p_doc.stderr
-    assert p_doc.stdout.splitlines()[-1] == "下一步：loop help"
-    assert not loop_home.exists()
+    assert p_doc.returncode == 0, _diagnostic("doctor", p_doc)
+    assert p_doc.stdout.splitlines()[-1] == "下一步：loop help", _diagnostic("doctor", p_doc)
+    assert not loop_home.exists(), _diagnostic("doctor", p_doc)
 
     # 4. Unregistered git repo -> init dry-run reports needs_answers, then preview with answers gives confirm_argv
     p_dry0 = _run(["init", "--repo-dir", str(repo_a), "--dry-run", "--json"], cwd=repo_a)
-    assert p_dry0.returncode == 0, p_dry0.stderr
+    assert p_dry0.returncode == 0, _diagnostic("dry-run", p_dry0)
     d0 = json.loads(p_dry0.stdout)
-    assert d0["registration"]["status"] == "unregistered"
-    assert d0["needs_answers"] == ["mode", "allow_no_ci", "verify_cmd"]
-    assert d0["confirm_argv"] is None
+    assert d0["registration"]["status"] == "unregistered", _diagnostic("dry-run", p_dry0)
+    assert d0["needs_answers"] == ["mode", "allow_no_ci", "verify_cmd"], _diagnostic("dry-run", p_dry0)
+    assert d0["confirm_argv"] is None, _diagnostic("dry-run", p_dry0)
 
     p_dry1 = _run(
         ["init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes", "--verify-cmd", "uv run pytest", "--dry-run", "--json"],
         cwd=repo_a,
     )
-    assert p_dry1.returncode == 0, p_dry1.stderr
+    assert p_dry1.returncode == 0, _diagnostic("preview", p_dry1)
     d1 = json.loads(p_dry1.stdout)
-    assert d1["needs_answers"] == []
+    assert d1["needs_answers"] == [], _diagnostic("preview", p_dry1)
     confirm_argv = d1["confirm_argv"]
-    assert isinstance(confirm_argv, list) and confirm_argv[:2] == ["loop", "init"]
+    assert isinstance(confirm_argv, list) and confirm_argv[:2] == ["loop", "init"], _diagnostic("preview", p_dry1)
 
     # 5. Execute confirm_argv -> re-run dry-run -> noop=True
     p_conf = _run([*confirm_argv[1:], "--json"], cwd=repo_a)
-    assert p_conf.returncode == 0, p_conf.stderr
-    assert json.loads(p_conf.stdout)["ok"] is True
+    assert p_conf.returncode == 0, _diagnostic("confirm", p_conf)
+    assert json.loads(p_conf.stdout)["ok"] is True, _diagnostic("confirm", p_conf)
 
     p_noop = _run(["init", "--repo-dir", str(repo_a), "--dry-run", "--json"], cwd=repo_a)
-    assert p_noop.returncode == 0, p_noop.stderr
+    assert p_noop.returncode == 0, _diagnostic("noop", p_noop)
     d_noop = json.loads(p_noop.stdout)
-    assert d_noop["registration"]["status"] == "registered"
-    assert d_noop["registration"]["noop"] is True
-    assert d_noop["known"]["allow_no_ci"] is True
-    assert d_noop["known"]["verify_cmd"] == "uv run pytest"
+    assert d_noop["registration"]["status"] == "registered", _diagnostic("noop", p_noop)
+    assert d_noop["registration"]["noop"] is True, _diagnostic("noop", p_noop)
+    assert d_noop["known"]["allow_no_ci"] is True, _diagnostic("noop", p_noop)
+    assert d_noop["known"]["verify_cmd"] == "uv run pytest", _diagnostic("noop", p_noop)
 
     # 6. Second clone with team hints.md -> unbound in original home; repo_half_configured in fresh profiled home (offline FakeForge)
     hints_b = repo_b / ".xxn-loop" / "hints.md"
@@ -430,11 +447,11 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
     hints_b.write_text((repo_a / ".xxn-loop" / "hints.md").read_text(encoding="utf-8"), encoding="utf-8")
 
     p_unbound = _run(["init", "--repo-dir", str(repo_b), "--dry-run", "--json"], cwd=repo_b)
-    assert p_unbound.returncode == 0, p_unbound.stderr
+    assert p_unbound.returncode == 0, _diagnostic("unbound", p_unbound)
     d_unb = json.loads(p_unbound.stdout)
-    assert d_unb["registration"]["status"] == "unbound"
-    assert d_unb["known"]["verify_cmd"] == "uv run pytest"
-    assert d_unb["needs_answers"] == []
+    assert d_unb["registration"]["status"] == "unbound", _diagnostic("unbound", p_unbound)
+    assert d_unb["known"]["verify_cmd"] == "uv run pytest", _diagnostic("unbound", p_unbound)
+    assert d_unb["needs_answers"] == [], _diagnostic("unbound", p_unbound)
 
     home_teammate = base_dir / "home_teammate"
     FakeForge(repo_b / ".fake-forge.json").save()
@@ -443,15 +460,15 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
     )
     p_half = _run_help_cli_readonly_audited(
         ["help", "--json"], cwd=repo_b, loop_home=home_teammate,
-        cli_worker=h.cli_worker, store_path=(repo_b / ".fake-forge.json"), watch_dirs=(repo_b,), step="ONBOARD:half",
+        cli_worker=h.cli_worker, store_path=(repo_b / ".fake-forge.json"), watch_dirs=(repo_b,), extra_env=offline, step="ONBOARD:half",
     )
-    assert p_half.returncode == 0, p_half.stderr
+    assert p_half.returncode == 0, _diagnostic("half-configured", p_half)
     pl_half = json.loads(p_half.stdout)
-    assert pl_half["onboarding_state"] == "repo_half_configured"
-    assert pl_half["entry_mode"] == "onboard_repo"
-    assert pl_half["onboarding"]["repo"]["team_hints"] is True
-    assert pl_half["onboarding"]["repo"]["known_verify_cmd"] == "uv run pytest"
-    assert "uv run pytest" in pl_half["plain_summary"]
+    assert pl_half["onboarding_state"] == "repo_half_configured", _diagnostic("half-configured", p_half)
+    assert pl_half["entry_mode"] == "onboard_repo", _diagnostic("half-configured", p_half)
+    assert pl_half["onboarding"]["repo"]["team_hints"] is True, _diagnostic("half-configured", p_half)
+    assert pl_half["onboarding"]["repo"]["known_verify_cmd"] == "uv run pytest", _diagnostic("half-configured", p_half)
+    assert "uv run pytest" in pl_half["plain_summary"], _diagnostic("half-configured", p_half)
     _assert_help_contract(pl_half, (h.dir,), "ONBOARD:half")
 
 

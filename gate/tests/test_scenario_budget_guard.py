@@ -104,6 +104,15 @@ def find_alias_shell_scenarios(source: str, filename: str) -> list[str]:
 
 
 class TestScenarioBudgetGuard(unittest.TestCase):
+    def test_empty_assertion_reports_source(self) -> None:
+        def broken(h):
+            raise AssertionError()
+
+        out = io.StringIO()
+        with mock.patch.object(run_scenarios, "build_all_scenarios", return_value=[("broken", "test", broken)]), redirect_stdout(out):
+            self.assertEqual(run_scenarios.main([]), 1)
+        self.assertRegex(out.getvalue(), r"test_scenario_budget_guard.py:\d+.*raise AssertionError")
+
     def test_unique_ids_unique_functions_core_integrity_and_totals(self) -> None:
         all_scenarios = run_scenarios.build_all_scenarios()
         ids = [sid for sid, _, _ in all_scenarios]

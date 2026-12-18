@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -3844,7 +3845,11 @@ def _run_selected(args: argparse.Namespace, cold_spawn: bool, max_calls: int | N
                         blocked += 1
                         continue
                     print(f"[FAIL] {sid}: {desc}")
-                    print(f"       {type(exc).__name__}: {exc}")
+                    detail = str(exc).strip()
+                    if not detail:
+                        frame = traceback.extract_tb(exc.__traceback__)[-1]
+                        detail = f"{Path(frame.filename).name}:{frame.lineno} {frame.line}"
+                    print(f"       {type(exc).__name__}: {detail}")
                     failed += 1
     orig_n = len(SCENARIOS)
     r2_n = len(R2_SCENARIOS)
