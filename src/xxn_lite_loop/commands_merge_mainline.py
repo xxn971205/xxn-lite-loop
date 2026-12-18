@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from .config_layers import resolve_ci_pending_grace_seconds_for_issue
+from .config_schema import resolve_repo_bool_flag, validate_repos_config_flags
 from .engine import (
     _host_running_briefs_for_issue,
     _unresolved_reconcile_bell,
@@ -23,6 +24,7 @@ from .engine import (
 )
 from .engine.policies import validate_live_mainline_targets_match
 from .forge import (
+    ALLOW_NO_CI_DETAIL_MARKER,
     CI_PENDING_REASON,
     ForgeConflictError,
     ForgeError,
@@ -461,6 +463,7 @@ def cmd_merge_mainline(
     if not issue_ref:
         raise ValidationError("loop merge --mainline 必须指定 --issue <仓#号>")
 
+    validate_repos_config_flags(config)
     owner = config["owner"]
     cwd = os.getcwd()
     ctx, _ = _require_management_ctx(
@@ -500,7 +503,7 @@ def cmd_merge_mainline(
         target_repo = (getattr(args, "repo", None) or "").strip() or str(
             raw_issue.get("repo") or issue_ref.rsplit("#", 1)[0]
         )
-        repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
+        repos_cfg = config.get("repos_config", {})
         target_platform = _resolve_target_platform(forge, config, target_repo)
         resolved_merge_method = resolve_merge_method_policy(
             target_platform, target_repo, repos_cfg, cli_merge_method=cli_merge_method
@@ -568,6 +571,9 @@ def cmd_merge_mainline(
                         issue_ref=issue_ref,
                         recovery=f"请人工核查 {p_pr_id} 后处理待决记录",
                     )
+                ci_evidence = {}
+                if pending.get("allow_no_ci") is True:
+                    ci_evidence = {"allow_no_ci": True, "ci_detail": pending.get("ci_detail")}
                 try:
                     witness_store.save(
                         issue_ref,
@@ -584,6 +590,7 @@ def cmd_merge_mainline(
                         confirm_key=str(pending["confirm_key"]),
                         expected_head=p_head,
                         expected_base_branch=p_base,
+                        **ci_evidence,
                     )
                 except OSError as exc:
                     raise CommitStageError(
@@ -606,6 +613,7 @@ def cmd_merge_mainline(
                     "head": p_head,
                     "landed_sha": p_landed,
                     "merge_method": str(pending["merge_method"]),
+                    **ci_evidence,
                     "witness_path": str(witness_store.path_for(issue_ref, ml_ua_key)),
                     "completed_steps": ["recover_mainline_witness"],
                 }
@@ -712,6 +720,13 @@ def cmd_merge_mainline(
         # ------------------------------------------------------------------
         # Stage A Priority 3: Verify latest valid human confirm & live baseline snapshot
         # ------------------------------------------------------------------
+        repo_cfg = lookup_repo_config(repos_cfg, target_repo)
+        if not resolve_repo_bool_flag(repo_cfg, "allow_mainline_merge", repo=target_repo):
+            raise ValidationError(
+                f"仓库 {target_repo} 未授权主干代合，请在 .loop-config.json 中将 "
+                f"repos_config.{target_repo}.allow_mainline_merge 显式设为 true，或在托管平台人工合入默认分支"
+            )
+        allow_no_ci = resolve_repo_bool_flag(repo_cfg, "allow_no_ci", repo=target_repo) and not repo_cfg.get("required_ci")
         accepted = latest_valid_mainline_confirm(folded)
         if accepted is None:
             raise ValidationError("缺少当前有效路线下的最新有效人工确认（confirm:ask:合并主分支:...），拒绝执行主干合并")
@@ -743,7 +758,7 @@ def cmd_merge_mainline(
             raise ValidationError(f"无法定位主干确认 {confirm_rec['key']} 的有效评论 ID")
 
         # ------------------------------------------------------------------
-        # Stage A Priority 4: Deduplicate existing open same-repo PR & enforce CI (allow_no_ci=False)
+        # Stage A Priority 4: Deduplicate existing open same-repo PR & enforce CI
         # ------------------------------------------------------------------
         existing_pr: dict[str, Any] | None = None
         if requested_pr is not None:
@@ -1034,7 +1049,7 @@ def cmd_merge_mainline(
             if rc_ex_state is not None:
                 return rc_ex_state
             ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
-                issue_ref, ml_ua_key, repo=target_repo, pr_id=ex_pr_id, allow_no_ci=False
+                issue_ref, ml_ua_key, repo=target_repo, pr_id=ex_pr_id, allow_no_ci=allow_no_ci
             )
             if not ci_ok:
                 if ci_reason == CI_PENDING_REASON:
@@ -1172,7 +1187,7 @@ def cmd_merge_mainline(
                     details={"completed_steps": completed_steps, "pr": target_pr_id},
                 )
             ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
-                issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=False
+                issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=allow_no_ci
             )
             if not ci_ok:
                 if ci_reason == CI_PENDING_REASON:
@@ -1268,27 +1283,31 @@ def cmd_merge_mainline(
         )
         if rc_reread is not None:
             return rc_reread
+
+        def _wait_for_final_ci(detail: str) -> int:
+            _emit(
+                {
+                    "status": "等待CI",
+                    "merged": False,
+                    "ci_pending": True,
+                    "retryable": True,
+                    "pr": target_pr_id,
+                    "repo": target_repo,
+                    "head": target_head,
+                    "reason": CI_PENDING_REASON,
+                    "detail": detail,
+                    "completed_steps": completed_steps,
+                    "recovery_cmd": rec_cmd,
+                }
+            )
+            return 3
+
         ci_ok_final, ci_reason_final, ci_detail_final = forge.check_pr_required_ci(
-            issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=False
+            issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=allow_no_ci
         )
         if not ci_ok_final:
             if ci_reason_final == CI_PENDING_REASON:
-                _emit(
-                    {
-                        "status": "等待CI",
-                        "merged": False,
-                        "ci_pending": True,
-                        "retryable": True,
-                        "pr": target_pr_id,
-                        "repo": target_repo,
-                        "head": target_head,
-                        "reason": ci_reason_final,
-                        "detail": ci_detail_final,
-                        "completed_steps": completed_steps,
-                        "recovery_cmd": rec_cmd,
-                    }
-                )
-                return 3
+                return _wait_for_final_ci(ci_detail_final)
             if completed_steps:
                 raise CommitStageError(
                     f"合并前最后复核主干 PR {target_pr_id} CI 失败（{ci_reason_final}）：{ci_detail_final}",
@@ -1297,6 +1316,9 @@ def cmd_merge_mainline(
                 )
             raise ValidationError(f"合并前最后复核主干 PR {target_pr_id} CI 失败（{ci_reason_final}）：{ci_detail_final}")
 
+        ci_evidence = {}
+        if allow_no_ci and ALLOW_NO_CI_DETAIL_MARKER in ci_detail_final:
+            ci_evidence = {"allow_no_ci": True, "ci_detail": ci_detail_final}
         method_hint = resolved_merge_method or "squash"
         pending_store.save_mainline(
             issue_ref,
@@ -1367,8 +1389,10 @@ def cmd_merge_mainline(
 
         if not (merge_res.status == "merged" and merge_res.merged is True):
             res_merge_state = str(getattr(merge_res, "merge_state", "") or "").strip().lower()
-            if res_merge_state in {"conflict", "behind", "unknown"}:
+            if res_merge_state in {"conflict", "behind", "unknown", "ci_still_running"}:
                 pending_store.clear(issue_ref, ml_ua_key)
+                if res_merge_state == "ci_still_running":
+                    return _wait_for_final_ci(merge_res.detail)
                 res_cf = list(getattr(merge_res, "conflict_files", ()) or ())
                 rc_adapter_state = _handle_nonclean_merge_state(
                     res_merge_state,
@@ -1445,6 +1469,7 @@ def cmd_merge_mainline(
                 merge_method=actual_method,
                 landed_sha=landed_sha,
                 merged_at=merged_at,
+                **ci_evidence,
             )
         except OSError as exc:
             raise CommitStageError(
@@ -1459,6 +1484,7 @@ def cmd_merge_mainline(
                     "landed_sha": landed_sha,
                     "merged_at": merged_at,
                     "merge_method": actual_method,
+                    **ci_evidence,
                 },
                 cause=exc,
             ) from exc
@@ -1482,6 +1508,7 @@ def cmd_merge_mainline(
                 confirm_key=str(confirm_rec["key"]),
                 expected_head=target_head,
                 expected_base_branch=target_base,
+                **ci_evidence,
             )
         except OSError as exc:
             raise CommitStageError(
@@ -1510,6 +1537,7 @@ def cmd_merge_mainline(
             "head": target_head,
             "landed_sha": landed_sha,
             "merge_method": actual_method,
+            **ci_evidence,
             "witness_path": str(witness_store.path_for(issue_ref, ml_ua_key)),
             "completed_steps": completed_steps,
         }

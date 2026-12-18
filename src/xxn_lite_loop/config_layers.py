@@ -33,6 +33,7 @@ from .config_schema import (
     discover_mapped_repo_dirs,
     load_preferences_file,
     reject_legacy_json_preferences,
+    validate_repos_config_flags,
     serialize_model_slot_value,
     validate_loop_home_layout,
 )
@@ -477,6 +478,7 @@ def hydrate_runtime_config(
     """Validate infrastructure-only `.loop-config.json` and hydrate runtime `config` dict in place from YAML layers."""
     del config_explicit
     source_label = str(config_path) if config_path is not None else ".loop-config.json"
+    validate_repos_config_flags(config)
     reject_legacy_json_preferences(config, source_label=source_label)
 
     resolved_home = active_loop_home(env=env)
@@ -937,6 +939,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                 if active_json_path.is_file():
                     try:
                         active_json_data = _load_json_dict(active_json_path)
+                        validate_repos_config_flags(active_json_data)
                         reject_legacy_json_preferences(active_json_data, source_label=str(active_json_path))
                     except (ValidationError, ValueError, OSError) as exc:
                         _append_unique(config_errors, str(exc))
@@ -1015,6 +1018,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         raise FileNotFoundError(f"config file not found: {explicit_cfg_path}")
     active_json_data = _load_json_dict(active_json_path) if (active_json_path is not None and active_json_path.is_file()) else None
     if active_json_data is not None and active_json_path is not None:
+        validate_repos_config_flags(active_json_data)
         reject_legacy_json_preferences(active_json_data, source_label=str(active_json_path))
     if isinstance(explicit_repo_arg, str) and explicit_repo_arg.strip():
         resolved_repo = Path(explicit_repo_arg.strip())

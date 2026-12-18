@@ -290,7 +290,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                 (home / "roles" / role).mkdir(parents=True, exist_ok=True)
             store_path = root / "store.json"
             cfg_path = root / "config.json"
-            cfg = {"owner": OWNER, "repos": [REPO]}
+            cfg = {"owner": OWNER, "repos": [REPO], "repos_config": {REPO: {"allow_mainline_merge": True}}}
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
             forge = FakeForge(store_path)
             wl = JsonlWriteLogStore(home / "write-log.jsonl")
@@ -670,7 +670,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                 (home / "roles" / role).mkdir(parents=True, exist_ok=True)
             store_path = root / "store.json"
             cfg_path = root / "config.json"
-            cfg = {"owner": OWNER, "repos": [REPO]}
+            cfg = {"owner": OWNER, "repos": [REPO], "repos_config": {REPO: {"allow_mainline_merge": True}}}
             cfg_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
             forge = FakeForge(store_path)
             wl = JsonlWriteLogStore(home / "write-log.jsonl")
@@ -1033,7 +1033,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
             ref, _, _, ml_pr = _seed_mainline_ready_issue(
                 ff, wl, home, anchor=_sha("cmd-a"), stage_landed=_sha("cmd-s1"), default_head=_sha("cmd-m1"), pr_behind=True,
             )
-            cfg = {"owner": OWNER, "repos": [REPO]}
+            cfg = {"owner": OWNER, "repos": [REPO], "repos_config": {REPO: {"allow_mainline_merge": True}}}
             parser = build_parser()
             prev_cwd = os.getcwd()
             os.chdir(home / "roles" / "搭档")
@@ -1328,7 +1328,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                 raise AssertionError(f"unexpected gh call: {method} {ep}")
 
             gh = GitHubForge(host="github.com", owner=OWNER, pinned_token="ghp_sq", runner=_gh_runner, base_env={}, retry_sleep=lambda _: None)
-            cfg = {"owner": OWNER, "repos": [REPO]}
+            cfg = {"owner": OWNER, "repos": [REPO], "repos_config": {REPO: {"allow_mainline_merge": True}}}
             parser = build_parser()
             prev_cwd = os.getcwd()
             os.chdir(home / "roles" / "搭档")

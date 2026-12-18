@@ -173,6 +173,23 @@ with file_lock(target, timeout_seconds=5.0):
     return proc
 
 
+class TestCliInvocationIsolation(unittest.TestCase):
+    def test_repeated_main_uses_current_paths_and_fresh_options(self) -> None:
+        with mock.patch.object(loop_mod, "_dispatch_offline_cmd", return_value=0) as dispatch:
+            for prefix in ("first", "second"):
+                store, config = f"{prefix}.store", f"{prefix}.json"
+                with mock.patch.dict(os.environ, LOOP_STORE=store, LOOP_CONFIG=config):
+                    loop_mod.main(["init"])
+                    loop_mod.main(["--store", "override", "--config", "local", "init", "--extra-repo", "o/r"])
+                    loop_mod.main(["init"])
+                before, explicit, after = [call.args[0] for call in dispatch.call_args_list[-3:]]
+                for args in (before, after):
+                    self.assertEqual((args.store, args.config, args.extra_repo), (store, config, []))
+                    self.assertFalse(args._store_explicit or args._config_explicit)
+                self.assertEqual((explicit.store, explicit.config, explicit.extra_repo), ("override", "local", ["o/r"]))
+                self.assertTrue(explicit._store_explicit and explicit._config_explicit)
+
+
 class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
     def test_ast_zero_cycles_no_reverse_loop_imports_and_zero_forge_internals(self) -> None:
         pkg_root = SRC_DIR / "xxn_lite_loop"
