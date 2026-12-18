@@ -1874,6 +1874,8 @@ class MergePendingStore:
         landed_sha: str | None = None,
         merged_at: str | None = None,
         detail: str = "",
+        allow_no_ci: bool = False,
+        ci_detail: str | None = None,
     ) -> dict[str, Any]:
         if phase not in {"prepared", "executed_verified", "platform_merged_unattributed"}:
             raise ValueError(f"invalid mainline pending phase: {phase!r}")
@@ -1906,6 +1908,8 @@ class MergePendingStore:
             payload["landed_sha"] = landed_sha.strip()
         if isinstance(merged_at, str) and merged_at.strip():
             payload["merged_at"] = merged_at.strip()
+        if allow_no_ci:
+            payload.update(allow_no_ci=True, ci_detail=ci_detail)
         atomic_write_json(
             target,
             payload,
@@ -2020,6 +2024,8 @@ class MergeWitnessStore:
         confirm_key: str | None = None,
         expected_head: str | None = None,
         expected_base_branch: str | None = None,
+        allow_no_ci: bool = False,
+        ci_detail: str | None = None,
     ) -> dict[str, Any]:
         if isinstance(confirm_cid, bool) or not isinstance(confirm_cid, int) or confirm_cid <= 0:
             raise ValueError(f"confirm_cid must be a positive int, got {confirm_cid!r}")
@@ -2046,6 +2052,8 @@ class MergeWitnessStore:
         ):
             if isinstance(opt_v, str) and opt_v.strip():
                 payload[opt_k] = opt_v.strip()
+        if allow_no_ci:
+            payload.update(allow_no_ci=True, ci_detail=ci_detail)
         atomic_write_json(
             target,
             payload,

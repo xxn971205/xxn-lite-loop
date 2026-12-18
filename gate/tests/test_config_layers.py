@@ -747,6 +747,32 @@ class TestRuntimeWiringAndPlanAutoTranscription(unittest.TestCase):
 
 
 class TestConfigCliDoctorAndGuard(unittest.TestCase):
+    def test_repo_permissions_checked_in_factory_config_and_doctor(self) -> None:
+        from xxn_lite_loop.forge_factory import create_multi_repo_forge, resolve_repo_targets
+
+        repo = "team/api"
+        flags = {"allow_mainline_merge": True, "allow_no_ci": True, "required_ci": ["build"]}
+        config = {"owner": "alice", "repos": [repo, repo.upper()], "repos_config": {repo.upper(): flags}}
+        targets = resolve_repo_targets(config, default_forge="github")
+        self.assertEqual(list(targets), [repo])
+        self.assertEqual(targets[repo].repo_config, flags)
+        invalid = [None, [], {repo: None}, {repo: {}, repo.upper(): flags}]
+        invalid.extend({repo: {key: bad}} for key in ("allow_mainline_merge", "allow_no_ci") for bad in ("true", 1, None))
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
+            path = Path(td) / ".loop-config.json"
+            for entries in invalid:
+                config["repos_config"] = entries
+                with self.subTest(entries=entries), self.assertRaises(ValidationError):
+                    create_multi_repo_forge(config, default_forge="github")
+                path.write_text(json.dumps(config), encoding="utf-8")
+                for command in (["config", "check"], ["doctor"]):
+                    out = io.StringIO()
+                    with self.subTest(entries=entries, command=command), redirect_stdout(out), mock.patch.object(
+                        doctor_mod, "probe_cli_tools", return_value={"git": True, "uv": True, "gh": True, "glab": False}
+                    ):
+                        self.assertEqual(loop_mod.main(["--config", str(path), *command, "--json"]), 1)
+                        self.assertIn("repos_config", out.getvalue())
+
     def test_loop_config_show_check_plan_defaults_json_and_text_readonly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2322,6 +2348,9 @@ class TestTE1ModelNameValidation(unittest.TestCase):
             "[model: m1]",
             "model:\tfast",
             "model: ",
+            "model:\u00a0x",
+            "model:",
+            ":m1",
             "model:\t",
         )
         for bad in bad_raw_names:
@@ -2347,6 +2376,8 @@ class TestTE1ModelNameValidation(unittest.TestCase):
 
         # YAML unbraced typo parsed as string item must be rejected clearly.
         for bad_yaml in (
+            "models:\n  delivery: [model: ]\n",
+            "models:\n  delivery: [model: , m2]\n",
             "models:\n  delivery:\n    - 'model: m1, use: fast'\n",
             "models:\n  delivery:\n    - '[model: m1]'\n",
             "models:\n  stage: \"m1\\nm2\"\n",

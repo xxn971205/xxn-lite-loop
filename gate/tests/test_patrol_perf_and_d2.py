@@ -166,6 +166,50 @@ class _CountingRealLikeForge:
 
 
 class TestPatrolIntervalAndWakeup(unittest.TestCase):
+    def test_bad_timestamps_keep_reminders_and_handoff_json_safe(self) -> None:
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from xxn_lite_loop import patrol_runtime as runtime
+
+        now = datetime(2026, 1, 1, 12, tzinfo=timezone.utc)
+        ref = "org/app#1"
+        options = dict(thresholds=runtime._patrol_thresholds({}), rt_all={}, now_dt=now)
+        for stamp in (None, "invalid", "9999-12-31T23:59:59-12:00", "2026-01-01T10:30:00Z"):
+            record = {"key": "ask:设计:2#1", "at": stamp}
+            folded = SimpleNamespace(ref=ref, records=[record], by_key={"pending": record},
+                                     unit_attempts={}, active_unanswered_asks=[record])
+            brief = SimpleNamespace(brief={"at": stamp, "key": "brief:2#1"}, attempt=1)
+            with mock.patch.object(runtime, "all_running_briefs", return_value=[("2", brief)]):
+                stale, _ = runtime._collect_unverified_session_stale_reminders(
+                    folded, folded_before_patrol_write=folded, pending_stop_fn=None, **options
+                )
+            next_out = {"actions": [{"issue": ref, "key": "task"}],
+                        "waiting": [{"issue": ref, "on": "搭档", "ref": "pending"}]}
+            with mock.patch.object(runtime, "loop_next", return_value=next_out), mock.patch.object(
+                runtime, "all_running_briefs", return_value=[]
+            ):
+                bells, _, _, stop, handoff = runtime._collect_time_based_reminders_and_handoff(
+                    hydrated_issues=[], folded_by_ref={ref: folded}, config={}, host_sessions=None,
+                    scope="global", has_active_findings_or_suspects=False, **options,
+                )
+            self.assertTrue(stop)
+            self.assertEqual(len(stale + bells), 4)
+            self.assertEqual(len(handoff), 1)
+            valid = stamp == "2026-01-01T10:30:00Z"
+            for row in stale + bells + handoff:
+                key = "elapsed_minutes" if "elapsed_minutes" in row else "elapsed_hours"
+                expected = 90.0 if key == "elapsed_minutes" else 1.5
+                self.assertEqual(row[key], expected if valid else None)
+                self.assertNotRegex(row.get("message", ""), "Infinity|NaN|None|inf ")
+            json.dumps(stale + bells + handoff, allow_nan=False)
+
+    def test_finite_elapsed_units(self) -> None:
+        from xxn_lite_loop.patrol_runtime import _finite_hours, _finite_minutes
+
+        for value in (float("inf"), float("-inf"), float("nan")):
+            self.assertIsNone(_finite_minutes(value))
+            self.assertIsNone(_finite_hours(value))
+
     def test_patrol_interval_minutes_schema_positional_compat_and_template(self) -> None:
         self.assertIn("interval_minutes", PATROL_FIELDS)
         # Positional 6-arg compatibility preserved (test_config_layers.py:92)

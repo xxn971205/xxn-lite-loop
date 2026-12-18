@@ -56,9 +56,11 @@ __all__ = [
     "load_preferences_file",
     "parse_preferences_yaml",
     "reject_legacy_json_preferences",
+    "resolve_repo_bool_flag",
     "resolve_runtime_model_slot",
     "serialize_model_slot_value",
     "validate_asset_rel_paths",
+    "validate_repos_config_flags",
     "validate_loop_home_layout",
     "validate_preferences_for_doctor",
     "validate_preferences_mapping",
@@ -488,23 +490,45 @@ def _validate_concurrency_map(raw: Any, *, source_label: str) -> dict[str, int |
     return out
 
 
+def resolve_repo_bool_flag(entry: Mapping[str, Any], flag: str, *, repo: str) -> bool:
+    value = entry.get(flag, False)
+    if not isinstance(value, bool):
+        raise ValidationError(f"repos_config.{repo}.{flag} 必须是布尔值 true/false")
+    return value
+
+
+def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
+    entries = config.get("repos_config", {})
+    if not isinstance(entries, Mapping):
+        raise ValidationError("repos_config 必须是仓库配置对象")
+    seen: set[str] = set()
+    for repo, entry in entries.items():
+        if not isinstance(repo, str) or not repo.strip() or not isinstance(entry, Mapping):
+            raise ValidationError("repos_config 必须以非空仓库名为键，每项必须是配置对象")
+        key = repo.strip().lower()
+        if key in seen:
+            raise ValidationError(f"repos_config 中仓库名重复（忽略大小写）：{repo}")
+        seen.add(key)
+        for flag in ("allow_mainline_merge", "allow_no_ci"):
+            resolve_repo_bool_flag(entry, flag, repo=repo)
+
+
 def _validate_model_name(
     raw_name: Any,
     *,
     field_path: str,
     allow_blank_as_none: bool = False,
 ) -> str | None:
-    """Single-source validator for model identifiers (checks CR/LF and `: ` / `:\\t` before strip)."""
     if not isinstance(raw_name, str):
         raise ValidationError(f"{field_path}={raw_name!r} 非法：必须为非空字符串")
     if "\n" in raw_name or "\r" in raw_name:
         raise ValidationError(f"{field_path}={raw_name!r} 非法：模型名不能包含换行符")
-    if ": " in raw_name or ":\t" in raw_name:
+    cleaned = raw_name.strip()
+    if re.search(r":\s", raw_name) or cleaned.startswith(":") or cleaned.endswith(":"):
         raise ValidationError(
-            f"{field_path}={raw_name!r} 非法：模型名包含疑似键值分隔符（': ' 或 ':\\t'），"
+            f"{field_path}={raw_name!r} 非法：模型名包含疑似键值分隔符或首尾冒号，"
             "对象写法请补齐花括号 {model: ..., use: ...} 或改用多行块级映射"
         )
-    cleaned = raw_name.strip()
     if not cleaned:
         if allow_blank_as_none:
             return None

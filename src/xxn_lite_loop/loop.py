@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import sys
+from functools import lru_cache
 from typing import Any
 
 from . import __version__
@@ -33,7 +34,15 @@ class _TrackExplicitAction(argparse.Action):
         setattr(namespace, self._flag_attr, True)
 
 
+def _path_defaults() -> tuple[str, str]:
+    return os.environ.get("LOOP_STORE", ".fake-forge.json"), os.environ.get("LOOP_CONFIG", ".loop-config.json")
+
+
 def build_parser() -> argparse.ArgumentParser:
+    return _build_parser(*_path_defaults())
+
+
+def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="loop",
         description="xxn-lite-loop CLI",
@@ -52,13 +61,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--store",
         action=_TrackExplicitAction,
         flag_attr="_store_explicit",
-        default=os.environ.get("LOOP_STORE", ".fake-forge.json"),
+        default=store,
     )
     p.add_argument(
         "--config",
         action=_TrackExplicitAction,
         flag_attr="_config_explicit",
-        default=os.environ.get("LOOP_CONFIG", ".loop-config.json"),
+        default=config,
     )
     p.add_argument(
         "--host-sessions",
@@ -653,10 +662,13 @@ def _find_guard_subcmd_args(raw_argv: list[str]) -> list[str] | None:
     return None
 
 
+_main_parser = lru_cache(maxsize=1)(_build_parser)
+
+
 def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     guard_tail = _find_guard_subcmd_args(raw_argv)
-    parser = build_parser()
+    parser = _main_parser(*_path_defaults())
     try:
         args = parser.parse_args(argv)
     except SystemExit as exc:

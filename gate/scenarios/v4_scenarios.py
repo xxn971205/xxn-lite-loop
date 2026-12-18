@@ -620,7 +620,7 @@ def scenario_v4_mainline_merge_1(h: Harness) -> None:
 
     # Lock repo merge strategy to squash in config
     cfg = json.loads(h.config.read_text(encoding="utf-8"))
-    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash"}
+    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash", "allow_mainline_merge": True}
     h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
     iss = h.new_issue("V4-MAINLINE-MERGE-1-受控主干合并闭环", with_design_record=True)
@@ -757,7 +757,7 @@ def scenario_v4_fast_lane_1(h: Harness) -> None:
     fix_landed_sha = "5" * 40
 
     cfg = json.loads(h.config.read_text(encoding="utf-8"))
-    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash"}
+    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash", "allow_mainline_merge": True}
     h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
     iss = h.new_issue("V4-FAST-LANE-1-直行预设与一键关单", with_design_record=True)
@@ -907,7 +907,7 @@ def scenario_v4_fast_lane_2(h: Harness) -> None:
     fix_landed_sha = "e" * 40
 
     cfg = json.loads(h.config.read_text(encoding="utf-8"))
-    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash"}
+    cfg.setdefault("repos_config", {})[REPO] = {"merge_method": "squash", "allow_mainline_merge": True}
     h.config.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
     iss = h.new_issue("V4-FAST-LANE-2-阶段4复测与复盘一键关单", with_design_record=True)
