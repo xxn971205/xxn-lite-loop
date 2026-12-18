@@ -329,6 +329,7 @@ def validate_receipt_markdown(
     review_limit: int | None = None,
     unit_id: str | None = None,
     brief_key: str | None = None,
+    carry_over_rework: bool = False,
 ) -> list[str]:
     """Validate a receipt markdown file offline reusing schema.py single-source validation."""
     errors = check_no_host_call_table(md_text)
@@ -379,7 +380,7 @@ def validate_receipt_markdown(
                     continue
                 if item.get("round") != idx_r or isinstance(item.get("round"), bool):
                     errors.append(f"回执 reviews[{idx_r - 1}].round 必须从 1 起连续递增（期望 {idx_r}）")
-                r_rec = {
+                r_rec: dict[str, Any] = {
                     "v": 1,
                     "kind": "review",
                     "key": f"review:{eff_unit}#{eff_attempt}-r{idx_r}",
@@ -392,8 +393,14 @@ def validate_receipt_markdown(
                     "blocking": item.get("blocking"),
                     "at": "2026-01-01T00:00:00+00:00",
                 }
+                if "blocking_items" in item:
+                    r_rec["blocking_items"] = item["blocking_items"]
                 try:
-                    validate_record(r_rec, str(item.get("summary") or "review"))
+                    validate_record(
+                        r_rec,
+                        str(item.get("summary") or "review"),
+                        carry_over_rework=carry_over_rework,
+                    )
                 except ValidationError as exc:
                     errors.append(str(exc))
                 parsed_reviews.append(item)

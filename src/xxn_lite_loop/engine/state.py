@@ -44,7 +44,6 @@ DEFAULT_GATES: dict[str, str] = {
 DEFAULT_CONFIRM: dict[str, str] = {
     "承接": "开",
     "需求设计": "开",
-    "测试期望": "开",
     "确认开工": "开",
     "合并进基线": "关",
     "合并主分支": "开",
@@ -147,7 +146,7 @@ def unit_confirm_nodes(plan: dict[str, Any] | None, unit_id: str) -> list[str]:
     if unit_id == "1":
         return ["承接"]
     if unit_id == "2":
-        return ["需求设计", "测试期望"]
+        return ["需求设计"]
     if unit_id == "5":
         return ["合并主分支"]
     if unit_id == "3" or is_delivery_substage(unit_id) or is_fix_batch_unit(unit_id):
@@ -411,6 +410,8 @@ class FoldedIssue:
 
     confirmed_design_hash: str | None = None
     confirmed_te_hash: str | None = None
+    confirmed_design_cid: int = 0
+    confirmed_te_cid: int = 0
     design_baseline_established: bool = False
     design_confirmed_at_idx: int = -1
 
@@ -427,12 +428,17 @@ class FoldedIssue:
     def record_order(self, key: str) -> tuple[int, int]:
         return (self.comment_id_by_key.get(key, -1), 0)
 
-    def plan_effective_at(self, at_idx: int) -> dict[str, Any] | None:
-        """5.2 I2 (R4-N6): Return the effective plan at record index `at_idx`."""
+    def plan_effective_up_to(self, at_idx: int) -> dict[str, Any] | None:
+        """Return the latest effective plan with `eff_idx <= at_idx` without falling back to future plans."""
         chosen: dict[str, Any] | None = None
         for eff_idx, pl in self.plans:
             if eff_idx <= at_idx:
                 chosen = pl
+        return chosen
+
+    def plan_effective_at(self, at_idx: int) -> dict[str, Any] | None:
+        """5.2 I2 (R4-N6): Return the effective plan at record index `at_idx`."""
+        chosen = self.plan_effective_up_to(at_idx)
         return chosen if chosen is not None else self.plan
 
     def cutoff_for(self, unit_id: str) -> int:

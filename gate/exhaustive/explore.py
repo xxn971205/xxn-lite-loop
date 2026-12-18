@@ -75,7 +75,7 @@ DESIGN = """# Bounded demo
 
 
 def plan(retro, *, version=1, redo=(), stages=UNIT_NAMES, tier=None, review_limit=1):
-    names = ("承接", "需求设计", "测试期望", "确认开工", "合并主分支")
+    names = ("承接", "需求设计", "确认开工", "合并主分支")
     return {
         "version": version,
         "stages": [{"id": unit, "name": UNIT_NAMES[unit], "task": "运行验收",
@@ -1174,12 +1174,15 @@ class Position:
             pid = trigger.split(":")[1] if trigger.startswith("problem:") else trigger.rsplit(":", 1)[1]
             return [self.ruling(key, "问题分诊", pid, triage)
                     for triage in ("修", "不修", "改设计")] + [self.ruling(key, "超出授权")]
+        attempt = row.get("attempt")
         locked = stage and any(r["kind"] == "review" and r["stage"] == stage
-                               and r["attempt"] == row.get("attempt") and
+                               and r["attempt"] == attempt and
                                r["round"] == 1 and r["pass"] is False
                                for _, r in self.records.values())
-        if trigger.startswith("review:") or stage == "5" or locked:
+        if trigger.startswith("review:") or stage == "5":
             outcomes = ("超出授权",)
+        elif locked:
+            outcomes = ("返工", "超出授权") if (type(attempt) is int and attempt == 1) else ("超出授权",)
         elif stage == "跟进":
             outcomes = ("重开跟进", "超出授权")
         elif trigger.startswith("merge:"):
@@ -1347,7 +1350,16 @@ class Position:
                         events.append(self.receipt(key, result="有问题", problems=problems))
                 continue
             if unit.startswith("3.") and focus in {"host", "race", "review"} and unit == "3.1":
-                reviews = [{"round": 1, "pass": False, "blocking": 1}]
+                reviews = [{
+                    "round": 1,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{
+                        "anchor": "AC-1",
+                        "trigger_surface": "public_cli_or_api",
+                        "scope_origin": "r1_initial" if brief["attempt"] == 1 else "r1_unfixed",
+                    }],
+                }]
                 events.append(replace(self.receipt(key, "卡住", reviews=reviews),
                                       name="会话/评审超限"))
                 if focus == "review":
@@ -1657,10 +1669,11 @@ class Search:
                 first, second = (position.issue["prs"].get(attempt, {}) for attempt in (old, new))
                 design_id, updated = records["design:v2"]
                 prior_hashes = design_hashes(position.get("design:v1"))
-                changed_topics = {
-                    topic for topic, before, after in
-                    zip(("需求设计", "测试期望"), prior_hashes, design_hashes(updated)) if before != after
-                }
+                changed_topics = (
+                    {"需求设计"}
+                    if prior_hashes != design_hashes(updated)
+                    else set()
+                )
                 reapproved = {
                     r["topic"] for cid, r in records.values()
                     if design_id < cid < reopened and r["kind"] == "ask"
@@ -1893,8 +1906,24 @@ def select(position, selector, retro):
         count, status, outcome = args
         count = int(count)
         reviews = [
-            {"round": i, "pass": i == count and outcome == "通过",
-             "blocking": int(i != count or outcome != "通过")}
+            {
+                "round": i,
+                "pass": i == count and outcome == "通过",
+                "blocking": int(i != count or outcome != "通过"),
+                **(
+                    {
+                        "blocking_items": [
+                            {
+                                "anchor": "AC-1",
+                                "trigger_surface": "public_cli_or_api",
+                                "scope_origin": "r1_initial" if i == 1 else "r1_unfixed",
+                            }
+                        ]
+                    }
+                    if (i != count or outcome != "通过")
+                    else {}
+                ),
+            }
             for i in range(1, count + 1)
         ]
         event = position.receipt("brief:3.1#1", status, reviews=reviews,

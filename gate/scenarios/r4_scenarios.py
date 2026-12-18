@@ -128,7 +128,19 @@ def scenario_r4_single_3_b7_stop_before_ruling(h: Harness) -> None:
     iss, b32 = _open_stage32(h, "R4-B5先停再裁", review_limit=1, retro=False)
     h.submit_receipt(
         b32["fq_key"],
-        _receipt_stuck_md("卡住", reviews=[{"round": 1, "pass": False, "blocking": 2, "summary": "阻塞"}]),
+        _receipt_stuck_md(
+            "卡住",
+            reviews=[{
+                "round": 1,
+                "pass": False,
+                "blocking": 2,
+                "blocking_items": [
+                    {"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"},
+                    {"anchor": "AC-2", "trigger_surface": "normal_repo_workflow", "scope_origin": "r1_initial"},
+                ],
+                "summary": "阻塞",
+            }],
+        ),
         workdir=b32["workdir"],
         auto_stop=False,
     )
@@ -720,7 +732,13 @@ def scenario_r3_a3_review_limit_early_pass_no_cancel(h: Harness) -> None:
         _receipt_done_md(
             reviews=[
                 {"round": 1, "pass": True, "blocking": 0, "summary": "通过"},
-                {"round": 2, "pass": False, "blocking": 1, "summary": "新阻塞"},
+                {
+                    "round": 2,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+                    "summary": "新阻塞",
+                },
                 {"round": 3, "pass": True, "blocking": 0, "summary": "尝试翻盘"},
             ]
         ),
@@ -733,7 +751,13 @@ def scenario_r3_a3_review_limit_early_pass_no_cancel(h: Harness) -> None:
         _receipt_done_md(
             reviews=[
                 {"round": 1, "pass": True, "blocking": 0, "summary": "通过"},
-                {"round": 2, "pass": False, "blocking": 1, "summary": "新阻塞"},
+                {
+                    "round": 2,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+                    "summary": "新阻塞",
+                },
             ]
         ),
         workdir=b32["workdir"],
@@ -746,7 +770,13 @@ def scenario_r3_a3_review_limit_early_pass_no_cancel(h: Harness) -> None:
             "卡住",
             reviews=[
                 {"round": 1, "pass": True, "blocking": 0, "summary": "通过"},
-                {"round": 2, "pass": False, "blocking": 1, "summary": "新阻塞"},
+                {
+                    "round": 2,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+                    "summary": "新阻塞",
+                },
             ],
         ),
         workdir=b32["workdir"],
@@ -763,16 +793,17 @@ def scenario_r3_a3_review_limit_early_pass_no_cancel(h: Harness) -> None:
 def scenario_r3_a5_rejected_merge_blocking_review(h: Harness) -> None:
     """R3-A-5 (Astra rejected_merge / R5-S1): 随回执上报阻塞评审拒收完成回执；清零后可交回；交回后禁补记 review"""
     iss, b32 = _open_stage32(h, "R3-A5-阻塞评审拦截与合并前复查", stages=[("3.1", "交付1"), ("3.2", "交付2")], confirm={"合并进基线": "开"}, review_limit=4, retro=False)
+    b1_item = [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}]
     # 1) Blocking review rejects status=完成 AND 待确认+after_confirm=完成 (zero writes!)
     h.submit_receipt(
         b32["fq_key"],
-        _receipt_done_md(reviews=[{"round": 1, "pass": False, "blocking": 1, "summary": "阻塞1"}]),
+        _receipt_done_md(reviews=[{"round": 1, "pass": False, "blocking": 1, "blocking_items": b1_item, "summary": "阻塞1"}]),
         workdir=b32["workdir"],
         expect_ok=False,
     )
     h.submit_receipt(
         b32["fq_key"],
-        '---\nstatus: 待确认\nchecks:\n  - {id: C1, ok: true, evidence: "ok"}\nreviews: [{"round": 1, "pass": false, "blocking": 1, "summary": "阻塞1"}]\nquestion: "过？"\noptions: ["是"]\nafter_confirm: 完成\n---\n',
+        '---\nstatus: 待确认\nchecks:\n  - {id: C1, ok: true, evidence: "ok"}\nreviews: [{"round": 1, "pass": false, "blocking": 1, "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}], "summary": "阻塞1"}]\nquestion: "过？"\noptions: ["是"]\nafter_confirm: 完成\n---\n',
         workdir=b32["workdir"],
         expect_ok=False,
     )
@@ -783,7 +814,7 @@ def scenario_r3_a5_rejected_merge_blocking_review(h: Harness) -> None:
         b32["fq_key"],
         _receipt_done_md(
             reviews=[
-                {"round": 1, "pass": False, "blocking": 1, "summary": "阻塞1"},
+                {"round": 1, "pass": False, "blocking": 1, "blocking_items": b1_item, "summary": "阻塞1"},
                 {"round": 2, "pass": True, "blocking": 0, "summary": "清零"},
             ]
         ),

@@ -93,7 +93,13 @@ def scenario_r5_s1_single_delivery_and_fold_pass2b(h: Harness) -> None:
         b31_fq,
         _receipt_done_md(
             reviews=[
-                {"round": 1, "pass": False, "blocking": 1, "summary": "首轮阻塞"},
+                {
+                    "round": 1,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+                    "summary": "首轮阻塞",
+                },
                 {"round": 2, "pass": True, "blocking": 0, "summary": "二轮清零"},
             ]
         ),
@@ -501,7 +507,7 @@ def scenario_r5_r2_back_to_planning_stages_order(h: Harness) -> None:
 # ===========================================================================
 
 def scenario_r5_r3_review_limit_permanent_lock(h: Harness) -> None:
-    """R5-R3: review_limit 永久绑定 attempt，即使后续新路线调高或取消 review_limit 也不解锁该 attempt，裁决仍禁放行/返工"""
+    """R5-R3: review_limit 永久绑定 attempt；首轮(attempt=1)锁死禁放行/改计划但允许裁决返工，次轮(attempt>=2)再次锁死仅允许超出授权"""
     iss, b1 = _open_stage31(h, "R5-R3-评审超限永久锁死", review_limit=2, retro=False)
     h.submit_receipt(
         b1["fq_key"],
@@ -509,7 +515,13 @@ def scenario_r5_r3_review_limit_permanent_lock(h: Harness) -> None:
             "卡住",
             reviews=[
                 {"round": 1, "pass": True, "blocking": 0, "summary": "r1过"},
-                {"round": 2, "pass": False, "blocking": 1, "summary": "r2阻塞达上限"},
+                {
+                    "round": 2,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+                    "summary": "r2阻塞达上限",
+                },
             ],
         ),
         workdir=b1["workdir"],
@@ -520,13 +532,38 @@ def scenario_r5_r3_review_limit_permanent_lock(h: Harness) -> None:
     h.record("plan", iss, _plan_md(2, [("3.1", "阶段交付 1/1")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, review_limit=5, retro=False), cwd_role=ROLE_PARTNER)
     h.record("plan", iss, _plan_md(3, [("3.1", "阶段交付 1/1")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, review_limit=None, retro=False), cwd_role=ROLE_PARTNER)
 
-    # Attempt 3.1#1 MUST remain locked -> opens ruling, and ruling STILL rejects 放行 and 返工!
+    # Attempt 3.1#1 MUST remain locked -> rejects 放行 and 改计划, but attempt=1 ALLOWS 返工!
     assert fold_issue(h.issue_data(iss), OWNER).unit_attempts["3.1"][1].review_limit_locked is True
     rb = h.execute_action(h.next(iss)["actions"][0])
     assert rb["key"].startswith("brief:裁决:")
     h.submit_ruling(rb["fq_key"], '---\noutcome: 放行\ninstructions: "试图越权"\n---\n', workdir=rb["workdir"], expect_ok=False)
-    h.submit_ruling(rb["fq_key"], '---\noutcome: 返工\ninstructions: "试图越权"\n---\n', workdir=rb["workdir"], expect_ok=False)
-    h.submit_ruling(rb["fq_key"], '---\noutcome: 超出授权\ninstructions: "锁死超限交用户"\nrecommendation: 返工\n---\n', workdir=rb["workdir"])
+    h.submit_ruling(rb["fq_key"], '---\noutcome: 改计划\ninstructions: "试图越权"\n---\n', workdir=rb["workdir"], expect_ok=False)
+    h.submit_ruling(rb["fq_key"], '---\noutcome: 返工\ninstructions: "首轮触限允许返工一次"\n---\n', workdir=rb["workdir"])
+
+    # Re-enable review_limit=1 in plan v4 -> 3.1#2 hits review_limit again -> attempt>=2 rejects 返工, ONLY allows 超出授权!
+    h.record("plan", iss, _plan_md(4, [("3.1", "阶段交付 1/1")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, review_limit=1, retro=False), cwd_role=ROLE_PARTNER)
+    b2 = h.execute_action(h.next(iss)["actions"][0])
+    assert b2["key"] == "brief:3.1#2", b2
+    h.submit_receipt(
+        b2["fq_key"],
+        _receipt_stuck_md(
+            "卡住",
+            reviews=[{
+                "round": 1,
+                "pass": False,
+                "blocking": 1,
+                "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+                "summary": "返工再次达上限",
+            }],
+        ),
+        workdir=b2["workdir"],
+    )
+    assert fold_issue(h.issue_data(iss), OWNER).unit_attempts["3.1"][2].review_limit_locked is True
+    rb2 = h.execute_action(h.next(iss)["actions"][0])
+    assert rb2["key"].startswith("brief:裁决:")
+    h.submit_ruling(rb2["fq_key"], '---\noutcome: 返工\ninstructions: "二次触限禁返工"\n---\n', workdir=rb2["workdir"], expect_ok=False)
+    h.submit_ruling(rb2["fq_key"], '---\noutcome: 放行\ninstructions: "二次触限禁放行"\n---\n', workdir=rb2["workdir"], expect_ok=False)
+    h.submit_ruling(rb2["fq_key"], '---\noutcome: 超出授权\ninstructions: "二次触限交用户"\nrecommendation: 返工\n---\n', workdir=rb2["workdir"])
 
 
 # ===========================================================================
@@ -858,7 +895,7 @@ def scenario_r5_r10_global_concurrency_limits(h: Harness) -> None:
 # ===========================================================================
 
 def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
-    """R5-R11: 确认后改设计：仅改 TE 只重问测试期望；仅改设计只重问需求设计；运行中阶段3+先停会话；拒绝等搭档；关开关自动确认"""
+    """R5-R11: 确认后改设计（单一需求设计开关）：仅改 TE 或仅改正文均重问需求设计；运行中阶段3+先停会话；拒绝等搭档；关开关自动确认"""
     iss = h.new_issue("R5-R11-改设计重新确认", with_design_record=True)
     h.record(
         "plan",
@@ -867,7 +904,7 @@ def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
             1,
             [("2", "需求规划"), ("3.1", "交付")],
             gates={"进入需求规划": "自动", "进入阶段交付": "自动"},
-            confirm={"需求设计": "开", "测试期望": "开", "确认开工": "关"},
+            confirm={"需求设计": "开", "确认开工": "关"},
             retro=False,
         ),
         cwd_role=ROLE_PARTNER,
@@ -881,7 +918,7 @@ def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
     b31 = h.drain_auto_open(iss)
     assert b31["key"] == "brief:3.1#1"
 
-    # 1) Change ONLY 测试期望 -> stops 3.1#1 FIRST, then asks ONLY ask:测试期望:design:v2!
+    # 1) Change ONLY 测试期望 -> stops 3.1#1 FIRST, then asks single ask:需求设计:design:v2!
     te_only = FULL_DESIGN_MD.replace("AC-2 |", "AC-2 |\n| TE-3 | 边界用例 | 空门店 | 返回空表 | 单测 | AC-1 |")
     h.record_design(iss, te_only)
     a_stop1 = h.next(iss)["actions"][0]
@@ -889,7 +926,7 @@ def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
     h.execute_action(a_stop1)
 
     out_te = h.next(iss)
-    assert len(out_te["actions"]) == 1 and out_te["actions"][0]["ask_key"] == f"{iss}:ask:测试期望:design:v2", out_te
+    assert len(out_te["actions"]) == 1 and out_te["actions"][0]["ask_key"] == f"{iss}:ask:需求设计:design:v2", out_te
     ak_te = h.execute_action(out_te["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak_te], cwd_role=ROLE_PARTNER)
     b31_2 = h.execute_action(h.next(iss)["actions"][0])
@@ -906,7 +943,7 @@ def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
     out_wait = h.next(iss)
     assert out_wait["actions"] == [] and out_wait["waiting"][0]["on"] == "搭档", out_wait
 
-    # 3) Switch 需求设计=关 & 测试期望=关 -> new design v4 auto-confirms both!
+    # 3) Switch 需求设计=关 -> new design v4 auto-confirms single 需求设计!
     h.record(
         "plan",
         iss,
@@ -914,7 +951,7 @@ def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
             2,
             [("2", "需求规划"), ("3.1", "交付")],
             gates={"进入需求规划": "自动", "进入阶段交付": "自动"},
-            confirm={"需求设计": "关", "测试期望": "关", "确认开工": "关"},
+            confirm={"需求设计": "关", "确认开工": "关"},
             retro=False,
         ),
         cwd_role=ROLE_PARTNER,
@@ -924,7 +961,6 @@ def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
     out_auto = h.next(iss)
     assert {a["confirm_key"] for a in out_auto["actions"]} == {
         "confirm:自动:需求设计:design:v4",
-        "confirm:自动:测试期望:design:v4",
     }, out_auto
 
 
@@ -1722,9 +1758,30 @@ def scenario_r5_patch_p6_review_limit_stuck_history_and_anchor(h: Harness) -> No
     # Part 1: review_limit=2 with 3 failing rounds -> reject 完成 & 待确认, accept 卡住 with full 3 rounds -> lock & ruling
     iss1, b1 = _open_stage31(h, "P6-超上限交卡住保留全量评审", review_limit=2, retro=False)
     three_reviews = [
-        {"round": 1, "pass": False, "blocking": 2, "summary": "第1轮阻塞"},
-        {"round": 2, "pass": False, "blocking": 1, "summary": "第2轮阻塞"},
-        {"round": 3, "pass": False, "blocking": 1, "summary": "第3轮仍阻塞"},
+        {
+            "round": 1,
+            "pass": False,
+            "blocking": 2,
+            "blocking_items": [
+                {"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"},
+                {"anchor": "AC-2", "trigger_surface": "normal_repo_workflow", "scope_origin": "r1_initial"},
+            ],
+            "summary": "第1轮阻塞",
+        },
+        {
+            "round": 2,
+            "pass": False,
+            "blocking": 1,
+            "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+            "summary": "第2轮阻塞",
+        },
+        {
+            "round": 3,
+            "pass": False,
+            "blocking": 1,
+            "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+            "summary": "第3轮仍阻塞",
+        },
     ]
     pre_c = len(h.issue_data(iss1)["comments"])
     # Status=完成 rejected (0 writes)
@@ -1745,8 +1802,8 @@ def scenario_r5_patch_p6_review_limit_stuck_history_and_anchor(h: Harness) -> No
     assert len(att1.reviews) == 3 and att1.review_limit_locked is True, att1
     rb = h.execute_action(h.next(iss1)["actions"][0])
     assert rb["key"] == "brief:裁决:receipt:3.1#1#1", rb
-    h.submit_ruling(rb["fq_key"], '---\noutcome: 返工\ninstructions: "超限不可返工"\n---\n', workdir=rb["workdir"], expect_ok=False)
     h.submit_ruling(rb["fq_key"], '---\noutcome: 放行\ninstructions: "超限不可放行"\n---\n', workdir=rb["workdir"], expect_ok=False)
+    h.submit_ruling(rb["fq_key"], '---\noutcome: 改计划\ninstructions: "超限不可改计划"\n---\n', workdir=rb["workdir"], expect_ok=False)
     h.submit_ruling(rb["fq_key"], '---\noutcome: 超出授权\ninstructions: "请用户拍板"\nrecommendation: 返工\n---\n', workdir=rb["workdir"])
 
     # Part 2: plan v1 (review_limit=3) -> r1 fail, r2 pass -> 完成 & stopped -> plan v2 lowers review_limit=1 (no redo) -> merges cleanly!
@@ -1755,7 +1812,13 @@ def scenario_r5_patch_p6_review_limit_stuck_history_and_anchor(h: Harness) -> No
         b2["fq_key"],
         _receipt_done_md(
             reviews=[
-                {"round": 1, "pass": False, "blocking": 1, "summary": "r1阻塞"},
+                {
+                    "round": 1,
+                    "pass": False,
+                    "blocking": 1,
+                    "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+                    "summary": "r1阻塞",
+                },
                 {"round": 2, "pass": True, "blocking": 0, "summary": "r2通过"},
             ]
         ),

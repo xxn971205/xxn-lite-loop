@@ -267,7 +267,8 @@ def _format_review_limit_clause(plan: Mapping[str, Any] | None, *, require_revie
         if require_reviews:
             return (
                 f"评审轮次上限：当前生效路线为 {raw} 轮（第 {raw} 轮通过且 blocking=0 仍可交 `status: 完成`；"
-                f"第 {raw} 轮未通过或出现第 {raw + 1} 轮即永久锁定本 attempt，仅可交 `status: 卡住` 并附全量连续评审，且裁决仅允许 `超出授权`）。"
+                f"第 {raw} 轮未通过或出现第 {raw + 1} 轮即永久锁定本 attempt，仅可交 `status: 卡住` 并附全量连续评审；"
+                "非阶段 5 首次尝试触限时裁决允许 `返工` 或 `超出授权`，二次及以后尝试或阶段 5 触限仅允许 `超出授权`）。"
             )
         return (
             f"评审轮次上限：当前生效路线为 {raw} 轮（规划评审与对抗核查最多 {raw} 轮，达上限仍未收敛不得继续私开新轮）。"
@@ -302,12 +303,16 @@ def _format_unit_protocol_clauses(
             receipt_clause = (
                 "回执硬契约：`delivery_pr` 由交回命令自动读取平台 PR 填充，严禁手写 `delivery_pr` 或公共字段 `by`；"
                 "无独立审稿子命令，逐轮评审/非作者实证结论须写入 `reviews` 列表，"
+                "凡 `blocking > 0` 须附等长 `blocking_items`（`anchor`/`trigger_surface`/`scope_origin`，`round >= 2` 及沿用原分支返工 `attempt >= 2` 禁填 `r1_initial`），"
                 "且 `fixes` 逐题标明 `修好`/`没修好`（全未修好交 `status: 卡住`）随回执原子落盘。"
+                "R1 申诉通道：路线未在首轮触限时，若 `round == 1` 遇违背设计或明确不防的阻塞项，可在推分支并 `loop pr create` 锁定候选 PR 后附反证交 `status: 卡住`（`reason: 争议`）直通完整权限独立裁决。"
             )
         else:
             receipt_clause = (
                 "回执硬契约：`delivery_pr` 由交回命令自动读取平台 PR 填充，严禁手写 `delivery_pr` 或公共字段 `by`；"
-                "无独立审稿子命令，逐轮评审/非作者实证结论须写入 `reviews` 列表随回执原子落盘。"
+                "无独立审稿子命令，逐轮评审/非作者实证结论须写入 `reviews` 列表随回执原子落盘，"
+                "凡 `blocking > 0` 须附等长 `blocking_items`（`anchor`/`trigger_surface`/`scope_origin`，`round >= 2` 及沿用原分支返工 `attempt >= 2` 禁填 `r1_initial`）。"
+                "R1 申诉通道：路线未在首轮触限时，若 `round == 1` 遇违背设计或明确不防的阻塞项，可在推分支并 `loop pr create` 锁定候选 PR 后附反证交 `status: 卡住`（`reason: 争议`）直通完整权限独立裁决。"
             )
         return (
             f"代码交付协议：在独立 linked worktree 先认领并从需求基线提交起步，推送干活分支统一用 `git push origin HEAD:refs/heads/{target_branch}`"

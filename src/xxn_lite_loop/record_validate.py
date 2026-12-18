@@ -37,6 +37,7 @@ from .schema_core import (
     is_valid_pid,
     is_valid_stage_id,
     validate_record_core_schema,
+    validate_review_blocking_items,
 )
 
 
@@ -194,7 +195,12 @@ def _check_auto_close_keywords(record: dict[str, Any], body: str) -> None:
             raise ValidationError("outputs 包含自动关单关键词（Close/Fix/Resolve #<num>），已拒绝")
 
 
-def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
+def validate_record(
+    record: dict[str, Any],
+    body: str = "",
+    *,
+    carry_over_rework: bool = False,
+) -> dict[str, Any]:
     """Validate a record payload strictly against 5.1 / 5.3 rules."""
     kind = record.get("kind")
     if kind not in KIND_SCHEMAS:
@@ -580,6 +586,17 @@ def validate_record(record: dict[str, Any], body: str = "") -> dict[str, Any]:
             raise ValidationError("review.blocking 必须为非负整数")
         if record["pass"] is True and record["blocking"] > 0:
             raise ValidationError("review.pass 为 true 时 blocking 必须为 0（R5-S1）")
+        if "blocking_items" in record and record["blocking_items"] is None:
+            raise ValidationError("review.blocking_items 必须为列表，收到 None")
+        bi_err = validate_review_blocking_items(
+            record.get("blocking_items"),
+            blocking=record["blocking"],
+            round_num=record["round"],
+            carry_over_rework=carry_over_rework,
+            require_when_blocking=True,
+        )
+        if bi_err:
+            raise ValidationError(bi_err)
 
     elif kind == "intake":
         if not isinstance(record["repos"], list) or not record["repos"]:

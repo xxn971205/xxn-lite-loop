@@ -185,7 +185,13 @@ def _seed_unit_brief(
 class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
     def test_te4_cases_1_2_4_5_6_offline_and_online_parity(self) -> None:
         pass_rev = {"round": 1, "pass": True, "blocking": 0, "summary": "非作者独立实证验收通过"}
-        fail_rev = {"round": 1, "pass": False, "blocking": 1, "summary": "存在阻塞项"}
+        fail_rev = {
+            "round": 1,
+            "pass": False,
+            "blocking": 1,
+            "blocking_items": [{"anchor": "AC-1", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+            "summary": "存在阻塞项",
+        }
         two_pass = [
             {"round": 1, "pass": True, "blocking": 0, "summary": "r1 ok"},
             {"round": 2, "pass": True, "blocking": 0, "summary": "r2 ok"},
