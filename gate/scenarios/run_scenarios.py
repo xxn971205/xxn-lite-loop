@@ -448,10 +448,14 @@ class BlockedDocError(Exception):
         self.detail = detail
 
 
-def _snapshot_comments(store_path: Path) -> dict[str, dict[int, str]]:
-    if not store_path.exists():
-        return {}
-    data = json.loads(store_path.read_text(encoding="utf-8"))
+def _store_data(source: Path | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(source, dict):
+        return source
+    return json.loads(source.read_text(encoding="utf-8")) if source.exists() else {}
+
+
+def _snapshot_comments(store_path: Path | dict[str, Any]) -> dict[str, dict[int, str]]:
+    data = _store_data(store_path)
     snap: dict[str, dict[int, str]] = {}
     for repo, r_obj in (data.get("repos") or {}).items():
         for num_str, iss in (r_obj.get("issues") or {}).items():
@@ -460,10 +464,8 @@ def _snapshot_comments(store_path: Path) -> dict[str, dict[int, str]]:
     return snap
 
 
-def _snapshot_bodies(store_path: Path) -> dict[str, str]:
-    if not store_path.exists():
-        return {}
-    data = json.loads(store_path.read_text(encoding="utf-8"))
+def _snapshot_bodies(store_path: Path | dict[str, Any]) -> dict[str, str]:
+    data = _store_data(store_path)
     snap: dict[str, str] = {}
     for repo, r_obj in (data.get("repos") or {}).items():
         for num_str, iss in (r_obj.get("issues") or {}).items():
@@ -472,10 +474,8 @@ def _snapshot_bodies(store_path: Path) -> dict[str, str]:
     return snap
 
 
-def _snapshot_prs(store_path: Path) -> dict[str, Any]:
-    if not store_path.exists():
-        return {}
-    data = json.loads(store_path.read_text(encoding="utf-8"))
+def _snapshot_prs(store_path: Path | dict[str, Any]) -> dict[str, Any]:
+    data = _store_data(store_path)
     snap: dict[str, Any] = {}
     repo_prs: dict[str, list[dict[str, Any]]] = {}
     for repo, r_obj in (data.get("repos") or {}).items():
@@ -850,9 +850,10 @@ class Harness:
     ) -> subprocess.CompletedProcess[str]:
         self.cli_call_count += 1
         step = self._next_step(" ".join(args[:3]))
-        pre_snap = _snapshot_comments(self.store)
-        pre_bodies = _snapshot_bodies(self.store)
-        pre_prs = _snapshot_prs(self.store)
+        before = _store_data(self.store)
+        pre_snap = _snapshot_comments(before)
+        pre_bodies = _snapshot_bodies(before)
+        pre_prs = _snapshot_prs(before)
         cli_args = ["--store", str(self.store), "--config", str(self.config), *args]
         env = {
             **os.environ,
@@ -905,12 +906,12 @@ class Harness:
         if not _skip_indep_checker():
             self.forge.reload()
             written = _diff_written_records(pre_snap, self.forge)
-            post_bodies = _snapshot_bodies(self.store)
+            post_bodies = _snapshot_bodies(self.forge.data)
             body_changed_issues = sorted(
                 k for k in (set(post_bodies) | set(pre_bodies)) if post_bodies.get(k) != pre_bodies.get(k)
             )
             body_changed = bool(body_changed_issues)
-            post_prs = _snapshot_prs(self.store)
+            post_prs = _snapshot_prs(self.forge.data)
             log_delta = _diff_write_log(pre_log, _snapshot_write_log(home_raw))
             checker_result: dict[str, Any] = {
                 "rc": proc.returncode,

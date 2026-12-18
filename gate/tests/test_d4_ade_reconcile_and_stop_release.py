@@ -23,7 +23,7 @@ if str(TESTS_DIR) not in sys.path:
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from claim_git_helpers import run_git as _git  # noqa: E402
+from claim_git_helpers import init_offline_repo, run_git as _git  # noqa: E402
 from xxn_lite_loop import loop as loop_cli  # noqa: E402
 from xxn_lite_loop.claim_store import find_claim_indices_for_issue  # noqa: E402
 from xxn_lite_loop.engine import fold_issue  # noqa: E402
@@ -62,25 +62,6 @@ VALID_DESIGN_MD = """# D4 收尾适配测试
 ## 涉及仓库
 - 主仓：org/app
 """
-
-
-def _init_offline_repo(root: Path, name: str, *, remote_url: str, baseline_branch: str) -> tuple[Path, Path]:
-    bare = root / f"{name}.bare.git"
-    bare.mkdir(parents=True, exist_ok=True)
-    _git(bare, "init", "--bare", "-b", "main")
-
-    main_repo = root / f"{name}-main"
-    main_repo.mkdir(parents=True, exist_ok=True)
-    _git(main_repo, "init", "-b", "main")
-    (main_repo / "README.md").write_text(f"# {name}\n", encoding="utf-8")
-    _git(main_repo, "add", "README.md")
-    _git(main_repo, "commit", "-m", "init")
-    _git(main_repo, "remote", "add", "origin", remote_url)
-    _git(main_repo, "config", f"url.{bare.as_uri()}.insteadOf", remote_url)
-    _git(main_repo, "push", "origin", "main")
-    _git(main_repo, "branch", baseline_branch, "main")
-    _git(main_repo, "push", "origin", baseline_branch)
-    return main_repo, bare
 
 
 class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
@@ -194,7 +175,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         fq_brief = b31["fq_key"]
         baseline = b31["baseline_branch"]
 
-        main_repo, _ = _init_offline_repo(
+        main_repo, _ = init_offline_repo(
             self.root / "git1", "app", remote_url=f"https://github.com/{REPO}.git", baseline_branch=baseline
         )
         wt = self.root / "git1" / "wt-1"
@@ -306,7 +287,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         fq_brief = b31["fq_key"]
         baseline = b31["baseline_branch"]
 
-        main_repo, _ = _init_offline_repo(
+        main_repo, _ = init_offline_repo(
             self.root / "git2", "app", remote_url=f"https://github.com/{REPO}.git", baseline_branch=baseline
         )
         wt = self.root / "git2" / "wt-2"
@@ -400,7 +381,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         fq_brief = b31["fq_key"]
         baseline = b31["baseline_branch"]
 
-        main_repo, _ = _init_offline_repo(
+        main_repo, _ = init_offline_repo(
             self.root / "git3", "app", remote_url=f"https://github.com/{REPO}.git", baseline_branch=baseline
         )
         wt = self.root / "git3" / "wt-3"
@@ -517,7 +498,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         fq_brief = b31["fq_key"]
         baseline = b31["baseline_branch"]
 
-        main_gl, _ = _init_offline_repo(
+        main_gl, _ = init_offline_repo(
             self.root / "git-gl",
             "gl-svc",
             remote_url=f"https://gitlab.example.invalid:8443/{gl_repo}.git",
@@ -580,7 +561,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         fq_brief = b31["fq_key"]
         baseline = b31["baseline_branch"]
 
-        main_repo, _ = _init_offline_repo(
+        main_repo, _ = init_offline_repo(
             self.root / "git-corrupt", "app", remote_url=f"https://github.com/{REPO}.git", baseline_branch=baseline
         )
         wt = self.root / "git-corrupt" / "wt-corrupt"
@@ -651,7 +632,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         baseline = b31["baseline_branch"]
 
         # Create bare remote with baseline branch
-        _, bare = _init_offline_repo(
+        _, bare = init_offline_repo(
             self.root / "git-seed", "seed", remote_url=f"https://github.com/{REPO}.git", baseline_branch=baseline
         )
         # Create a fresh local repo with ZERO `refs/remotes/origin/*` by fetching directly into local branch

@@ -25,7 +25,7 @@ if str(SRC_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from claim_git_helpers import run_git as _git  # noqa: E402
+from claim_git_helpers import init_offline_repo, run_git as _git  # noqa: E402
 from gate.checker.indep_checker import check_after_write  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.claim_marker import MARKER_FILENAME, inspect_linked_worktree  # noqa: E402
@@ -36,35 +36,6 @@ from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore, content_digest  # noqa: E402
 
 OWNER = "alice"
-
-
-def _init_repo_with_bare_origin(
-    root: Path,
-    name: str,
-    *,
-    remote_url: str,
-    baseline_branch: str | None = None,
-) -> tuple[Path, Path]:
-    """Create a local bare repo + main clone using Git `insteadOf` so `remote_url` works 100% offline."""
-    bare = root / f"{name}.bare.git"
-    bare.mkdir(parents=True, exist_ok=True)
-    _git(bare, "init", "--bare", "-b", "main")
-
-    main_repo = root / f"{name}-main"
-    main_repo.mkdir(parents=True, exist_ok=True)
-    _git(main_repo, "init", "-b", "main")
-    (main_repo / "README.md").write_text(f"# {name}\n", encoding="utf-8")
-    _git(main_repo, "add", "README.md")
-    _git(main_repo, "commit", "-m", "init")
-    _git(main_repo, "remote", "add", "origin", remote_url)
-    # Native Git URL rewrite: `git remote get-url origin` returns `remote_url`, while `git ls-remote`/`fetch`/`push`
-    # hit the local bare repo with ZERO network calls.
-    _git(main_repo, "config", f"url.{bare.as_uri()}.insteadOf", remote_url)
-    _git(main_repo, "push", "origin", "main")
-    if baseline_branch:
-        _git(main_repo, "branch", baseline_branch, "main")
-        _git(main_repo, "push", "origin", baseline_branch)
-    return main_repo, bare
 
 
 def _add_worktree(main_repo: Path, wt_dir: Path, branch: str, start_point: str = "HEAD") -> Path:
@@ -107,6 +78,16 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
+
+    def test_offline_origins_are_isolated_for_identical_repositories(self) -> None:
+        url = (self.root / "shared.git").as_uri()
+        first, first_bare = init_offline_repo(self.root, "one", remote_url=url)
+        second, second_bare = init_offline_repo(self.root, "two", remote_url=url)
+        _git(first, "push", "origin", "HEAD:refs/heads/only-first")
+        self.assertIn("only-first", _git(first_bare, "branch", "--list").stdout)
+        self.assertNotIn("only-first", _git(second_bare, "branch", "--list").stdout)
+        self.assertEqual(_git(second, "remote", "get-url", "origin").stdout.strip(), second_bare.as_uri())
+        self.assertEqual(_git(second, "status", "--porcelain").stdout, "")
 
     def _run_cli(
         self,
@@ -175,7 +156,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
     def test_d1_claim_root_supersede_void_no_revive_and_high_water(self) -> None:
         """D1.1 & D1.2: No `gen`, highest-seq root wins, voiding latest root revives nothing, seq never rolls back."""
         issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-a", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt1 = _add_worktree(main_a, self.root / "wt-1", "feat/wt1", baseline)
@@ -286,7 +267,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
     def test_d1_2_write_log_high_water_prevents_seq_rollback(self) -> None:
         """D1.2: Local write-log high-water mark also prevents seq rollback even when platform has lower seq."""
         issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-hw", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt = _add_worktree(main_a, self.root / "wt-hw", "feat/hw", baseline)
@@ -312,7 +293,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         write-log failure returns rc=4 + void and `--resume-claim` NEVER backfills write-log;
         index/marker failure returns rc=4 and `--resume-claim` idempotently completes local state."""
         issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-ep", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt = _add_worktree(main_a, self.root / "wt-ep", "feat/ep", baseline)
@@ -399,7 +380,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
     def test_d1_5_remote_ls_remote_baseline_rejects_stale_local_ref(self) -> None:
         """D1.5: `git ls-remote` catches stale local baseline ref and provides executable fetch/switch commands."""
         issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
-        main_a, bare_a = _init_repo_with_bare_origin(
+        main_a, bare_a = init_offline_repo(
             self.root, "repo-bl", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt = _add_worktree(main_a, self.root / "wt-bl", "feat/bl", baseline)
@@ -440,8 +421,8 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         )
         url_a = f"https://gitlab.internal.example:8443/{gl_repo_a}.git"
         url_b = f"ssh://git@gitlab.internal.example:2222/{gl_repo_b}.git"
-        main_a, _ = _init_repo_with_bare_origin(self.root, "gl-a", remote_url=url_a, baseline_branch=baseline)
-        main_b, _ = _init_repo_with_bare_origin(self.root, "gl-b", remote_url=url_b, baseline_branch=baseline)
+        main_a, _ = init_offline_repo(self.root, "gl-a", remote_url=url_a, baseline_branch=baseline)
+        main_b, _ = init_offline_repo(self.root, "gl-b", remote_url=url_b, baseline_branch=baseline)
         wt_a = _add_worktree(main_a, self.root / "gl-wt-a", "feat/gl-a", baseline)
         wt_b = _add_worktree(main_b, self.root / "gl-wt-b", "feat/gl-b", baseline)
 
@@ -489,7 +470,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         """Non-code unit (stage 1 / retro 6 / ruling) uses `mode=light` on main checkout with ZERO `.git` marker;
         `--release` removes marker and preserves index with `released_at` ONLY after `stopped`."""
         issue_ref, fq_brief_s1, _ = self._seed_issue_and_brief(repo=self.repo_a, unit="1")
-        main_a, _ = _init_repo_with_bare_origin(self.root, "repo-lt", remote_url="https://github.com/team/api.git")
+        main_a, _ = init_offline_repo(self.root, "repo-lt", remote_url="https://github.com/team/api.git")
 
         # Light claim on main checkout
         rc_c, out_c, err_c = self._run_cli(["claim", "--brief", fq_brief_s1, "--json"], cwd=main_a)
@@ -640,7 +621,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
     def test_adopt_log_supports_claim_records_and_rejects_bad_claims(self) -> None:
         """0.3 `--adopt-log` adopts valid claim records and rejects seq-rollback / duplicate-key claims."""
         issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-ad", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt = _add_worktree(main_a, self.root / "wt-ad", "feat/ad", baseline)
@@ -701,7 +682,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
     def test_retro_redact_claim_light_vs_worktree_blocked(self) -> None:
         """`retro redact --out` accepts valid light `复盘` `--claim` and blocks claimed/unclaimed worktrees."""
         issue_ref, fq_brief_6, _ = self._seed_issue_and_brief(repo=self.repo_a, unit="6", session="复盘")
-        main_a, _ = _init_repo_with_bare_origin(self.root, "repo-rt", remote_url="https://github.com/team/api.git")
+        main_a, _ = init_offline_repo(self.root, "repo-rt", remote_url="https://github.com/team/api.git")
         wt_6 = _add_worktree(main_a, self.root / "wt-6", "feat/wt6", "main")
 
         draft_in = self.root / "retro-in.md"
@@ -734,7 +715,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
     def test_ruling_follow_light_claim_pushurl_mismatch_stopped_reject_and_legacy_had_claim(self) -> None:
         """Cover ruling/follow via light `--claim`, pushurl mismatch, stopped Stage-A reject,
         invalidated join claim after root void, and legacy_unit blocked once brief has any claim."""
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-ext", remote_url="https://github.com/team/api.git"
         )
 
@@ -895,7 +876,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
     def test_resume_claim_in_second_worktree_rejected_preserves_index_and_release(self) -> None:
         """Verifier regression: `--resume-claim` in a second worktree MUST NOT overwrite index or strand wt1."""
         issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-resume-wt", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt1 = _add_worktree(main_a, self.root / "wt-res-1", "feat/res1", baseline)
@@ -950,7 +931,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
     def test_legacy_unit_cannot_borrow_worktree_claim_for_pr_create(self) -> None:
         """Verifier blocker #1: non-Git legacy_unit dir MUST NOT borrow a mode='worktree' claim."""
         issue_ref, fq_brief, baseline = self._seed_issue_and_brief(repo=self.repo_a, unit="3.1")
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-legacy-borrow", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt1 = _add_worktree(main_a, self.root / "wt-borrow-1", "feat/borrow1", baseline)
@@ -1070,7 +1051,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         self.assertEqual(rc_b, 0, err_b)
         fq_brief = json.loads(out_b)["fq_key"]
 
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-plan-v2", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt1 = _add_worktree(main_a, self.root / "wt-plan-v2", "feat/plan-v2", baseline)
@@ -1223,7 +1204,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         self.assertEqual(rc_b, 0, err_b)
         fq_brief = json.loads(out_b)["fq_key"]
 
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-pending-v2", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt1 = _add_worktree(main_a, self.root / "wt-pending-v2", "feat/pending-v2", baseline)
@@ -1360,7 +1341,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         fq_brief = json.loads(out_b)["fq_key"]
 
         # CLI `loop claim` from old v1 repo `team/api` MUST be rejected
-        main_a, _ = _init_repo_with_bare_origin(
+        main_a, _ = init_offline_repo(
             self.root, "repo-conf-v2-a", remote_url="https://github.com/team/api.git", baseline_branch=baseline
         )
         wt_a = _add_worktree(main_a, self.root / "wt-conf-v2-a", "feat/conf-v2-a", baseline)
@@ -1428,7 +1409,7 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
             )
             self.assertEqual(rc_v, 0, err_v)
 
-        main_b, _ = _init_repo_with_bare_origin(
+        main_b, _ = init_offline_repo(
             self.root, "repo-conf-v2-b", remote_url="https://github.com/team/web.git", baseline_branch=baseline
         )
         wt_b = _add_worktree(main_b, self.root / "wt-conf-v2-b", "feat/conf-v2-b", baseline)
