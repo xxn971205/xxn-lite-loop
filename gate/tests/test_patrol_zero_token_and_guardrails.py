@@ -25,6 +25,7 @@ for _p in (str(REPO_ROOT), str(SRC_DIR), str(TESTS_DIR)):
         sys.path.insert(0, _p)
 
 from help_record_helpers import seed_record as _seed_record  # noqa: E402
+from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from xxn_lite_loop import commands_session  # noqa: E402
 from xxn_lite_loop.claim_store import (  # noqa: E402
     build_claim_index_payload,

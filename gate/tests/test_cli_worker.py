@@ -18,9 +18,6 @@ from pathlib import Path
 from unittest import mock
 
 from gate import cli_worker
-from gate import run as gate_run
-from gate.exhaustive import explore
-from gate.scenarios import req6_scenarios, run_scenarios
 
 _TEST_ENTRYPOINT = "gate.tests.test_cli_worker:_test_cli_entrypoint"
 
@@ -146,6 +143,19 @@ class TestCliWorkerBoundaryAndConfig(unittest.TestCase):
                     self.assertNotEqual(alias.name.split(".", 1)[0], "xxn_lite_loop")
             elif isinstance(node, ast.ImportFrom) and node.module:
                 self.assertNotEqual(node.module.split(".", 1)[0], "xxn_lite_loop")
+
+    def test_only_ambient_runtime_overrides_are_scrubbed(self) -> None:
+        controls = {"LOOP_UNIT_JOBS": "3", "LOOP_GATE_COLD_SPAWN": "1", "_LOOP_GATE_HELD_LOCK": "held"}
+        polluted = dict.fromkeys(("xxn_Loop_future", "loop_store", "Loop_Config", "LOOP_FORGE", "LOOP_CWD"), "x")
+        self.assertEqual(cli_worker.scrub_hermetic_env({**controls, **polluted}), controls)
+        with mock.patch.dict(os.environ, XXN_LOOP_HOME="ambient"):
+            for cold in (False, True):
+                with cli_worker.RotatingCliWorker(entrypoint=_TEST_ENTRYPOINT, cold_spawn=cold) as worker:
+                    explicit = {**os.environ, "XXN_LOOP_HOME": "fixture"}
+                    for env, expected in ((None, None), (explicit, "fixture"), (None, None)):
+                        reply = worker.run(["echo"], env=env)
+                        self.assertEqual(reply.returncode, 0, reply.stderr)
+                        self.assertEqual(json.loads(reply.stdout)["env_subset"]["XXN_LOOP_HOME"], expected)
 
     def test_config_parsers(self) -> None:
         self.assertFalse(cli_worker.is_cold_spawn_enabled(False, env={}))
@@ -331,6 +341,8 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
             self.assertEqual(json.loads(r2.stdout)["pid"], pid1)
 
     def test_relative_cwd_resolves_against_caller_cwd_in_both_modes(self) -> None:
+        from gate.exhaustive import explore
+
         orig_cwd = os.getcwd()
         with tempfile.TemporaryDirectory(prefix="loop_rel_cwd_") as td:
             base = Path(td)
@@ -415,6 +427,8 @@ class TestRotatingCliWorkerProtocol(unittest.TestCase):
                 os.chdir(orig_cwd)
 
     def test_large_request_write_and_startup_respect_timeout_budget(self) -> None:
+        from gate.exhaustive import explore
+
         # 128 KiB env payload exceeds OS pipe buffer so initial write+startup blocks unless deadline-bounded
         big_env = {**os.environ, "LOOP_BIG_PAYLOAD": "X" * (128 * 1024)}
 
@@ -461,6 +475,8 @@ class TestColdSpawnSwitchesAcrossRunners(unittest.TestCase):
                 self.assertNotEqual(p1, p2)
 
     def test_run_scenarios_cold_spawn_flag_and_env(self) -> None:
+        from gate.scenarios import run_scenarios
+
         observed: list[bool] = []
         real_cls = run_scenarios.RotatingCliWorker
 
@@ -492,6 +508,8 @@ class TestColdSpawnSwitchesAcrossRunners(unittest.TestCase):
         self.assertEqual(observed, [True])
 
     def test_explore_cold_spawn_flag_and_invalid_max_calls_env(self) -> None:
+        from gate.exhaustive import explore
+
         dummy_specs = [types.SimpleNamespace(name="c0", cap=1, depth=1, rollout_cap=1)]
         seen_jobs: list[tuple] = []
 
@@ -534,6 +552,8 @@ class TestColdSpawnSwitchesAcrossRunners(unittest.TestCase):
         self.assertIn("LOOP_CLI_WORKER_MAX_CALLS", stderr_buf.getvalue())
 
     def test_gate_run_cold_spawn_flag_and_env_passthrough(self) -> None:
+        from gate import run as gate_run
+
         recorded: list[tuple[list[str], dict[str, str]]] = []
 
         def _fake_run(cmd, *, cwd, env, check):
@@ -576,6 +596,7 @@ class TestColdSpawnSwitchesAcrossRunners(unittest.TestCase):
 
 class TestScenarioOrderIndependenceAndExploreWorker(unittest.TestCase):
     def test_forward_and_reverse_scenarios_in_same_worker_stay_clean(self) -> None:
+        from gate.scenarios import req6_scenarios, run_scenarios
         from gate.scenarios.r4_scenarios import R4_SCENARIOS
         from gate.scenarios.status_scenarios import STATUS_SCENARIOS
 
@@ -613,6 +634,9 @@ class TestScenarioOrderIndependenceAndExploreWorker(unittest.TestCase):
         self.assertEqual(results_by_pass[1], results_by_pass[0])
 
     def test_explore_cli_worker_rotation_timeout_restart_and_boundary(self) -> None:
+        from gate import run as gate_run
+        from gate.exhaustive import explore
+
         self.assertEqual(gate_run.check_exhaustive_boundary(gate_run.EXHAUSTIVE_SCRIPT), [])
 
         worker = explore._ExploreCliWorker(max_calls=2, cold_spawn=False, entrypoint=_TEST_ENTRYPOINT)

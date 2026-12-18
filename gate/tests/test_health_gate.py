@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import functools
 import http.server
 import io
 import json
@@ -16,7 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -148,6 +150,16 @@ class _LocalGitHubServer:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=2)
+
+
+@contextmanager
+def _fixed_repo_server(work: Path, head: str) -> Iterator[_LocalGitHubServer]:
+    """Only HTTP responses vary in these matrices. Recheck the real checkout on exit."""
+    with _LocalGitHubServer({}) as srv:
+        with mock.patch.object(health_gate, "_run_git", functools.cache(health_gate._run_git)):
+            yield srv
+    if _git(work, "rev-parse", "HEAD") != head or _git(work, "status", "--porcelain"):
+        raise AssertionError("read-only matrix changed the fixture checkout")
 
 
 def _ruling_comment_obj(
@@ -491,13 +503,15 @@ class TestVerifyPolicyHardGate(unittest.TestCase):
                 ("non-ruling kind", _ruling_comment_obj(body='<!-- lh:v1 {"kind":"kickoff","phase":1} -->\n总镖头裁决')),
                 ("missing marker", _ruling_comment_obj(body='<!-- lh:v1 {"kind":"ruling","decisions":["D1"]} -->\n批准')),
             ]
-            for label, bad_comment in bad_ruling_cases:
-                with self.subTest(case=label):
-                    routes = {
-                        "/repos/xxn971205/xxn-lite-loop/issues/comments/7664722668": (200, bad_comment),
-                        "/repos/xxn971205/xxn-lite-loop/issues/157": (200, {"number": 157, "state": "open"}),
-                    }
-                    with _LocalGitHubServer(routes) as srv:
+            with _fixed_repo_server(work, s_tight) as srv:
+                for label, bad_comment in bad_ruling_cases:
+                    with self.subTest(case=label):
+                        routes = {
+                            "/repos/xxn971205/xxn-lite-loop/issues/comments/7664722668": (200, bad_comment),
+                            "/repos/xxn971205/xxn-lite-loop/issues/157": (200, {"number": 157, "state": "open"}),
+                        }
+                        srv.routes = routes
+                        srv.calls.clear()
                         rc_bad, _ = health_gate.verify_policy(
                             repo_root=work,
                             repo="xxn971205/xxn-lite-loop",
@@ -829,7 +843,34 @@ class TestVerifyPolicyHardGate(unittest.TestCase):
 
 
 class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.templates = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.synced = {}
+
     def _build_synced_repo(
+        self,
+        tmp: Path,
+        *,
+        extra_commits: int = 1,
+        waiver: dict[str, Any] | None = None,
+        max_prs: int = 25,
+    ) -> tuple[Path, str, str, list[str], str]:
+        key = (extra_commits, max_prs)
+        if waiver is not None:
+            return self._seed_repo(tmp, extra_commits=extra_commits, waiver=waiver, max_prs=max_prs)
+        if key not in self.synced:
+            root = self.templates / str(len(self.synced))
+            root.mkdir()
+            self.synced[key] = self._seed_repo(root, extra_commits=extra_commits, max_prs=max_prs)
+        template, base, head, commits, tree = self.synced[key]
+        work, bare = tmp / "work", tmp / "origin.git"
+        shutil.copytree(template.parent / "origin.git", bare)
+        shutil.copytree(template, work)
+        _git(work, "remote", "set-url", "origin", str(bare))
+        return work, base, head, commits.copy(), tree
+
+    def _seed_repo(
         self,
         tmp: Path,
         *,
@@ -1833,19 +1874,21 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
                 extra_commits=1,
                 waiver=file_waiver,
             )
-            for label, bad_latest in bad_latest_cases:
-                with self.subTest(case=label):
-                    routes = self._standard_routes(
-                        head_sha=head_sha,
-                        commits=commits,
-                        tree_sha=tree_sha,
-                        target_issue=200,
-                        mac_seconds=450,
-                        win_seconds=350,
-                        waiver_comment=file_ruling,
-                        target_comments=[older_valid_comment, bad_latest],
-                    )
-                    with _LocalGitHubServer(routes) as srv:
+            with _fixed_repo_server(work, head_sha) as srv:
+                for label, bad_latest in bad_latest_cases:
+                    with self.subTest(case=label):
+                        routes = self._standard_routes(
+                            head_sha=head_sha,
+                            commits=commits,
+                            tree_sha=tree_sha,
+                            target_issue=200,
+                            mac_seconds=450,
+                            win_seconds=350,
+                            waiver_comment=file_ruling,
+                            target_comments=[older_valid_comment, bad_latest],
+                        )
+                        srv.routes = routes
+                        srv.calls.clear()
                         rc, payload = health_gate.run_check(
                             repo_root=work,
                             repo="xxn971205/xxn-lite-loop",
@@ -2174,19 +2217,21 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
                     ("double-hop unvoid restores close", double_hop_unvoid),
                     ("valid lh:v1 terminal receipt", [valid_lh_terminal]),
                 ]
-                for label, extra in block_cases:
-                    with self.subTest(path=path_mode, case=label):
-                        routes = self._standard_routes(
-                            head_sha=head_sha,
-                            commits=commits,
-                            tree_sha=tree_sha,
-                            target_issue=200,
-                            mac_seconds=450,
-                            win_seconds=350,
-                            waiver_comment=file_ruling if path_mode == "file" else None,
-                            target_comments=[*base_comments, *extra],
-                        )
-                        with _LocalGitHubServer(routes) as srv:
+                with _fixed_repo_server(work, head_sha) as srv:
+                    for label, extra in block_cases:
+                        with self.subTest(path=path_mode, case=label):
+                            routes = self._standard_routes(
+                                head_sha=head_sha,
+                                commits=commits,
+                                tree_sha=tree_sha,
+                                target_issue=200,
+                                mac_seconds=450,
+                                win_seconds=350,
+                                waiver_comment=file_ruling if path_mode == "file" else None,
+                                target_comments=[*base_comments, *extra],
+                            )
+                            srv.routes = routes
+                            srv.calls.clear()
                             rc, payload = health_gate.run_check(
                                 repo_root=work,
                                 repo="xxn971205/xxn-lite-loop",

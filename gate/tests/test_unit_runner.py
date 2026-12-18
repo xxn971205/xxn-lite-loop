@@ -22,27 +22,55 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
         self.assertEqual(unit_runner.resolve_unit_jobs(1, env={"LOOP_UNIT_JOBS": "4"}, cpu_count=16), 1)
         self.assertEqual(unit_runner.resolve_unit_jobs(4, env={"LOOP_UNIT_JOBS": "bad"}, cpu_count=1), 4)
         self.assertEqual(unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": " 3 "}, cpu_count=16), 3)
-        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": ""}, cpu_count=8), 4)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": ""}, cpu_count=8), 8)
         self.assertEqual(unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": "   "}, cpu_count=2), 2)
         self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=1), 1)
         self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=3), 3)
-        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=16), 4)
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=16), 8)
         self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=0), 1)
-        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=None), min(4, max(1, os.cpu_count() or 1)))
+        self.assertEqual(unit_runner.resolve_unit_jobs(None, env={}, cpu_count=None), min(8, max(1, os.cpu_count() or 1)))
+
+        for key in ("CI", "GITHUB_ACTIONS"):
+            for value in ("1", "True", " YES ", "on"):
+                self.assertEqual(unit_runner.resolve_unit_jobs(env={key: value}, cpu_count=16), 4)
+            self.assertEqual(unit_runner.resolve_unit_jobs(env={key: "false"}, cpu_count=16), 8)
+            self.assertEqual(unit_runner.resolve_unit_jobs(env={key: "1", "LOOP_UNIT_JOBS": "8"}), 8)
+
+    def test_platform_weights_cover_all_parallel_modules(self) -> None:
+        serial = set(unit_runner.SERIAL_MODULES)
+        modules = set(unit_runner.discover_test_modules())
+        self.assertEqual(serial, {"test_hooks_fastpath_bench"})
+        self.assertTrue(serial <= modules)
+        for win in (True, False):
+            with mock.patch("shutil.which", return_value=None):
+                weights = unit_runner.default_module_weights(is_windows=win)
+            self.assertEqual(set(weights), modules - serial)
+            self.assertTrue(all(weight > 0 for weight in weights.values()))
+            self.assertEqual(weights["test_hooks_powershell_e2e"] > weights["test_hooks_e2e"], win)
+
+    def test_posix_pwsh_starts_in_first_wave_only_when_available(self) -> None:
+        modules = set(unit_runner.discover_test_modules()) - set(unit_runner.SERIAL_MODULES)
+        for pwsh in (None, "/usr/bin/pwsh"):
+            with self.subTest(pwsh=pwsh), mock.patch("shutil.which", return_value=pwsh):
+                weights = unit_runner.default_module_weights(is_windows=False)
+                plans = unit_runner.plan_buckets(sorted(modules), jobs=4, weights=weights, dynamic=True)
+                first = [p.modules[0] for p in plans]
+                self.assertEqual("test_hooks_powershell_e2e" in first, bool(pwsh), first)
+                self.assertIn("test_hooks_e2e", first)
 
     def test_resolve_unit_jobs_rejects_out_of_range_and_non_int(self) -> None:
-        for bad_cli in (0, -1, 5, 99, True, False):
+        for bad_cli in (0, -1, 9, 99, True, False):
             with self.subTest(bad_cli=bad_cli):
                 with self.assertRaises(ValueError):
                     unit_runner.resolve_unit_jobs(bad_cli)  # type: ignore[arg-type]
 
-        for bad_env in ("0", "-2", "5", "abc", "2.5", "true"):
+        for bad_env in ("0", "-2", "9", "abc", "2.5", "true"):
             with self.subTest(bad_env=bad_env):
                 with self.assertRaises(ValueError):
                     unit_runner.resolve_unit_jobs(None, env={"LOOP_UNIT_JOBS": bad_env}, cpu_count=4)
 
     def test_cli_invalid_jobs_exits_with_code_2(self) -> None:
-        for argv in (["--unit-jobs", "0"], ["--unit-jobs", "5"], ["--jobs", "-1"]):
+        for argv in (["--unit-jobs", "0"], ["--unit-jobs", "9"], ["--jobs", "-1"]):
             with self.subTest(argv=argv):
                 err = io.StringIO()
                 with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:
@@ -110,6 +138,8 @@ class TestWorkerEnvIsolation(unittest.TestCase):
                 "TEMP": "/original/temp",
                 "TMP": "/original/tmp2",
                 "XXN_LOOP_HOME": "/original/loop-home",
+                "XXN_LOOP_HOST_SESSIONS": "ambient",
+                "LOOP_FORGE": "github",
                 "UV_CACHE_DIR": "/parent/uv-cache",
                 "UV_PYTHON_INSTALL_DIR": "/parent/uv-python",
                 "PYTHONPATH": "/existing/extra",
@@ -143,6 +173,8 @@ class TestWorkerEnvIsolation(unittest.TestCase):
             self.assertEqual(worker_env["TEMP"], str(bucket_root / "tmp"))
             self.assertEqual(worker_env["TMP"], str(bucket_root / "tmp"))
             self.assertNotIn("XXN_LOOP_HOME", worker_env)
+            self.assertNotIn("XXN_LOOP_HOST_SESSIONS", worker_env)
+            self.assertNotIn("LOOP_FORGE", worker_env)
 
             py_entries = worker_env["PYTHONPATH"].split(os.pathsep)
             self.assertEqual(py_entries[0], str(root / "repo"))
@@ -210,6 +242,46 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
                 for idx in range(4)
             }
             self.assertEqual(len(homes), 4, "each bucket must receive a distinct HOME")
+
+    def test_idle_bucket_takes_remaining_module_while_peer_is_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            done = root / "done"
+            self._write_module(root, "test_a", f"""
+import time, unittest
+from pathlib import Path
+class Busy(unittest.TestCase):
+    def test_wait(self):
+        deadline = time.monotonic() + 5
+        while not Path({str(done)!r}).exists():
+            self.assertLess(time.monotonic(), deadline, "idle bucket left work queued")
+            time.sleep(0.01)
+""")
+            self._write_module(root, "test_b", f"""
+import unittest
+from pathlib import Path
+def tearDownModule():
+    Path({str(done.with_suffix(".closed"))!r}).touch(exist_ok=False)
+class Ready(unittest.TestCase):
+    def test_done(self): pass
+""")
+            self._write_module(root, "test_c", f"""
+import unittest
+from pathlib import Path
+closed_at_import = Path({str(done.with_suffix(".closed"))!r}).exists()
+class Pending(unittest.TestCase):
+    def test_release(self):
+        Path({str(done)!r}).touch(exist_ok=False)
+        self.assertTrue(closed_at_import, "previous module still active during import")
+""")
+            summary = unit_runner.run_unit_suite(
+                jobs=2, tests_dir=root, weights={"test_a": 10, "test_b": 10, "test_c": 1},
+                replay_logs=False, stream=io.StringIO(),
+            )
+            self.assertTrue(summary.passed, [b.log_text for b in summary.buckets])
+            self.assertEqual(len(summary.started), 3)
+            self.assertTrue(done.with_suffix(".closed").exists())
+            self.assertEqual([b.modules for b in summary.buckets], [("test_a",), ("test_b", "test_c")])
 
     def test_import_failure_and_syntax_error_fail_closed_never_false_green(self) -> None:
         for label, bad_src in (

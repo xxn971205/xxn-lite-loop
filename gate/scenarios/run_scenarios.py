@@ -28,7 +28,9 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 from collections.abc import Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -46,9 +48,13 @@ from gate.cli_worker import (
     CliBudgetExceededError,
     RotatingCliWorker,
     get_shared_worker,
+    _sync_environ,
+    scrub_hermetic_env,
     is_cold_spawn_enabled,
     resolve_max_calls,
 )
+from gate.scenarios.shard_runner import ScenarioResult, run_shards
+from gate.unit_runner import resolve_jobs
 from xxn_lite_loop.claim_marker import inspect_linked_worktree
 from xxn_lite_loop.config_layers import resolve_layered_config
 from xxn_lite_loop.engine import fold_issue, is_merge_unit
@@ -119,7 +125,6 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
 
 DEFAULT_MAX_CLI_CALLS_PER_SCENARIO = 90
 LEGACY_CLI_CALL_CEILINGS: dict[str, int] = {
-    "R5-Patch-P1": 189,
     "V3-STATUS-1": 124,
     "V3-B3-1": 112,
 }
@@ -443,10 +448,14 @@ class BlockedDocError(Exception):
         self.detail = detail
 
 
-def _snapshot_comments(store_path: Path) -> dict[str, dict[int, str]]:
-    if not store_path.exists():
-        return {}
-    data = json.loads(store_path.read_text(encoding="utf-8"))
+def _store_data(source: Path | dict[str, Any]) -> dict[str, Any]:
+    if isinstance(source, dict):
+        return source
+    return json.loads(source.read_text(encoding="utf-8")) if source.exists() else {}
+
+
+def _snapshot_comments(store_path: Path | dict[str, Any]) -> dict[str, dict[int, str]]:
+    data = _store_data(store_path)
     snap: dict[str, dict[int, str]] = {}
     for repo, r_obj in (data.get("repos") or {}).items():
         for num_str, iss in (r_obj.get("issues") or {}).items():
@@ -455,10 +464,8 @@ def _snapshot_comments(store_path: Path) -> dict[str, dict[int, str]]:
     return snap
 
 
-def _snapshot_bodies(store_path: Path) -> dict[str, str]:
-    if not store_path.exists():
-        return {}
-    data = json.loads(store_path.read_text(encoding="utf-8"))
+def _snapshot_bodies(store_path: Path | dict[str, Any]) -> dict[str, str]:
+    data = _store_data(store_path)
     snap: dict[str, str] = {}
     for repo, r_obj in (data.get("repos") or {}).items():
         for num_str, iss in (r_obj.get("issues") or {}).items():
@@ -467,10 +474,8 @@ def _snapshot_bodies(store_path: Path) -> dict[str, str]:
     return snap
 
 
-def _snapshot_prs(store_path: Path) -> dict[str, Any]:
-    if not store_path.exists():
-        return {}
-    data = json.loads(store_path.read_text(encoding="utf-8"))
+def _snapshot_prs(store_path: Path | dict[str, Any]) -> dict[str, Any]:
+    data = _store_data(store_path)
     snap: dict[str, Any] = {}
     repo_prs: dict[str, list[dict[str, Any]]] = {}
     for repo, r_obj in (data.get("repos") or {}).items():
@@ -845,9 +850,10 @@ class Harness:
     ) -> subprocess.CompletedProcess[str]:
         self.cli_call_count += 1
         step = self._next_step(" ".join(args[:3]))
-        pre_snap = _snapshot_comments(self.store)
-        pre_bodies = _snapshot_bodies(self.store)
-        pre_prs = _snapshot_prs(self.store)
+        before = _store_data(self.store)
+        pre_snap = _snapshot_comments(before)
+        pre_bodies = _snapshot_bodies(before)
+        pre_prs = _snapshot_prs(before)
         cli_args = ["--store", str(self.store), "--config", str(self.config), *args]
         env = {
             **os.environ,
@@ -900,12 +906,12 @@ class Harness:
         if not _skip_indep_checker():
             self.forge.reload()
             written = _diff_written_records(pre_snap, self.forge)
-            post_bodies = _snapshot_bodies(self.store)
+            post_bodies = _snapshot_bodies(self.forge.data)
             body_changed_issues = sorted(
                 k for k in (set(post_bodies) | set(pre_bodies)) if post_bodies.get(k) != pre_bodies.get(k)
             )
             body_changed = bool(body_changed_issues)
-            post_prs = _snapshot_prs(self.store)
+            post_prs = _snapshot_prs(self.forge.data)
             log_delta = _diff_write_log(pre_log, _snapshot_write_log(home_raw))
             checker_result: dict[str, Any] = {
                 "rc": proc.returncode,
@@ -3622,7 +3628,7 @@ SCENARIOS = [
     ("S10", "run=off 打 loop:已停；在跑会话存在时 idle=False & patrol_needed=True；回执后 idle=True", scenario_s10),
     ("S11", "其余表项探针（A3/A7/B4两步换新/B5偏离+轮数合并累计/B7放行与超出授权/跟进开停/sync/A1+void）", scenario_s11),
     ("S12", "裁决超出授权→选改计划→带 refs+redo=[2] 新路线→2#2 重做→3.1#2→收尾", scenario_s12),
-    ("S13", "confirm.需求设计=关 + 测试期望=开 → 需求设计自动通过、测试期望问用户→进交付仍停", scenario_s13),
+    ("S13", "confirm.需求设计=关（旧测试期望=开兼容忽略）→ 阶段 2 完成需求设计自动通过 → 进交付仍停确认开工", scenario_s13),
     ("S14", "上线准备 5#1 合并主分支被拒→5#2 附答复→5#2 仍需确认合并主分支→同意后收尾", scenario_s14),
     ("S15", "阶段 3.1 暂停收尾（loop close 只记 close → A4 分步停跟/关单/打待复盘 → A5 复盘 6 → 已结束）", scenario_s15),
     # Astra A1–A24
@@ -3759,6 +3765,8 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         help="Optional scenario IDs to run (e.g. S1 R5-P2).",
     )
+    parser.add_argument("--jobs", type=int, help="Scenario processes (1..8, default LOOP_SCENARIO_JOBS or CPU count capped at 8 locally and 4 in CI)")
+    parser.add_argument("--shard-result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     cold_spawn = is_cold_spawn_enabled(args.cold_spawn)
     max_calls = None
@@ -3770,9 +3778,19 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         budget_scale = resolve_budget_scale(cold_spawn=cold_spawn)
+        args.jobs = resolve_jobs(args.jobs, "LOOP_SCENARIO_JOBS", "--jobs")
     except ValueError as exc:
         parser.error(str(exc))
 
+    original = dict(os.environ)
+    try:
+        _sync_environ(scrub_hermetic_env(original))
+        return _run_selected(args, cold_spawn, max_calls, budget_scale)
+    finally:
+        _sync_environ(original)
+
+
+def _run_selected(args: argparse.Namespace, cold_spawn: bool, max_calls: int | None, budget_scale: float) -> int:
     all_scenarios = build_all_scenarios()
     from gate.scenarios.doctor_scenarios import DOCTOR_SCENARIOS
     from gate.scenarios.r2_scenarios import R2_SCENARIOS
@@ -3794,47 +3812,34 @@ def main(argv: list[str] | None = None) -> int:
         non_core=args.non_core,
         filters=args.filters,
     )
-    passed = 0
-    blocked = 0
-    failed = 0
-    inv_violations: list[tuple[str, str, str, str]] = []
-    timings: list[tuple[float, str, int]] = []
-    with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
-        # Pre-warm persistent worker once outside scenario timers & rotation quota so S1 never absorbs cold startup tax.
-        if not cold_spawn and all_scenarios:
-            worker.warmup(timeout=30.0)
-        for sid, desc, fn in all_scenarios:
-            with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_", ignore_cleanup_errors=True) as td:
-                h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
-                try:
-                    elapsed_ms, cli_calls, warn = run_scenario_with_budget(
-                        sid, fn, h, worker=worker, budget_scale=budget_scale, cold_spawn=cold_spawn
-                    )
-                    timings.append((elapsed_ms, sid, cli_calls))
-                    print(f"[PASS] {sid}: {desc}")
-                    if warn:
-                        print(warn)
-                        if os.environ.get("GITHUB_ACTIONS") == "true":
-                            print(f"::warning title=Slow Scenario ({sid})::{warn}")
-                    passed += 1
-                except BlockedDocError as exc:
-                    print(f"[BLOCKED-DOC] {sid}: {desc}")
-                    print(f"              {exc}")
-                    blocked += 1
-                except CheckerViolation as exc:
-                    print(f"[FAIL] {sid}: {desc}")
-                    print(f"       CheckerViolation: {exc}")
-                    inv_violations.append((sid, "CHECKER", "", str(exc)))
-                    failed += 1
-                except Exception as exc:
-                    if type(exc).__name__ == "BlockedDocError":
-                        print(f"[BLOCKED-DOC] {sid}: {desc}")
-                        print(f"              {exc}")
-                        blocked += 1
-                        continue
-                    print(f"[FAIL] {sid}: {desc}")
-                    print(f"       {type(exc).__name__}: {exc}")
-                    failed += 1
+    ids = [sid for sid, _, _ in all_scenarios]
+    if args.jobs > 1 and len(ids) > 1 and args.shard_result is None:
+        try:
+            results = run_shards(ids, args.jobs, cold_spawn)
+        except (OSError, RuntimeError) as exc:
+            print(f"[FAIL] scenario shards: {exc}", file=sys.stderr)
+            return 1
+    else:
+        results = _run_in_process(all_scenarios, cold_spawn, max_calls, budget_scale)
+    failed = sum(row.status == "FAIL" for row in results)
+    if args.shard_result is not None:
+        args.shard_result.write_text(json.dumps([asdict(row) for row in results]), encoding="utf-8")
+        return int(bool(failed))
+
+    passed = sum(row.status == "PASS" for row in results)
+    blocked = sum(row.status == "BLOCKED-DOC" for row in results)
+    inv_violations = sum(row.checker_violation for row in results)
+    timings = []
+    for row, (_, desc, _) in zip(results, all_scenarios, strict=True):
+        print(f"[{row.status}] {row.sid}: {desc}")
+        if row.detail:
+            print(f"       {row.detail}")
+        if row.status == "PASS":
+            timings.append((row.elapsed_ms, row.sid, row.cli_calls))
+        if row.warning:
+            print(row.warning)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning title=Slow Scenario ({row.sid})::{row.warning}")
     orig_n = len(SCENARIOS)
     r2_n = len(R2_SCENARIOS)
     r4_n = len(R4_SCENARIOS)
@@ -3853,8 +3858,39 @@ def main(argv: list[str] | None = None) -> int:
         top_str = ", ".join(f"{sid}={ms:.0f}ms/{calls}cli" for ms, sid, calls in top10)
         print(f"[PERF] Top 10 slowest scenarios (scale={budget_scale:g}): {top_str}")
     if inv_violations:
-        print(f"Invariant violations: {len(inv_violations)}")
+        print(f"Invariant violations: {inv_violations}")
     return 0 if failed == 0 else 1
+
+
+def _run_in_process(
+    all_scenarios: list[tuple[str, str, Any]], cold_spawn: bool, max_calls: int | None, budget_scale: float,
+) -> list[ScenarioResult]:
+    results = []
+    with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
+        # Pre-warm persistent worker once outside scenario timers & rotation quota so S1 never absorbs cold startup tax.
+        if not cold_spawn and all_scenarios:
+            worker.warmup(timeout=30.0)
+        for sid, _, fn in all_scenarios:
+            with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_", ignore_cleanup_errors=True) as td:
+                h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
+                try:
+                    elapsed_ms, cli_calls, warn = run_scenario_with_budget(
+                        sid, fn, h, worker=worker, budget_scale=budget_scale, cold_spawn=cold_spawn
+                    )
+                    results.append(ScenarioResult(sid, "PASS", elapsed_ms=elapsed_ms, cli_calls=cli_calls, warning=warn))
+                except Exception as exc:
+                    detail = str(exc).strip()
+                    if not detail:
+                        frame = traceback.extract_tb(exc.__traceback__)[-1]
+                        detail = f"{Path(frame.filename).name}:{frame.lineno} {frame.line}"
+                    if isinstance(exc, BlockedDocError) or type(exc).__name__ == "BlockedDocError":
+                        results.append(ScenarioResult(sid, "BLOCKED-DOC", detail))
+                    else:
+                        results.append(ScenarioResult(
+                            sid, "FAIL", f"{type(exc).__name__}: {detail}",
+                            checker_violation=isinstance(exc, CheckerViolation),
+                        ))
+    return results
 
 
 if __name__ == "__main__":

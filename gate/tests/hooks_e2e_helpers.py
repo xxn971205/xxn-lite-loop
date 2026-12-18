@@ -17,6 +17,8 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.cli_worker import scrub_hermetic_env
+
 POSIX_HOOK = SRC_DIR / "xxn_lite_loop" / "hooks" / "loop-guard.sh"
 PS_HOOK = SRC_DIR / "xxn_lite_loop" / "hooks" / "loop-guard.ps1"
 
@@ -126,23 +128,9 @@ def base_env(
     clear_path: bool = False,
     extra: dict[str, str | None] | None = None,
 ) -> dict[str, str]:
-    env = os.environ.copy()
-    for k in (
-        "XXN_LOOP_BIN",
-        "XXN_LOOP_HOME",
-        "XXN_LOOP_SESSION_ROOT",
-        "XXN_LOOP_GUARD_COMMAND",
-        "XXN_LOOP_GUARD_PROTOCOL",
-        "XXN_LOOP_GUARD_TIMEOUT_SECONDS",
-        "XXN_LOOP_GUARD_INTERNAL_TIMEOUT_SECONDS",
-        "XXN_LOOP_GUARD_HARD_DEADLINE",
-        "LOOP_STORE",
-        "LOOP_CONFIG",
-    ):
-        env.pop(k, None)
-
+    env = scrub_hermetic_env(os.environ)
     if loop_home is not None:
-        env["XXN_LOOP_HOME"] = str(loop_home)
+        env.update(HOME=str(loop_home.parent), USERPROFILE=str(loop_home.parent), XXN_LOOP_HOME=str(loop_home))
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"

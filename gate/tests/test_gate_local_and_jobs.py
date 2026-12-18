@@ -364,8 +364,12 @@ class TestGateRunLocalAndExhaustiveJobs(unittest.TestCase):
         )
         self.assertEqual(captured[-1][1].get("LOOP_GATE_COLD_SPAWN"), "1")
 
+        with mock.patch.object(gate_run.subprocess, "run", side_effect=_fake_subprocess_run), redirect_stdout(io.StringIO()):
+            self.assertEqual(gate_run.main(["--lane", "unit", "--unit-jobs", "8"]), 0)
+        self.assertEqual(captured[-1][0][-2:], ["--jobs", "8"])
+
     def test_invalid_unit_jobs_cli_or_env_exits_2_without_blocking_other_lanes(self) -> None:
-        for bad in ("0", "5", "-1"):
+        for bad in ("0", "9", "-1"):
             with self.subTest(bad=bad):
                 err = io.StringIO()
                 with redirect_stderr(err), self.assertRaises(SystemExit) as ctx:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import io
+import json
 import os
 import subprocess
 import sys
@@ -20,7 +21,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from gate.cli_worker import RotatingCliWorker  # noqa: E402
-from gate.scenarios import run_scenarios  # noqa: E402
+from gate.scenarios import run_scenarios, shard_runner  # noqa: E402
 
 MAX_TOTAL_SCENARIOS = 198
 MAX_CORE_SCENARIOS = 58
@@ -44,8 +45,13 @@ def find_untracked_cli_subprocesses(source: str, filename: str) -> list[str]:
         for alias in node.names
         if alias.name == "subprocess"
     )
+    shard = filename == "shard_runner.py"
     bad: list[str] = []
     for node in ast.walk(tree):
+        if shard and isinstance(node, (ast.Import, ast.ImportFrom)):
+            modules = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
+            if any(name.split(".")[0] == "xxn_lite_loop" or name == "gate.cli_worker" for name in modules):
+                bad.append(f"{filename}:{node.lineno} product import in shard launcher")
         if isinstance(node, ast.ImportFrom):
             mod = node.module or ""
             names = {alias.name for alias in node.names}
@@ -56,6 +62,8 @@ def find_untracked_cli_subprocesses(source: str, filename: str) -> list[str]:
         if not isinstance(node, ast.Call):
             continue
         func = node.func
+        if shard and isinstance(func, ast.Attribute) and func.attr in {"main", "system", "popen"}:
+            bad.append(f"{filename}:{node.lineno} unexpected {func.attr} call in shard launcher")
         is_subproc = (
             isinstance(func, ast.Attribute)
             and isinstance(func.value, ast.Name)
@@ -65,6 +73,11 @@ def find_untracked_cli_subprocesses(source: str, filename: str) -> list[str]:
         if not is_subproc:
             continue
         first_arg = node.args[0] if node.args else None
+        if shard:
+            prefix = [ast.unparse(arg) for arg in first_arg.elts[:4]] if isinstance(first_arg, ast.List) else []
+            if func.attr != "Popen" or prefix != ["sys.executable", "'-B'", "'-m'", "'gate.scenarios.run_scenarios'"]:
+                bad.append(f"{filename}:{node.lineno} expected run_scenarios shard")
+            continue
         bin_name: str | None = None
         if isinstance(first_arg, (ast.List, ast.Tuple)) and first_arg.elts:
             head = first_arg.elts[0]
@@ -104,6 +117,62 @@ def find_alias_shell_scenarios(source: str, filename: str) -> list[str]:
 
 
 class TestScenarioBudgetGuard(unittest.TestCase):
+    def test_shard_launcher_only_starts_scenario_runner(self) -> None:
+        launcher = SCENARIOS_DIR / "shard_runner.py"
+        self.assertEqual(find_untracked_cli_subprocesses(launcher.read_text(encoding="utf-8"), launcher.name), [])
+        for source in (
+            'subprocess.run(["loop", "help"])',
+            'xxn_lite_loop.cli.main(["help"])',
+            'os.system("loop help")',
+            'subprocess.Popen([sys.executable, "-B", "-m", "xxn_lite_loop"])',
+            'from xxn_lite_loop.cli import main as run; run([])',
+            'import xxn_lite_loop.loop as cli; cli.main([])',
+        ):
+            self.assertTrue(find_untracked_cli_subprocesses(source, launcher.name))
+
+    def test_shard_jobs_and_registration_order(self) -> None:
+        for value in ("0", "9", "bad"):
+            with mock.patch.dict(os.environ, LOOP_SCENARIO_JOBS=value), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as err:
+                    run_scenarios.main(["S13"])
+                self.assertEqual(err.exception.code, 2)
+        with mock.patch.dict(os.environ, LOOP_SCENARIO_JOBS="bad"), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(run_scenarios.main(["--jobs", "2", "REQ7-HELP-2", "S13"]), 0)
+        log = out.getvalue()
+        self.assertLess(log.index("[PASS] S13:"), log.index("[PASS] REQ7-HELP-2:"))
+        self.assertIn("Summary: 2/2 PASS", log)
+        from gate.scenarios.r5_scenarios import R5_SCENARIOS
+        self.assertIn(f"R5 {len(R5_SCENARIOS)}", log)
+
+    def test_shard_protocol_rejects_missing_duplicate_or_failed_results(self) -> None:
+        ids = ["S1", "S13"]
+        for rc, status in ((0, None), (0, "duplicate"), (1, "PASS"), (1, "FAIL")):
+            def launch(argv, **kwargs):
+                path = Path(argv[argv.index("--shard-result") + 1])
+                if status:
+                    row = {"sid": argv[-1], "status": "PASS" if status == "duplicate" else status}
+                    path.write_text(json.dumps([row, row] if status == "duplicate" else [row]))
+                return mock.Mock(**{"wait.return_value": rc})
+
+            with (
+                self.subTest(rc=rc, status=status),
+                mock.patch.object(shard_runner.subprocess, "Popen", side_effect=launch),
+                mock.patch.object(shard_runner, "_create_windows_job_for_process", return_value=None),
+                mock.patch.object(shard_runner, "terminate_process_tree"),
+                redirect_stderr(io.StringIO()),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(run_scenarios.main(["--jobs", "2", *ids]), 1)
+
+    def test_empty_assertion_reports_source(self) -> None:
+        def broken(h):
+            raise AssertionError()
+
+        out = io.StringIO()
+        with mock.patch.object(run_scenarios, "build_all_scenarios", return_value=[("broken", "test", broken)]), redirect_stdout(out):
+            self.assertEqual(run_scenarios.main([]), 1)
+        self.assertRegex(out.getvalue(), r"test_scenario_budget_guard.py:\d+.*raise AssertionError")
+
     def test_unique_ids_unique_functions_core_integrity_and_totals(self) -> None:
         all_scenarios = run_scenarios.build_all_scenarios()
         ids = [sid for sid, _, _ in all_scenarios]
@@ -178,15 +247,19 @@ class TestScenarioBudgetGuard(unittest.TestCase):
         )
         self.assertEqual(len(find_alias_shell_scenarios(forged_shell, "forged_scenarios.py")), 1)
 
-        # Track A: deterministic CLI call hard ceiling (> 90 fails; legacy R5-Patch-P1 frozen at 189)
+        # Track A: deterministic CLI call hard ceiling (> 90 fails)
         self.assertIsNone(run_scenarios.check_scenario_runtime_budget("S1", cli_calls=90, elapsed_ms=100.0, budget_scale=1.0))
         with self.assertRaises(run_scenarios.ScenarioBudgetError):
             run_scenarios.check_scenario_runtime_budget("S1", cli_calls=91, elapsed_ms=100.0, budget_scale=1.0)
-        self.assertIsNone(
-            run_scenarios.check_scenario_runtime_budget("R5-Patch-P1", cli_calls=189, elapsed_ms=100.0, budget_scale=1.0)
-        )
-        with self.assertRaises(run_scenarios.ScenarioBudgetError):
-            run_scenarios.check_scenario_runtime_budget("R5-Patch-P1", cli_calls=190, elapsed_ms=100.0, budget_scale=1.0)
+        ids = {sid for sid, _, _ in run_scenarios.build_all_scenarios()}
+        self.assertNotIn("R5-Patch-P1", ids)
+        self.assertEqual(set(run_scenarios.LEGACY_CLI_CALL_CEILINGS), {"V3-STATUS-1", "V3-B3-1"})
+        for sid in ("R5-Patch-P1a", "R5-Patch-P1b", "R5-Patch-P1c"):
+            self.assertIn(sid, ids - run_scenarios.CORE_SCENARIO_IDS)
+            with self.assertRaises(run_scenarios.ScenarioBudgetError):
+                run_scenarios.check_scenario_runtime_budget(sid, cli_calls=91, elapsed_ms=100, budget_scale=1)
+            with self.assertRaises(run_scenarios.ScenarioBudgetError):
+                run_scenarios.check_scenario_runtime_budget(sid, cli_calls=90, elapsed_ms=8001, budget_scale=1)
 
         # Track B: adaptive soft warning vs hard fuse (POSIX 1.0x vs Windows 3.0x + cold-spawn 3.0x multiplier)
         warn_posix = run_scenarios.check_scenario_runtime_budget("S1", cli_calls=10, elapsed_ms=1600.0, budget_scale=1.0)

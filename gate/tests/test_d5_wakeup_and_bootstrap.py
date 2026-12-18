@@ -13,9 +13,11 @@ from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for entry in (REPO_ROOT, SRC_DIR):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
 
+from gate.cli_worker import RotatingCliWorker, scrub_hermetic_env  # noqa: E402
 from xxn_lite_loop import loop as loop_cli  # noqa: E402
 from xxn_lite_loop.loop_help import run_help  # noqa: E402
 from xxn_lite_loop.skills_catalog import METHODS_REPO_DIR, check_no_host_or_model_binding  # noqa: E402
@@ -78,6 +80,11 @@ def _git(cwd: Path, *args: str) -> None:
     )
 
 
+def setUpModule() -> None:
+    global _worker
+    _worker = unittest.enterModuleContext(RotatingCliWorker())
+
+
 def _run_cli(
     args: list[str],
     *,
@@ -87,27 +94,12 @@ def _run_cli(
     store_path: Path,
 ) -> subprocess.CompletedProcess[str]:
     env = {
-        **os.environ,
+        **scrub_hermetic_env(os.environ),
         "XXN_LOOP_HOME": str(loop_home),
         "PYTHONPATH": str(SRC_DIR),
     }
-    return subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "xxn_lite_loop.loop",
-            "--config",
-            str(config_path),
-            "--store",
-            str(store_path),
-            *args,
-        ],
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
+    return _worker.run(
+        ["--config", str(config_path), "--store", str(store_path), *args], cwd=cwd, env=env,
     )
 
 

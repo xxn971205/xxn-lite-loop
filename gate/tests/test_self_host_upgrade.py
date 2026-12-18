@@ -267,6 +267,15 @@ def _run_recovery_in_shell(shell_argv: list[str], recovery_cmd: str) -> subproce
 
 
 class TestSelfHostUpgrade(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        root = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.template, cls.sha1, cls.sha2 = _init_fixture_repo(root)
+
+    def _copy_fixture_repo(self, root: Path) -> tuple[Path, str, str]:
+        repo = shutil.copytree(self.template, root / "repo")
+        return repo, self.sha1, self.sha2
+
     def _assert_recovery_command_in_host_shells(
         self,
         recovery_cmd: str,
@@ -347,7 +356,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
     def test_status_aligned_includes_force_include_and_ignores_bytecode(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, _, sha2 = _init_fixture_repo(root)
+            repo, _, sha2 = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             loop_home = root / "loop-home"
             _materialize_manifest(repo, "main", pkg_dir)
@@ -390,7 +399,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
     def test_status_detects_source_and_force_include_drift_and_history_sha(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, sha1, sha2 = _init_fixture_repo(root)
+            repo, sha1, sha2 = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             loop_home = root / "loop-home"
             _materialize_manifest(repo, sha1, pkg_dir)
@@ -516,7 +525,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, sha1, _ = _init_fixture_repo(root)
+            repo, sha1, _ = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             _materialize_manifest(repo, sha1, pkg_dir)
             fake_loop = root / "fake-loop"
@@ -578,7 +587,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, sha1, _ = _init_fixture_repo(root)
+            repo, sha1, _ = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             _materialize_manifest(repo, sha1, pkg_dir)
             fake_loop = root / "fake-loop"
@@ -623,7 +632,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
     def test_upgrade_allows_released_claims_reinstalls_verifies_and_appends_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, sha1, sha2 = _init_fixture_repo(root)
+            repo, sha1, sha2 = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             loop_home = root / "loop-home"
             _materialize_manifest(repo, sha1, pkg_dir)
@@ -715,7 +724,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
     def test_upgrade_fails_without_history_when_post_verify_still_drifts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, sha1, _ = _init_fixture_repo(root)
+            repo, sha1, _ = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             loop_home = root / "loop-home"
             _materialize_manifest(repo, sha1, pkg_dir)
@@ -798,7 +807,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
     def test_reinstall_from_commit_uses_clean_git_archive_not_dirty_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, _, sha2 = _init_fixture_repo(root)
+            repo, _, sha2 = self._copy_fixture_repo(root)
 
             (repo / "src" / "xxn_lite_loop" / "cli.py").write_bytes(b"# DIRTY WORKTREE\n")
             (repo / "UNTRACKED.txt").write_text("dirty", encoding="utf-8")
@@ -832,7 +841,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
     def test_upgrade_blocks_fail_closed_when_claims_dir_unreadable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, sha1, _ = _init_fixture_repo(root)
+            repo, sha1, _ = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             _materialize_manifest(repo, sha1, pkg_dir)
             fake_loop = root / "fake-loop"
@@ -898,7 +907,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
     def test_upgrade_history_failure_stage_a_rejects_and_stage_b_returns_rc4_with_recovery(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, sha1, sha2 = _init_fixture_repo(root)
+            repo, sha1, sha2 = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             _materialize_manifest(repo, sha1, pkg_dir)
             fake_loop = root / "fake-loop"
@@ -1254,7 +1263,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
     def test_unverified_or_mismatched_history_sha_never_claimed_as_installed_or_from_sha(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            repo, sha1, sha2 = _init_fixture_repo(root)
+            repo, sha1, sha2 = self._copy_fixture_repo(root)
             pkg_dir = root / "installed" / "xxn_lite_loop"
             loop_home = root / "loop-home"
             _materialize_manifest(repo, sha1, pkg_dir)

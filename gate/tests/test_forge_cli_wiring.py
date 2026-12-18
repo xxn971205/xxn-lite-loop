@@ -26,6 +26,7 @@ for _p in (str(SRC_DIR), str(TESTS_DIR)):
 
 from test_forge_github import MockGitHubServer, _http_bytes as _gh_http, _proc  # noqa: E402
 from test_forge_gitlab import _OfflineGitLabServer, _http_bytes as _gl_http, _parse_glab_cmd  # noqa: E402
+from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from xxn_lite_loop import forge_factory as ff_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.forge import Forge, ForgeAuthError, UnavailableHostSessionStore  # noqa: E402

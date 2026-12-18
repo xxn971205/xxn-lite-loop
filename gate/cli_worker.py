@@ -35,6 +35,15 @@ COLD_SPAWN_ENV = "LOOP_GATE_COLD_SPAWN"
 MAX_CALLS_ENV = "LOOP_CLI_WORKER_MAX_CALLS"
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 2.0
+HERMETIC_EXACT_ENV_KEYS = frozenset({"LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE", "LOOP_CWD"})
+HERMETIC_ENV_PREFIX = "XXN_LOOP_"
+
+
+def scrub_hermetic_env(env: Mapping[str, str]) -> dict[str, str]:
+    return {
+        k: v for k, v in env.items()
+        if not k.upper().startswith(HERMETIC_ENV_PREFIX) and k.upper() not in HERMETIC_EXACT_ENV_KEYS
+    }
 
 
 class CliBudgetExceededError(AssertionError):
@@ -589,7 +598,7 @@ class RotatingCliWorker:
         if self.entrypoint != DEFAULT_ENTRYPOINT:
             cmd.extend(["--entrypoint", self.entrypoint])
 
-        worker_env = os.environ.copy()
+        worker_env = scrub_hermetic_env(os.environ)
         worker_env["PYTHONUTF8"] = "1"
         worker_env["PYTHONIOENCODING"] = "utf-8"
         worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -653,7 +662,7 @@ class RotatingCliWorker:
                 "--",
                 *str_argv,
             ]
-        run_env = {str(k): str(v) for k, v in (os.environ if env is None else env).items()}
+        run_env = scrub_hermetic_env(os.environ) if env is None else {str(k): str(v) for k, v in env.items()}
         run_env.setdefault("PYTHONUTF8", "1")
         run_env.setdefault("PYTHONIOENCODING", "utf-8")
         run_env.setdefault("PYTHONDONTWRITEBYTECODE", "1")
@@ -705,7 +714,7 @@ class RotatingCliWorker:
         else:
             raw_cwd = os.fspath(cwd)
             req_cwd = raw_cwd if os.path.isabs(raw_cwd) else os.path.join(os.getcwd(), raw_cwd)
-        req_env = {str(k): str(v) for k, v in (os.environ if env is None else env).items()}
+        req_env = scrub_hermetic_env(os.environ) if env is None else {str(k): str(v) for k, v in env.items()}
         deadline = (time.monotonic() + eff_timeout) if eff_timeout is not None else None
 
         if self._owner_pid is not None and self._owner_pid != os.getpid():

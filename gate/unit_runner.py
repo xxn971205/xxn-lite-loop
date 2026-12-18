@@ -17,98 +17,142 @@ import tempfile
 import time
 import unittest
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gate.cli_worker import scrub_hermetic_env
+
 DEFAULT_TESTS_DIR = REPO_ROOT / "gate" / "tests"
 
 MIN_UNIT_JOBS = 1
-MAX_UNIT_JOBS = 4
+CI_DEFAULT_MAX_UNIT_JOBS = 4
+LOCAL_DEFAULT_MAX_UNIT_JOBS = 8
+MAX_UNIT_JOBS = 8
 DEFAULT_BUCKET_TIMEOUT_SECONDS = 600.0
 
 # Scheduling hints for wall-clock microbenchmark modules that must execute in an
 # exclusive serial tail bucket after all parallel worker buckets have exited.
 SERIAL_MODULES: tuple[str, ...] = ("test_hooks_fastpath_bench",)
 
-# Scheduling hints only (seconds measured in #157 Phase 0). Unknown files always run
-# and receive the median weight; this table never filters which test files execute.
+# Measured local seconds. Unregistered files still run with the median weight.
 MODULE_WEIGHT_SECONDS: dict[str, float] = {
-    "test_hooks_e2e": 33.721,
-    "test_hooks_protocol_e2e": 31.544,
-    "test_hooks_powershell_e2e": 31.467,
-    "test_init_and_config_template": 30.951,
-    "test_cli_worker": 20.549,
-    "test_status_json": 14.077,
-    "test_record_schema_hardening": 12.700,
-    "test_cold_machine_takeover": 9.657,
-    "test_follow_v3": 9.418,
-    "test_claim_and_unit_auth": 6.905,
-    "test_delivery_handoff": 6.192,
-    "test_pr_create": 5.304,
-    "test_d5_wakeup_and_bootstrap": 4.960,
-    "test_command_split_and_commit_stages": 4.940,
-    "test_scenario_budget_guard": 4.419,
-    "test_d4_ade_reconcile_and_stop_release": 3.841,
-    "test_scaffold_and_boundary": 3.067,
-    "test_retro_redact_and_apply": 2.781,
-    "test_claim_marker_and_session_context": 2.741,
-    "test_reconcile": 2.729,
-    "test_registered_main_checkout_and_role_table": 2.221,
-    "test_packaging_and_installers": 1.935,
-    "test_req6_templates_and_design": 1.577,
-    "test_guard_matrix": 1.562,
-    "test_phase3_r5": 1.531,
-    "test_installer_and_update_check": 1.488,
-    "test_pr2d_acceptance_hardening": 1.474,
-    "test_receipt_resume": 1.423,
-    "test_write_log": 1.370,
-    "test_reconcile_regressions": 1.285,
-    "test_brief_no_workdir_contract": 1.200,
-    "test_pr_hydration_edges_and_contract": 0.945,
-    "test_loop_help": 0.840,
-    "test_skills_catalog_and_methods": 0.799,
-    "test_brief_legacy_workdir_auth": 0.704,
-    "test_host_sessions_and_baseline_reconcile": 0.691,
-    "test_atomic_merge_and_hydration": 0.683,
-    "test_write_log_cache_and_r1_regressions": 0.658,
-    "test_onboarding_docs": 0.526,
-    "test_forge_contract": 0.463,
-    "test_config_layers": 0.423,
-    "test_anti_rot_inventories": 0.416,
-    "test_baseline_branch_creation": 0.401,
-    "test_pr4b_self_discovery_and_help_4states": 0.341,
-    "test_remote_path_sanitization": 0.334,
-    "test_forge_merge_anti_drift": 0.304,
-    "test_brief_replay_full_body": 0.301,
-    "test_retro_cli_and_guard": 0.296,
-    "test_repo_bootstrap_and_retirement": 0.275,
-    "test_phase5_fast_lane_and_close": 0.237,
-    "test_mainline_merge": 0.206,
-    "test_issue_and_pr_ownership": 0.179,
-    "test_patrol_perf_and_d2": 0.159,
-    "test_patrol_v3": 0.153,
-    "test_pr_hydration_receipt_ruling": 0.152,
-    "test_i5_paths": 0.136,
-    "test_follow_media_v32": 0.129,
-    "test_drill_identity_scope": 0.126,
-    "test_body_hash_canonical": 0.122,
-    "test_forge_http": 0.120,
-    "test_forge_cli_wiring": 0.103,
-    "test_follow_poll_and_send_v32": 0.083,
-    "test_single_issue_isolation_and_early_checks": 0.060,
-    "test_retro_metrics_and_report": 0.057,
-    "test_mainline_landing_gate": 0.051,
-    "test_pr3_cli_friction_and_migrated_checks": 0.030,
-    "test_forge_gitlab": 0.028,
-    "test_forge_github": 0.025,
-    "test_gate_local_and_jobs": 0.023,
-    "test_doctor_host_yaml": 0.013,
-    "test_onboarding_entry": 0.010,
-    "test_gitlab_probe": 0.004,
+    "test_hooks_e2e": 33.537,
+    "test_hooks_protocol_e2e": 24.105,
+    "test_cli_worker": 20.756,
+    "test_health_gate": 9.429,
+    "test_record_schema_hardening": 17.878,
+    "test_init_and_config_template": 17.703,
+    "test_cold_machine_takeover": 14.715,
+    "test_delivery_handoff": 8.452,
+    "test_claim_and_unit_auth": 7.206,
+    "test_status_json": 0.761,
+    "test_self_host_upgrade": 4.234,
+    "test_scenario_budget_guard": 5.289,
+    "test_command_split_and_commit_stages": 5.105,
+    "test_control_plane_read_perf_and_retry": 4.991,
+    "test_brief_protocol_decoupling": 4.723,
+    "test_pr_create": 4.657,
+    "test_unit_runner": 4.473,
+    "test_follow_v3": 2.398,
+    "test_d4_ade_reconcile_and_stop_release": 3.870,
+    "test_retro_redact_and_apply": 3.783,
+    "test_phase3_r5": 0.994,
+    "test_d5_wakeup_and_bootstrap": 0.727,
+    "test_reconcile": 3.519,
+    "test_claim_marker_and_session_context": 3.372,
+    "test_registered_main_checkout_and_role_table": 3.148,
+    "test_mainline_pending_recovery_and_stoploss_close": 2.520,
+    "test_scaffold_and_boundary": 2.348,
+    "test_installer_and_update_check": 1.944,
+    "test_packaging_and_installers": 1.923,
+    "test_pr_hydration_edges_and_contract": 1.781,
+    "test_receipt_resume": 1.719,
+    "test_req6_templates_and_design": 1.513,
+    "test_reconcile_regressions": 1.512,
+    "test_guard_matrix": 1.464,
+    "test_gate_local_and_jobs": 1.429,
+    "test_write_log": 1.291,
+    "test_loop_help": 1.284,
+    "test_brief_no_workdir_contract": 1.274,
+    "test_skills_catalog_and_methods": 1.148,
+    "test_pr2d_acceptance_hardening": 1.129,
+    "test_atomic_merge_and_hydration": 0.944,
+    "test_retro_notes": 0.869,
+    "test_review_blocking_items_and_curated_51": 0.756,
+    "test_brief_legacy_workdir_auth": 0.730,
+    "test_forge_http": 0.722,
+    "test_host_sessions_and_baseline_reconcile": 0.714,
+    "test_baseline_forward_sync_and_deleted_landing": 0.693,
+    "test_pr4b_self_discovery_and_help_4states": 0.630,
+    "test_self_discovery_public_entry": 0.606,
+    "test_onboarding_docs": 0.582,
+    "test_remote_path_sanitization": 0.575,
+    "test_write_log_cache_and_r1_regressions": 0.521,
+    "test_mainline_merge": 0.512,
+    "test_config_layers": 0.488,
+    "test_anti_rot_inventories": 0.477,
+    "test_telemetry_containment_and_scientific_retro": 0.447,
+    "test_mainline_landing_gate": 0.397,
+    "test_receipt_reviews_and_hydration": 0.375,
+    "test_forge_github": 0.316,
+    "test_retro_cli_and_guard": 0.313,
+    "test_forge_merge_anti_drift": 0.312,
+    "test_phase5_fast_lane_and_close": 0.306,
+    "test_patrol_zero_token_and_guardrails": 0.287,
+    "test_stage2_single_switch_and_i3_rework": 0.286,
+    "test_brief_replay_full_body": 0.281,
+    "test_issue_and_pr_ownership": 0.278,
+    "test_baseline_branch_creation": 0.261,
+    "test_mainline_behind_conflict_loop": 0.248,
+    "test_patrol_perf_and_d2": 0.247,
+    "test_forge_gitlab": 0.236,
+    "test_forge_contract": 0.231,
+    "test_pr_hydration_receipt_ruling": 0.217,
+    "test_patrol_v3": 0.189,
+    "test_drill_identity_scope": 0.167,
+    "test_follow_media_v32": 0.159,
+    "test_i5_paths": 0.146,
+    "test_forge_cli_wiring": 0.146,
+    "test_body_hash_canonical": 0.145,
+    "test_repo_bootstrap_and_retirement": 0.143,
+    "test_http_etag_cache": 0.085,
+    "test_follow_poll_and_send_v32": 0.084,
+    "test_retro_metrics_and_report": 0.072,
+    "test_single_issue_isolation_and_early_checks": 0.071,
+    "test_doctor_host_yaml": 0.040,
+    "test_pr3_cli_friction_and_migrated_checks": 0.033,
+    "test_multi_repo_forge_delegation": 0.012,
+    "test_onboarding_entry": 0.011,
+    "test_gitlab_probe": 0.009,
+    "test_hooks_powershell_e2e": 0.004,
 }
+
+# Relative scheduling estimates in local seconds, adjusted for platform skips and process startup.
+WINDOWS_MODULE_WEIGHT_OVERRIDES = {
+    "test_hooks_e2e": 0.8,
+    "test_hooks_powershell_e2e": 32.0,
+    "test_hooks_protocol_e2e": 13.0,
+    "test_init_and_config_template": 23.0,
+    "test_health_gate": 17.0,
+    "test_cli_worker": 17.0,
+    "test_self_host_upgrade": 6.0,
+}
+
+
+def default_module_weights(*, is_windows: bool | None = None) -> dict[str, float]:
+    windows = os.name == "nt" if is_windows is None else is_windows
+    if windows:
+        return MODULE_WEIGHT_SECONDS | WINDOWS_MODULE_WEIGHT_OVERRIDES
+    if shutil.which("pwsh"):
+        return MODULE_WEIGHT_SECONDS | {"test_hooks_powershell_e2e": 35.0}
+    return MODULE_WEIGHT_SECONDS.copy()
 
 
 @dataclass(frozen=True)
@@ -116,6 +160,7 @@ class BucketPlan:
     index: int
     modules: tuple[str, ...]
     estimated_weight: float
+    pending: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -247,32 +292,35 @@ def resolve_unit_jobs(
     env: Mapping[str, str] | None = None,
     cpu_count: int | None = None,
 ) -> int:
-    """Resolve unit worker concurrency: CLI > LOOP_UNIT_JOBS > min(4, max(1, cpu_count))."""
-    if cli_jobs is not None:
-        if isinstance(cli_jobs, bool) or not isinstance(cli_jobs, int) or not (MIN_UNIT_JOBS <= cli_jobs <= MAX_UNIT_JOBS):
-            raise ValueError(
-                f"--unit-jobs must be an integer in {MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}, got: {cli_jobs!r}"
-            )
-        return cli_jobs
+    return resolve_jobs(cli_jobs, "LOOP_UNIT_JOBS", "--unit-jobs", env=env, cpu_count=cpu_count)
 
-    source_env = os.environ if env is None else env
-    raw_env = source_env.get("LOOP_UNIT_JOBS")
-    if raw_env is not None and raw_env.strip() != "":
-        try:
-            parsed = int(raw_env.strip())
-        except ValueError as exc:
-            raise ValueError(
-                f"LOOP_UNIT_JOBS must be an integer in {MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}, got: {raw_env!r}"
-            ) from exc
-        if not (MIN_UNIT_JOBS <= parsed <= MAX_UNIT_JOBS):
-            raise ValueError(
-                f"LOOP_UNIT_JOBS must be an integer in {MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}, got: {raw_env!r}"
-            )
-        return parsed
 
-    detected = os.cpu_count() if cpu_count is None else cpu_count
-    effective_cpu = detected if isinstance(detected, int) and not isinstance(detected, bool) and detected > 0 else 1
-    return min(MAX_UNIT_JOBS, max(MIN_UNIT_JOBS, effective_cpu))
+def resolve_jobs(
+    cli_jobs: int | None,
+    env_key: str,
+    flag: str,
+    *,
+    env: Mapping[str, str] | None = None,
+    cpu_count: int | None = None,
+) -> int:
+    source = os.environ if env is None else env
+    raw = source.get(env_key, "").strip()
+    if cli_jobs is None and not raw:
+        ci = any(source.get(k, "").strip().lower() in {"1", "true", "yes", "on"} for k in ("CI", "GITHUB_ACTIONS"))
+        limit = CI_DEFAULT_MAX_UNIT_JOBS if ci else LOCAL_DEFAULT_MAX_UNIT_JOBS
+        detected = os.cpu_count() if cpu_count is None else cpu_count
+        return min(limit, max(MIN_UNIT_JOBS, detected or 1))
+
+    label = flag if cli_jobs is not None else env_key
+    value = cli_jobs if cli_jobs is not None else raw
+    error = f"{label} must be an integer in {MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}, got: {value!r}"
+    try:
+        jobs = cli_jobs if cli_jobs is not None else int(raw)
+    except ValueError as exc:
+        raise ValueError(error) from exc
+    if type(jobs) is not int or not MIN_UNIT_JOBS <= jobs <= MAX_UNIT_JOBS:
+        raise ValueError(error)
+    return jobs
 
 
 def discover_test_modules(tests_dir: Path = DEFAULT_TESTS_DIR, pattern: str = "test_*.py") -> list[str]:
@@ -293,8 +341,9 @@ def plan_buckets(
     jobs: int,
     *,
     weights: Mapping[str, float] | None = None,
+    dynamic: bool = False,
 ) -> list[BucketPlan]:
-    """Partition modules into at most `jobs` buckets via LPT greedy bin-packing."""
+    """Static LPT for scenario shards, or longest-first dispatch for parallel unit workers."""
     if not modules:
         raise ValueError("cannot plan buckets for an empty module list")
     if len(modules) != len(set(modules)):
@@ -302,25 +351,25 @@ def plan_buckets(
     if isinstance(jobs, bool) or not isinstance(jobs, int) or not (MIN_UNIT_JOBS <= jobs <= MAX_UNIT_JOBS):
         raise ValueError(f"jobs must be an integer in {MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}, got: {jobs!r}")
 
-    weight_map = MODULE_WEIGHT_SECONDS if weights is None else weights
-    positive_weights = [float(v) for v in weight_map.values() if float(v) > 0.0]
-    unknown_weight = statistics.median(positive_weights) if positive_weights else 1.0
-
+    weight_map = default_module_weights() if weights is None else weights
+    positive_weights = [float(v) for v in weight_map.values() if v > 0.0]
+    fallback = statistics.median(positive_weights) if positive_weights else 1.0
+    costs = {m: float(weight_map.get(m, fallback)) for m in modules}
     bucket_count = min(jobs, len(modules))
     if bucket_count == 1:
         ordered = tuple(sorted(modules))
-        total_w = sum(float(weight_map.get(m, unknown_weight)) for m in ordered)
+        total_w = sum(costs.values())
         return [BucketPlan(index=0, modules=ordered, estimated_weight=total_w)]
+
+    ranked = sorted(modules, key=lambda m: (-costs[m], m))
+    if dynamic:
+        pending = tuple(ranked[jobs:])
+        return [BucketPlan(i, (m,), costs[m], pending) for i, m in enumerate(ranked[:jobs])]
 
     bucket_loads = [0.0 for _ in range(bucket_count)]
     bucket_mods: list[list[str]] = [[] for _ in range(bucket_count)]
-
-    ranked = sorted(
-        modules,
-        key=lambda mod: (-float(weight_map.get(mod, unknown_weight)), mod),
-    )
     for mod in ranked:
-        weight = float(weight_map.get(mod, unknown_weight))
+        weight = costs[mod]
         target_idx = min(range(bucket_count), key=lambda i: (bucket_loads[i], i))
         bucket_mods[target_idx].append(mod)
         bucket_loads[target_idx] += weight
@@ -427,7 +476,7 @@ def build_worker_env(
     uv_python_install_dir: str | None = None,
 ) -> dict[str, str]:
     """Construct an isolated per-bucket subprocess environment while preserving OS and UV essentials."""
-    env = dict(base_env)
+    env = scrub_hermetic_env(base_env)
 
     bucket_home = bucket_root / "home"
     bucket_tmp = bucket_root / "tmp"
@@ -444,10 +493,6 @@ def build_worker_env(
     env["TMPDIR"] = str(bucket_tmp)
     env["TEMP"] = str(bucket_tmp)
     env["TMP"] = str(bucket_tmp)
-    # Clear any inherited XXN_LOOP_HOME so tests run against isolated <bucket_home>/.xxn-loop
-    # without breaking default_workdir()'s "~/.xxn-loop" contract.
-    env.pop("XXN_LOOP_HOME", None)
-
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -796,14 +841,26 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _take_pending(bucket_root: Path, pending: Sequence[str]) -> Iterator[str]:
+    """Claim by exclusive directory creation, then record ownership before loading tests."""
+    for index, module in enumerate(pending):
+        marker = bucket_root.parent / f"pending_{index}"
+        try:
+            marker.mkdir()
+        except FileExistsError:
+            continue
+        (bucket_root / marker.name).touch(exist_ok=False)
+        yield module
+
+
 def run_worker_plan(plan_file: Path) -> int:
-    """Worker entrypoint: load ONLY assigned modules via loadTestsFromName and emit exact JSON results."""
+    """Run assigned and claimed modules and emit exact JSON results."""
     _configure_utf8_stdio()
     plan = json.loads(plan_file.read_text(encoding="utf-8"))
     bucket_index = int(plan["bucket_index"])
     tests_dir = Path(plan["tests_dir"]).resolve()
     repo_root = Path(plan["repo_root"]).resolve()
-    modules = list(plan["modules"])
+    modules: list[str] = []
     result_file = Path(plan["result_file"]).resolve()
 
     for entry in (str(repo_root), str(repo_root / "src"), str(tests_dir)):
@@ -812,63 +869,66 @@ def run_worker_plan(plan_file: Path) -> int:
 
     start = time.perf_counter()
     loader = unittest.TestLoader()
-    suite = unittest.TestSuite()
     loader_errors: list[str] = []
     failed_tests: list[str] = []
     discovered_ids: list[str] = []
-
-    for mod_name in modules:
-        try:
-            mod_suite = loader.loadTestsFromName(mod_name)
-        except BaseException as exc:  # noqa: BLE001 - capture import-time failures as structured evidence
-            loader_errors.append(f"{mod_name}: {type(exc).__name__}: {exc}")
-            continue
-        for leaf in _iter_leaf_tests(mod_suite):
-            if _is_loader_failed_test(leaf):
-                failed_tests.append(leaf.id())
-            else:
-                discovered_ids.append(leaf.id())
-        suite.addTest(mod_suite)
-
-    if loader.errors:
-        loader_errors.extend(str(err) for err in loader.errors)
 
     runner = unittest.TextTestRunner(
         stream=sys.stdout,
         verbosity=2,
         resultclass=RecordingTestResult,
     )
-    raw_result = runner.run(suite)
-    assert isinstance(raw_result, RecordingTestResult)
+    # A separate top-level run closes all fixtures before the next module is imported.
+    results: list[RecordingTestResult] = []
+    pending = _take_pending(plan_file.parent, plan.get("pending", ()))
+    for name in chain(plan["modules"], pending):
+        modules.append(name)
+        t0 = time.perf_counter()
+        try:
+            suite = loader.loadTestsFromName(name)
+        except BaseException as exc:
+            loader_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            continue
+        for leaf in _iter_leaf_tests(suite):
+            if _is_loader_failed_test(leaf):
+                failed_tests.append(leaf.id())
+            else:
+                discovered_ids.append(leaf.id())
+        result = runner.run(suite)
+        assert isinstance(result, RecordingTestResult)
+        results.append(result)
+        print(f"[unit module] {name} elapsed={time.perf_counter() - t0:.3f}s", flush=True)
+
+    loader_errors.extend(loader.errors)
     elapsed_s = time.perf_counter() - start
 
     payload = {
         "bucket_index": bucket_index,
         "modules": modules,
         "discovered": discovered_ids,
-        "started": raw_result.started_ids,
-        "stopped": raw_result.stopped_ids,
-        "skipped": raw_result.skipped_records,
-        "expected_failures": raw_result.expected_failure_ids,
-        "unexpected_successes": raw_result.unexpected_success_ids,
-        "failures": raw_result.failure_records,
-        "errors": raw_result.error_records,
+        "started": [item for r in results for item in r.started_ids],
+        "stopped": [item for r in results for item in r.stopped_ids],
+        "skipped": [item for r in results for item in r.skipped_records],
+        "expected_failures": [item for r in results for item in r.expected_failure_ids],
+        "unexpected_successes": [item for r in results for item in r.unexpected_success_ids],
+        "failures": [item for r in results for item in r.failure_records],
+        "errors": [item for r in results for item in r.error_records],
         "loader_errors": loader_errors,
         "failed_tests": failed_tests,
-        "tests_run": raw_result.testsRun,
+        "tests_run": sum(r.testsRun for r in results),
         "elapsed_s": elapsed_s,
     }
     _write_json_atomic(result_file, payload)
 
     ok = (
-        raw_result.wasSuccessful()
+        all(r.wasSuccessful() for r in results)
         and not loader_errors
         and not failed_tests
-        and not raw_result.failure_records
-        and not raw_result.error_records
-        and not raw_result.unexpected_success_ids
-        and Counter(discovered_ids) == Counter(raw_result.started_ids) == Counter(raw_result.stopped_ids)
-        and raw_result.testsRun == len(discovered_ids)
+        and not payload["failures"]
+        and not payload["errors"]
+        and not payload["unexpected_successes"]
+        and Counter(discovered_ids) == Counter(payload["started"]) == Counter(payload["stopped"])
+        and payload["tests_run"] == len(discovered_ids)
     )
     return 0 if ok else 1
 
@@ -886,12 +946,14 @@ def _parse_bucket_result(
         with contextlib.suppress(OSError):
             log_text = log_file.read_text(encoding="utf-8", errors="replace")
 
+    claimed = tuple(m for i, m in enumerate(plan.pending) if (result_file.parent / f"pending_{i}").exists())
+    modules = plan.modules + claimed
     protocol_errors = list(extra_protocol_errors)
     if not result_file.is_file():
         protocol_errors.append(f"bucket {plan.index}: missing worker result JSON ({result_file.name})")
         return BucketResult(
             bucket_index=plan.index,
-            modules=plan.modules,
+            modules=modules,
             discovered=(),
             started=(),
             stopped=(),
@@ -917,7 +979,7 @@ def _parse_bucket_result(
         protocol_errors.append(f"bucket {plan.index}: malformed worker result JSON: {exc}")
         return BucketResult(
             bucket_index=plan.index,
-            modules=plan.modules,
+            modules=modules,
             discovered=(),
             started=(),
             stopped=(),
@@ -935,7 +997,7 @@ def _parse_bucket_result(
             protocol_errors=tuple(protocol_errors),
         )
 
-    if data.get("bucket_index") != plan.index or tuple(data.get("modules", ())) != plan.modules:
+    if data.get("bucket_index") != plan.index or tuple(data.get("modules", ())) != modules:
         protocol_errors.append(
             f"bucket {plan.index}: worker result modules/index mismatch "
             f"(got index={data.get('bucket_index')}, modules={data.get('modules')})"
@@ -943,7 +1005,7 @@ def _parse_bucket_result(
 
     return BucketResult(
         bucket_index=plan.index,
-        modules=plan.modules,
+        modules=modules,
         discovered=tuple(str(x) for x in data.get("discovered", ())),
         started=tuple(str(x) for x in data.get("started", ())),
         stopped=tuple(str(x) for x in data.get("stopped", ())),
@@ -1048,6 +1110,7 @@ def _execute_phase_plans(
                     "tests_dir": str(resolved_tests_dir),
                     "repo_root": str(resolved_repo_root),
                     "modules": list(plan.modules),
+                    "pending": plan.pending,
                     "result_file": str(result_file),
                 },
             )
@@ -1183,11 +1246,11 @@ def run_unit_suite(
         phases: list[list[BucketPlan]] = [plans]
         parallel_bucket_count = 1
     elif not hit_serial_modules:
-        plans = plan_buckets(parallel_modules, effective_jobs, weights=weights)
+        plans = plan_buckets(parallel_modules, effective_jobs, weights=weights, dynamic=True)
         phases = [plans]
         parallel_bucket_count = len(plans)
     else:
-        parallel_plans = plan_buckets(parallel_modules, effective_jobs, weights=weights)
+        parallel_plans = plan_buckets(parallel_modules, effective_jobs, weights=weights, dynamic=True)
         serial_template = plan_buckets(hit_serial_modules, 1, weights=weights)[0]
         serial_plan = BucketPlan(
             index=len(parallel_plans),
@@ -1307,7 +1370,7 @@ def build_parser() -> argparse.ArgumentParser:
         dest="unit_jobs",
         type=int,
         default=None,
-        help=f"Worker process count ({MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}; default: LOOP_UNIT_JOBS or min(4, cpu_count))",
+        help=f"Worker process count ({MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}; default: LOOP_UNIT_JOBS or CPU count capped at 8 locally and 4 in CI)",
     )
     parser.add_argument(
         "--tests-dir",
