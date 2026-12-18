@@ -15,7 +15,7 @@ from typing import Any, Mapping, Sequence
 from .action_recheck import fold_issue_for_command, hydrate_and_fold_issue
 from .engine import (
     BRIEF_KEY_RE, FoldedIssue, UnitAttempt, _valid_patrols_for_attempt,
-    default_work_branch, is_merge_unit, is_valid_issue_baseline_branch,
+    default_work_branch, has_release_override, is_merge_unit, is_valid_issue_baseline_branch,
 )
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER,
@@ -28,6 +28,11 @@ from .pr_hydration import _latest_bound_merge_confirm, resolve_expected_base_bra
 from .schema import (
     DESIGN_RECONFIRM_ASK_KEY_RE, DESIGN_RECONFIRM_AUTO_KEY_RE, VALID_MERGE_REASONS,
     is_delivery_substage, is_fix_batch_unit,
+)
+from .telemetry_metrics import (
+    aggregate_cost_breakdowns,
+    aggregate_duration_breakdowns,
+    compute_issue_telemetry,
 )
 from .write_log import (
     WriteLogStore, find_verified_duplicate_cids, load_write_log_entries, resolve_write_log_store,
@@ -82,7 +87,13 @@ def _stage_bucket(unit_id: str) -> str:
 
 
 def _is_nonneg_number(value: Any) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        fval = float(value)
+    except OverflowError:
+        return False
+    return fval == fval and fval != float("inf") and fval >= 0.0
 
 
 def _ratio_or_not_provided(passed: int, total: int) -> float | str:
@@ -599,15 +610,27 @@ def _collect_duration_bottlenecks(folded: FoldedIssue) -> dict[str, Any]:
 
 def _extract_host_metric_value(sess: Mapping[str, Any], field_name: str) -> float | None:
     if field_name == "turns":
-        return float(sess["turns"]) if _is_nonneg_number(sess.get("turns")) else None
+        v = sess.get("turns")
+        return float(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
     if field_name == "tokens":
-        if _is_nonneg_number(sess.get("tokens")):
-            return float(sess["tokens"])
-        if _is_nonneg_number(sess.get("input_tokens")) and _is_nonneg_number(sess.get("output_tokens")):
-            return float(sess["input_tokens"]) + float(sess["output_tokens"])
+        v_tok = sess.get("tokens")
+        if isinstance(v_tok, int) and not isinstance(v_tok, bool) and v_tok >= 0:
+            return float(v_tok)
+        v_in = sess.get("input_tokens")
+        v_out = sess.get("output_tokens")
+        if (
+            isinstance(v_in, int) and not isinstance(v_in, bool) and v_in >= 0
+            and isinstance(v_out, int) and not isinstance(v_out, bool) and v_out >= 0
+        ):
+            total = v_in + v_out
+            for extra in ("cache_read_tokens", "cache_write_tokens", "reasoning_tokens"):
+                ve = sess.get(extra)
+                if isinstance(ve, int) and not isinstance(ve, bool) and ve >= 0:
+                    total += ve
+            return float(total)
         return None
     if field_name == "cost":
-        for k in ("cost", "cost_usd"):
+        for k in ("cost_usd", "cost"):
             if _is_nonneg_number(sess.get(k)):
                 return float(sess[k])
     return None
@@ -688,6 +711,354 @@ def _collect_cost_efficiency(
         "tokens": _summarize_host_field("tokens", integer_total=True),
         "cost": _summarize_host_field("cost", integer_total=False),
         "wasted_attempt_ratio": {"wasted": wasted_count, "total": sessions_started, "rate": _ratio_or_not_provided(wasted_count, sessions_started)},
+    }
+
+
+def _collect_review_containment_balance(
+    folded: FoldedIssue,
+    quality_defects: Mapping[str, Any],
+    *,
+    cost_breakdown: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute bilateral long-term review containment balance (under- vs over-containment signals)."""
+    blocking_reviews_total = 0
+    reviews_with_blocking_items = 0
+    missing_blocking_items_reviews = 0
+    r1_missing_blocking_items_reviews = 0
+
+    r2_plus_blocking_rounds = 0
+    r2_plus_blocking_items = 0
+    rework_attempt_blocking_rounds = 0
+    rework_attempt_blocking_items = 0
+    r2_or_rework_blocking_rounds = 0
+    r2_or_rework_blocking_items = 0
+    r2_or_rework_scope_origins: Counter[str] = Counter()
+    normal_entry_contract_miss_count = 0
+
+    unit_attempts_total = 0
+    blocked_or_ruled_attempts = 0
+    override_passed_attempts = 0
+    r1_initial_blocked_attempts = 0
+    r1_initial_overridden_attempts = 0
+
+    for unit_id, by_att in sorted(folded.unit_attempts.items()):
+        if unit_id == "跟进" or unit_id.startswith("裁决:"):
+            continue
+        for att_n, att in sorted(by_att.items()):
+            if att.brief is None and att.receipt is None:
+                continue
+            unit_attempts_total += 1
+            att_had_blocking = False
+            att_had_r1_initial = False
+
+            for rev in att.reviews:
+                raw_blk = rev.get("blocking", 0)
+                blk = raw_blk if (isinstance(raw_blk, int) and not isinstance(raw_blk, bool) and raw_blk > 0) else 0
+                is_blocking_rev = blk > 0 or rev.get("pass") is False
+                raw_round = rev.get("round")
+                rnd = raw_round if (isinstance(raw_round, int) and not isinstance(raw_round, bool)) else 0
+                raw_items = rev.get("blocking_items")
+                has_items = isinstance(raw_items, list) and len(raw_items) > 0
+
+                if is_blocking_rev:
+                    att_had_blocking = True
+                    blocking_reviews_total += 1
+                    if has_items:
+                        reviews_with_blocking_items += 1
+                    elif blk > 0:
+                        missing_blocking_items_reviews += 1
+                        if rnd == 1:
+                            r1_missing_blocking_items_reviews += 1
+
+                    if rnd >= 2:
+                        r2_plus_blocking_rounds += 1
+                        r2_plus_blocking_items += blk
+                    if att_n >= 2:
+                        rework_attempt_blocking_rounds += 1
+                        rework_attempt_blocking_items += blk
+                    if rnd >= 2 or att_n >= 2:
+                        r2_or_rework_blocking_rounds += 1
+                        r2_or_rework_blocking_items += blk
+
+                if has_items:
+                    for item in raw_items:
+                        if not isinstance(item, Mapping):
+                            continue
+                        origin = str(item.get("scope_origin") or "").strip()
+                        if not origin:
+                            continue
+                        if is_blocking_rev and rnd == 1 and origin == "r1_initial":
+                            att_had_r1_initial = True
+                        if is_blocking_rev and (rnd >= 2 or att_n >= 2):
+                            r2_or_rework_scope_origins[origin] += 1
+                        if origin == "normal_entry_contract_miss":
+                            normal_entry_contract_miss_count += 1
+
+            ruling_units = folded.ruling_units_by_parent.get((unit_id, att_n), ())
+            att_rulings: list[tuple[str, int, dict[str, Any]]] = []
+            for ru_u in ruling_units:
+                for ru_att_n, ru_att in sorted((folded.unit_attempts.get(ru_u) or {}).items()):
+                    if ru_att.ruling is not None and not ru_att.late_delivery:
+                        att_rulings.append((ru_u, ru_att_n, ru_att.ruling))
+            had_ruling = bool(att_rulings)
+            ruling_override = any(r.get("outcome") == "放行" for _, _, r in att_rulings)
+            confirm_override = has_release_override(folded, unit_id, att)
+            if not confirm_override:
+                for ru_u, ru_att_n, _ in att_rulings:
+                    ask_key = f"ask:待您裁决:{ru_u}#{ru_att_n}"
+                    conf = folded.confirms_by_ask.get(ask_key)
+                    if isinstance(conf, Mapping) and (
+                        conf.get("choice") == "放行" or conf.get("decision") == "放行"
+                    ):
+                        confirm_override = True
+                        break
+            is_overridden = ruling_override or confirm_override
+            if att_had_blocking or had_ruling or is_overridden:
+                blocked_or_ruled_attempts += 1
+                if is_overridden:
+                    override_passed_attempts += 1
+            if att_had_r1_initial:
+                r1_initial_blocked_attempts += 1
+                if is_overridden:
+                    r1_initial_overridden_attempts += 1
+
+    # Ruling and repeat-ruling counts grouped by parent unit
+    parent_by_ruling_unit: dict[str, str] = {}
+    for (p_unit, _), ru_list in folded.ruling_units_by_parent.items():
+        for ru_u in ru_list:
+            parent_by_ruling_unit[ru_u] = p_unit
+
+    rulings_by_group: Counter[str] = Counter()
+    rulings_total = 0
+    for unit_id, by_att in folded.unit_attempts.items():
+        if not unit_id.startswith("裁决:"):
+            continue
+        group_key = parent_by_ruling_unit.get(unit_id)
+        if not group_key:
+            rest = unit_id[len("裁决:"):]
+            group_key = rest.split("#", 1)[0] if "#" in rest else rest
+        for att in by_att.values():
+            if att.ruling is not None and not att.late_delivery:
+                rulings_total += 1
+                rulings_by_group[group_key] += 1
+    repeat_rulings = sum(max(0, cnt - 1) for cnt in rulings_by_group.values())
+
+    stage4_defect_count = int(quality_defects.get("env_verify_defect_count", 0))
+    stage5_escape_pids = set(quality_defects.get("stage5_escape_pids") or [])
+    extra_post_merge_pids: set[str] = set()
+    earliest_merge_cid: int | None = None
+    for me in folded.merged_prs.values():
+        if isinstance(me, Mapping):
+            cid = me.get("after_comment_id")
+            if isinstance(cid, int) and not isinstance(cid, bool):
+                if earliest_merge_cid is None or cid < earliest_merge_cid:
+                    earliest_merge_cid = cid
+    if earliest_merge_cid is not None:
+        late_attempts = {
+            (u_id, att_n)
+            for u_id, by_att in folded.unit_attempts.items()
+            for att_n, att in by_att.items()
+            if att.late_delivery
+        }
+        seen_pid: set[str] = set()
+        for rec in folded.records:
+            if rec.get("kind") != "problem":
+                continue
+            pid = rec.get("pid")
+            if not isinstance(pid, str) or pid not in folded.problems or pid in seen_pid:
+                continue
+            u_id, att_n = str(rec.get("stage") or ""), rec.get("attempt")
+            if u_id and isinstance(att_n, int) and (u_id, att_n) in late_attempts:
+                continue
+            seen_pid.add(pid)
+            if rec.get("by") == "阶段" and str(rec.get("stage") or "") == "4":
+                continue
+            if pid in stage5_escape_pids:
+                continue
+            rec_cid = folded.comment_id_by_key.get(str(rec.get("key") or ""))
+            if isinstance(rec_cid, int) and rec_cid > earliest_merge_cid:
+                extra_post_merge_pids.add(pid)
+
+    post_merge_escape_count = len(stage5_escape_pids) + len(extra_post_merge_pids)
+    total_escaped_defects = stage4_defect_count + post_merge_escape_count
+
+    legacy_degraded = missing_blocking_items_reviews > 0
+    legacy_all_missing = blocking_reviews_total > 0 and reviews_with_blocking_items == 0
+    by_scope_origin: dict[str, int] | str = (
+        NOT_PROVIDED if legacy_all_missing else dict(sorted(r2_or_rework_scope_origins.items()))
+    )
+    nec_miss: int | str = NOT_PROVIDED if legacy_all_missing else normal_entry_contract_miss_count
+    r1_ratio_degraded = legacy_all_missing or r1_missing_blocking_items_reviews > 0
+    r1_initial_override_ratio: dict[str, Any] = (
+        {"overridden": NOT_PROVIDED, "total": NOT_PROVIDED, "rate": NOT_PROVIDED}
+        if r1_ratio_degraded
+        else {
+            "overridden": r1_initial_overridden_attempts,
+            "total": r1_initial_blocked_attempts,
+            "rate": _ratio_or_not_provided(r1_initial_overridden_attempts, r1_initial_blocked_attempts),
+        }
+    )
+    rework_cost_raw = (
+        (cost_breakdown.get("审稿返工") or {}).get("cost_usd")
+        if isinstance(cost_breakdown, Mapping) and isinstance(cost_breakdown.get("审稿返工"), Mapping)
+        else None
+    )
+    if (
+        isinstance(rework_cost_raw, (int, float))
+        and not isinstance(rework_cost_raw, bool)
+        and blocking_reviews_total > 0
+    ):
+        cost_per_blocking_round_usd: float | str = round(float(rework_cost_raw) / blocking_reviews_total, 6)
+    else:
+        cost_per_blocking_round_usd = NOT_PROVIDED
+
+    return {
+        "legacy_degraded": legacy_degraded,
+        "degraded_reason": "历史旧台账缺少 blocking_items 结构化明细" if legacy_degraded else None,
+        "under_containment_signals": {
+            "blocking_reviews_total": blocking_reviews_total,
+            "r2_plus_blocking_rounds": r2_plus_blocking_rounds,
+            "r2_plus_blocking_items": r2_plus_blocking_items,
+            "rework_attempt_blocking_rounds": rework_attempt_blocking_rounds,
+            "rework_attempt_blocking_items": rework_attempt_blocking_items,
+            "r2_or_rework_blocking_rounds": r2_or_rework_blocking_rounds,
+            "r2_or_rework_blocking_items": r2_or_rework_blocking_items,
+            "by_scope_origin": by_scope_origin,
+            "ruling_rate": {
+                "rulings": rulings_total,
+                "repeat_rulings": repeat_rulings,
+                "unit_attempts": unit_attempts_total,
+                "rate": _ratio_or_not_provided(rulings_total, unit_attempts_total),
+                "repeat_rate": _ratio_or_not_provided(repeat_rulings, unit_attempts_total),
+            },
+            "override_pass_ratio": {
+                "overridden": override_passed_attempts,
+                "total": blocked_or_ruled_attempts,
+                "rate": _ratio_or_not_provided(override_passed_attempts, blocked_or_ruled_attempts),
+            },
+            "r1_initial_override_ratio": r1_initial_override_ratio,
+            "cost_per_blocking_round_usd": cost_per_blocking_round_usd,
+        },
+        "over_containment_signals": {
+            "stage4_defect_count": stage4_defect_count,
+            "post_merge_escape_count": post_merge_escape_count,
+            "total_escaped_defects": total_escaped_defects,
+            "normal_entry_contract_miss_count": nec_miss,
+        },
+    }
+
+
+def _aggregate_review_containment_balance(
+    balances: Sequence[Mapping[str, Any]],
+    *,
+    aggregated_cost_breakdown: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    under_list = [b.get("under_containment_signals") or {} for b in balances]
+    over_list = [b.get("over_containment_signals") or {} for b in balances]
+    any_degraded = any(bool(b.get("legacy_degraded")) for b in balances)
+
+    scope_merged: Counter[str] = Counter()
+    has_scope_dict = False
+    has_scope_missing = False
+    for u in under_list:
+        so = u.get("by_scope_origin")
+        if isinstance(so, Mapping):
+            has_scope_dict = True
+            for k, v in so.items():
+                scope_merged[str(k)] += int(v)
+        elif so == NOT_PROVIDED:
+            has_scope_missing = True
+    by_scope_out: dict[str, int] | str = (
+        dict(sorted(scope_merged.items())) if has_scope_dict else (NOT_PROVIDED if has_scope_missing else {})
+    )
+
+    nec_vals = [
+        int(o["normal_entry_contract_miss_count"])
+        for o in over_list
+        if isinstance(o.get("normal_entry_contract_miss_count"), int)
+        and not isinstance(o.get("normal_entry_contract_miss_count"), bool)
+    ]
+    nec_has_missing = any(o.get("normal_entry_contract_miss_count") == NOT_PROVIDED for o in over_list)
+    nec_out: int | str = sum(nec_vals) if nec_vals else (NOT_PROVIDED if nec_has_missing else 0)
+
+    blocking_reviews_sum = sum(int(u.get("blocking_reviews_total", 0)) for u in under_list)
+    rulings_sum = sum(int((u.get("ruling_rate") or {}).get("rulings", 0)) for u in under_list)
+    repeat_sum = sum(int((u.get("ruling_rate") or {}).get("repeat_rulings", 0)) for u in under_list)
+    att_sum = sum(int((u.get("ruling_rate") or {}).get("unit_attempts", 0)) for u in under_list)
+    ov_passed = sum(int((u.get("override_pass_ratio") or {}).get("overridden", 0)) for u in under_list)
+    ov_total = sum(int((u.get("override_pass_ratio") or {}).get("total", 0)) for u in under_list)
+
+    r1_ratios = [u.get("r1_initial_override_ratio") for u in under_list if isinstance(u.get("r1_initial_override_ratio"), Mapping)]
+    if r1_ratios and all(
+        isinstance(r.get("overridden"), int)
+        and not isinstance(r.get("overridden"), bool)
+        and isinstance(r.get("total"), int)
+        and not isinstance(r.get("total"), bool)
+        for r in r1_ratios
+    ) and len(r1_ratios) == len(under_list):
+        r1_ov_sum = sum(int(r["overridden"]) for r in r1_ratios)
+        r1_tot_sum = sum(int(r["total"]) for r in r1_ratios)
+        r1_ov_out: dict[str, Any] = {
+            "overridden": r1_ov_sum,
+            "total": r1_tot_sum,
+            "rate": _ratio_or_not_provided(r1_ov_sum, r1_tot_sum),
+        }
+    elif not under_list:
+        r1_ov_out = {"overridden": 0, "total": 0, "rate": NOT_PROVIDED}
+    else:
+        r1_ov_out = {"overridden": NOT_PROVIDED, "total": NOT_PROVIDED, "rate": NOT_PROVIDED}
+
+    agg_rework_cost = (
+        (aggregated_cost_breakdown.get("审稿返工") or {}).get("cost_usd")
+        if isinstance(aggregated_cost_breakdown, Mapping)
+        and isinstance(aggregated_cost_breakdown.get("审稿返工"), Mapping)
+        else None
+    )
+    if (
+        isinstance(agg_rework_cost, (int, float))
+        and not isinstance(agg_rework_cost, bool)
+        and blocking_reviews_sum > 0
+    ):
+        agg_cost_per_blk: float | str = round(float(agg_rework_cost) / blocking_reviews_sum, 6)
+    else:
+        agg_cost_per_blk = NOT_PROVIDED
+
+    st4_sum = sum(int(o.get("stage4_defect_count", 0)) for o in over_list)
+    pm_sum = sum(int(o.get("post_merge_escape_count", 0)) for o in over_list)
+
+    return {
+        "legacy_degraded": any_degraded,
+        "degraded_reason": "历史旧台账缺少 blocking_items 结构化明细" if any_degraded else None,
+        "under_containment_signals": {
+            "blocking_reviews_total": blocking_reviews_sum,
+            "r2_plus_blocking_rounds": sum(int(u.get("r2_plus_blocking_rounds", 0)) for u in under_list),
+            "r2_plus_blocking_items": sum(int(u.get("r2_plus_blocking_items", 0)) for u in under_list),
+            "rework_attempt_blocking_rounds": sum(int(u.get("rework_attempt_blocking_rounds", 0)) for u in under_list),
+            "rework_attempt_blocking_items": sum(int(u.get("rework_attempt_blocking_items", 0)) for u in under_list),
+            "r2_or_rework_blocking_rounds": sum(int(u.get("r2_or_rework_blocking_rounds", 0)) for u in under_list),
+            "r2_or_rework_blocking_items": sum(int(u.get("r2_or_rework_blocking_items", 0)) for u in under_list),
+            "by_scope_origin": by_scope_out,
+            "ruling_rate": {
+                "rulings": rulings_sum,
+                "repeat_rulings": repeat_sum,
+                "unit_attempts": att_sum,
+                "rate": _ratio_or_not_provided(rulings_sum, att_sum),
+                "repeat_rate": _ratio_or_not_provided(repeat_sum, att_sum),
+            },
+            "override_pass_ratio": {
+                "overridden": ov_passed,
+                "total": ov_total,
+                "rate": _ratio_or_not_provided(ov_passed, ov_total),
+            },
+            "r1_initial_override_ratio": r1_ov_out,
+            "cost_per_blocking_round_usd": agg_cost_per_blk,
+        },
+        "over_containment_signals": {
+            "stage4_defect_count": st4_sum,
+            "post_merge_escape_count": pm_sum,
+            "total_escaped_defects": st4_sum + pm_sum,
+            "normal_entry_contract_miss_count": nec_out,
+        },
     }
 
 
@@ -800,6 +1171,7 @@ def collect_issue_retro_metrics(
             )
 
         host_snapshot = _resolve_host_snapshot(forge, host_store, host_sessions)
+        telemetry = compute_issue_telemetry(folded, host_snapshot)
         quality_defects = _collect_quality_defects(folded, forge)
         if hydration_error is not None:
             quality_defects["ci_first_pass"]["hydration_error"] = hydration_error
@@ -807,7 +1179,13 @@ def collect_issue_retro_metrics(
                 quality_defects["ci_first_pass"]["hydration_unit_errors"] = unit_hydration_errors
         rework_rejections = _collect_rework_rejections(folded)
         duration_bottlenecks = _collect_duration_bottlenecks(folded)
+        duration_bottlenecks["duration_breakdown"] = telemetry["duration_breakdown"]
         cost_efficiency = _collect_cost_efficiency(folded, host_snapshot, forge=forge)
+        cost_efficiency["cost_breakdown"] = telemetry["cost_breakdown"]
+        cost_efficiency["unit_cost_total"] = telemetry["unit_cost_total"]
+        review_containment_balance = _collect_review_containment_balance(
+            folded, quality_defects, cost_breakdown=telemetry["cost_breakdown"]
+        )
 
     return {
         "schema_version": 1,
@@ -823,6 +1201,7 @@ def collect_issue_retro_metrics(
         "rework_rejections": rework_rejections,
         "duration_bottlenecks": duration_bottlenecks,
         "cost_efficiency": cost_efficiency,
+        "review_containment_balance": review_containment_balance,
     }
 
 
@@ -846,9 +1225,15 @@ def _merge_host_field(items: Sequence[Mapping[str, Any]], *, integer_total: bool
     }
 
 
-def aggregate_retro_metrics(issue_metrics: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+def aggregate_retro_metrics(
+    issue_metrics: Sequence[Mapping[str, Any]],
+    *,
+    host_sessions: HostSessionSnapshot | Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     """Aggregate multiple single-issue retro metrics by pooling numerators and denominators."""
     issues = list(issue_metrics)
+    issue_refs = [str(m["issue"]) for m in issues if isinstance(m.get("issue"), str) and m["issue"]]
+    resolved_snap = _resolve_host_snapshot(None, None, host_sessions) if host_sessions is not None else None
     q_list = [m["quality_defects"] for m in issues]
     r_list = [m["rework_rejections"] for m in issues]
     d_list = [m["duration_bottlenecks"] for m in issues]
@@ -893,6 +1278,18 @@ def aggregate_retro_metrics(issue_metrics: Sequence[Mapping[str, Any]]) -> dict[
         for role_name, cnt in (c.get("sessions_by_role") or {}).items():
             role_merged[role_name] += int(cnt)
 
+    agg_cost_breakdown = aggregate_cost_breakdowns(
+        [c.get("cost_breakdown") for c in c_list],
+        host_snapshot=resolved_snap,
+        issue_refs=issue_refs,
+        unit_totals=[c.get("unit_cost_total") for c in c_list],
+    )
+    agg_duration_breakdown = aggregate_duration_breakdowns(
+        [d.get("duration_breakdown") for d in d_list],
+        host_snapshot=resolved_snap,
+        issue_refs=issue_refs,
+    )
+
     return {
         "schema_version": 1,
         "issue_count": len(issues),
@@ -926,6 +1323,7 @@ def aggregate_retro_metrics(issue_metrics: Sequence[Mapping[str, Any]]) -> dict[
             "gate_wait_ratio": wait_ratio,
             "long_waits_over_3d_count": sum(len(d["long_waits_over_3d"]) for d in d_list),
             "patrol_effectiveness": _merge_rate_pair([d["patrol_effectiveness"] for d in d_list], passed_key="effective", total_key="total"),
+            "duration_breakdown": agg_duration_breakdown,
         },
         "cost_efficiency": {
             "sessions_started": sum(int(c["sessions_started"]) for c in c_list),
@@ -935,7 +1333,12 @@ def aggregate_retro_metrics(issue_metrics: Sequence[Mapping[str, Any]]) -> dict[
             "tokens": _merge_host_field([c["tokens"] for c in c_list], integer_total=True),
             "cost": _merge_host_field([c["cost"] for c in c_list], integer_total=False),
             "wasted_attempt_ratio": _merge_rate_pair([c["wasted_attempt_ratio"] for c in c_list], passed_key="wasted", total_key="total"),
+            "cost_breakdown": agg_cost_breakdown,
         },
+        "review_containment_balance": _aggregate_review_containment_balance(
+            [m["review_containment_balance"] for m in issues if isinstance(m.get("review_containment_balance"), Mapping)],
+            aggregated_cost_breakdown=agg_cost_breakdown,
+        ),
         "anomaly_clusters": {
             "high_reopen_issues": [m["issue"] for m in issues if m["rework_rejections"]["reopen_ge_2_units"]],
             "stage5_escape_issues": [m["issue"] for m in issues if m["quality_defects"]["stage5_escape_count"] > 0],

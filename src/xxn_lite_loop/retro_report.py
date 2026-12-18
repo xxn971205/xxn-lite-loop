@@ -15,6 +15,12 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .remote_path_guard import find_local_machine_path_leaks
+from .retro_validate import (
+    BASELINE_COMPARISON_TYPES,
+    CONTAINMENT_CALIBRATION_DECISIONS,
+    SCIENTIFIC_RETRO_SECTIONS,
+    validate_scientific_retro_sections,
+)
 
 ROOT_CAUSE_CATEGORIES: tuple[str, ...] = (
     "工程规范与基建",
@@ -392,8 +398,17 @@ def validate_retro_report(
     report: Mapping[str, Any],
     *,
     check_loop_outbound_paths: bool = True,
+    require_scientific_sections: bool = True,
 ) -> ReportValidationResult:
-    """Validate a 5.11 deep retrospective report structure and remediation discipline."""
+    """Validate a 5.11 deep retrospective report structure and remediation discipline.
+
+    When `require_scientific_sections=True` (default for `loop retro validate` and
+    `loop template retro --validate`), enforces the 5-step scientific retrospective
+    mandatory sections (`problem_framing`, `baseline_comparison`,
+    `review_containment_balance`, `next_experiment`) and strict enum whitelists.
+    Pass `require_scientific_sections=False` for read-only historical `v: 1` report
+    validation and legacy `retro_apply` execution plans.
+    """
     errors: list[str] = []
     warnings: list[str] = []
 
@@ -455,6 +470,15 @@ def validate_retro_report(
 
     rnc_counts = _validate_repeated_noncompliance(report.get("repeated_noncompliance"), items_by_id, errors)
 
+    scientific_summary: dict[str, Any] = {
+        "scientific_sections_checked": False,
+        "comparison_type": None,
+        "calibration": None,
+    }
+    if require_scientific_sections:
+        sci_errors, scientific_summary = validate_scientific_retro_sections(report)
+        errors.extend(sci_errors)
+
     summary = {
         "plan_id": str(plan_id) if _is_nonempty_str(plan_id) else "",
         "source_issue_count": len(source_issues) if isinstance(source_issues, list) else 0,
@@ -463,6 +487,7 @@ def validate_retro_report(
         "by_destination": by_destination,
         "by_fix_layer": by_fix_layer,
         "repeated_noncompliance": rnc_counts,
+        **scientific_summary,
     }
     return ReportValidationResult(
         ok=not errors,

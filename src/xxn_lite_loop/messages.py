@@ -627,6 +627,8 @@ def validate_retro_input(raw_text: str, *, suffix: str = ".json") -> list[str]:
         parsed = parse_retro_report_text(raw_text, suffix=suffix)
     except ValueError as exc:
         return errors + [str(exc)]
-    res = validate_retro_report(parsed)
-    errors.extend(res.errors)
+    res = validate_retro_report(parsed, require_scientific_sections=True)
+    for err in res.errors:
+        if err not in errors:
+            errors.append(err)
     return errors

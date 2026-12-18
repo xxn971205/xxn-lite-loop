@@ -26,6 +26,11 @@ from typing import Any, Literal
 from .forge import HostSessionSnapshot, HostSessionStore, UnavailableHostSessionStore
 from .paths import active_loop_home, is_windows_style_path
 from .schema import ValidationError
+from .telemetry_metrics import (
+    clone_session_entry,
+    sanitize_management_sessions,
+    sanitize_session_telemetry,
+)
 
 __all__ = [
     "DEFAULT_HOST_SESSIONS_FILENAME",
@@ -401,13 +406,19 @@ class FileHostSessionStore:
                         sessions={},
                         error=f"H6 宿主会话快照项 {k!r} 的 state_changed_at 非法（需带时区 ISO 时间戳，收到 {v['state_changed_at']!r}）",
                     )
-            entry = dict(v)
+            entry = sanitize_session_telemetry(v, require_management_role=False) or dict(v)
             bg_tasks = entry.get("active_background_tasks")
             if st == "exited" and (entry.get("background_active") is True or (isinstance(bg_tasks, int) and bg_tasks > 0)):
                 entry["state"] = "running"
             sessions[k] = entry
+        management_sessions = sanitize_management_sessions(data.get("management_sessions"))
         raw_updated_at = str(data.get("updated_at")).strip()
-        return HostSessionSnapshot(trusted=True, sessions=sessions, updated_at=raw_updated_at)
+        return HostSessionSnapshot(
+            trusted=True,
+            sessions=sessions,
+            updated_at=raw_updated_at,
+            management_sessions=management_sessions,
+        )
 
     def refresh(self) -> None:
         self._cached_snapshot = self._read_snapshot_from_disk()
@@ -418,9 +429,12 @@ class FileHostSessionStore:
         snap = self._cached_snapshot
         return HostSessionSnapshot(
             trusted=snap.trusted,
-            sessions={k: dict(v) for k, v in snap.sessions.items()},
+            sessions={k: clone_session_entry(v) for k, v in snap.sessions.items()},
             error=snap.error,
             updated_at=snap.updated_at,
+            management_sessions={
+                k: clone_session_entry(v) for k, v in snap.management_sessions.items()
+            },
         )
 
     def get_session(self, fq_brief_key: str) -> dict[str, Any] | None:
