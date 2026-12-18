@@ -232,6 +232,46 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
             }
             self.assertEqual(len(homes), 4, "each bucket must receive a distinct HOME")
 
+    def test_idle_bucket_takes_remaining_module_while_peer_is_busy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            done = root / "done"
+            self._write_module(root, "test_a", f"""
+import time, unittest
+from pathlib import Path
+class Busy(unittest.TestCase):
+    def test_wait(self):
+        deadline = time.monotonic() + 5
+        while not Path({str(done)!r}).exists():
+            self.assertLess(time.monotonic(), deadline, "idle bucket left work queued")
+            time.sleep(0.01)
+""")
+            self._write_module(root, "test_b", f"""
+import unittest
+from pathlib import Path
+def tearDownModule():
+    Path({str(done.with_suffix(".closed"))!r}).touch(exist_ok=False)
+class Ready(unittest.TestCase):
+    def test_done(self): pass
+""")
+            self._write_module(root, "test_c", f"""
+import unittest
+from pathlib import Path
+closed_at_import = Path({str(done.with_suffix(".closed"))!r}).exists()
+class Pending(unittest.TestCase):
+    def test_release(self):
+        Path({str(done)!r}).touch(exist_ok=False)
+        self.assertTrue(closed_at_import, "previous module still active during import")
+""")
+            summary = unit_runner.run_unit_suite(
+                jobs=2, tests_dir=root, weights={"test_a": 10, "test_b": 10, "test_c": 1},
+                replay_logs=False, stream=io.StringIO(),
+            )
+            self.assertTrue(summary.passed, [b.log_text for b in summary.buckets])
+            self.assertEqual(len(summary.started), 3)
+            self.assertTrue(done.with_suffix(".closed").exists())
+            self.assertEqual([b.modules for b in summary.buckets], [("test_a",), ("test_b", "test_c")])
+
     def test_import_failure_and_syntax_error_fail_closed_never_false_green(self) -> None:
         for label, bad_src in (
             ("import_error", "import nonexistent_module_xyz_12345\n"),

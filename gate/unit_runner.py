@@ -17,8 +17,9 @@ import tempfile
 import time
 import unittest
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -45,25 +46,25 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_hooks_e2e": 33.537,
     "test_hooks_protocol_e2e": 24.105,
     "test_cli_worker": 20.756,
-    "test_health_gate": 18.194,
+    "test_health_gate": 9.429,
     "test_record_schema_hardening": 17.878,
     "test_init_and_config_template": 17.703,
     "test_cold_machine_takeover": 14.715,
     "test_delivery_handoff": 8.452,
     "test_claim_and_unit_auth": 7.206,
-    "test_status_json": 6.551,
-    "test_self_host_upgrade": 5.469,
+    "test_status_json": 0.761,
+    "test_self_host_upgrade": 4.234,
     "test_scenario_budget_guard": 5.289,
     "test_command_split_and_commit_stages": 5.105,
     "test_control_plane_read_perf_and_retry": 4.991,
     "test_brief_protocol_decoupling": 4.723,
     "test_pr_create": 4.657,
     "test_unit_runner": 4.473,
-    "test_follow_v3": 4.083,
+    "test_follow_v3": 2.398,
     "test_d4_ade_reconcile_and_stop_release": 3.870,
     "test_retro_redact_and_apply": 3.783,
-    "test_phase3_r5": 3.733,
-    "test_d5_wakeup_and_bootstrap": 3.585,
+    "test_phase3_r5": 0.994,
+    "test_d5_wakeup_and_bootstrap": 0.727,
     "test_reconcile": 3.519,
     "test_claim_marker_and_session_context": 3.372,
     "test_registered_main_checkout_and_role_table": 3.148,
@@ -139,9 +140,9 @@ WINDOWS_MODULE_WEIGHT_OVERRIDES = {
     "test_hooks_powershell_e2e": 32.0,
     "test_hooks_protocol_e2e": 13.0,
     "test_init_and_config_template": 23.0,
-    "test_health_gate": 31.0,
+    "test_health_gate": 17.0,
     "test_cli_worker": 17.0,
-    "test_self_host_upgrade": 8.0,
+    "test_self_host_upgrade": 6.0,
 }
 
 
@@ -155,6 +156,7 @@ class BucketPlan:
     index: int
     modules: tuple[str, ...]
     estimated_weight: float
+    pending: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -335,8 +337,9 @@ def plan_buckets(
     jobs: int,
     *,
     weights: Mapping[str, float] | None = None,
+    dynamic: bool = False,
 ) -> list[BucketPlan]:
-    """Partition modules into at most `jobs` buckets via LPT greedy bin-packing."""
+    """Static LPT for scenario shards, or longest-first dispatch for parallel unit workers."""
     if not modules:
         raise ValueError("cannot plan buckets for an empty module list")
     if len(modules) != len(set(modules)):
@@ -345,24 +348,24 @@ def plan_buckets(
         raise ValueError(f"jobs must be an integer in {MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}, got: {jobs!r}")
 
     weight_map = default_module_weights() if weights is None else weights
-    positive_weights = [float(v) for v in weight_map.values() if float(v) > 0.0]
-    unknown_weight = statistics.median(positive_weights) if positive_weights else 1.0
-
+    positive_weights = [float(v) for v in weight_map.values() if v > 0.0]
+    fallback = statistics.median(positive_weights) if positive_weights else 1.0
+    costs = {m: float(weight_map.get(m, fallback)) for m in modules}
     bucket_count = min(jobs, len(modules))
     if bucket_count == 1:
         ordered = tuple(sorted(modules))
-        total_w = sum(float(weight_map.get(m, unknown_weight)) for m in ordered)
+        total_w = sum(costs.values())
         return [BucketPlan(index=0, modules=ordered, estimated_weight=total_w)]
+
+    ranked = sorted(modules, key=lambda m: (-costs[m], m))
+    if dynamic:
+        pending = tuple(ranked[jobs:])
+        return [BucketPlan(i, (m,), costs[m], pending) for i, m in enumerate(ranked[:jobs])]
 
     bucket_loads = [0.0 for _ in range(bucket_count)]
     bucket_mods: list[list[str]] = [[] for _ in range(bucket_count)]
-
-    ranked = sorted(
-        modules,
-        key=lambda mod: (-float(weight_map.get(mod, unknown_weight)), mod),
-    )
     for mod in ranked:
-        weight = float(weight_map.get(mod, unknown_weight))
+        weight = costs[mod]
         target_idx = min(range(bucket_count), key=lambda i: (bucket_loads[i], i))
         bucket_mods[target_idx].append(mod)
         bucket_loads[target_idx] += weight
@@ -834,14 +837,26 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
     os.replace(tmp_path, path)
 
 
+def _take_pending(bucket_root: Path, pending: Sequence[str]) -> Iterator[str]:
+    """Claim by exclusive directory creation, then record ownership before loading tests."""
+    for index, module in enumerate(pending):
+        marker = bucket_root.parent / f"pending_{index}"
+        try:
+            marker.mkdir()
+        except FileExistsError:
+            continue
+        (bucket_root / marker.name).touch(exist_ok=False)
+        yield module
+
+
 def run_worker_plan(plan_file: Path) -> int:
-    """Worker entrypoint: load ONLY assigned modules via loadTestsFromName and emit exact JSON results."""
+    """Run assigned and claimed modules and emit exact JSON results."""
     _configure_utf8_stdio()
     plan = json.loads(plan_file.read_text(encoding="utf-8"))
     bucket_index = int(plan["bucket_index"])
     tests_dir = Path(plan["tests_dir"]).resolve()
     repo_root = Path(plan["repo_root"]).resolve()
-    modules = list(plan["modules"])
+    modules: list[str] = []
     result_file = Path(plan["result_file"]).resolve()
 
     for entry in (str(repo_root), str(repo_root / "src"), str(tests_dir)):
@@ -850,63 +865,66 @@ def run_worker_plan(plan_file: Path) -> int:
 
     start = time.perf_counter()
     loader = unittest.TestLoader()
-    suite = unittest.TestSuite()
     loader_errors: list[str] = []
     failed_tests: list[str] = []
     discovered_ids: list[str] = []
-
-    for mod_name in modules:
-        try:
-            mod_suite = loader.loadTestsFromName(mod_name)
-        except BaseException as exc:  # noqa: BLE001 - capture import-time failures as structured evidence
-            loader_errors.append(f"{mod_name}: {type(exc).__name__}: {exc}")
-            continue
-        for leaf in _iter_leaf_tests(mod_suite):
-            if _is_loader_failed_test(leaf):
-                failed_tests.append(leaf.id())
-            else:
-                discovered_ids.append(leaf.id())
-        suite.addTest(mod_suite)
-
-    if loader.errors:
-        loader_errors.extend(str(err) for err in loader.errors)
 
     runner = unittest.TextTestRunner(
         stream=sys.stdout,
         verbosity=2,
         resultclass=RecordingTestResult,
     )
-    raw_result = runner.run(suite)
-    assert isinstance(raw_result, RecordingTestResult)
+    # A separate top-level run closes all fixtures before the next module is imported.
+    results: list[RecordingTestResult] = []
+    pending = _take_pending(plan_file.parent, plan.get("pending", ()))
+    for name in chain(plan["modules"], pending):
+        modules.append(name)
+        t0 = time.perf_counter()
+        try:
+            suite = loader.loadTestsFromName(name)
+        except BaseException as exc:
+            loader_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            continue
+        for leaf in _iter_leaf_tests(suite):
+            if _is_loader_failed_test(leaf):
+                failed_tests.append(leaf.id())
+            else:
+                discovered_ids.append(leaf.id())
+        result = runner.run(suite)
+        assert isinstance(result, RecordingTestResult)
+        results.append(result)
+        print(f"[unit module] {name} elapsed={time.perf_counter() - t0:.3f}s", flush=True)
+
+    loader_errors.extend(loader.errors)
     elapsed_s = time.perf_counter() - start
 
     payload = {
         "bucket_index": bucket_index,
         "modules": modules,
         "discovered": discovered_ids,
-        "started": raw_result.started_ids,
-        "stopped": raw_result.stopped_ids,
-        "skipped": raw_result.skipped_records,
-        "expected_failures": raw_result.expected_failure_ids,
-        "unexpected_successes": raw_result.unexpected_success_ids,
-        "failures": raw_result.failure_records,
-        "errors": raw_result.error_records,
+        "started": [item for r in results for item in r.started_ids],
+        "stopped": [item for r in results for item in r.stopped_ids],
+        "skipped": [item for r in results for item in r.skipped_records],
+        "expected_failures": [item for r in results for item in r.expected_failure_ids],
+        "unexpected_successes": [item for r in results for item in r.unexpected_success_ids],
+        "failures": [item for r in results for item in r.failure_records],
+        "errors": [item for r in results for item in r.error_records],
         "loader_errors": loader_errors,
         "failed_tests": failed_tests,
-        "tests_run": raw_result.testsRun,
+        "tests_run": sum(r.testsRun for r in results),
         "elapsed_s": elapsed_s,
     }
     _write_json_atomic(result_file, payload)
 
     ok = (
-        raw_result.wasSuccessful()
+        all(r.wasSuccessful() for r in results)
         and not loader_errors
         and not failed_tests
-        and not raw_result.failure_records
-        and not raw_result.error_records
-        and not raw_result.unexpected_success_ids
-        and Counter(discovered_ids) == Counter(raw_result.started_ids) == Counter(raw_result.stopped_ids)
-        and raw_result.testsRun == len(discovered_ids)
+        and not payload["failures"]
+        and not payload["errors"]
+        and not payload["unexpected_successes"]
+        and Counter(discovered_ids) == Counter(payload["started"]) == Counter(payload["stopped"])
+        and payload["tests_run"] == len(discovered_ids)
     )
     return 0 if ok else 1
 
@@ -924,12 +942,14 @@ def _parse_bucket_result(
         with contextlib.suppress(OSError):
             log_text = log_file.read_text(encoding="utf-8", errors="replace")
 
+    claimed = tuple(m for i, m in enumerate(plan.pending) if (result_file.parent / f"pending_{i}").exists())
+    modules = plan.modules + claimed
     protocol_errors = list(extra_protocol_errors)
     if not result_file.is_file():
         protocol_errors.append(f"bucket {plan.index}: missing worker result JSON ({result_file.name})")
         return BucketResult(
             bucket_index=plan.index,
-            modules=plan.modules,
+            modules=modules,
             discovered=(),
             started=(),
             stopped=(),
@@ -955,7 +975,7 @@ def _parse_bucket_result(
         protocol_errors.append(f"bucket {plan.index}: malformed worker result JSON: {exc}")
         return BucketResult(
             bucket_index=plan.index,
-            modules=plan.modules,
+            modules=modules,
             discovered=(),
             started=(),
             stopped=(),
@@ -973,7 +993,7 @@ def _parse_bucket_result(
             protocol_errors=tuple(protocol_errors),
         )
 
-    if data.get("bucket_index") != plan.index or tuple(data.get("modules", ())) != plan.modules:
+    if data.get("bucket_index") != plan.index or tuple(data.get("modules", ())) != modules:
         protocol_errors.append(
             f"bucket {plan.index}: worker result modules/index mismatch "
             f"(got index={data.get('bucket_index')}, modules={data.get('modules')})"
@@ -981,7 +1001,7 @@ def _parse_bucket_result(
 
     return BucketResult(
         bucket_index=plan.index,
-        modules=plan.modules,
+        modules=modules,
         discovered=tuple(str(x) for x in data.get("discovered", ())),
         started=tuple(str(x) for x in data.get("started", ())),
         stopped=tuple(str(x) for x in data.get("stopped", ())),
@@ -1086,6 +1106,7 @@ def _execute_phase_plans(
                     "tests_dir": str(resolved_tests_dir),
                     "repo_root": str(resolved_repo_root),
                     "modules": list(plan.modules),
+                    "pending": plan.pending,
                     "result_file": str(result_file),
                 },
             )
@@ -1221,11 +1242,11 @@ def run_unit_suite(
         phases: list[list[BucketPlan]] = [plans]
         parallel_bucket_count = 1
     elif not hit_serial_modules:
-        plans = plan_buckets(parallel_modules, effective_jobs, weights=weights)
+        plans = plan_buckets(parallel_modules, effective_jobs, weights=weights, dynamic=True)
         phases = [plans]
         parallel_bucket_count = len(plans)
     else:
-        parallel_plans = plan_buckets(parallel_modules, effective_jobs, weights=weights)
+        parallel_plans = plan_buckets(parallel_modules, effective_jobs, weights=weights, dynamic=True)
         serial_template = plan_buckets(hit_serial_modules, 1, weights=weights)[0]
         serial_plan = BucketPlan(
             index=len(parallel_plans),

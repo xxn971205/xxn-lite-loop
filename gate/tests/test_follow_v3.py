@@ -17,9 +17,11 @@ from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
-if str(SRC_DIR) not in sys.path:
-    sys.path.insert(0, str(SRC_DIR))
+for entry in (REPO_ROOT, SRC_DIR):
+    if str(entry) not in sys.path:
+        sys.path.insert(0, str(entry))
 
+from gate.cli_worker import RotatingCliWorker, scrub_hermetic_env  # noqa: E402
 from xxn_lite_loop import follow as follow_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import schema as schema_mod  # noqa: E402
@@ -361,8 +363,9 @@ class TestFollowCLIRegressions(unittest.TestCase):
         JsonlWriteLogStore(path=self.home / "write-log.jsonl").append("o/r#1", c_init, intake_rec)
         cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
         self.options = ["--store", str(store_path), "--config", str(cfg_path), "follow"]
+        self.worker = self.enterContext(RotatingCliWorker())
         self.env = {
-            **os.environ,
+            **scrub_hermetic_env(os.environ),
             "XXN_LOOP_HOME": str(self.home),
             "PYTHONPATH": str(SRC_DIR),
             "PYTHONUTF8": "1",
@@ -370,14 +373,7 @@ class TestFollowCLIRegressions(unittest.TestCase):
         }
 
     def _run_follow(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            [sys.executable, "-m", "xxn_lite_loop", *self.options, *args],
-            cwd=self.root,
-            env=self.env,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=10,
-        )
+        return self.worker.run([*self.options, *args], cwd=self.root, env=self.env, timeout=10)
 
     def _wait_for_marker(self, path: Path, proc: subprocess.Popen[str]) -> None:
         deadline = time.monotonic() + 10
@@ -823,6 +819,7 @@ class TestFollowExecutableResolution(unittest.TestCase):
 class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.worker = self.enterContext(RotatingCliWorker())
         self.home = self.root / ".xxn-loop"
         self.partner_dir = self.home / "roles" / "搭档"
         self.stage_dir = self.home / "work" / "team+api-1" / "3.1#1" / "team+api"
@@ -911,33 +908,17 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
         extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = {
-            **os.environ,
+            **scrub_hermetic_env(os.environ),
             "XXN_LOOP_HOME": str(self.home),
             "PYTHONPATH": str(SRC_DIR),
             "PYTHONUTF8": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        env.pop("XXN_LOOP_SESSION_ROOT", None)
-        env.pop("XXN_LOOP_FOLLOW_TRANSPORT_CMD", None)
         if extra_env:
             env.update(extra_env)
-        return subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "xxn_lite_loop",
-                "--store",
-                str(self.store_path),
-                "--config",
-                str(self.cfg_path),
-                "follow",
-                *args,
-            ],
-            cwd=str(cwd),
-            env=env,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=15,
+        return self.worker.run(
+            ["--store", str(self.store_path), "--config", str(self.cfg_path), "follow", *args],
+            cwd=cwd, env=env, timeout=15,
         )
 
     def test_group_aliases_yaml_loading_fallback_and_validation(self) -> None:

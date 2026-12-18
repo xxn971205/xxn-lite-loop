@@ -7,7 +7,6 @@ import contextlib
 import io
 import json
 import os
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -23,7 +22,7 @@ if str(SRC_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gate.cli_worker import RotatingCliWorker  # noqa: E402
+from gate.cli_worker import RotatingCliWorker, scrub_hermetic_env  # noqa: E402
 from xxn_lite_loop.commands_partner import cmd_status  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, loop_next  # noqa: E402
 from xxn_lite_loop.forge import HostSessionSnapshot  # noqa: E402
@@ -393,6 +392,10 @@ def _snapshot_tree(root: Path) -> dict[str, bytes]:
 
 
 class TestStatusJsonSchemaAndEngine(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.worker = cls.enterClassContext(RotatingCliWorker())
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -433,7 +436,7 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         home_dir: Path | None = None,
     ) -> tuple[int, str, str]:
         env = {
-            **os.environ,
+            **scrub_hermetic_env(os.environ),
             "XXN_LOOP_HOME": str(home_dir if home_dir is not None else self.home_dir),
             "PYTHONUTF8": "1",
             "PYTHONIOENCODING": "utf-8",
@@ -446,17 +449,8 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
             str(config_path if config_path is not None else self.config_path),
             *args,
         ]
-        if self._scoped_cli_worker is not None:
-            proc = self._scoped_cli_worker.run(cli_args, cwd=self.root, env=env)
-        else:
-            proc = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", *cli_args],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                env=env,
-                cwd=str(self.root),
-            )
+        worker = self._scoped_cli_worker or self.worker
+        proc = worker.run(cli_args, cwd=self.root, env=env)
         if self._cli_call_log is not None:
             self._cli_call_log.append((tuple(args), proc.returncode))
         return proc.returncode, proc.stdout, proc.stderr

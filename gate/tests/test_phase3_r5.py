@@ -11,6 +11,11 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from gate.cli_worker import RotatingCliWorker, scrub_hermetic_env
 from xxn_lite_loop.engine import (
     _model_for_role,
     _model_spec_for_role,
@@ -237,7 +242,7 @@ class TestOpusNote7ModelForRole(unittest.TestCase):
         )
 
     def test_te2_cli_next_passes_substage_models_pools_placeholder_3_and_brief_zero_leak(self) -> None:
-        src_dir = Path(__file__).resolve().parents[2] / "src"
+        src_dir = REPO_ROOT / "src"
         design_body = (
             "# 端到端模型测试\n\n## 需求目标\n验证模型透传与简报隔离。\n\n## 范围\n### 做\n- 验证\n### 不做\n- 无\n\n"
             "## 验收标准\n- AC-1 透传正确\n\n## 测试期望\n| 编号 | 场景 | 输入或步骤 | 期望结果 | 在哪测 | 对应 |\n"
@@ -276,12 +281,12 @@ class TestOpusNote7ModelForRole(unittest.TestCase):
             store_path = root / "forge.json"
             forge = FakeForge(store_path, default_author="alice")
             forge.save()
-            env = {**os.environ, "XXN_LOOP_HOME": str(loop_home), "PYTHONPATH": str(src_dir)}
+            env = {**scrub_hermetic_env(os.environ), "XXN_LOOP_HOME": str(loop_home), "PYTHONPATH": str(src_dir)}
+            worker = self.enterContext(RotatingCliWorker())
 
             def _cli(cwd: Path, argv: list[str]) -> dict[str, Any]:
-                proc = subprocess.run(
-                    [sys.executable, "-m", "xxn_lite_loop.loop", "--config", str(cfg_path), "--store", str(store_path), *argv],
-                    cwd=str(cwd), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                proc = worker.run(
+                    ["--config", str(cfg_path), "--store", str(store_path), *argv], cwd=cwd, env=env,
                 )
                 self.assertEqual(proc.returncode, 0, f"argv={argv}\nstdout={proc.stdout}\nstderr={proc.stderr}")
                 return json.loads(proc.stdout)
@@ -422,22 +427,18 @@ class TestAstraB2UnifiedD1AndTrustedH6(unittest.TestCase):
             cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
 
             env = {
-                **os.environ,
+                **scrub_hermetic_env(os.environ),
                 "XXN_LOOP_HOME": str(loop_home),
                 "PYTHONUTF8": "1",
                 "PYTHONIOENCODING": "utf-8",
                 "PYTHONDONTWRITEBYTECODE": "1",
             }
 
+            worker = self.enterContext(RotatingCliWorker())
+
             def _cli(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-                return subprocess.run(
-                    [sys.executable, "-m", "xxn_lite_loop", "--store", str(store_path), "--config", str(cfg_path), *args],
-                    cwd=str(cwd),
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    check=False,
+                return worker.run(
+                    ["--store", str(store_path), "--config", str(cfg_path), *args], cwd=cwd, env=env,
                 )
 
             forge = FakeForge(store_path, default_author="alice")

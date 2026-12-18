@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import datetime as dt
+import functools
 import http.server
 import io
 import json
@@ -16,7 +17,8 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from collections.abc import Iterator
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -148,6 +150,16 @@ class _LocalGitHubServer:
         self._server.shutdown()
         self._server.server_close()
         self._thread.join(timeout=2)
+
+
+@contextmanager
+def _fixed_repo_server(work: Path, head: str) -> Iterator[_LocalGitHubServer]:
+    """Only HTTP responses vary in these matrices. Recheck the real checkout on exit."""
+    with _LocalGitHubServer({}) as srv:
+        with mock.patch.object(health_gate, "_run_git", functools.cache(health_gate._run_git)):
+            yield srv
+    if _git(work, "rev-parse", "HEAD") != head or _git(work, "status", "--porcelain"):
+        raise AssertionError("read-only matrix changed the fixture checkout")
 
 
 def _ruling_comment_obj(
@@ -491,7 +503,7 @@ class TestVerifyPolicyHardGate(unittest.TestCase):
                 ("non-ruling kind", _ruling_comment_obj(body='<!-- lh:v1 {"kind":"kickoff","phase":1} -->\n总镖头裁决')),
                 ("missing marker", _ruling_comment_obj(body='<!-- lh:v1 {"kind":"ruling","decisions":["D1"]} -->\n批准')),
             ]
-            with _LocalGitHubServer({}) as srv:
+            with _fixed_repo_server(work, s_tight) as srv:
                 for label, bad_comment in bad_ruling_cases:
                     with self.subTest(case=label):
                         routes = {
@@ -1862,7 +1874,7 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
                 extra_commits=1,
                 waiver=file_waiver,
             )
-            with _LocalGitHubServer({}) as srv:
+            with _fixed_repo_server(work, head_sha) as srv:
                 for label, bad_latest in bad_latest_cases:
                     with self.subTest(case=label):
                         routes = self._standard_routes(
@@ -2205,7 +2217,7 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
                     ("double-hop unvoid restores close", double_hop_unvoid),
                     ("valid lh:v1 terminal receipt", [valid_lh_terminal]),
                 ]
-                with _LocalGitHubServer({}) as srv:
+                with _fixed_repo_server(work, head_sha) as srv:
                     for label, extra in block_cases:
                         with self.subTest(path=path_mode, case=label):
                             routes = self._standard_routes(
