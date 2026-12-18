@@ -59,17 +59,16 @@ _EXTRA_LOCAL_ABS_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        rf"(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}(?:{_POSIX_LOCAL_ROOTS}){_POSIX_SEP}[^{_STOP}]+",
+        rf"(?<![A-Za-z0-9_])file:{_POSIX_SEP}{_POSIX_SEP}[^{_STOP}]+",
         re.IGNORECASE,
     ),
     re.compile(
-        rf"(?<![A-Za-z0-9._/\-+~%>}}\])\u4e00-\u9fff])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}{_POSIX_SEG}{_POSIX_SEP}{_POSIX_SEG}(?:{_POSIX_SEP}{_POSIX_SEG})*",
+        rf"(?<![A-Za-z0-9._/\-]){_POSIX_SEP}(?:{_POSIX_LOCAL_ROOTS}){_POSIX_SEP}[^{_STOP}]+",
         re.IGNORECASE,
     ),
     re.compile(
-        rf"(?<=[\u4e00-\u9fff])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}[a-z._][A-Za-z0-9._-]*{_POSIX_SEP}"
-        rf"(?:[A-Za-z0-9._-]+{_POSIX_SEP}[A-Za-z0-9._-]+(?:{_POSIX_SEP}[A-Za-z0-9._-]+)*|[A-Za-z0-9._-]+\.[a-z][a-z0-9]{{0,7}})"
-        rf"(?![A-Za-z0-9._/\-])",
+        rf"(?<![A-Za-z0-9._/\-+~%>}}\])\u4e00-\u9fff]){_POSIX_SEP}{_POSIX_SEG}{_POSIX_SEP}{_POSIX_SEG}(?:{_POSIX_SEP}{_POSIX_SEG})*",
+        re.IGNORECASE,
     ),
     re.compile(
         rf"(?<![A-Za-z0-9._/\-])~{_POSIX_SEP}[^{_STOP}]+",
@@ -80,6 +79,12 @@ _EXTRA_LOCAL_ABS_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
 )
+
+_CJK_GLUED_POSIX_PATH_RE = re.compile(
+    rf"(?<=[\u4e00-\u9fff]){_POSIX_SEP}{_POSIX_SEG}{_POSIX_SEP}{_POSIX_SEG}(?:{_POSIX_SEP}{_POSIX_SEG})*"
+)
+_ASCII_PATH_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_FILE_EXT_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,7}$")
 
 _PRICING_TABLE_RE = re.compile(
     r"(?:"
@@ -109,6 +114,15 @@ _FIXED_MODEL_PHRASE_RE = re.compile(
 
 _NEGATION_PREFIX_RE = re.compile(
     r"(?:不应该|不应当|不允许|不得|不应|不能|不要|不可|禁止|严禁|绝不|决不|切勿|切忌|避免|杜绝|不|禁|零|无|非|勿)(?:再|将|把)?\s*$"
+)
+_DOUBLE_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不可|不能|不得|不应|并非|不是|绝非|无|非|未尝)\s*(?:不|无|非)\s*$"
+)
+_CLAUSE_BREAK_RE = re.compile(
+    r"[，,。；;！？!?\n：:）】》”’)\]}]|(?:以防|以免|防止|否则|从而|导致|以便|用于|确保|保证)"
+)
+_REVERSING_SUFFIX_RE = re.compile(
+    r"(?:被)?(?:遗漏|漏掉|遗失|缺失|缺少|跳过|忽略|绕过|失效|失败|不生效|没生效|未生效|未执行|未启用|未开启|未落地|无法生效|无法执行|落空|中断|取消|移除|关闭|删除|丢弃|禁用|弱化|放宽|破坏)"
 )
 
 
@@ -154,6 +168,15 @@ def _iter_strings(obj: Any, prefix: str = "") -> list[tuple[str, str]]:
     return found
 
 
+def _is_cjk_glued_posix_path_leak(raw: str) -> bool:
+    segs = [s for s in raw.replace(r"\/", "/").split("/") if s]
+    if len(segs) < 2:
+        return False
+    if _FILE_EXT_RE.search(segs[-1]):
+        return True
+    return all(_ASCII_PATH_SEG_RE.match(s) for s in segs) and any(c.islower() for s in segs for c in s)
+
+
 def _find_extra_local_abs_paths(text: str) -> list[str]:
     masked = _mask_web_url_paths(text)
     found: list[str] = []
@@ -161,12 +184,21 @@ def _find_extra_local_abs_paths(text: str) -> list[str]:
         m = pat.search(masked)
         if m:
             found.append(text[m.start():m.end()])
+    for m in _CJK_GLUED_POSIX_PATH_RE.finditer(masked):
+        candidate = text[m.start():m.end()]
+        if _is_cjk_glued_posix_path_leak(candidate):
+            found.append(candidate)
+            break
     return found
 
 
 def _find_unnegated_model_binding_phrase(text: str) -> str | None:
     for m in _FIXED_MODEL_PHRASE_RE.finditer(text):
-        if _NEGATION_PREFIX_RE.search(text[:m.start()]) is None:
+        prefix = text[:m.start()]
+        if _NEGATION_PREFIX_RE.search(prefix) is None or _DOUBLE_NEGATION_PREFIX_RE.search(prefix) is not None:
+            return m.group(0)
+        clause_tail = _CLAUSE_BREAK_RE.split(text[m.end():], maxsplit=1)[0]
+        if _REVERSING_SUFFIX_RE.search(clause_tail) is not None:
             return m.group(0)
     return None
 

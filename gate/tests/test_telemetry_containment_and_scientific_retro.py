@@ -1667,6 +1667,11 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
                 ("custom-srv2", "构建输出 /srv2/builds/run.log"),
                 ("custom-cap", "位置 /CustomRoot/SubDir/file.py"),
                 ("custom-glued-cn", "产物在/workspace/team/out.json"),
+                ("custom-glued-2seg", "目录在/workspace/team"),
+                ("custom-glued-cap", "结果在/Workspace/Team/report.json"),
+                ("custom-glued-file-uri-cn", "结果在file:///数据/项目/报告.json"),
+                ("custom-glued-cn-ext", "结果在/数据/项目/报告.json"),
+                ("custom-glued-after-slash-prose", "先按工程结构/校验/CI 复核，结果在/workspace/team"),
                 ("custom-file-uri", "见 file:///custom/dir/report.txt"),
                 ("custom-dir-multi", "目录 /myroot/team/service"),
             ):
@@ -1741,6 +1746,7 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
                 ("neg-buying", "各阶段不应强制指定模型或硬编码价格表"),
                 ("neg-jinzhi-yanjin", "规范要求禁止固定使用模型，严禁强制指定模型"),
                 ("neg-buneng-bimian", "流程不能固定绑定模型，避免固定选用模型，切勿锁定模型为单一版本"),
+                ("neg-purpose-clause", "不得强制指定模型以防配置失效，也不应固定使用模型以免校验缺失"),
             ):
                 rep = _valid_scientific_report()
                 rep["next_experiment"]["success_criteria"] = ok_text
@@ -1757,6 +1763,9 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
                 ("neg-then-affirmative", "复盘要求不得强制指定模型；但本阶段建议固定使用模型执行"),
                 ("neg-with-real-model", "不得强制指定模型，但实测 Qwen3-32B 更快"),
                 ("neg-other-verb", "不能漏掉强制指定模型步骤"),
+                ("double-neg-suffix", "必须避免强制指定模型环节被遗漏"),
+                ("double-neg-suffix-skip", "需要避免固定使用模型流程被跳过"),
+                ("double-neg-prefix", "关键阶段不得不强制指定模型"),
             ):
                 bad = _valid_scientific_report()
                 bad["next_experiment"]["success_criteria"] = bad_text
