@@ -257,8 +257,11 @@ class Ready(unittest.TestCase):
             self._write_module(root, "test_c", f"""
 import unittest
 from pathlib import Path
+closed_at_import = Path({str(done.with_suffix(".closed"))!r}).exists()
 class Pending(unittest.TestCase):
-    def test_release(self): Path({str(done)!r}).touch(exist_ok=False)
+    def test_release(self):
+        Path({str(done)!r}).touch(exist_ok=False)
+        self.assertTrue(closed_at_import, "previous module still active during import")
 """)
             summary = unit_runner.run_unit_suite(
                 jobs=2, tests_dir=root, weights={"test_a": 10, "test_b": 10, "test_c": 1},

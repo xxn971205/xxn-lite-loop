@@ -838,13 +838,14 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
 
 
 def _take_pending(bucket_root: Path, pending: Sequence[str]) -> Iterator[str]:
-    """Atomically move each available marker into its owner’s directory for parent verification."""
+    """Claim by exclusive directory creation, then record ownership before loading tests."""
     for index, module in enumerate(pending):
         marker = bucket_root.parent / f"pending_{index}"
         try:
-            marker.rename(bucket_root / marker.name)
-        except FileNotFoundError:
+            marker.mkdir()
+        except FileExistsError:
             continue
+        (bucket_root / marker.name).touch(exist_ok=False)
         yield module
 
 
@@ -868,66 +869,62 @@ def run_worker_plan(plan_file: Path) -> int:
     failed_tests: list[str] = []
     discovered_ids: list[str] = []
 
-    class ModuleSuite(unittest.TestSuite):
-        # Keep one outer suite for unittest's class/module fixture lifecycle.
-        # The iterator yields suites on demand, so there is no backing list to clear.
-        _cleanup = False
-
-        def __iter__(self) -> Iterator[unittest.TestSuite]:
-            pending = _take_pending(plan_file.parent, plan.get("pending", ()))
-            for name in chain(plan["modules"], pending):
-                modules.append(name)
-                t0 = time.perf_counter()
-                try:
-                    suite = loader.loadTestsFromName(name)
-                except BaseException as exc:
-                    loader_errors.append(f"{name}: {type(exc).__name__}: {exc}")
-                    continue
-                for leaf in _iter_leaf_tests(suite):
-                    if _is_loader_failed_test(leaf):
-                        failed_tests.append(leaf.id())
-                    else:
-                        discovered_ids.append(leaf.id())
-                yield suite
-                print(f"[unit module] {name} elapsed={time.perf_counter() - t0:.3f}s", flush=True)
-
     runner = unittest.TextTestRunner(
         stream=sys.stdout,
         verbosity=2,
         resultclass=RecordingTestResult,
     )
-    raw_result = runner.run(ModuleSuite())
+    # A separate top-level run closes all fixtures before the next module is imported.
+    results: list[RecordingTestResult] = []
+    pending = _take_pending(plan_file.parent, plan.get("pending", ()))
+    for name in chain(plan["modules"], pending):
+        modules.append(name)
+        t0 = time.perf_counter()
+        try:
+            suite = loader.loadTestsFromName(name)
+        except BaseException as exc:
+            loader_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            continue
+        for leaf in _iter_leaf_tests(suite):
+            if _is_loader_failed_test(leaf):
+                failed_tests.append(leaf.id())
+            else:
+                discovered_ids.append(leaf.id())
+        result = runner.run(suite)
+        assert isinstance(result, RecordingTestResult)
+        results.append(result)
+        print(f"[unit module] {name} elapsed={time.perf_counter() - t0:.3f}s", flush=True)
+
     loader_errors.extend(loader.errors)
-    assert isinstance(raw_result, RecordingTestResult)
     elapsed_s = time.perf_counter() - start
 
     payload = {
         "bucket_index": bucket_index,
         "modules": modules,
         "discovered": discovered_ids,
-        "started": raw_result.started_ids,
-        "stopped": raw_result.stopped_ids,
-        "skipped": raw_result.skipped_records,
-        "expected_failures": raw_result.expected_failure_ids,
-        "unexpected_successes": raw_result.unexpected_success_ids,
-        "failures": raw_result.failure_records,
-        "errors": raw_result.error_records,
+        "started": [item for r in results for item in r.started_ids],
+        "stopped": [item for r in results for item in r.stopped_ids],
+        "skipped": [item for r in results for item in r.skipped_records],
+        "expected_failures": [item for r in results for item in r.expected_failure_ids],
+        "unexpected_successes": [item for r in results for item in r.unexpected_success_ids],
+        "failures": [item for r in results for item in r.failure_records],
+        "errors": [item for r in results for item in r.error_records],
         "loader_errors": loader_errors,
         "failed_tests": failed_tests,
-        "tests_run": raw_result.testsRun,
+        "tests_run": sum(r.testsRun for r in results),
         "elapsed_s": elapsed_s,
     }
     _write_json_atomic(result_file, payload)
 
     ok = (
-        raw_result.wasSuccessful()
+        all(r.wasSuccessful() for r in results)
         and not loader_errors
         and not failed_tests
-        and not raw_result.failure_records
-        and not raw_result.error_records
-        and not raw_result.unexpected_success_ids
-        and Counter(discovered_ids) == Counter(raw_result.started_ids) == Counter(raw_result.stopped_ids)
-        and raw_result.testsRun == len(discovered_ids)
+        and not payload["failures"]
+        and not payload["errors"]
+        and not payload["unexpected_successes"]
+        and Counter(discovered_ids) == Counter(payload["started"]) == Counter(payload["stopped"])
+        and payload["tests_run"] == len(discovered_ids)
     )
     return 0 if ok else 1
 
@@ -1095,8 +1092,6 @@ def _execute_phase_plans(
     """Launch all buckets in one phase, wait/reap every worker tree before returning."""
     active: list[tuple[BucketPlan, subprocess.Popen[Any], Path, Path, Any, float, list[int | None]]] = []
     try:
-        for i in range(len(phase_plans[0].pending)):
-            (run_root / f"pending_{i}").touch(exist_ok=False)
         for plan in phase_plans:
             bucket_root = run_root / f"bucket_{plan.index}"
             bucket_root.mkdir(parents=True, exist_ok=True)
