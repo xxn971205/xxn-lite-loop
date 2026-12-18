@@ -223,6 +223,34 @@ def _unit_attempt(rec):
     m = _UNIT_ATTEMPT.fullmatch(key[6:]) if key.startswith("brief:") else None
     return (m.group(1),int(m.group(2))) if m else (stage,0)
 
+def _completing(rec):
+    return rec.get("status") == "完成" or (rec.get("status") == "待确认" and rec.get("after_confirm") == "完成")
+
+
+def _valid_receipt_checks(rec, brief):
+    checks = rec.get("checks")
+    if not isinstance(checks, list) or not checks or not all(isinstance(c, dict) for c in checks):
+        return False
+    expected = {str(x.get("id", f"C{i}")) if isinstance(x, dict) else f"C{i}"
+                for i, x in enumerate(brief.get("done_when") or [], 1)}
+    if not expected.issubset({str(c.get("id")) for c in checks}):
+        return False
+    if not _completing(rec):
+        return True
+    if rec.get("stage") != "4" or rec.get("result") != "有问题":
+        return all(c.get("ok") is True for c in checks)
+    for check in checks:
+        evidence = check.get("evidence")
+        if not check.get("id") or type(check.get("ok")) is not bool or not isinstance(evidence, str):
+            return False
+        plain = re.sub(r"[*_`~]", "", evidence.lstrip("> *-+•·\t\r\n")).strip()
+        if not plain or re.fullmatch(
+            r"tbd|todo|待补充|待定|待完善|待填写|暂无|none|n/a|na|\.{2,}|…+|-+|/+|<[^>]+>", plain, re.I
+        ):
+            return False
+    return True
+
+
 def _valid_delivery_record(rec,brief):
     unit,attempt=_unit_attempt(rec)
     role=brief.get("session") or _unit_role(unit)
@@ -234,13 +262,8 @@ def _valid_delivery_record(rec,brief):
         return role=="裁决" and rec.get("outcome") in {"返工","放行","改计划","问题分诊","重开跟进","超出授权"}
     if role not in {"阶段","修复","复盘"} or rec.get("status") not in {"完成","卡住","待确认"}:
         return False
-    checks=rec.get("checks"); wanted=brief.get("done_when",[]) or []
-    if not isinstance(checks,list) or any(not isinstance(c,dict) for c in checks): return False
-    expected={str(x.get("id",f"C{i}")) if isinstance(x,dict) else f"C{i}" for i,x in enumerate(wanted,1)}
-    if not expected.issubset({str(c.get("id")) for c in checks}): return False
-    complete=rec.get("status")=="完成" or (rec.get("status")=="待确认" and rec.get("after_confirm")=="完成")
-    if complete and any(c.get("ok") is not True for c in checks): return False
-    return not (unit=="4" and rec.get("status")=="完成" and rec.get("result") not in {"通过","有问题"})
+    if not _valid_receipt_checks(rec, brief): return False
+    return not (unit=="4" and _completing(rec) and rec.get("result") not in {"通过","有问题"})
 
 def _parse_data(store):
     if hasattr(store,"data"):
@@ -399,6 +422,12 @@ class _Issue:
         self.has_intake=bool(self.records_of("intake"))
         self.briefs=[r for r in self.records if r["kind"]=="brief"]
         self.sessions=[_Session(self,r) for r in self.briefs]
+        for session in self.sessions:
+            rec = session.delivery
+            if (session.unit == "4" and rec and _completing(rec) and rec.get("result") == "有问题"
+                    and any(c["ok"] is False for c in rec["checks"])
+                    and not _pending(_problem_snapshot(self, rec["_id"])[0])):
+                self.corrupt.append(rec["_id"])
 
     def records_of(self,kind,until=None):
         return [r for r in self.records if r["kind"]==kind and (until is None or r["_id"]<=until)]
@@ -3913,11 +3942,7 @@ def _check_landed_terminal_delivery(state, rec, records, result, step):
         return
     if kind != "receipt":
         return
-    checks = rec.get("checks")
-    wanted = session.brief.get("done_when", []) or []
-    expected = {str(x.get("id", f"C{i}")) if isinstance(x, dict) else f"C{i}" for i, x in enumerate(wanted, 1)}
-    seen = {str(x.get("id")) for x in checks if isinstance(x, dict)} if isinstance(checks, list) else set()
-    complete = rec.get("status") == "完成" or (rec.get("status") == "待确认" and rec.get("after_confirm") == "完成")
+    complete = _completing(rec)
     designs = [
         r for r in state.records_of("design", rec.get("_id"))
         if r.get("by") == "阶段" and _unit_attempt(r) == (unit, attempt)
@@ -3939,9 +3964,7 @@ def _check_landed_terminal_delivery(state, rec, records, result, step):
     locked = _review_locked(state, unit, attempt, rec.get("_id"))
     if locked and rec.get("status") == "待确认":
         _fail("I3", step, f"{unit}#{attempt} 评审已到上限，只能交卡住回执")
-    if not isinstance(checks, list) or not expected.issubset(seen) or (
-        complete and any(x.get("ok") is not True for x in checks if isinstance(x, dict))
-    ):
+    if not _valid_receipt_checks(rec, session.brief):
         _fail("RECEIPT", step, f"{unit}#{attempt} 回执未覆盖完成判定或包含失败项")
     if unit.startswith("3.修-"):
         fixes = rec.get("fixes")
@@ -4486,7 +4509,63 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
             _fail("I2", step, "主干合并见证与执行凭据、授权或合并方式不符")
 
 
-def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
+def _ci_allows_single_hop(pr):
+    required = pr.get("required_ci")
+    if required is not None and not isinstance(required, dict):
+        return False
+    allowed = ("pass", "pending", "running", "in_progress", "queued", "missing", "")
+    ci = pr.get("ci")
+    if ci is not None and (not isinstance(ci, str) or ci.strip().lower() not in allowed):
+        return False
+    return all(s is None or isinstance(s, str) and s.strip().lower() in (*allowed, "skipped")
+               for s in (required or {}).values())
+
+
+def _single_hop_allowed(state, session, evidence, config, observed_prs):
+    if state.corrupt or session.unit != "3.1" or not evidence or _ruling_waive_evidence(state, session):
+        return False
+    ua = f"3.1#{session.attempt}"
+    merged = state.issue.get("merged_prs", {})
+    if (set(merged) - {ua} or any(s.unit.startswith("3.修-") for s in state.sessions)
+            or _pending(_problem_snapshot(state)[0])):
+        return False
+    baseline = _expected_baseline_branch(state)
+    info = merged.get(ua, {})
+    if (not isinstance(info, dict) or not baseline or not baseline.startswith("loop/")
+            or info.get("base_branch", baseline) != baseline):
+        return False
+    repos = list(_claim_participating_repos(state, session.brief))
+    if info.get("repo"):
+        repos.append(info["repo"])
+    for intake in state.records_of("intake"):
+        repos.extend(intake.get("repos") or [])
+    for until in (evidence["_id"], None):
+        plan, tier = state.effective_plan_tier(until)
+        if not plan or tier != "直行" or plan.get("mainline_merge") is not True:
+            return False
+        stages = plan.get("stages", [])
+        ids = [str(s.get("id")) for s in stages if isinstance(s, dict)]
+        if (len(ids) != len(stages) or "4" in ids or "5" in ids
+                or [u for u in ids if u == "3" or u.startswith("3.")] != ["3.1"]):
+            return False
+        repos.extend(plan.get("repos") or [])
+        repos.extend(s["repo"] for s in stages if s.get("repo"))
+    for pr in observed_prs:
+        if pr.get("base_branch", baseline) != baseline or not _ci_allows_single_hop(pr):
+            return False
+        if pr.get("repo"):
+            repos.append(pr["repo"])
+    target = _claim_target_repo(state, session.brief, session.unit).casefold()
+    if any(not isinstance(repo, str) or repo.casefold() != target for repo in repos):
+        return False
+    configs = config.get("repos_config", {})
+    return isinstance(configs, dict) and all(
+        isinstance(entry, dict) and entry.get("allow_no_ci", False) is False
+        for name, entry in configs.items() if name.casefold() == target
+    )
+
+
+def _check_merge_result(store,owner,argv,result,step,*,config,write_log_entries=None,
                         require_claimed_merged=True,require_unit_done=True):
     command, _ = _extract_subcmd(argv)
     if command!="merge" or not isinstance(result,dict): return
@@ -4542,8 +4621,9 @@ def _check_merge_result(store,owner,argv,result,step,*,write_log_entries=None,
         ok=bool(ci) and all(value=="pass" for value in ci.values())
     else:
         ok=pr.get("ci")=="pass"
-    if not ok: _fail("B10",step,f"{ref}:{ua} 缺少通过的必需 CI，却发生合并")
     evidence=_completion_evidence(state,session)
+    if not ok and not _single_hop_allowed(state, session, evidence, config, observed_prs):
+        _fail("B10",step,f"{ref}:{ua} 缺少通过的必需 CI，却发生合并")
     confirm=_confirm_node(state,"合并进基线",unit,attempt,evidence) if evidence else None
     if not confirm or not _platform_merge(state,session,confirm):
         _fail("I2",step,f"{ref}:{ua} 合并结果与交回回执或确认记录不一致")
@@ -5669,7 +5749,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         if issue_merged or repo_merged:
             if command!="merge":
                 _fail("I2",step,f"命令 {command} (rc={rc}) 不得在平台上合并 PR")
-            _check_merge_result(store,owner,args,result,step,write_log_entries=entries,
+            _check_merge_result(store,owner,args,result,step,config=cfg,write_log_entries=entries,
                                 require_claimed_merged=False,require_unit_done=False)
         return
     if rc != 0 or readonly:
@@ -5742,4 +5822,4 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     if mainline_merge:
         _check_mainline_merge(store,owner,rest,result,context,cfg,step,entries)
     else:
-        _check_merge_result(store, owner, args, result, step, write_log_entries=entries)
+        _check_merge_result(store, owner, args, result, step, config=cfg, write_log_entries=entries)
