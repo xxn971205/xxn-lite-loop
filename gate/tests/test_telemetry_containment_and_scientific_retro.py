@@ -903,6 +903,271 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.assertEqual(ab["cost_efficiency"]["cost_breakdown"]["total"]["cost_usd"], 13.0)
         self.assertEqual(ab["duration_bottlenecks"]["duration_breakdown"]["控制面调度"]["active_seconds"], 300.0)
 
+    def test_te4_same_second_mixed_r2_does_not_fabricate_split_and_preserves_provable_r1_split(self) -> None:
+        base_cli = [
+            "--forge", "fake",
+            "--store", str(self.store_path),
+            "--config", str(self.config_path),
+        ]
+
+        def _make_mixed_issue(
+            title: str,
+            *,
+            r1_at: str,
+            r2_at: str,
+            rcpt_at: str,
+            stopped_at: str,
+            span_start: str,
+            span_end: str,
+        ) -> tuple[str, Path]:
+            iss = self.forge.create_issue(repo=REPO, title=title, body="init", assignee=OWNER, labels=["loop"])
+            ref = iss["ref"]
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "at": "2026-12-01T14:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+                "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            })
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": ["intake"],
+                "at": "2026-12-01T14:00:00Z", "version": 1, "hash": "a" * 64, "design_hash": "a" * 64,
+                "te_hash": "b" * 64, "origin": "现成", "missing": [],
+            })
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": ["intake"],
+                "at": "2026-12-01T14:00:00Z", "version": 1, "tier": "定型", "review_limit": 2,
+                "stages": [{"id": "3.2", "name": "交付2"}],
+                "gates": {"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+                "confirm": {"需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+                "retro": True,
+            })
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "brief", "key": "brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
+                "refs": ["plan:v1"], "at": "2026-12-01T14:00:00Z", "session": "阶段", "done_when": ["C1"],
+            })
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "review", "key": "review:3.2#1-r1", "by": "阶段", "stage": "3.2", "attempt": 1,
+                "refs": ["brief:3.2#1"], "at": r1_at, "round": 1, "pass": False, "blocking": 1,
+                "blocking_items": [{"anchor": "TE-4", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+            })
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "review", "key": "review:3.2#1-r2", "by": "阶段", "stage": "3.2", "attempt": 1,
+                "refs": ["brief:3.2#1"], "at": r2_at, "round": 2, "pass": False, "blocking": 1,
+                "blocking_items": [{"anchor": "TE-4", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+            })
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "receipt", "key": "receipt:3.2#1", "by": "阶段", "stage": "3.2", "attempt": 1,
+                "refs": ["brief:3.2#1"], "at": rcpt_at, "status": "卡住", "reason": "卡住",
+                "checks": [{"id": "C1", "ok": False, "evidence": "blocked"}],
+            })
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "stopped", "key": "stopped:brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
+                "refs": ["brief:3.2#1", "receipt:3.2#1"], "at": stopped_at,
+                "brief": "brief:3.2#1", "reason": "正常交回",
+            })
+            snap_p = self.root / f"snap-{iss['number']}.json"
+            snap_p.write_text(
+                json.dumps({
+                    "v": 1,
+                    "trusted": True,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                    "sessions": {
+                        f"{ref}:brief:3.2#1": {
+                            "state": "exited",
+                            "turns": 10,
+                            "cost_usd": 4.0,
+                            "active_spans": [{"start": span_start, "end": span_end}],
+                        }
+                    },
+                }),
+                encoding="utf-8",
+            )
+            return ref, snap_p
+
+        # Counterexample 1: R1, R2, and receipt all stamped at 14:38:59Z while active_span ends 3 min later
+        ref_same, snap_same = _make_mixed_issue(
+            "同秒交回误拆反例",
+            r1_at="2026-12-01T14:38:59Z",
+            r2_at="2026-12-01T14:38:59Z",
+            rcpt_at="2026-12-01T14:38:59Z",
+            stopped_at="2026-12-01T14:40:11Z",
+            span_start="2026-12-01T14:08:59Z",
+            span_end="2026-12-01T14:41:59Z",
+        )
+        rc_m1, out_m1, err_m1 = _run_cli_inproc(
+            [*base_cli, "--host-sessions", str(snap_same), "retro", "metrics", "--issue", ref_same, "--json"],
+            cwd=self.root, home=self.home,
+        )
+        self.assertEqual(rc_m1, 0, err_m1)
+        db_same = json.loads(out_m1)["duration_bottlenecks"]["duration_breakdown"]
+        for seg in ("有效施工", "审稿返工"):
+            self.assertEqual(db_same[seg]["seconds"], NOT_PROVIDED, f"{seg}: {db_same}")
+            self.assertEqual(db_same[seg]["active_seconds"], NOT_PROVIDED, f"{seg}: {db_same}")
+            self.assertEqual(db_same[seg]["ledger_seconds"], NOT_PROVIDED, f"{seg}: {db_same}")
+
+        rc_s1, out_s1, err_s1 = _run_cli_inproc(
+            [*base_cli, "--host-sessions", str(snap_same), "status", "--issue", ref_same, "--json"],
+            cwd=self.root, home=self.home,
+        )
+        self.assertEqual(rc_s1, 0, err_s1)
+        s1_payload = json.loads(out_s1)
+        assert_valid_status_v1(s1_payload)
+        self.assertEqual(s1_payload["issues"][0]["duration_breakdown"], db_same)
+
+        # Counterexample 2: R1 == R2 same second even when receipt is later -> still unprovable split
+        ref_r12, snap_r12 = _make_mixed_issue(
+            "R1与R2同秒反例",
+            r1_at="2026-12-01T14:30:00Z",
+            r2_at="2026-12-01T14:30:00Z",
+            rcpt_at="2026-12-01T14:38:59Z",
+            stopped_at="2026-12-01T14:40:00Z",
+            span_start="2026-12-01T14:00:00Z",
+            span_end="2026-12-01T14:39:00Z",
+        )
+        m_r12 = collect_issue_retro_metrics(
+            self.forge, self.config, ref_r12, host_store=FileHostSessionStore(snap_r12)
+        )
+        db_r12 = m_r12["duration_bottlenecks"]["duration_breakdown"]
+        self.assertEqual(db_r12["有效施工"]["seconds"], NOT_PROVIDED)
+        self.assertEqual(db_r12["审稿返工"]["seconds"], NOT_PROVIDED)
+
+        # Positive control: independent R1 strictly earlier than R2 and receipt -> exact split preserved
+        ref_ok, snap_ok = _make_mixed_issue(
+            "独立R1边界正向对照",
+            r1_at="2026-12-01T14:20:00Z",
+            r2_at="2026-12-01T14:35:00Z",
+            rcpt_at="2026-12-01T14:38:59Z",
+            stopped_at="2026-12-01T14:40:00Z",
+            span_start="2026-12-01T14:00:00Z",
+            span_end="2026-12-01T14:40:00Z",
+        )
+        rc_m2, out_m2, err_m2 = _run_cli_inproc(
+            [*base_cli, "--host-sessions", str(snap_ok), "retro", "metrics", "--issue", ref_ok, "--json"],
+            cwd=self.root, home=self.home,
+        )
+        self.assertEqual(rc_m2, 0, err_m2)
+        db_ok = json.loads(out_m2)["duration_bottlenecks"]["duration_breakdown"]
+        self.assertEqual(db_ok["有效施工"]["active_seconds"], 1200.0)
+        self.assertEqual(db_ok["有效施工"]["ledger_seconds"], 1200.0)
+        self.assertEqual(db_ok["审稿返工"]["active_seconds"], 1200.0)
+        self.assertEqual(db_ok["审稿返工"]["ledger_seconds"], 1139.0)
+
+        rc_s2, out_s2, err_s2 = _run_cli_inproc(
+            [*base_cli, "--host-sessions", str(snap_ok), "status", "--issue", ref_ok, "--json"],
+            cwd=self.root, home=self.home,
+        )
+        self.assertEqual(rc_s2, 0, err_s2)
+        s2_payload = json.loads(out_s2)
+        assert_valid_status_v1(s2_payload)
+        self.assertEqual(s2_payload["issues"][0]["duration_breakdown"], db_ok)
+
+    def test_te4_multi_issue_total_deduplicates_mixed_r2_and_shared_mgmt_preserving_bucket_degradation(self) -> None:
+        # Issue A has 6 unique unit sessions (including 1 mixed R2 session 3.2#1) totaling $18
+        ref_a = _seed_telemetry_issue(self.forge, include_mixed_r2=True)
+        # Issue B has 1 unique unit session totaling $2 (7 unique unit sessions = $20)
+        iss_b = self.forge.create_issue(repo=REPO, title="跨单总账对照B", body="init", assignee=OWNER, labels=["loop"])
+        ref_b = iss_b["ref"]
+        _add_rec(self.forge, ref_b, {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "at": "2026-12-01T00:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+            "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        })
+        _add_rec(self.forge, ref_b, {
+            "v": 1, "kind": "brief", "key": "brief:2#1", "by": "调度", "stage": "2", "attempt": 1,
+            "refs": ["intake"], "at": "2026-12-01T00:10:00Z", "session": "阶段", "done_when": ["C1"],
+        })
+        _add_rec(self.forge, ref_b, {
+            "v": 1, "kind": "receipt", "key": "receipt:2#1", "by": "阶段", "stage": "2", "attempt": 1,
+            "refs": ["brief:2#1"], "at": "2026-12-01T00:20:00Z", "status": "完成",
+            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+        })
+        _add_rec(self.forge, ref_b, {
+            "v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "",
+            "refs": ["receipt:2#1"], "at": "2026-12-01T00:30:00Z", "result": "完成", "reason": "done",
+        })
+
+        snap_full_data = {
+            "v": 1,
+            "trusted": True,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "sessions": {
+                f"{ref_a}:brief:2#1": {"state": "exited", "turns": 4, "cost_usd": 1.0},
+                f"{ref_a}:brief:3.1#1": {"state": "exited", "turns": 6, "cost_usd": 2.0},
+                f"{ref_a}:brief:3.1#2": {"state": "exited", "turns": 5, "cost_usd": 3.0},
+                f"{ref_a}:brief:裁决:3.1#1#1": {"state": "exited", "turns": 2, "cost_usd": 0.5},
+                f"{ref_a}:brief:3.修-B1#1": {"state": "exited", "turns": 3, "cost_usd": 1.5},
+                f"{ref_a}:brief:3.2#1": {"state": "exited", "turns": 8, "cost_usd": 10.0},
+                f"{ref_b}:brief:2#1": {"state": "exited", "turns": 2, "cost_usd": 2.0},
+            },
+            "management_sessions": {
+                "shared-sched": {
+                    "role": "scheduler",
+                    "issue_scope": [ref_a, ref_b],
+                    "turns": 10,
+                    "cost_usd": 10.0,
+                    "active_spans": [{"start": "2026-12-01T00:00:00Z", "end": "2026-12-01T00:05:00Z"}],
+                }
+            },
+        }
+        snap_full = self.root / "snap-mixed-shared.json"
+        snap_full.write_text(json.dumps(snap_full_data, ensure_ascii=False), encoding="utf-8")
+
+        base_cli = [
+            "--forge", "fake",
+            "--store", str(self.store_path),
+            "--config", str(self.config_path),
+            "--host-sessions", str(snap_full),
+        ]
+        rc_ab, out_ab, err_ab = _run_cli_inproc(
+            [*base_cli, "retro", "metrics", "--issue", ref_a, "--issue", ref_b, "--json"],
+            cwd=self.root, home=self.home,
+        )
+        self.assertEqual(rc_ab, 0, err_ab)
+        cb_sum = json.loads(out_ab)["summary"]["cost_efficiency"]["cost_breakdown"]
+        # 7 unique unit sessions ($20) + 1 deduplicated shared management session ($10) = 8 sessions, $30
+        self.assertEqual(cb_sum["total"]["sessions"], 8)
+        self.assertEqual(cb_sum["total"]["covered_sessions"], 8)
+        self.assertEqual(cb_sum["total"]["turns"], 40)
+        self.assertEqual(cb_sum["total"]["cost_usd"], 30.0)
+        self.assertEqual(cb_sum["控制面"]["sessions"], 1)
+        self.assertEqual(cb_sum["控制面"]["cost_usd"], 10.0)
+        # Unsplittable mixed-R2 buckets still degrade honestly to NOT_PROVIDED
+        self.assertEqual(cb_sum["有效交付"]["cost_usd"], NOT_PROVIDED)
+        self.assertEqual(cb_sum["审稿返工"]["cost_usd"], NOT_PROVIDED)
+
+        # Single-issue status --json must remain schema-valid and match retro metrics exactly
+        rc_ma, out_ma, err_ma = _run_cli_inproc(
+            [*base_cli, "retro", "metrics", "--issue", ref_a, "--json"], cwd=self.root, home=self.home
+        )
+        self.assertEqual(rc_ma, 0, err_ma)
+        ma_data = json.loads(out_ma)
+        rc_sa, out_sa, err_sa = _run_cli_inproc(
+            [*base_cli, "status", "--issue", ref_a, "--json"], cwd=self.root, home=self.home
+        )
+        self.assertEqual(rc_sa, 0, err_sa)
+        sa_data = json.loads(out_sa)
+        assert_valid_status_v1(sa_data)
+        self.assertEqual(sa_data["issues"][0]["cost_breakdown"], ma_data["cost_efficiency"]["cost_breakdown"])
+        self.assertEqual(sa_data["issues"][0]["duration_breakdown"], ma_data["duration_bottlenecks"]["duration_breakdown"])
+
+        # Partial-coverage control: dropping cost_usd on one unit session must degrade total cost_usd
+        snap_partial_data = json.loads(json.dumps(snap_full_data))
+        snap_partial_data["sessions"][f"{ref_b}:brief:2#1"].pop("cost_usd")
+        snap_partial = self.root / "snap-mixed-shared-partial.json"
+        snap_partial.write_text(json.dumps(snap_partial_data, ensure_ascii=False), encoding="utf-8")
+        rc_p, out_p, err_p = _run_cli_inproc(
+            [
+                "--forge", "fake", "--store", str(self.store_path), "--config", str(self.config_path),
+                "--host-sessions", str(snap_partial),
+                "retro", "metrics", "--issue", ref_a, "--issue", ref_b, "--json",
+            ],
+            cwd=self.root, home=self.home,
+        )
+        self.assertEqual(rc_p, 0, err_p)
+        cb_part = json.loads(out_p)["summary"]["cost_efficiency"]["cost_breakdown"]
+        self.assertEqual(cb_part["total"]["sessions"], 8)
+        self.assertEqual(cb_part["total"]["covered_sessions"], 7)
+        self.assertEqual(cb_part["total"]["cost_usd"], NOT_PROVIDED)
+
 
 class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
     def test_te6_modern_ledger_bilateral_containment_grouping(self) -> None:
@@ -1389,6 +1654,123 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
                 )
                 self.assertEqual(rc_ml, 1, f"{md_tag}: {out_ml}")
                 self.assertFalse(json.loads(out_ml)["ok"])
+
+    def test_te7_rejects_custom_root_posix_paths_and_allows_urls_relative_and_slash_prose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+
+            for tag, leak_text in (
+                ("custom-workspace", "产物位于 /workspace/alice/project/result.json"),
+                ("custom-data", "日志路径：/data/team/app/error.log"),
+                ("custom-srv2", "构建输出 /srv2/builds/run.log"),
+                ("custom-cap", "位置 /CustomRoot/SubDir/file.py"),
+                ("custom-glued-cn", "产物在/workspace/team/out.json"),
+                ("custom-file-uri", "见 file:///custom/dir/report.txt"),
+                ("custom-dir-multi", "目录 /myroot/team/service"),
+            ):
+                bad = _valid_scientific_report()
+                bad["problem_framing"]["essential_problem"] = leak_text
+                p_json = root / f"bad-{tag}.json"
+                p_json.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+                rc_j, out_j, _ = _run_cli_inproc(
+                    ["retro", "validate", "--file", str(p_json), "--json"], cwd=root, home=home
+                )
+                self.assertEqual(rc_j, 1, f"json {tag} should fail rc=1: {out_j}")
+                self.assertTrue(
+                    any("未脱敏本机路径" in e for e in json.loads(out_j)["errors"]),
+                    f"json {tag}: {out_j}",
+                )
+
+                p_md = root / f"bad-{tag}.md"
+                p_md.write_text(
+                    f"# 复盘\n{leak_text}\n\n<!-- retro:v1\n"
+                    + json.dumps(_valid_scientific_report(), ensure_ascii=False)
+                    + "\n-->\n",
+                    encoding="utf-8",
+                )
+                rc_m, out_m, _ = _run_cli_inproc(
+                    ["retro", "validate", "--file", str(p_md), "--json"], cwd=root, home=home
+                )
+                self.assertEqual(rc_m, 1, f"md {tag} should fail rc=1: {out_m}")
+                self.assertTrue(
+                    any("未脱敏本机路径" in e for e in json.loads(out_m)["errors"]),
+                    f"md {tag}: {out_m}",
+                )
+
+            ok_rep = _valid_scientific_report()
+            ok_rep["problem_framing"]["essential_problem"] = (
+                "见 https://github.com/xxn971205/xxn-lite-loop/issues/221、"
+                "src/xxn_lite_loop/retro_validate.py、./gate/tests/test_a.py、"
+                "../docs/status-json-schema.md 与 <loop_home>/methods/retro.md；"
+                "按 工程结构/校验/CI、代码/CI/QA、保持/收紧/放松、R2+/返工阻塞、50%/30%/20%、"
+                "离线固定集 A/B 及调用 /rebase 接口核对。"
+            )
+            p_ok = root / "ok-paths-and-slashes.json"
+            p_ok.write_text(json.dumps(ok_rep, ensure_ascii=False), encoding="utf-8")
+            rc_ok, out_ok, err_ok = _run_cli_inproc(
+                ["retro", "validate", "--file", str(p_ok), "--json"], cwd=root, home=home
+            )
+            self.assertEqual(rc_ok, 0, f"{out_ok}\n{err_ok}")
+            self.assertTrue(json.loads(out_ok)["ok"])
+
+            p_ok_md = root / "ok-paths-and-slashes.md"
+            p_ok_md.write_text(
+                "# 复盘\n有效交付/审稿返工/控制面 与 有效施工 1800s / 审稿返工 600s，"
+                "详见 https://example.com/a/b/c 及 src/xxn_lite_loop/retro_validate.py。\n\n"
+                "<!-- retro:v1\n"
+                + json.dumps(ok_rep, ensure_ascii=False)
+                + "\n-->\n",
+                encoding="utf-8",
+            )
+            rc_okm, out_okm, err_okm = _run_cli_inproc(
+                ["retro", "validate", "--file", str(p_ok_md), "--json"], cwd=root, home=home
+            )
+            self.assertEqual(rc_okm, 0, f"{out_okm}\n{err_okm}")
+            self.assertTrue(json.loads(out_okm)["ok"])
+
+    def test_te7_negated_model_binding_policy_passes_while_affirmative_and_real_bindings_fail(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+
+            for tag, ok_text in (
+                ("neg-bude", "复盘报告与脚本不得强制指定模型，须保持零绑定"),
+                ("neg-buying", "各阶段不应强制指定模型或硬编码价格表"),
+                ("neg-jinzhi-yanjin", "规范要求禁止固定使用模型，严禁强制指定模型"),
+                ("neg-buneng-bimian", "流程不能固定绑定模型，避免固定选用模型，切勿锁定模型为单一版本"),
+            ):
+                rep = _valid_scientific_report()
+                rep["next_experiment"]["success_criteria"] = ok_text
+                p = root / f"ok-{tag}.json"
+                p.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
+                rc, out, err = _run_cli_inproc(
+                    ["retro", "validate", "--file", str(p), "--json"], cwd=root, home=home
+                )
+                self.assertEqual(rc, 0, f"{tag} should pass rc=0: {out}\n{err}")
+                self.assertTrue(json.loads(out)["ok"])
+
+            for tag, bad_text in (
+                ("affirmative", "建议强制指定模型执行全部阶段"),
+                ("neg-then-affirmative", "复盘要求不得强制指定模型；但本阶段建议固定使用模型执行"),
+                ("neg-with-real-model", "不得强制指定模型，但实测 Qwen3-32B 更快"),
+                ("neg-other-verb", "不能漏掉强制指定模型步骤"),
+            ):
+                bad = _valid_scientific_report()
+                bad["next_experiment"]["success_criteria"] = bad_text
+                p = root / f"bad-{tag}.json"
+                p.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
+                rc, out, _ = _run_cli_inproc(
+                    ["retro", "validate", "--file", str(p), "--json"], cwd=root, home=home
+                )
+                self.assertEqual(rc, 1, f"{tag} should fail rc=1: {out}")
+                self.assertFalse(json.loads(out)["ok"])
+                self.assertTrue(
+                    any("决定清单第 18 条" in e or "宿主/模型" in e for e in json.loads(out)["errors"]),
+                    f"{tag}: {out}",
+                )
 
     def test_te7_legacy_v1_report_readonly_and_retro_apply_backward_compatible(self) -> None:
         legacy_plan = {
