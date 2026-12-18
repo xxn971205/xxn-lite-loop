@@ -23,7 +23,7 @@ HAS_REQUIRE_SR=0; HAS_PRINT_PATHS=0; HAS_CMD_ARGS=0; NEED_DDASH=0
 _LOOP_HOME_INIT=0; _LOOP_HOME_REAL=""; _LOOP_HOME_ERR=""; _DIR_FAIL_REASON=""
 _PWD_CHECKED=0; _PWD_MANAGED=0; _PWD_REAL=""; _PAYLOAD_INSPECTED=0; _PAYLOAD_MANAGED=0; _PAYLOAD_UNCERTAIN=0; _WP_UNCERTAIN=0; _SCOPE_SIGNAL=0
 _STDIN_READ=0; _STDIN_OVER=0; _STDIN_NUL=0; _STDIN_TO=0; _RAW_IN=""; _need_py=0
-_tmp_dir=""; _child_pid=""; _wd_pid=""
+_tmp_dir=""; _child_pid=""; _wd_pid=""; _tmp_done=""
 
 is_valid_protocol() {
     case "$1" in
@@ -153,7 +153,7 @@ kill_tree() { collect_tree_pids "$1"; kill_pid_list "$TREE_PIDS" "$2"; }
 
 _cleanup_run_tmp() {
     if [ -n "$_wd_pid" ]; then
-        kill_tree "$_wd_pid" TERM
+        [ -n "$_tmp_done" ] && : >"$_tmp_done" 2>/dev/null || true; kill_tree "$_wd_pid" TERM
         wait "$_wd_pid" 2>/dev/null || true
     fi
     if [ -n "$_child_pid" ]; then
@@ -238,7 +238,7 @@ read_stdin_bounded() {
     [ "$_STDIN_READ" -eq 1 ] && return 0
     if [ -t 0 ]; then _STDIN_READ=1; _RAW_IN=""; return 0; fi
     [ -n "$_DD_BIN" ] && [ -n "$_CAT_BIN" ] && [ -n "$_WC_BIN" ] && ensure_tmp_dir || return 1
-    _in_file="$_tmp_dir/in"; _in_to="$_tmp_dir/in.to"; _in_st="$_tmp_dir/in.st"
+    _in_file="$_tmp_dir/in"; _in_to="$_tmp_dir/in.to"; _in_st="$_tmp_dir/in.st"; _in_done="$_tmp_dir/in.done"
     exec 3<&0
     "$_DD_BIN" bs=1 count=65537 of="$_in_file" <&3 2>"$_in_st" &
     _rp=$!
@@ -246,18 +246,18 @@ read_stdin_bounded() {
     _rwp=""
     if [ -n "$_SLEEP_BIN" ]; then
         (
-            _sp=""
-            trap '[ -n "$_sp" ] && kill -TERM "$_sp" 2>/dev/null || true; exit 0' TERM INT HUP
+            _sp=""; trap '[ -n "$_sp" ] && kill -TERM "$_sp" 2>/dev/null || true; exit 0' TERM INT HUP
+            [ -f "$_in_done" ] && exit 0
             "$_SLEEP_BIN" "$HOOK_TIMEOUT_SECONDS" </dev/null >/dev/null 2>&1 &
-            _sp=$!
+            _sp=$!; [ -f "$_in_done" ] && { kill -TERM "$_sp" 2>/dev/null || true; exit 0; }
             wait "$_sp" 2>/dev/null || exit 0
-            : >"$_in_to" 2>/dev/null || true
+            [ -f "$_in_done" ] && exit 0; : >"$_in_to" 2>/dev/null || true
             kill -TERM "$_rp" 2>/dev/null || true; kill -KILL "$_rp" 2>/dev/null || true
         ) </dev/null >/dev/null 2>&1 &
         _rwp=$!
     fi
     wait "$_rp" 2>/dev/null || true
-    if [ -n "$_rwp" ]; then kill -TERM "$_rwp" 2>/dev/null || true; wait "$_rwp" 2>/dev/null || true; fi
+    : >"$_in_done" 2>/dev/null || true; if [ -n "$_rwp" ]; then kill -TERM "$_rwp" 2>/dev/null || true; wait "$_rwp" 2>/dev/null || true; fi
     _STDIN_READ=1
     [ -f "$_in_to" ] && _STDIN_TO=1
     [ -f "$_in_file" ] || { _RAW_IN=""; return 0; }
@@ -528,7 +528,7 @@ set -- guard "$@"
 ensure_tmp_dir || fallback_decide "cannot allocate temp buffers for loop guard" 0
 _tmp_out="$_tmp_dir/out"
 _tmp_err="$_tmp_dir/err"
-_tmp_to="$_tmp_dir/to"
+_tmp_to="$_tmp_dir/to"; _tmp_done="$_tmp_dir/done"
 
 if [ "$USE_STDIN" -eq 1 ] && [ "$_STDIN_READ" -eq 1 ]; then
     if [ "$_STDIN_OVER" -eq 1 ]; then
@@ -555,12 +555,12 @@ fi
 
 if [ -n "$_SLEEP_BIN" ]; then
     (
-        _slp_pid=""
-        trap '[ -n "$_slp_pid" ] && kill -TERM "$_slp_pid" 2>/dev/null || true; exit 0' TERM INT HUP
+        _slp_pid=""; trap '[ -n "$_slp_pid" ] && kill -TERM "$_slp_pid" 2>/dev/null || true; exit 0' TERM INT HUP
+        [ -f "$_tmp_done" ] && exit 0
         "$_SLEEP_BIN" "$HOOK_TIMEOUT_SECONDS" </dev/null >/dev/null 2>&1 &
-        _slp_pid=$!
+        _slp_pid=$!; [ -f "$_tmp_done" ] && { kill -TERM "$_slp_pid" 2>/dev/null || true; exit 0; }
         wait "$_slp_pid" 2>/dev/null || exit 0
-        collect_tree_pids "$_child_pid"
+        [ -f "$_tmp_done" ] && exit 0; collect_tree_pids "$_child_pid"
         _wd_snap=$TREE_PIDS
         printf '%s\n' "$_wd_snap" >"$_tmp_to" 2>/dev/null || true
         kill_pid_list "$_wd_snap" TERM
@@ -574,8 +574,8 @@ fi
 _rc=0
 wait "$_child_pid" 2>/dev/null || _rc=$?
 _child_pid=""
-if [ -n "$_wd_pid" ]; then
-    kill_tree "$_wd_pid" TERM
+: >"$_tmp_done" 2>/dev/null || true
+if [ -n "$_wd_pid" ]; then kill_tree "$_wd_pid" TERM
     wait "$_wd_pid" 2>/dev/null || true
     _wd_pid=""
 fi

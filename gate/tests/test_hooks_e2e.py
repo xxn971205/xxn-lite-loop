@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import importlib.resources
 import json
 import os
@@ -610,6 +611,34 @@ class TestPosixHookEndToEnd(unittest.TestCase):
         self.assertEqual(r_reason.returncode, 0)
         self.assertEqual(json.loads(decode_utf8(r_reason.stdout))["decision"], "deny")
         self.assertIn("inside Loop home", decode_utf8(r_reason.stderr))
+
+    def test_fast_exit_watchdog_cancellation_never_false_timeouts_under_dash(self) -> None:
+        shell_exe = shutil.which("dash") or self.shells[0][1]
+        outside = self.dirs["outside"]
+        loop_bin = shutil.which("true")
+        if not loop_bin:
+            fast_stub = self.root / "fast-allow-loop"
+            fast_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            fast_stub.chmod(0o755)
+            loop_bin = str(fast_stub)
+        env = base_env(
+            self.dirs["loop_home"],
+            loop_bin=loop_bin,
+            extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "2"},
+        )
+        payload = json.dumps({"cwd": f"{outside}\\sub", "command": "git status"}).encode("utf-8")
+
+        def _run_batch(_: int) -> list[tuple[int, str]]:
+            failures: list[tuple[int, str]] = []
+            for _i in range(8):
+                res = run_posix_hook(shell_exe, POSIX_HOOK, ["--protocol", "exit-code"], cwd=outside, env=env, stdin_bytes=payload)
+                if res.returncode != 0 or res.stderr:
+                    failures.append((res.returncode, decode_utf8(res.stderr)))
+            return failures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            all_failures = [item for batch in pool.map(_run_batch, range(8)) for item in batch]
+        self.assertEqual(all_failures, [], f"False watchdog timeout under {shell_exe}: {all_failures[:3]}")
 
 
 if __name__ == "__main__":
