@@ -195,6 +195,7 @@ class _FrozenHostSessionStore:
             sessions={k: dict(v) for k, v in self._snap.sessions.items()},
             error=self._snap.error,
             updated_at=self._snap.updated_at,
+            management_sessions={k: dict(v) for k, v in self._snap.management_sessions.items()},
         )
 
 

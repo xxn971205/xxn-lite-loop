@@ -15,7 +15,7 @@ from .engine import (
     parse_session_limit,
 )
 from .follow import deterministic_follow_key
-from .forge import ForgeError, is_owned_loop_issue, issue_visible_to_owner, parse_fq_key
+from .forge import ForgeError, HostSessionSnapshot, is_owned_loop_issue, issue_visible_to_owner, parse_fq_key
 from .forge_http import run_readonly_bounded
 from .pr_hydration import hydrate_issue_prs
 from .schema import ValidationError
@@ -45,6 +45,7 @@ __all__ = [
     "fold_issue_for_command",
     "hydrate_and_fold_issue",
     "query_host_sessions_for_eval",
+    "query_trusted_host_snapshot",
     "recheck_close_all_steps_state",
 ]
 
@@ -172,12 +173,30 @@ def hydrate_and_fold_issue(
     return hydrated, folded
 
 
-def query_host_sessions_for_eval(host_store: Any) -> dict[str, Any] | None:
-    """Query H6 host session snapshot via HostSessionStore Protocol."""
+def query_trusted_host_snapshot(host_store: Any) -> HostSessionSnapshot | None:
+    """Query full trusted HostSessionSnapshot (preserving top-level `management_sessions`)."""
     if host_store is None or not hasattr(host_store, "query_sessions"):
         return None
     snap = host_store.query_sessions()
-    return snap.sessions if getattr(snap, "trusted", False) else None
+    if not getattr(snap, "trusted", False):
+        return None
+    if isinstance(snap, HostSessionSnapshot):
+        return snap
+    raw_sessions = getattr(snap, "sessions", None)
+    raw_mgmt = getattr(snap, "management_sessions", None)
+    return HostSessionSnapshot(
+        trusted=True,
+        sessions=dict(raw_sessions) if isinstance(raw_sessions, dict) else {},
+        error=str(getattr(snap, "error", "") or ""),
+        updated_at=getattr(snap, "updated_at", None),
+        management_sessions=dict(raw_mgmt) if isinstance(raw_mgmt, dict) else {},
+    )
+
+
+def query_host_sessions_for_eval(host_store: Any) -> dict[str, Any] | None:
+    """Query H6 host session snapshot via HostSessionStore Protocol."""
+    snap = query_trusted_host_snapshot(host_store)
+    return snap.sessions if snap is not None else None
 
 
 def _issue_ref_of(issue: dict[str, Any]) -> str:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Iterator, Literal, Protocol, Sequence, runtime_checkable
 
@@ -564,6 +564,7 @@ class HostSessionSnapshot:
     sessions: dict[str, dict[str, Any]]
     error: str = ""
     updated_at: str | None = None
+    management_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
 
 
 @runtime_checkable

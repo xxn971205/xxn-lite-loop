@@ -133,6 +133,27 @@ class TestRetroCliCommands(unittest.TestCase):
                 "plan_id": "retro-2026-12-07-cli",
                 "source_issues": ["team/api#1"],
                 "summary": "复盘总结",
+                "problem_framing": {
+                    "essential_problem": "合并前确认卡点导致等待耗时偏长",
+                    "hypotheses": ["关闭合并进基线确认可压缩等待窗口"],
+                    "excluded_confounders": ["剔除偶发 CI 排队波动"],
+                },
+                "baseline_comparison": {
+                    "comparison_type": "同档位前后对照",
+                    "baseline_anchor": "team/api#1",
+                    "breakdown_comparison": "人工等待占比高，有效施工正常",
+                },
+                "review_containment_balance": {
+                    "under_containment_signals": "R2+/返工阻塞 0 轮，裁决率 0.0",
+                    "over_containment_signals": "阶段 4 与合入后漏网 0 项，normal_entry_contract_miss 0 项",
+                    "calibration": "保持",
+                },
+                "next_experiment": {
+                    "metric": "外部等待耗时占比",
+                    "baseline_anchor": "team/api#1",
+                    "success_criteria": "下 2 单外部等待耗时下降 >= 30%",
+                    "rollback_criteria": "若误合基线发生 >= 1 次则恢复确认开关",
+                },
                 "repeated_noncompliance": [],
                 "items": [
                     {

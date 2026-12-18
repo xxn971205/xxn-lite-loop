@@ -4,6 +4,34 @@
   "source_issues": [
     "owner/repo#1"
   ],
+  "problem_framing": {
+    "essential_problem": "首轮交付漏检契约字段同步导致额外评审返工与等待耗时上升。",
+    "hypotheses": [
+      "将跨模块契约一致性校验固化进本地单测与 CI 后，R1 契约类阻塞项归零"
+    ],
+    "excluded_confounders": [
+      "剔除跨仓库首次冷装耗时差异与人工隔夜审批等待窗口"
+    ]
+  },
+  "baseline_comparison": {
+    "comparison_type": "首次建基线",
+    "baseline_anchor": "owner/repo#1 (定型档位首单基线)",
+    "breakdown_comparison": {
+      "duration_breakdown": "有效施工 1800s / 审稿返工 600s / 控制面调度活跃 未提供 / 外部 CI 与人工等待 900s",
+      "cost_breakdown": "有效交付 未提供 / 审稿返工 未提供 / 控制面 未提供（本单未挂载费用快照，如实标注）"
+    }
+  },
+  "review_containment_balance": {
+    "under_containment_signals": "R2+/返工阻塞 0 轮，裁决率 0.0，经裁决/确认驳回放行占比 未提供",
+    "over_containment_signals": "阶段 4 与合入后漏网问题 0 项，normal_entry_contract_miss 捕获 0 项",
+    "calibration": "保持"
+  },
+  "next_experiment": {
+    "metric": "审稿返工耗时占比与 R1 契约类阻塞项数",
+    "baseline_anchor": "owner/repo#1（R1 阻塞 1 项，审稿返工 600s）",
+    "success_criteria": "下 2 个同档位需求 R1 契约类阻塞项降为 0 且审稿返工占比下降 >= 30%",
+    "rollback_criteria": "若阶段 4 或合入后新检出契约漏网问题 >= 1 项，则回退简化项并加强契约单测覆盖"
+  },
   "items": [
     {
       "id": "R1",

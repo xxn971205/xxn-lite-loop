@@ -28,7 +28,8 @@ from .retro_redact import (
     verify_redacted_for_outbound,
 )
 from .retro_notes import add_retro_note, process_retro_notes
-from .retro_report import load_retro_report, validate_retro_report
+from .retro_report import load_retro_report, parse_retro_report_text, validate_retro_report
+from .retro_validate import check_retro_text_hygiene
 from .paths import active_loop_home
 from .schema import ValidationError
 from .session_context import require_partner_or_outside_session
@@ -185,6 +186,7 @@ def _format_metrics_text(payload: dict[str, Any]) -> str:
         r = s["rework_rejections"]
         d = s["duration_bottlenecks"]
         c = s["cost_efficiency"]
+        rcb = s.get("review_containment_balance") or {}
         lines.append(
             f"- 质量与缺陷：checks首过={q['checks_first_pass']['rate']}，"
             f"CI首过={q['ci_first_pass']['rate']}，阶段5逃逸={q['stage5_escape_count']}，"
@@ -193,21 +195,40 @@ def _format_metrics_text(payload: dict[str, Any]) -> str:
         lines.append(
             f"- 返工与打回：裁决={r['ruling_count']}，改设计重审={r['design_reconfirm_count']}"
         )
+        db = d.get("duration_breakdown") or {}
+        ctrl_d = db.get("控制面调度") or {}
         lines.append(
             f"- 耗时与瓶颈：端到端={d['e2e_duration_seconds']}s，人工等待={d['gate_wait_seconds']}s，"
-            f"超3天等待={d['long_waits_over_3d_count']}，巡检有效率={d['patrol_effectiveness']['rate']}"
+            f"超3天等待={d['long_waits_over_3d_count']}，巡检有效率={d['patrol_effectiveness']['rate']}，"
+            f"控制面活跃={ctrl_d.get('active_seconds', '未提供')}s/静默空窗={ctrl_d.get('silent_idle_seconds', '未提供')}s"
         )
+        cb = c.get("cost_breakdown") or {}
         lines.append(
             f"- 成本与效率：会话数={c['sessions_started']}，"
             f"无效尝试比={c['wasted_attempt_ratio']['rate']}，"
-            f"turns={c['turns']['total']}，tokens={c['tokens']['total']}，cost={c['cost']['total']}"
+            f"turns={c['turns']['total']}，tokens={c['tokens']['total']}，cost={c['cost']['total']}，"
+            f"三分账(有效交付/审稿返工/控制面)="
+            f"{(cb.get('有效交付') or {}).get('cost_usd', '未提供')}/"
+            f"{(cb.get('审稿返工') or {}).get('cost_usd', '未提供')}/"
+            f"{(cb.get('控制面') or {}).get('cost_usd', '未提供')}"
         )
+        if rcb:
+            under = rcb.get("under_containment_signals") or {}
+            over = rcb.get("over_containment_signals") or {}
+            lines.append(
+                f"- 审稿遏制平衡：遏制不足(R2+/返工阻塞轮={under.get('r2_or_rework_blocking_rounds', 0)}，"
+                f"裁决率={(under.get('ruling_rate') or {}).get('rate', '未提供')}，"
+                f"放行占比={(under.get('override_pass_ratio') or {}).get('rate', '未提供')})；"
+                f"过度遏制(阶段4/合入后漏网={over.get('total_escaped_defects', 0)}，"
+                f"normal_entry_contract_miss={over.get('normal_entry_contract_miss_count', '未提供')})"
+            )
         return "\n".join(lines)
     lines.append(f"单需求复盘指标：{payload.get('issue')}")
     q = payload["quality_defects"]
     r = payload["rework_rejections"]
     d = payload["duration_bottlenecks"]
     c = payload["cost_efficiency"]
+    rcb = payload.get("review_containment_balance") or {}
     lines.append(
         f"- 质量与缺陷：checks首过={q['checks_first_pass']['rate']}，"
         f"CI首过={q['ci_first_pass']['rate']}，阶段5逃逸={q['stage5_escape_count']}，"
@@ -217,13 +238,31 @@ def _format_metrics_text(payload: dict[str, Any]) -> str:
         f"- 返工与打回：重开>=2单元={len(r['reopen_ge_2_units'])}，"
         f"改设计重审={r['design_reconfirm_count']}，排除作废={payload['excluded_void_count']}"
     )
+    db = d.get("duration_breakdown") or {}
+    ctrl_d = db.get("控制面调度") or {}
     lines.append(
-        f"- 耗时与瓶颈：端到端={d['e2e_duration_seconds']}s，人工等待={d['gate_wait_seconds']}s"
+        f"- 耗时与瓶颈：端到端={d['e2e_duration_seconds']}s，人工等待={d['gate_wait_seconds']}s，"
+        f"控制面活跃={ctrl_d.get('active_seconds', '未提供')}s/静默空窗={ctrl_d.get('silent_idle_seconds', '未提供')}s"
     )
+    cb = c.get("cost_breakdown") or {}
     lines.append(
         f"- 成本与效率：会话数={c['sessions_started']}，"
-        f"turns={c['turns']['total']}，tokens={c['tokens']['total']}，cost={c['cost']['total']}"
+        f"turns={c['turns']['total']}，tokens={c['tokens']['total']}，cost={c['cost']['total']}，"
+        f"三分账(有效交付/审稿返工/控制面)="
+        f"{(cb.get('有效交付') or {}).get('cost_usd', '未提供')}/"
+        f"{(cb.get('审稿返工') or {}).get('cost_usd', '未提供')}/"
+        f"{(cb.get('控制面') or {}).get('cost_usd', '未提供')}"
     )
+    if rcb:
+        under = rcb.get("under_containment_signals") or {}
+        over = rcb.get("over_containment_signals") or {}
+        lines.append(
+            f"- 审稿遏制平衡：遏制不足(R2+/返工阻塞轮={under.get('r2_or_rework_blocking_rounds', 0)}，"
+            f"裁决率={(under.get('ruling_rate') or {}).get('rate', '未提供')}，"
+            f"放行占比={(under.get('override_pass_ratio') or {}).get('rate', '未提供')})；"
+            f"过度遏制(阶段4/合入后漏网={over.get('total_escaped_defects', 0)}，"
+            f"normal_entry_contract_miss={over.get('normal_entry_contract_miss_count', '未提供')})"
+        )
     return "\n".join(lines)
 
 
@@ -291,11 +330,19 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
 
 
 def cmd_retro_validate(args: argparse.Namespace) -> int:
-    report = load_retro_report(args.file)
-    res = validate_retro_report(report)
+    raw_text = _read_text_file(args.file, label="复盘报告")
+    suffix = Path(args.file).suffix or ".json"
+    report = parse_retro_report_text(raw_text, suffix=suffix)
+    res = validate_retro_report(report, require_scientific_sections=True)
+    raw_hygiene_errs = check_retro_text_hygiene(raw_text, label="raw")
+    merged_errors = list(res.errors)
+    for err in raw_hygiene_errs:
+        if not any(err.removeprefix("raw: ") in existing for existing in merged_errors):
+            merged_errors.append(err)
+    ok = not merged_errors
     payload = {
-        "ok": res.ok,
-        "errors": list(res.errors),
+        "ok": ok,
+        "errors": merged_errors,
         "warnings": list(res.warnings),
         "plan_id": report.get("plan_id"),
         "items_count": len(report.get("items") or []) if isinstance(report.get("items"), list) else 0,
@@ -303,13 +350,13 @@ def cmd_retro_validate(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        if res.ok:
+        if ok:
             print(f"OK: 复盘报告校验通过（plan_id={payload['plan_id']}，建议 {payload['items_count']} 条）")
         else:
             print("FAILED: 复盘报告校验未通过：", file=sys.stderr)
-            for err in res.errors:
+            for err in merged_errors:
                 print(f"  - {err}", file=sys.stderr)
-    return 0 if res.ok else 1
+    return 0 if ok else 1
 
 
 def _load_optional_explicit_config(args: argparse.Namespace) -> dict[str, Any] | None:

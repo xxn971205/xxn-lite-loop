@@ -1559,7 +1559,17 @@ class FakeForge:
         raw = self.data.get("sessions")
         if not isinstance(raw, dict):
             return HostSessionSnapshot(trusted=False, sessions={}, error="host session snapshot missing or null")
-        return HostSessionSnapshot(trusted=True, sessions={str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)})
+        raw_mgmt = self.data.get("management_sessions")
+        mgmt = (
+            {str(k): dict(v) for k, v in raw_mgmt.items() if isinstance(v, dict)}
+            if isinstance(raw_mgmt, dict)
+            else {}
+        )
+        return HostSessionSnapshot(
+            trusted=True,
+            sessions={str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)},
+            management_sessions=mgmt,
+        )
 
     def register_session(self, fq_brief_key: str) -> dict[str, Any]:
         """Test-double helper: register host session as running when brief is created."""

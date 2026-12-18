@@ -78,6 +78,8 @@ loop status --json --include-ended
 | `problems_summary` | `ProblemsSummary` | 问题总量、未结数及按 `triage` / `state` 分布 |
 | `closed` | `ClosedInfo \| null` | 收尾记录：`{result, reason, at_stage, key}` |
 | `history` | `HistorySummary` | 折叠历史统计与已合 PR、跟进摘要 |
+| `cost_breakdown` | `CostBreakdown` | 三分账成本（`有效交付` / `审稿返工` / `控制面` + `total`），缺快照或可选字段退回 `"未提供"` |
+| `duration_breakdown` | `DurationBreakdown` | 四段耗时拆账（`有效施工` / `审稿返工` / `控制面调度` 含活跃耗时与静默空窗 / `外部 CI 与人工等待`），缺 `active_spans` 退回 `"未提供"` |
 
 ### 关键枚举与规则
 
@@ -102,6 +104,8 @@ loop status --json --include-ended
 - **`closed.result`**：`完成`、`暂停`、`放弃`。
 - **`history.reopen_count`**：所有工作单元 `max(0, len(attempts) - 1)` 之和。
 - **`history.follow.active`**：存在未停跟进会话，或最新 `follow` 开关为 `开始` 且需求未收尾结束时为 `true`。
+- **`cost_breakdown`（三分账成本）**：与 `loop retro metrics` 共用 `telemetry_metrics.py` 纯核算逻辑。`有效交付` 覆盖阶段 1/2/4/5 首通及交付单元首通有效会话；`审稿返工` 覆盖 `attempt >= 2` 重开会话、`3.修-B*` 修复批次、`裁决:*` 会话及 `round >= 2` 返工归属；`控制面` 汇总 `issue_scope` 归属该需求的 `partner | scheduler | patrol` 管理会话（含 `by_role` 明细）。任一快照字段缺失或非法被剥离时返回 `"未提供"`，绝不阻断状态查询。
+- **`duration_breakdown`（四段耗时拆账）**：`有效施工` 与 `审稿返工` 优先使用去重后的 `active_spans`（`active_seconds`）并保留台账窗口（`ledger_seconds`）；`控制面调度` 对管理会话 `active_spans` 求并集去重得到 `active_seconds`，并与台账调度窗口 `window_seconds` 差集拆出 `silent_idle_seconds` 静默空窗；`外部 CI 与人工等待` 合并人工确认等待与外部 CI 等待区间。
 
 ## 输出示例
 
