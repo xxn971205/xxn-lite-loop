@@ -33,8 +33,7 @@ from .retro_redact import (
     verify_redacted_for_outbound,
 )
 from .retro_notes import add_retro_note, process_retro_notes
-from .retro_report import load_retro_report, parse_retro_report_text, validate_retro_report
-from .retro_validate import check_retro_text_hygiene
+from .retro_report import load_retro_report, validate_retro_report
 from .paths import active_loop_home
 from .schema import ValidationError
 from .session_context import require_partner_or_outside_session
@@ -338,19 +337,11 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
 
 
 def cmd_retro_validate(args: argparse.Namespace) -> int:
-    raw_text = _read_text_file(args.file, label="复盘报告")
-    suffix = Path(args.file).suffix or ".json"
-    report = parse_retro_report_text(raw_text, suffix=suffix)
+    report = load_retro_report(args.file)
     res = validate_retro_report(report, require_scientific_sections=True)
-    raw_hygiene_errs = check_retro_text_hygiene(raw_text, label="raw")
-    merged_errors = list(res.errors)
-    for err in raw_hygiene_errs:
-        if not any(err.removeprefix("raw: ") in existing for existing in merged_errors):
-            merged_errors.append(err)
-    ok = not merged_errors
     payload = {
-        "ok": ok,
-        "errors": merged_errors,
+        "ok": res.ok,
+        "errors": list(res.errors),
         "warnings": list(res.warnings),
         "plan_id": report.get("plan_id"),
         "items_count": len(report.get("items") or []) if isinstance(report.get("items"), list) else 0,
@@ -358,13 +349,13 @@ def cmd_retro_validate(args: argparse.Namespace) -> int:
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
-        if ok:
+        if res.ok:
             print(f"OK: 复盘报告校验通过（plan_id={payload['plan_id']}，建议 {payload['items_count']} 条）")
         else:
             print("FAILED: 复盘报告校验未通过：", file=sys.stderr)
-            for err in merged_errors:
+            for err in res.errors:
                 print(f"  - {err}", file=sys.stderr)
-    return 0 if ok else 1
+    return 0 if res.ok else 1
 
 
 def _load_optional_explicit_config(args: argparse.Namespace) -> dict[str, Any] | None:

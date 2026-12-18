@@ -20,7 +20,6 @@ from .design_validate import (
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
 from .record_validate import evaluate_reviews_against_limit
 from .retro_report import parse_retro_report_text, validate_retro_report
-from .retro_validate import check_retro_text_hygiene
 from .schema import (
     is_valid_pid,
     parse_markdown_frontmatter,
@@ -624,9 +623,6 @@ def validate_confirm_input(raw_text: str) -> list[str]:
 def validate_retro_input(raw_text: str, *, suffix: str = ".json") -> list[str]:
     """Validate a `retro:v1` retrospective report (JSON or Markdown) offline."""
     errors = check_no_host_call_table(raw_text)
-    for err in check_retro_text_hygiene(raw_text, label="retro"):
-        if err not in errors:
-            errors.append(err)
     try:
         parsed = parse_retro_report_text(raw_text, suffix=suffix)
     except ValueError as exc:

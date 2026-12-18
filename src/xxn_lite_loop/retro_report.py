@@ -405,7 +405,7 @@ def validate_retro_report(
     When `require_scientific_sections=True` (default for `loop retro validate` and
     `loop template retro --validate`), enforces the 5-step scientific retrospective
     mandatory sections (`problem_framing`, `baseline_comparison`,
-    `review_containment_balance`, `next_experiment`) and Decision #18 hygiene checks.
+    `review_containment_balance`, `next_experiment`) and strict enum whitelists.
     Pass `require_scientific_sections=False` for read-only historical `v: 1` report
     validation and legacy `retro_apply` execution plans.
     """

@@ -7,8 +7,9 @@
 - TE-6: Bilateral `review_containment_balance` (under- vs over-containment signals) & legacy ledger
         degradation on historical fixtures (#168/#175/#183).
 - TE-7: 5-step scientific retro standard & `loop retro validate` / `loop template retro --validate`
-        hard gate (4 mandatory sections, enum checks, local path & Decision #18 checks) + legacy
-        `v: 1` read-only and `retro_apply` backward compatibility.
+        mechanical structural gate (4 mandatory sections and strict enum whitelists, no hardcoded
+        Chinese phrase lists, model/pricing body blocks, or custom path-guessing regexes) + legacy
+        `v: 1` read-only and `retro_apply` backward compatibility + intact core outbound redaction.
 """
 
 from __future__ import annotations
@@ -1555,7 +1556,7 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
             )
             self.assertEqual(rc_tmd, 0, f"{out_tmd}\n{err_tmd}")
 
-    def test_te7_rejects_missing_sections_bad_enums_path_leaks_and_decision18_bindings(self) -> None:
+    def test_te7_rejects_missing_sections_and_bad_enums(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
@@ -1581,14 +1582,23 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
                 bad.pop(sec)
                 _assert_rejected(f"missing-{sec}", bad, sec)
 
-            # 2) Missing subfields
-            bad_conf = _valid_scientific_report()
-            bad_conf["problem_framing"]["excluded_confounders"] = []
-            _assert_rejected("empty-confounders", bad_conf, "excluded_confounders")
-
-            bad_rb = _valid_scientific_report()
-            bad_rb["next_experiment"]["rollback_criteria"] = "   "
-            _assert_rejected("empty-rollback", bad_rb, "rollback_criteria")
+            # 2) Missing subfields across all 4 sections
+            for tag, section, field, bad_val in (
+                ("empty-essential", "problem_framing", "essential_problem", "  "),
+                ("empty-hypotheses", "problem_framing", "hypotheses", []),
+                ("empty-confounders", "problem_framing", "excluded_confounders", []),
+                ("empty-baseline-anchor", "baseline_comparison", "baseline_anchor", ""),
+                ("empty-breakdown", "baseline_comparison", "breakdown_comparison", {}),
+                ("empty-under-signals", "review_containment_balance", "under_containment_signals", ""),
+                ("empty-over-signals", "review_containment_balance", "over_containment_signals", []),
+                ("empty-metric", "next_experiment", "metric", []),
+                ("empty-next-anchor", "next_experiment", "baseline_anchor", "  "),
+                ("empty-success", "next_experiment", "success_criteria", ""),
+                ("empty-rollback", "next_experiment", "rollback_criteria", "   "),
+            ):
+                bad_sub = _valid_scientific_report()
+                bad_sub[section][field] = bad_val
+                _assert_rejected(tag, bad_sub, field)
 
             # 3) Invalid enums
             bad_cmp = _valid_scientific_report()
@@ -1599,197 +1609,112 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
             bad_cal["review_containment_balance"]["calibration"] = "加倍严控"
             _assert_rejected("bad-calibration", bad_cal, "calibration")
 
-            # 4) Local machine path leaks (POSIX /Users, /opt, ~/, and Windows D:\...)
-            for p_tag, p_val in (
-                ("local-path-users", "见 /Users/alice/secret/repo/log.txt"),
-                ("local-path-opt", "产物位于 /opt/company/project/result.json"),
-                ("local-path-win", r"产物位于 D:\work\private-project\result.json"),
-                ("local-path-tilde", "配置见 ~/private/notes.md"),
-            ):
-                bad_path = _valid_scientific_report()
-                bad_path["problem_framing"]["essential_problem"] = p_val
-                _assert_rejected(p_tag, bad_path, "未脱敏本机路径")
-
-            # Verify legitimate repo-relative paths and web URLs still pass
-            ok_rel = _valid_scientific_report()
-            ok_rel["problem_framing"]["essential_problem"] = (
-                "见 src/xxn_lite_loop/retro_validate.py 与 https://github.com/xxn971205/xxn-lite-loop"
+            # 4) Markdown report with invalid enum is rejected by both `retro validate` and `template retro --validate`
+            bad_md = root / "bad-enum.md"
+            bad_md.write_text(
+                "# 复盘\n\n<!-- retro:v1\n" + json.dumps(bad_cal, ensure_ascii=False) + "\n-->\n",
+                encoding="utf-8",
             )
-            ok_rel_p = root / "ok-rel.json"
-            ok_rel_p.write_text(json.dumps(ok_rel, ensure_ascii=False), encoding="utf-8")
-            rc_rel, out_rel, _ = _run_cli_inproc(
-                ["retro", "validate", "--file", str(ok_rel_p), "--json"], cwd=root, home=home
+            rc_md, out_md, _ = _run_cli_inproc(
+                ["retro", "validate", "--file", str(bad_md), "--json"], cwd=root, home=home
             )
-            self.assertEqual(rc_rel, 0, out_rel)
+            self.assertEqual(rc_md, 1, out_md)
+            self.assertFalse(json.loads(out_md)["ok"])
+            rc_tpl, out_tpl, _ = _run_cli_inproc(
+                ["template", "retro", "--validate", "--file", str(bad_md)], cwd=root, home=home
+            )
+            self.assertEqual(rc_tpl, 1, out_tpl)
+            self.assertFalse(json.loads(out_tpl)["ok"])
 
-            # 5) Decision #18 host/model/pricing-table bindings (including expanded variants)
-            for tag, text_val, expected_err in (
-                ("host-name", "切换 Claude Code 宿主参数", "宿主/模型"),
-                ("model-name", "固定绑定 gpt-5 模型", "宿主/模型"),
-                ("model-qwen", "模型固定使用 Qwen3-32B", "决定清单第 18 条"),
-                ("model-phrase", "建议强制指定模型执行全部阶段", "决定清单第 18 条"),
-                ("pricing-slash", "按 $3.0/1M 价格表折算费用", "决定清单第 18 条"),
-                ("pricing-per-1m", "输入 $5 per 1M tokens 估算成本", "决定清单第 18 条"),
-                ("pricing-cn", "输入单价 10 元/百万 token", "决定清单第 18 条"),
-            ):
-                bad_bind = _valid_scientific_report()
-                bad_bind["next_experiment"]["success_criteria"] = text_val
-                _assert_rejected(tag, bad_bind, expected_err)
-
-            # 6) Markdown prose outside JSON block with host binding or local path is also blocked
-            for md_tag, md_line in (
-                ("host-prose", "使用 Claude Code 跑的"),
-                ("opt-prose", "产物在 /opt/company/project/result.json"),
-                ("win-prose", r"产物在 D:\work\private-project\result.json"),
-            ):
-                md_leak = root / f"bad-{md_tag}.md"
-                md_leak.write_text(
-                    f"# 复盘\n{md_line}\n\n<!-- retro:v1\n"
-                    + json.dumps(_valid_scientific_report(), ensure_ascii=False)
-                    + "\n-->\n",
-                    encoding="utf-8",
-                )
-                rc_ml, out_ml, _ = _run_cli_inproc(
-                    ["retro", "validate", "--file", str(md_leak), "--json"], cwd=root, home=home
-                )
-                self.assertEqual(rc_ml, 1, f"{md_tag}: {out_ml}")
-                self.assertFalse(json.loads(out_ml)["ok"])
-
-    def test_te7_rejects_custom_root_posix_paths_and_allows_urls_relative_and_slash_prose(self) -> None:
+    def test_te7_allows_user_retro_body_discussing_models_tools_and_costs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
             home.mkdir()
 
-            for tag, leak_text in (
-                ("custom-workspace", "产物位于 /workspace/alice/project/result.json"),
-                ("custom-data", "日志路径：/data/team/app/error.log"),
-                ("custom-srv2", "构建输出 /srv2/builds/run.log"),
-                ("custom-cap", "位置 /CustomRoot/SubDir/file.py"),
-                ("custom-glued-cn", "产物在/workspace/team/out.json"),
-                ("custom-glued-2seg", "目录在/workspace/team"),
-                ("custom-glued-cap", "结果在/Workspace/Team/report.json"),
-                ("custom-glued-file-uri-cn", "结果在file:///数据/项目/报告.json"),
-                ("custom-glued-cn-ext", "结果在/数据/项目/报告.json"),
-                ("custom-glued-after-slash-prose", "先按工程结构/校验/CI 复核，结果在/workspace/team"),
-                ("custom-file-uri", "见 file:///custom/dir/report.txt"),
-                ("custom-dir-multi", "目录 /myroot/team/service"),
-            ):
-                bad = _valid_scientific_report()
-                bad["problem_framing"]["essential_problem"] = leak_text
-                p_json = root / f"bad-{tag}.json"
-                p_json.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
-                rc_j, out_j, _ = _run_cli_inproc(
-                    ["retro", "validate", "--file", str(p_json), "--json"], cwd=root, home=home
-                )
-                self.assertEqual(rc_j, 1, f"json {tag} should fail rc=1: {out_j}")
-                self.assertTrue(
-                    any("未脱敏本机路径" in e for e in json.loads(out_j)["errors"]),
-                    f"json {tag}: {out_j}",
-                )
-
-                p_md = root / f"bad-{tag}.md"
-                p_md.write_text(
-                    f"# 复盘\n{leak_text}\n\n<!-- retro:v1\n"
-                    + json.dumps(_valid_scientific_report(), ensure_ascii=False)
-                    + "\n-->\n",
-                    encoding="utf-8",
-                )
-                rc_m, out_m, _ = _run_cli_inproc(
-                    ["retro", "validate", "--file", str(p_md), "--json"], cwd=root, home=home
-                )
-                self.assertEqual(rc_m, 1, f"md {tag} should fail rc=1: {out_m}")
-                self.assertTrue(
-                    any("未脱敏本机路径" in e for e in json.loads(out_m)["errors"]),
-                    f"md {tag}: {out_m}",
-                )
-
-            ok_rep = _valid_scientific_report()
-            ok_rep["problem_framing"]["essential_problem"] = (
-                "见 https://github.com/xxn971205/xxn-lite-loop/issues/221、"
-                "src/xxn_lite_loop/retro_validate.py、./gate/tests/test_a.py、"
-                "../docs/status-json-schema.md 与 <loop_home>/methods/retro.md；"
-                "按 工程结构/校验/CI、代码/CI/QA、保持/收紧/放松、R2+/返工阻塞、50%/30%/20%、"
-                "离线固定集 A/B 及调用 /rebase 接口核对。"
+            rep = _valid_scientific_report()
+            rep["problem_framing"]["essential_problem"] = (
+                "本次交付在 Claude Code 与 Codex 混跑下，gpt-5 与 Qwen3-32B 在评审轮次上出现成本分化。"
             )
-            p_ok = root / "ok-paths-and-slashes.json"
-            p_ok.write_text(json.dumps(ok_rep, ensure_ascii=False), encoding="utf-8")
-            rc_ok, out_ok, err_ok = _run_cli_inproc(
-                ["retro", "validate", "--file", str(p_ok), "--json"], cwd=root, home=home
+            rep["baseline_comparison"]["breakdown_comparison"] = {
+                "duration_breakdown": "有效施工 1800s / 审稿返工 600s / 控制面调度活跃 120s / 外部等待 900s",
+                "cost_breakdown": "按 $3.0/1M 与输入单价 10 元/百万 token 折算，有效交付 $1.80 / 审稿返工 $0.45 / 控制面 $0.12",
+            }
+            rep["review_containment_balance"]["under_containment_signals"] = (
+                "工程结构/校验/CI、保持/收紧/放松、R2+/返工阻塞 0 轮；不应对模型讨论做词表误拦"
             )
-            self.assertEqual(rc_ok, 0, f"{out_ok}\n{err_ok}")
-            self.assertTrue(json.loads(out_ok)["ok"])
+            rep["next_experiment"]["success_criteria"] = (
+                "下 2 单对比不同模型与工具链表现（含强制指定模型/不得强制指定模型对照实验），审稿返工占比下降 >= 30%"
+            )
 
-            p_ok_md = root / "ok-paths-and-slashes.md"
-            p_ok_md.write_text(
-                "# 复盘\n有效交付/审稿返工/控制面 与 有效施工 1800s / 审稿返工 600s，"
-                "详见 https://example.com/a/b/c 及 src/xxn_lite_loop/retro_validate.py。\n\n"
+            json_path = root / "ok-model-tool-cost.json"
+            json_path.write_text(json.dumps(rep, ensure_ascii=False, indent=2), encoding="utf-8")
+            rc_j, out_j, err_j = _run_cli_inproc(
+                ["retro", "validate", "--file", str(json_path), "--json"], cwd=root, home=home
+            )
+            self.assertEqual(rc_j, 0, f"{out_j}\n{err_j}")
+            self.assertTrue(json.loads(out_j)["ok"])
+
+            rc_tj, out_tj, err_tj = _run_cli_inproc(
+                ["template", "retro", "--validate", "--file", str(json_path)], cwd=root, home=home
+            )
+            self.assertEqual(rc_tj, 0, f"{out_tj}\n{err_tj}")
+            self.assertTrue(json.loads(out_tj)["ok"])
+
+            md_path = root / "ok-model-tool-cost.md"
+            md_path.write_text(
+                "# 科学复盘\n"
+                "本次使用 Claude Code / Codex，对比了 gpt-5 与 Qwen3-32B 在输入 $5 per 1M tokens 下的成本与返工表现。\n"
+                "结论为保持/收紧/放松三档评估，详见 src/xxn_lite_loop/retro_validate.py 与 https://github.com/xxn971205/xxn-lite-loop。\n\n"
                 "<!-- retro:v1\n"
-                + json.dumps(ok_rep, ensure_ascii=False)
+                + json.dumps(rep, ensure_ascii=False, indent=2)
                 + "\n-->\n",
                 encoding="utf-8",
             )
-            rc_okm, out_okm, err_okm = _run_cli_inproc(
-                ["retro", "validate", "--file", str(p_ok_md), "--json"], cwd=root, home=home
+            rc_m, out_m, err_m = _run_cli_inproc(
+                ["retro", "validate", "--file", str(md_path), "--json"], cwd=root, home=home
             )
-            self.assertEqual(rc_okm, 0, f"{out_okm}\n{err_okm}")
-            self.assertTrue(json.loads(out_okm)["ok"])
+            self.assertEqual(rc_m, 0, f"{out_m}\n{err_m}")
+            self.assertTrue(json.loads(out_m)["ok"])
 
-    def test_te7_negated_model_binding_policy_passes_while_affirmative_and_real_bindings_fail(self) -> None:
+            rc_tm, out_tm, err_tm = _run_cli_inproc(
+                ["template", "retro", "--validate", "--file", str(md_path)], cwd=root, home=home
+            )
+            self.assertEqual(rc_tm, 0, f"{out_tm}\n{err_tm}")
+            self.assertTrue(json.loads(out_tm)["ok"])
+
+    def test_te7_core_outbound_redaction_and_validator_scope_boundary(self) -> None:
+        # 1) retro_validate.py stays a pure structural/enum leaf: no regexes, no text-hygiene wordlists, zero Decision #18 bindings
+        rv_path = SRC_DIR / "xxn_lite_loop" / "retro_validate.py"
+        rv_src = rv_path.read_text(encoding="utf-8")
+        self.assertNotIn("import re", rv_src)
+        self.assertNotIn("check_retro_text_hygiene", rv_src)
+        self.assertEqual(check_no_host_or_model_binding(rv_src, label="retro_validate.py"), [])
+
+        # 2) Existing core outbound path guards on engineering/Loop items & counterexample_summary stay intact
+        outbound_leak = _valid_scientific_report()
+        outbound_leak["items"][0]["body"] = "产物位于 /Users/alice/secret/repo/log.txt"
+        res_out = validate_retro_report(outbound_leak)
+        self.assertFalse(res_out.ok)
+        self.assertTrue(any("未脱敏本机路径" in e for e in res_out.errors), res_out.errors)
+
+        # 3) Core `loop retro redact --check` still blocks unredacted local paths before outbound publish
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             home = root / "home"
             home.mkdir()
-
-            for tag, ok_text in (
-                ("neg-bude", "复盘报告与脚本不得强制指定模型，须保持零绑定"),
-                ("neg-buying", "各阶段不应强制指定模型或硬编码价格表"),
-                ("neg-jinzhi-yanjin", "规范要求禁止固定使用模型，严禁强制指定模型"),
-                ("neg-buneng-bimian", "流程不能固定绑定模型，避免固定选用模型，切勿锁定模型为单一版本"),
-                ("neg-purpose-clause", "不得强制指定模型以防配置失效，也不应固定使用模型以免校验缺失"),
-                ("neg-parallel-qie", "不得强制指定模型且不得删除配置"),
-                ("neg-parallel-bingqie", "不得强制指定模型并且不能忽略审批"),
-                ("neg-parallel-dunhao-huo", "不得强制指定模型、硬编码价格表或跳过校验"),
-                ("neg-parallel-huo-bypass", "不得强制指定模型或绕过守门检查"),
-                ("neg-parallel-yanjin-relax", "严禁固定使用模型、禁用门禁或放宽校验"),
-                ("neg-shared-model-phrases", "不得强制指定模型或固定使用模型"),
-                ("neg-shared-pricing-then-model", "不得硬编码价格表或强制指定模型"),
-                ("neg-shared-multi-zero-binding", "严禁写入本机路径、绑定私有宿主或强制指定模型"),
-                ("neg-serial-verb-contract", "禁止强制指定模型破坏零宿主绑定契约"),
-            ):
-                rep = _valid_scientific_report()
-                rep["next_experiment"]["success_criteria"] = ok_text
-                p = root / f"ok-{tag}.json"
-                p.write_text(json.dumps(rep, ensure_ascii=False), encoding="utf-8")
-                rc, out, err = _run_cli_inproc(
-                    ["retro", "validate", "--file", str(p), "--json"], cwd=root, home=home
-                )
-                self.assertEqual(rc, 0, f"{tag} should pass rc=0: {out}\n{err}")
-                self.assertTrue(json.loads(out)["ok"])
-
-            for tag, bad_text in (
-                ("affirmative", "建议强制指定模型执行全部阶段"),
-                ("neg-then-affirmative", "复盘要求不得强制指定模型；但本阶段建议固定使用模型执行"),
-                ("neg-with-real-model", "不得强制指定模型，但实测 Qwen3-32B 更快"),
-                ("neg-other-verb", "不能漏掉强制指定模型步骤"),
-                ("double-neg-prefix", "关键阶段不得不强制指定模型"),
-                ("double-neg-prefix-shared", "不得不硬编码价格表或强制指定模型"),
-                ("neg-other-verb-shared", "不能漏掉硬编码价格表或强制指定模型"),
-                ("neg-shared-affirmative-modal", "不得硬编码价格表或建议强制指定模型"),
-            ):
-                bad = _valid_scientific_report()
-                bad["next_experiment"]["success_criteria"] = bad_text
-                p = root / f"bad-{tag}.json"
-                p.write_text(json.dumps(bad, ensure_ascii=False), encoding="utf-8")
-                rc, out, _ = _run_cli_inproc(
-                    ["retro", "validate", "--file", str(p), "--json"], cwd=root, home=home
-                )
-                self.assertEqual(rc, 1, f"{tag} should fail rc=1: {out}")
-                self.assertFalse(json.loads(out)["ok"])
-                self.assertTrue(
-                    any("决定清单第 18 条" in e or "宿主/模型" in e for e in json.loads(out)["errors"]),
-                    f"{tag}: {out}",
-                )
+            draft = root / "outbound-draft.md"
+            draft.write_text("拟提交草案，包含本机路径 /Users/alice/secret/repo/log.txt\n", encoding="utf-8")
+            rc_rd, out_rd, _ = _run_cli_inproc(
+                ["retro", "redact", "--file", str(draft), "--check", "--json"], cwd=root, home=home
+            )
+            self.assertEqual(rc_rd, 2, out_rd)
+            payload_rd = json.loads(out_rd)
+            self.assertFalse(payload_rd["ok"])
+            self.assertTrue(
+                any(v.get("rule") == "local_abs_path" for v in payload_rd["violations"]),
+                payload_rd,
+            )
 
     def test_te7_legacy_v1_report_readonly_and_retro_apply_backward_compatible(self) -> None:
         legacy_plan = {
