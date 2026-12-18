@@ -21,6 +21,7 @@ from .forge import (
     readonly_forge_guard,
 )
 from .forge_http import run_readonly_bounded
+from .http_etag_cache import readonly_etag_cache_scope
 from .pr_hydration import cleanup_obsolete_prs_for_issue, emit_obsolete_pr_warnings, hydrate_issue_prs
 from .schema import (
     CorruptedRecord,
@@ -660,7 +661,7 @@ def cmd_status(
     wl_store = _resolve_write_log(write_log, forge=forge)
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=(not as_json))
 
-    with readonly_forge_guard(forge):
+    with readonly_forge_guard(forge), readonly_etag_cache_scope():
         if as_json:
             issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
                 forge,
@@ -744,17 +745,18 @@ def cmd_next(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
-        forge,
-        config,
-        issue_ref=args.issue,
-        include_ended=False,
-        allow_ended_explicit=False,
-        write_log=write_log,
-        host_store=host_store,
-        ignore_corrupt_log=False,
-        readonly_skip_merged_prs=True,
-    )
+    with readonly_etag_cache_scope():
+        issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
+            forge,
+            config,
+            issue_ref=args.issue,
+            include_ended=False,
+            allow_ended_explicit=False,
+            write_log=write_log,
+            host_store=host_store,
+            ignore_corrupt_log=False,
+            readonly_skip_merged_prs=True,
+        )
     result = loop_next(
         issues,
         config,

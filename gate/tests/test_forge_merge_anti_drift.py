@@ -471,7 +471,7 @@ class TestStage1PrePutNormalizationAndServerDateGuard(unittest.TestCase):
                             def _gl_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
                                 if inject["active"] and cmd[:2] == ["glab", "api"]:
                                     _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
-                                    if m == "GET" and ep == "projects/g%2Fapi/merge_requests/21":
+                                    if m == "GET" and ep.split("?", 1)[0] == "projects/g%2Fapi/merge_requests/21":
                                         if fault == "eof":
                                             return subprocess.CompletedProcess(list(cmd), 1, stdout=b"", stderr=b"unexpected EOF")
                                         return subprocess.CompletedProcess(
@@ -637,7 +637,7 @@ class TestStage1PrePutNormalizationAndServerDateGuard(unittest.TestCase):
         def _gl_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             if cmd[:2] == ["glab", "api"]:
                 _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
-                if m == "GET" and ep == "projects/g%2Fapi/merge_requests/81":
+                if m == "GET" and ep.split("?", 1)[0] == "projects/g%2Fapi/merge_requests/81":
                     gl_gets["n"] += 1
                     sec = crit_sec if gl_gets["n"] == 1 else (crit_sec + 1)
                     return subprocess.CompletedProcess(
@@ -693,7 +693,7 @@ class TestStage1PrePutNormalizationAndServerDateGuard(unittest.TestCase):
         def _gl_checking_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             if cmd[:2] == ["glab", "api"]:
                 _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
-                if m == "GET" and ep == "projects/g%2Fapi/merge_requests/83":
+                if m == "GET" and ep.split("?", 1)[0] == "projects/g%2Fapi/merge_requests/83":
                     gl_retry_gets["n"] += 1
                     mr_obj = dict(gl_srv2.mrs["g/api"][83])
                     mr_obj["merge_status"] = "checking" if gl_retry_gets["n"] == 1 else "can_be_merged"
@@ -814,7 +814,7 @@ class TestStage3WrappedRereadAndAntiDriftEndToEnd(unittest.TestCase):
                         if m == "PUT" and ep.endswith("/merge"):
                             seen_put["done"] = True
                             return subprocess.CompletedProcess(list(cmd), 1, stdout=_gl_http(f"HTTP/1.1 {status_code} Err", body_obj), stderr=b"")
-                        if seen_put["done"] and m == "GET" and ep == "projects/g%2Fapi/merge_requests/40":
+                        if seen_put["done"] and m == "GET" and ep.split("?", 1)[0] == "projects/g%2Fapi/merge_requests/40":
                             raise subprocess.TimeoutExpired(list(cmd), 30.0)
                     return orig_runner(cmd, **kwargs)
 
@@ -1120,7 +1120,7 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
                 )
             if m == "GET" and ep.startswith("projects/acme%2Fdemo-repo/issues/1/notes"):
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", []), stderr=b"")
-            if m == "GET" and ep == "projects/acme%2Fdemo-repo/merge_requests/3":
+            if m == "GET" and ep.split("?", 1)[0] == "projects/acme%2Fdemo-repo/merge_requests/3":
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", mr_state["obj"]), stderr=b"")
             if m == "PUT" and ep == "projects/acme%2Fdemo-repo/merge_requests/3/merge":
                 assert hdrs.get("content-type") == "application/json"
@@ -1189,7 +1189,7 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
 
         def _race_405_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
             _, m, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
-            if m == "GET" and ep == "projects/acme%2Fdemo-repo/merge_requests/3":
+            if m == "GET" and ep.split("?", 1)[0] == "projects/acme%2Fdemo-repo/merge_requests/3":
                 get_seq["n"] += 1
                 if get_seq["n"] == 1:
                     return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", mr_open_14), stderr=b"")
@@ -1237,7 +1237,7 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
                             return subprocess.CompletedProcess(
                                 list(cmd), 1, stdout=_gl_http("HTTP/1.1 406 Not Acceptable", {"message": msg}), stderr=b""
                             )
-                        if seen_put["done"] and m == "GET" and ep == "projects/g%2Fapi/merge_requests/91":
+                        if seen_put["done"] and m == "GET" and ep.split("?", 1)[0] == "projects/g%2Fapi/merge_requests/91":
                             if has_conflicts is None:
                                 raise subprocess.TimeoutExpired(list(cmd), 30.0)
                             mr_14 = {

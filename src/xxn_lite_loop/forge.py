@@ -328,6 +328,8 @@ class MergeResult:
     baseline_tip_sha: str = ""
     merge_method: str = ""
     merged_at: str = ""
+    merge_state: str = ""
+    conflict_files: tuple[str, ...] = ()
 
 
 ClosePrStatus = Literal["closed", "already_closed", "already_merged", "not_found"]
@@ -458,6 +460,15 @@ class Forge(Protocol):
         base_branch: str,
         title: str,
         body: str = "",
+    ) -> dict[str, Any]: ...
+
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
     ) -> dict[str, Any]: ...
 
     def merge_mainline_pr(
