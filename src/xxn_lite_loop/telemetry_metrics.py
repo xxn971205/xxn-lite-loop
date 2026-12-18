@@ -371,7 +371,6 @@ def _resolve_r1_split_dt(
     att: Any,
     b_dt: datetime | None,
     att_end_dt: datetime | None,
-    spans: Sequence[tuple[datetime, datetime]] | None,
 ) -> datetime | None:
     """Return a provable R1 review boundary timestamp for splitting a single mixed attempt, or None."""
     r1_dts: list[datetime] = []
@@ -394,14 +393,15 @@ def _resolve_r1_split_dt(
     split_dt = max(r1_dts)
     if b_dt is not None and split_dt < b_dt:
         return None
-    has_later_bound = False
-    if att_end_dt is not None and split_dt < att_end_dt:
-        has_later_bound = True
-    if any(r2 > split_dt for r2 in r2_dts):
-        has_later_bound = True
-    if spans and any(e > split_dt for _, e in spans):
-        has_later_bound = True
-    return split_dt if has_later_bound else None
+    rcpt_dt = parse_iso_dt_tz(att.receipt.get("at")) if getattr(att, "receipt", None) else None
+    later_bounds = [*r2_dts]
+    if rcpt_dt is not None:
+        later_bounds.append(rcpt_dt)
+    if att_end_dt is not None:
+        later_bounds.append(att_end_dt)
+    if not later_bounds or any(split_dt >= bound for bound in later_bounds):
+        return None
+    return split_dt
 
 
 def _split_intervals_at(
@@ -680,7 +680,7 @@ def compute_issue_telemetry(
                 mixed_unit_brief_count += 1
                 if sess_entry is not None:
                     mixed_entries.append(sess_entry)
-                split_dt = _resolve_r1_split_dt(att, b_dt, att_end_dt, spans)
+                split_dt = _resolve_r1_split_dt(att, b_dt, att_end_dt)
                 effective_span_expected += 1
                 rework_span_expected += 1
                 effective_ledger_expected += 1
@@ -844,9 +844,13 @@ def compute_issue_telemetry(
         by_role[role] = _summarize_role_cost(r_entries, force_unavailable=r_overflow)
     ctrl_bucket["by_role"] = by_role
 
-    all_entries = [*effective_entries, *rework_entries, *mixed_entries, *mgmt_entries]
+    unit_entries = [*effective_entries, *rework_entries, *mixed_entries]
+    unit_session_count = effective_unit_brief_count + rework_unit_brief_count + mixed_unit_brief_count
+    unit_total_bucket = _summarize_cost_bucket(unit_session_count, unit_entries)
+
+    all_entries = [*unit_entries, *mgmt_entries]
     total_bucket = _summarize_cost_bucket(
-        effective_unit_brief_count + rework_unit_brief_count + mixed_unit_brief_count + len(mgmt_entries),
+        unit_session_count + len(mgmt_entries),
         all_entries,
         force_unavailable=mgmt_has_shared_overflow,
     )
@@ -858,6 +862,7 @@ def compute_issue_telemetry(
             "控制面": ctrl_bucket,
             "total": total_bucket,
         },
+        "unit_cost_total": unit_total_bucket,
         "duration_breakdown": {
             "有效施工": {
                 "seconds": eff_seconds,
@@ -905,14 +910,56 @@ def _combine_disjoint_cost_buckets(buckets: Sequence[Mapping[str, Any]]) -> dict
     return _aggregate_cost_bucket(buckets)
 
 
+def _derive_unit_cost_bucket(breakdown: Mapping[str, Any]) -> dict[str, Any]:
+    """Derive a non-double-counted per-issue unit cost bucket when `unit_cost_total` was not supplied."""
+    eff_b = breakdown.get("有效交付") if isinstance(breakdown.get("有效交付"), Mapping) else {}
+    rew_b = breakdown.get("审稿返工") if isinstance(breakdown.get("审稿返工"), Mapping) else {}
+    ctrl_b = breakdown.get("控制面") if isinstance(breakdown.get("控制面"), Mapping) else {}
+    tot_b = breakdown.get("total") if isinstance(breakdown.get("total"), Mapping) else {}
+
+    eff_s = int(eff_b.get("sessions", 0))
+    rew_s = int(rew_b.get("sessions", 0))
+    ctrl_s = int(ctrl_b.get("sessions", 0))
+    tot_s = int(tot_b.get("sessions", 0))
+
+    if ctrl_s == 0 and tot_b:
+        return dict(tot_b)
+    if eff_s + rew_s + ctrl_s == tot_s:
+        return _combine_disjoint_cost_buckets([eff_b, rew_b])
+
+    unit_sessions = max(0, tot_s - ctrl_s)
+    unit_covered = max(0, int(tot_b.get("covered_sessions", 0)) - int(ctrl_b.get("covered_sessions", 0)))
+    return {
+        "sessions": unit_sessions,
+        "covered_sessions": unit_covered,
+        "child_sessions_count": NOT_PROVIDED,
+        "turns": NOT_PROVIDED,
+        "input_tokens": NOT_PROVIDED,
+        "cache_read_tokens": NOT_PROVIDED,
+        "cache_write_tokens": NOT_PROVIDED,
+        "output_tokens": NOT_PROVIDED,
+        "reasoning_tokens": NOT_PROVIDED,
+        "total_tokens": NOT_PROVIDED,
+        "cost_usd": NOT_PROVIDED,
+    }
+
+
 def aggregate_cost_breakdowns(
     breakdowns: Sequence[Mapping[str, Any] | None],
     *,
     host_snapshot: HostSessionSnapshot | None = None,
     issue_refs: Sequence[str] | None = None,
+    unit_totals: Sequence[Mapping[str, Any] | None] | None = None,
 ) -> dict[str, Any]:
     """Pool 3-bucket `cost_breakdown` dicts across multiple issues with management-session deduplication."""
-    valid = [b for b in breakdowns if isinstance(b, Mapping)]
+    valid_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any] | None]] = []
+    for idx, b in enumerate(breakdowns):
+        if not isinstance(b, Mapping):
+            continue
+        u_tot = unit_totals[idx] if (unit_totals is not None and idx < len(unit_totals)) else None
+        valid_pairs.append((b, u_tot if isinstance(u_tot, Mapping) else None))
+
+    valid = [b for b, _ in valid_pairs]
     eff = _aggregate_cost_bucket([b["有效交付"] for b in valid if isinstance(b.get("有效交付"), Mapping)])
     rew = _aggregate_cost_bucket([b["审稿返工"] for b in valid if isinstance(b.get("审稿返工"), Mapping)])
     ctrl_list = [b["控制面"] for b in valid if isinstance(b.get("控制面"), Mapping)]
@@ -934,7 +981,12 @@ def aggregate_cost_breakdowns(
             )
             by_role[role] = _summarize_role_cost(r_entries, force_unavailable=r_overflow)
         ctrl["by_role"] = by_role
-        total = _combine_disjoint_cost_buckets([eff, rew, ctrl])
+        unit_buckets = [
+            u_tot if u_tot is not None else _derive_unit_cost_bucket(b)
+            for b, u_tot in valid_pairs
+        ]
+        unit_pool = _aggregate_cost_bucket(unit_buckets)
+        total = _combine_disjoint_cost_buckets([unit_pool, ctrl])
     else:
         ctrl = _aggregate_cost_bucket(ctrl_list)
         by_role = {}

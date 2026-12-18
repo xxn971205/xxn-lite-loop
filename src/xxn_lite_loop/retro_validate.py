@@ -45,8 +45,9 @@ SCIENTIFIC_RETRO_SECTIONS: tuple[str, ...] = (
     "next_experiment",
 )
 
-_STOP = r"\s\"'`<>)\]}*，。；：、"
+_STOP = r"\s\"'`<>)\]}*，。；：、）】》”’"
 _POSIX_SEP = r"(?:\\/|/)"
+_POSIX_SEG = rf"[^{_STOP}/\\]+"
 _ANY_SEP = r"(?:\\\\|\\/|\\|/)"
 _POSIX_LOCAL_ROOTS = (
     "Users|home|root|opt|var|etc|tmp|private|Volumes|mnt|srv|usr|"
@@ -60,6 +61,15 @@ _EXTRA_LOCAL_ABS_PATH_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         rf"(?<![A-Za-z0-9._/\-])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}(?:{_POSIX_LOCAL_ROOTS}){_POSIX_SEP}[^{_STOP}]+",
         re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<![A-Za-z0-9._/\-+~%>}}\])\u4e00-\u9fff])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}{_POSIX_SEG}{_POSIX_SEP}{_POSIX_SEG}(?:{_POSIX_SEP}{_POSIX_SEG})*",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"(?<=[\u4e00-\u9fff])(?:file:{_POSIX_SEP}{_POSIX_SEP})?{_POSIX_SEP}[a-z._][A-Za-z0-9._-]*{_POSIX_SEP}"
+        rf"(?:[A-Za-z0-9._-]+{_POSIX_SEP}[A-Za-z0-9._-]+(?:{_POSIX_SEP}[A-Za-z0-9._-]+)*|[A-Za-z0-9._-]+\.[a-z][a-z0-9]{{0,7}})"
+        rf"(?![A-Za-z0-9._/\-])",
     ),
     re.compile(
         rf"(?<![A-Za-z0-9._/\-])~{_POSIX_SEP}[^{_STOP}]+",
@@ -81,17 +91,24 @@ _PRICING_TABLE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_EXTRA_MODEL_BINDING_RE = re.compile(
+_EXTRA_MODEL_TOKEN_RE = re.compile(
     r"(?:"
     r"\bqwen(?:\d+(?:\.\d+)?(?:[-_ ]?[a-z0-9.]+)*)?\b|"
     r"\bllama[-_ ]?\d+(?:\.\d+)?(?:[-_ ]?[a-z0-9.]+)?\b|"
     r"\b(?:mistral|mixtral)(?:[-_ ]?\d+(?:\.\d+)?[a-z]?)?\b|"
     r"\b(?:grok|glm|yi|internlm|baichuan|minimax)[-_ ]?\d+(?:\.\d+)?(?:[-_ ]?[a-z0-9.]+)?\b|"
     r"\b(?:kimi[-_ ]?k\d+|doubao[-_ ]?(?:pro|lite|\d+(?:\.\d+)?)|seed[-_ ]?\d+\.\d+)\b|"
-    r"\b(?:pin_model|fixed_model|hardcoded_model)\b|"
-    r"(?<![不禁止零无非])(?:模型固定使用|固定使用模型|强制指定模型|固定绑定模型|固定选用模型|锁定模型为|切换至指定模型)"
+    r"\b(?:pin_model|fixed_model|hardcoded_model)\b"
     r")",
     re.IGNORECASE,
+)
+
+_FIXED_MODEL_PHRASE_RE = re.compile(
+    r"(?:模型固定使用|固定使用模型|强制指定模型|固定绑定模型|固定选用模型|锁定模型为|切换至指定模型)"
+)
+
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:不应该|不应当|不允许|不得|不应|不能|不要|不可|禁止|严禁|绝不|决不|切勿|切忌|避免|杜绝|不|禁|零|无|非|勿)(?:再|将|把)?\s*$"
 )
 
 
@@ -147,6 +164,13 @@ def _find_extra_local_abs_paths(text: str) -> list[str]:
     return found
 
 
+def _find_unnegated_model_binding_phrase(text: str) -> str | None:
+    for m in _FIXED_MODEL_PHRASE_RE.finditer(text):
+        if _NEGATION_PREFIX_RE.search(text[:m.start()]) is None:
+            return m.group(0)
+    return None
+
+
 def check_retro_text_hygiene(text: str, *, label: str = "") -> list[str]:
     """Check one text value against local machine path leaks and Decision #18 host/model/pricing bindings."""
     if not isinstance(text, str) or not text:
@@ -158,9 +182,12 @@ def check_retro_text_hygiene(text: str, *, label: str = "") -> list[str]:
         errs.append(f"{prefix}包含未脱敏本机路径（{leaks[0]}）")
     binding_errs = check_no_host_or_model_binding(text, label=label)
     errs.extend(binding_errs)
-    m_model = _EXTRA_MODEL_BINDING_RE.search(text)
+    m_model = _EXTRA_MODEL_TOKEN_RE.search(text)
     if m_model:
         errs.append(f"{prefix}禁止写入固定模型绑定（命中 {m_model.group(0)!r}，决定清单第 18 条）")
+    bad_phrase = _find_unnegated_model_binding_phrase(text)
+    if bad_phrase:
+        errs.append(f"{prefix}禁止写入固定模型绑定（命中 {bad_phrase!r}，决定清单第 18 条）")
     m_price = _PRICING_TABLE_RE.search(text)
     if m_price:
         errs.append(f"{prefix}禁止写入模型/Token 价格表绑定（命中 {m_price.group(0)!r}，决定清单第 18 条）")

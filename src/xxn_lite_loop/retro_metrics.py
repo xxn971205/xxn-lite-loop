@@ -1182,6 +1182,7 @@ def collect_issue_retro_metrics(
         duration_bottlenecks["duration_breakdown"] = telemetry["duration_breakdown"]
         cost_efficiency = _collect_cost_efficiency(folded, host_snapshot, forge=forge)
         cost_efficiency["cost_breakdown"] = telemetry["cost_breakdown"]
+        cost_efficiency["unit_cost_total"] = telemetry["unit_cost_total"]
         review_containment_balance = _collect_review_containment_balance(
             folded, quality_defects, cost_breakdown=telemetry["cost_breakdown"]
         )
@@ -1281,6 +1282,7 @@ def aggregate_retro_metrics(
         [c.get("cost_breakdown") for c in c_list],
         host_snapshot=resolved_snap,
         issue_refs=issue_refs,
+        unit_totals=[c.get("unit_cost_total") for c in c_list],
     )
     agg_duration_breakdown = aggregate_duration_breakdowns(
         [d.get("duration_breakdown") for d in d_list],
