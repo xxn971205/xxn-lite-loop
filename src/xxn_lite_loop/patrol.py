@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ from .engine import (
     running_session_stop_reason,
 )
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
+from .http_etag_cache import readonly_etag_cache_scope
 from .patrol_probe import probe_zero_token_patrol_capability, summarize_patrol_capability
 from .patrol_runtime import (
     PatrolRuntimeStore,
@@ -398,6 +400,21 @@ def cmd_patrol(
             args, forge, config, cwd=cwd, wl_store=wl_store, hstore=hstore, dry_run=dry_run
         )
 
+    with (readonly_etag_cache_scope(persist_writes=False) if dry_run else contextlib.nullcontext()):
+        return _cmd_patrol_scan(args, forge, config, cwd=cwd, owner=owner, dry_run=dry_run, hstore=hstore, wl_store=wl_store)
+
+
+def _cmd_patrol_scan(
+    args: argparse.Namespace,
+    forge: Any,
+    config: dict[str, Any],
+    *,
+    cwd: str,
+    owner: str,
+    dry_run: bool,
+    hstore: Any,
+    wl_store: WriteLogStore,
+) -> int:
     fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
     runtime_store = PatrolRuntimeStore(fallback_dir=fb_dir)
     rt_all = runtime_store.load_all()

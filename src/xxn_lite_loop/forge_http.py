@@ -20,6 +20,18 @@ from .forge import (
     ForgeAuthError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, is_valid_git_branch_name,
 )
+from .http_etag_cache import (
+    CachedHttpEntry,
+    ReadonlyEtagCacheScope,
+    build_etag_cache_key,
+    bypass_etag_cache_scope,
+    canonicalize_full_url,
+    compute_identity_fingerprint,
+    current_etag_cache_scope,
+    extract_effective_per_page,
+    extract_headers_subset,
+    extract_repo_slug_from_endpoint,
+)
 
 PlatformKind = Literal["github", "gitlab"]
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[bytes]]
@@ -75,6 +87,9 @@ class HttpApiResponse:
     stderr: str
     timed_out: bool = False
     cli_not_found: bool = False
+    raw_body_bytes: bytes | None = None
+    from_etag_cache: bool = False
+    etag_cache_key: str | None = None
 
 
 def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
@@ -89,6 +104,60 @@ def redact_secrets(text: str, extra_secrets: Sequence[str] = ()) -> str:
     return out
 
 
+def _parse_header_block_lines(lines: Sequence[str]) -> tuple[int | None, dict[str, str]]:
+    match = _STATUS_LINE_RE.match(lines[0].strip()) if lines else None
+    if not match:
+        return None, {}
+    code = int(match.group(1))
+    headers: dict[str, str] = {}
+    for line in lines[1:]:
+        if ":" in line:
+            k, v = line.split(":", 1)
+            k_low, val = k.strip().lower(), v.strip()
+            headers[k_low] = f"{headers[k_low]}, {val}" if (k_low == "link" and k_low in headers and val) else val
+    return code, headers
+
+
+def parse_include_stdout_bytes(raw_stdout: bytes | str) -> tuple[int | None, dict[str, str], bytes, str]:
+    """Parse `gh/glab api -i` stdout preserving exact raw body bytes for lossless ETag caching."""
+    if isinstance(raw_stdout, str):
+        code, headers, body_text = parse_include_stdout(raw_stdout)
+        return code, headers, body_text.encode("utf-8"), body_text
+    if not raw_stdout:
+        return None, {}, b"", ""
+    blob = raw_stdout.lstrip()
+    if not blob.startswith(b"HTTP/"):
+        decoded = _decode(raw_stdout)
+        return None, {}, raw_stdout, decoded
+    while True:
+        idx_crlf, idx_lf = blob.find(b"\r\n\r\n"), blob.find(b"\n\n")
+        if idx_crlf == -1 and idx_lf == -1:
+            head_text = blob.decode("latin-1", errors="replace")
+            lines = [ln for ln in head_text.splitlines() if ln.strip()]
+            code, headers = _parse_header_block_lines(lines)
+            if code == 304 and all(":" in ln for ln in lines[1:]):
+                return 304, headers, b"", ""
+            decoded = _decode(raw_stdout)
+            return None, {}, raw_stdout, decoded
+        if idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf):
+            head_bytes, rest_bytes = blob[:idx_crlf], blob[idx_crlf + 4 :]
+        else:
+            head_bytes, rest_bytes = blob[:idx_lf], blob[idx_lf + 2 :]
+        lines = head_bytes.decode("latin-1", errors="replace").splitlines()
+        code, headers = _parse_header_block_lines(lines)
+        if code is None:
+            decoded = _decode(raw_stdout)
+            return None, {}, raw_stdout, decoded
+        rest_l = rest_bytes.lstrip()
+        if (code == 100 or 300 <= code < 400) and rest_l.startswith(b"HTTP/"):
+            first_nl = rest_l.find(b"\n")
+            first_line = (rest_l[:first_nl] if first_nl != -1 else rest_l).decode("latin-1", errors="replace").strip()
+            if _STATUS_LINE_RE.match(first_line):
+                blob = rest_l
+                continue
+        return code, headers, rest_bytes, _decode(rest_bytes)
+
+
 def parse_include_stdout(raw_stdout: str) -> tuple[int | None, dict[str, str], str]:
     """Parse `gh/glab api -i` stdout, stripping chained 100/3xx headers and merging duplicate Link headers."""
     text = raw_stdout.lstrip() if raw_stdout else ""
@@ -97,23 +166,20 @@ def parse_include_stdout(raw_stdout: str) -> tuple[int | None, dict[str, str], s
     while True:
         idx_crlf, idx_lf = text.find("\r\n\r\n"), text.find("\n\n")
         if idx_crlf == -1 and idx_lf == -1:
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            code, headers = _parse_header_block_lines(lines)
+            if code == 304 and all(":" in ln for ln in lines[1:]):
+                return 304, headers, ""
             return None, {}, raw_stdout
         head, rest = (text[:idx_crlf], text[idx_crlf + 4 :]) if (idx_crlf != -1 and (idx_lf == -1 or idx_crlf < idx_lf)) else (text[:idx_lf], text[idx_lf + 2 :])
         lines = head.splitlines()
-        match = _STATUS_LINE_RE.match(lines[0].strip()) if lines else None
-        if not match:
+        code, headers = _parse_header_block_lines(lines)
+        if code is None:
             return None, {}, raw_stdout
-        code = int(match.group(1))
         rest_l = rest.lstrip()
         if (code == 100 or 300 <= code < 400) and _STATUS_LINE_RE.match(rest_l):
             text = rest_l
             continue
-        headers: dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                k_low, val = k.strip().lower(), v.strip()
-                headers[k_low] = f"{headers[k_low]}, {val}" if (k_low == "link" and k_low in headers and val) else val
         return code, headers, rest
 
 
@@ -458,6 +524,9 @@ class CliHttpClient:
             raise ValueError("host must be non-empty")
         self.pinned_token, self.timeout, self._runner, self._base_env, self.scheme = pinned_token, float(timeout), (runner or subprocess.run), (dict(base_env) if base_env is not None else None), scheme
         self._retry_sleep: Callable[[float], None] = retry_sleep if retry_sleep is not None else time.sleep
+        self._cli_token_lock = threading.Lock()
+        self._cli_token_resolved: bool = False
+        self._cli_token_cached: str | None = None
 
     @property
     def expected_api_host(self) -> str:
@@ -544,17 +613,102 @@ class CliHttpClient:
         except subprocess.TimeoutExpired as exc:
             msg = _decode(exc.stderr).strip() or f"timed out after {eff_timeout}s"
             return HttpApiResponse(None, {}, "", None, -1, redact_secrets(msg, secrets), timed_out=True)
-        status, resp_headers, body_text = parse_include_stdout(_decode(proc.stdout))
-        return HttpApiResponse(status, resp_headers, body_text, parse_json_safe(body_text), int(proc.returncode), redact_secrets(_decode(proc.stderr), secrets))
+        status, resp_headers, raw_body_bytes, body_text = parse_include_stdout_bytes(proc.stdout)
+        return HttpApiResponse(
+            status,
+            resp_headers,
+            body_text,
+            parse_json_safe(body_text),
+            int(proc.returncode),
+            redact_secrets(_decode(proc.stderr), secrets),
+            raw_body_bytes=raw_body_bytes,
+        )
 
-    def request(
-        self, method: str, endpoint: str, *, json_body: Any | None = None,
-        headers: Mapping[str, str] | None = None, timeout: float | None = None,
+    def _resolve_env_token_only(self) -> str | None:
+        src_env = self._base_env if self._base_env is not None else os.environ
+        if self.platform == "github":
+            keys = ("GH_TOKEN", "GITHUB_TOKEN") if self.host.lower() == "github.com" else ("GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
+        else:
+            keys = ("GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN")
+        for key in keys:
+            val = (src_env.get(key) or "").strip()
+            if val:
+                return val
+        return None
+
+    def _resolve_cache_identity_fingerprint(self, pinned_token_override: Any = _USE_CLIENT_TOKEN) -> str | None:
+        token = self._resolve_token_snapshot(pinned_token_override)
+        if not token:
+            token = self._resolve_env_token_only()
+        if not token:
+            with self._cli_token_lock:
+                if not self._cli_token_resolved:
+                    self._cli_token_cached = self.resolve_pinned_token(
+                        self.platform,
+                        self.host,
+                        runner=self._runner,
+                        env=self._base_env,
+                        timeout=min(self.timeout, 10.0),
+                    )
+                    self._cli_token_resolved = True
+                token = self._cli_token_cached
+        return compute_identity_fingerprint(token)
+
+    def _resolve_etag_cache_target(
+        self,
+        endpoint: str,
+        *,
+        pinned_token_override: Any = _USE_CLIENT_TOKEN,
+    ) -> tuple[ReadonlyEtagCacheScope, str] | None:
+        scope = current_etag_cache_scope()
+        if scope is None:
+            return None
+        repo_slug = extract_repo_slug_from_endpoint(self.platform, endpoint)
+        if repo_slug is None:
+            return None
+        identity_fp = self._resolve_cache_identity_fingerprint(pinned_token_override)
+        if identity_fp is None:
+            return None
+        canon_url = canonicalize_full_url(self.platform, self.scheme, self.expected_api_host, endpoint)
+        cache_key = build_etag_cache_key(
+            platform=self.platform,
+            normalized_host=self.host,
+            identity_fingerprint=identity_fp,
+            repo_slug=repo_slug,
+            canonical_full_url=canon_url,
+        )
+        return scope, cache_key
+
+    def _entry_is_full_tail_page(self, endpoint: str, entry: CachedHttpEntry) -> bool:
+        """Return True iff `entry` is a cached terminal page at/above page capacity (must skip If-None-Match)."""
+        if entry.list_len is None:
+            return False
+        eff_per_page = extract_effective_per_page(self.platform, endpoint)
+        if entry.list_len < eff_per_page:
+            return False
+        link_val = entry.headers_subset.get("link", "")
+        if link_val:
+            try:
+                if _parse_link_next_url(link_val) is not None:
+                    return False
+            except ForgeError:
+                return True
+        if self.platform == "gitlab" and entry.headers_subset.get("x-next-page", "").strip():
+            return False
+        return True
+
+    def _run_raw_request(
+        self,
+        method_upper: str,
+        endpoint: str,
+        *,
+        json_body: Any | None = None,
+        headers: Mapping[str, str] | None = None,
+        timeout: float | None = None,
         before_retry: Callable[[], Any] | None = None,
         pinned_token_override: Any = _USE_CLIENT_TOKEN,
     ) -> HttpApiResponse:
         exe = "gh" if self.platform == "github" else "glab"
-        method_upper = method.upper()
         cmd = [exe, "api", "-i", "--hostname", self.host, "-X", method_upper]
         req_headers = dict(headers or {})
         if json_body is not None and not any(k.lower() == "content-type" for k in req_headers):
@@ -584,6 +738,117 @@ class CliHttpClient:
             )
         return resp
 
+    def _update_cache_from_response(
+        self,
+        scope: ReadonlyEtagCacheScope,
+        cache_key: str,
+        resp: HttpApiResponse,
+    ) -> None:
+        if resp.timed_out or resp.cli_not_found or resp.status != 200 or resp.returncode != 0:
+            return
+        resp_etag = _hdr(resp.headers, "etag").strip()
+        if not resp_etag or resp.body_json is None:
+            scope.evict(cache_key)
+            return
+        raw_bytes = resp.raw_body_bytes if resp.raw_body_bytes is not None else resp.body_text.encode("utf-8")
+        list_len = len(resp.body_json) if isinstance(resp.body_json, list) else None
+        scope.put(
+            cache_key,
+            CachedHttpEntry(
+                etag=resp_etag,
+                raw_bytes=raw_bytes,
+                headers_subset=extract_headers_subset(resp.headers),
+                list_len=list_len,
+            ),
+        )
+
+    def request(
+        self, method: str, endpoint: str, *, json_body: Any | None = None,
+        headers: Mapping[str, str] | None = None, timeout: float | None = None,
+        before_retry: Callable[[], Any] | None = None,
+        pinned_token_override: Any = _USE_CLIENT_TOKEN,
+        skip_if_none_match: bool = False,
+    ) -> HttpApiResponse:
+        method_upper = method.upper()
+        req_headers = dict(headers or {})
+        has_caller_cond = any(k.lower() in {"if-none-match", "if-modified-since"} for k in req_headers)
+        cache_target = (
+            self._resolve_etag_cache_target(endpoint, pinned_token_override=pinned_token_override)
+            if (method_upper == "GET" and json_body is None and not has_caller_cond)
+            else None
+        )
+        if cache_target is None:
+            return self._run_raw_request(
+                method_upper,
+                endpoint,
+                json_body=json_body,
+                headers=req_headers,
+                timeout=timeout,
+                before_retry=before_retry,
+                pinned_token_override=pinned_token_override,
+            )
+
+        scope, cache_key = cache_target
+        cached = None if skip_if_none_match else scope.get(cache_key)
+        send_headers = dict(req_headers)
+        if cached is not None:
+            send_headers["If-None-Match"] = cached.etag
+        resp = self._run_raw_request(
+            method_upper,
+            endpoint,
+            json_body=None,
+            headers=send_headers,
+            timeout=timeout,
+            before_retry=before_retry,
+            pinned_token_override=pinned_token_override,
+        )
+
+        if cached is not None and not resp.timed_out and not resp.cli_not_found and resp.status == 304:
+            try:
+                restored_text = cached.raw_bytes.decode("utf-8")
+            except UnicodeDecodeError:
+                scope.evict(cache_key)
+                fresh = self._run_raw_request(
+                    method_upper,
+                    endpoint,
+                    json_body=None,
+                    headers=req_headers,
+                    timeout=timeout,
+                    before_retry=before_retry,
+                    pinned_token_override=pinned_token_override,
+                )
+                self._update_cache_from_response(scope, cache_key, fresh)
+                return fresh
+            merged_headers = dict(cached.headers_subset)
+            for k, v in resp.headers.items():
+                if v:
+                    merged_headers[k.lower()] = v
+            new_etag = _hdr(resp.headers, "etag").strip()
+            if new_etag and new_etag != cached.etag:
+                scope.put(
+                    cache_key,
+                    CachedHttpEntry(
+                        etag=new_etag,
+                        raw_bytes=cached.raw_bytes,
+                        headers_subset=extract_headers_subset(merged_headers),
+                        list_len=cached.list_len,
+                    ),
+                )
+            return HttpApiResponse(
+                status=200,
+                headers=merged_headers,
+                body_text=restored_text,
+                body_json=parse_json_safe(restored_text),
+                returncode=0,
+                stderr="",
+                raw_body_bytes=cached.raw_bytes,
+                from_etag_cache=True,
+                etag_cache_key=cache_key,
+            )
+
+        self._update_cache_from_response(scope, cache_key, resp)
+        return resp
+
     def get_json(
         self, endpoint: str, *, headers: Mapping[str, str] | None = None,
         timeout: float | None = None, pinned_token_override: Any = _USE_CLIENT_TOKEN,
@@ -593,6 +858,15 @@ class CliHttpClient:
             "GET", endpoint, headers=headers, timeout=timeout,
             pinned_token_override=pinned_token_override,
         )
+        if resp.from_etag_cache and resp.body_json is None:
+            scope = current_etag_cache_scope()
+            if scope is not None and resp.etag_cache_key:
+                scope.evict(resp.etag_cache_key)
+            with bypass_etag_cache_scope():
+                resp = self.request(
+                    "GET", endpoint, headers=headers, timeout=timeout,
+                    pinned_token_override=pinned_token_override,
+                )
         if resp.status is None or not (200 <= resp.status < 300):
             raise classify_http_error(self.platform, resp, secrets=secrets)
         if resp.returncode != 0:
@@ -602,11 +876,54 @@ class CliHttpClient:
         return resp.body_json
 
     def paginate_list(self, endpoint: str, *, headers: Mapping[str, str] | None = None, max_pages: int = DEFAULT_MAX_PAGES, timeout: float | None = None) -> list[Any]:
-        return paginate_json_list(
-            lambda ep: self.request("GET", ep, headers=headers, timeout=timeout),
-            platform=self.platform, endpoint=endpoint, expected_api_host=self.expected_api_host,
-            expected_scheme=self.scheme, max_pages=max_pages, secrets=self._secrets(),
-        )
+        scope = current_etag_cache_scope()
+        if scope is None:
+            return paginate_json_list(
+                lambda ep: self.request("GET", ep, headers=headers, timeout=timeout),
+                platform=self.platform, endpoint=endpoint, expected_api_host=self.expected_api_host,
+                expected_scheme=self.scheme, max_pages=max_pages, secrets=self._secrets(),
+            )
+        touched_keys: list[str] = []
+        used_cache = False
+        prev_page_cached = False
+        page_index = 0
+
+        def _fetch_page(ep: str) -> HttpApiResponse:
+            nonlocal used_cache, prev_page_cached, page_index
+            page_index += 1
+            skip_cond = False
+            target = self._resolve_etag_cache_target(ep)
+            if target is not None:
+                _, ckey = target
+                touched_keys.append(ckey)
+                existing = scope.get(ckey)
+                if existing is not None and self._entry_is_full_tail_page(ep, existing):
+                    skip_cond = True
+            resp = self.request("GET", ep, headers=headers, timeout=timeout, skip_if_none_match=skip_cond)
+            if resp.from_etag_cache:
+                used_cache = True
+            if page_index > 1 and prev_page_cached and resp.status == 200 and resp.returncode == 0 and isinstance(resp.body_json, list) and len(resp.body_json) == 0:
+                raise ForgeError("cached pagination next link pointed to an empty trailing page", code="etag_pagination_mismatch", retryable=False)
+            prev_page_cached = resp.from_etag_cache
+            return resp
+
+        try:
+            return paginate_json_list(
+                _fetch_page,
+                platform=self.platform, endpoint=endpoint, expected_api_host=self.expected_api_host,
+                expected_scheme=self.scheme, max_pages=max_pages, secrets=self._secrets(),
+            )
+        except ForgeError:
+            if not used_cache:
+                raise
+            for ckey in dict.fromkeys(touched_keys):
+                scope.evict(ckey)
+            with bypass_etag_cache_scope():
+                return paginate_json_list(
+                    lambda ep: self.request("GET", ep, headers=headers, timeout=timeout),
+                    platform=self.platform, endpoint=endpoint, expected_api_host=self.expected_api_host,
+                    expected_scheme=self.scheme, max_pages=max_pages, secrets=self._secrets(),
+                )
 
     def write_json(
         self, method: str, endpoint: str, *, json_body: Any | None = None,
