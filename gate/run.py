@@ -649,7 +649,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--unit-jobs",
         type=int,
         default=None,
-        help="Worker process count for the unit lane (1..4; default: LOOP_UNIT_JOBS or min(4, cpu_count))",
+        help="Worker process count for the unit lane (1..8; default: LOOP_UNIT_JOBS or CPU count capped at 8 locally and 4 in CI)",
     )
     parser.add_argument(
         "--cold-spawn",

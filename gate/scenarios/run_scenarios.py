@@ -30,6 +30,7 @@ import threading
 import time
 import traceback
 from collections.abc import Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,8 @@ from gate.cli_worker import (
     is_cold_spawn_enabled,
     resolve_max_calls,
 )
+from gate.scenarios.shard_runner import ScenarioResult, run_shards
+from gate.unit_runner import resolve_jobs
 from xxn_lite_loop.claim_marker import inspect_linked_worktree
 from xxn_lite_loop.config_layers import resolve_layered_config
 from xxn_lite_loop.engine import fold_issue, is_merge_unit
@@ -3761,6 +3764,8 @@ def main(argv: list[str] | None = None) -> int:
         nargs="*",
         help="Optional scenario IDs to run (e.g. S1 R5-P2).",
     )
+    parser.add_argument("--jobs", type=int, help="Scenario processes (1..8, default LOOP_SCENARIO_JOBS or CPU count capped at 8 locally and 4 in CI)")
+    parser.add_argument("--shard-result", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     cold_spawn = is_cold_spawn_enabled(args.cold_spawn)
     max_calls = None
@@ -3772,6 +3777,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         budget_scale = resolve_budget_scale(cold_spawn=cold_spawn)
+        args.jobs = resolve_jobs(args.jobs, "LOOP_SCENARIO_JOBS", "--jobs")
     except ValueError as exc:
         parser.error(str(exc))
 
@@ -3805,51 +3811,34 @@ def _run_selected(args: argparse.Namespace, cold_spawn: bool, max_calls: int | N
         non_core=args.non_core,
         filters=args.filters,
     )
-    passed = 0
-    blocked = 0
-    failed = 0
-    inv_violations: list[tuple[str, str, str, str]] = []
-    timings: list[tuple[float, str, int]] = []
-    with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
-        # Pre-warm persistent worker once outside scenario timers & rotation quota so S1 never absorbs cold startup tax.
-        if not cold_spawn and all_scenarios:
-            worker.warmup(timeout=30.0)
-        for sid, desc, fn in all_scenarios:
-            with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_", ignore_cleanup_errors=True) as td:
-                h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
-                try:
-                    elapsed_ms, cli_calls, warn = run_scenario_with_budget(
-                        sid, fn, h, worker=worker, budget_scale=budget_scale, cold_spawn=cold_spawn
-                    )
-                    timings.append((elapsed_ms, sid, cli_calls))
-                    print(f"[PASS] {sid}: {desc}")
-                    if warn:
-                        print(warn)
-                        if os.environ.get("GITHUB_ACTIONS") == "true":
-                            print(f"::warning title=Slow Scenario ({sid})::{warn}")
-                    passed += 1
-                except BlockedDocError as exc:
-                    print(f"[BLOCKED-DOC] {sid}: {desc}")
-                    print(f"              {exc}")
-                    blocked += 1
-                except CheckerViolation as exc:
-                    print(f"[FAIL] {sid}: {desc}")
-                    print(f"       CheckerViolation: {exc}")
-                    inv_violations.append((sid, "CHECKER", "", str(exc)))
-                    failed += 1
-                except Exception as exc:
-                    if type(exc).__name__ == "BlockedDocError":
-                        print(f"[BLOCKED-DOC] {sid}: {desc}")
-                        print(f"              {exc}")
-                        blocked += 1
-                        continue
-                    print(f"[FAIL] {sid}: {desc}")
-                    detail = str(exc).strip()
-                    if not detail:
-                        frame = traceback.extract_tb(exc.__traceback__)[-1]
-                        detail = f"{Path(frame.filename).name}:{frame.lineno} {frame.line}"
-                    print(f"       {type(exc).__name__}: {detail}")
-                    failed += 1
+    ids = [sid for sid, _, _ in all_scenarios]
+    if args.jobs > 1 and len(ids) > 1 and args.shard_result is None:
+        try:
+            results = run_shards(ids, args.jobs, cold_spawn)
+        except (OSError, RuntimeError) as exc:
+            print(f"[FAIL] scenario shards: {exc}", file=sys.stderr)
+            return 1
+    else:
+        results = _run_in_process(all_scenarios, cold_spawn, max_calls, budget_scale)
+    failed = sum(row.status == "FAIL" for row in results)
+    if args.shard_result is not None:
+        args.shard_result.write_text(json.dumps([asdict(row) for row in results]), encoding="utf-8")
+        return int(bool(failed))
+
+    passed = sum(row.status == "PASS" for row in results)
+    blocked = sum(row.status == "BLOCKED-DOC" for row in results)
+    inv_violations = sum(row.checker_violation for row in results)
+    timings = []
+    for row, (_, desc, _) in zip(results, all_scenarios, strict=True):
+        print(f"[{row.status}] {row.sid}: {desc}")
+        if row.detail:
+            print(f"       {row.detail}")
+        if row.status == "PASS":
+            timings.append((row.elapsed_ms, row.sid, row.cli_calls))
+        if row.warning:
+            print(row.warning)
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                print(f"::warning title=Slow Scenario ({row.sid})::{row.warning}")
     orig_n = len(SCENARIOS)
     r2_n = len(R2_SCENARIOS)
     r4_n = len(R4_SCENARIOS)
@@ -3868,8 +3857,39 @@ def _run_selected(args: argparse.Namespace, cold_spawn: bool, max_calls: int | N
         top_str = ", ".join(f"{sid}={ms:.0f}ms/{calls}cli" for ms, sid, calls in top10)
         print(f"[PERF] Top 10 slowest scenarios (scale={budget_scale:g}): {top_str}")
     if inv_violations:
-        print(f"Invariant violations: {len(inv_violations)}")
+        print(f"Invariant violations: {inv_violations}")
     return 0 if failed == 0 else 1
+
+
+def _run_in_process(
+    all_scenarios: list[tuple[str, str, Any]], cold_spawn: bool, max_calls: int | None, budget_scale: float,
+) -> list[ScenarioResult]:
+    results = []
+    with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
+        # Pre-warm persistent worker once outside scenario timers & rotation quota so S1 never absorbs cold startup tax.
+        if not cold_spawn and all_scenarios:
+            worker.warmup(timeout=30.0)
+        for sid, _, fn in all_scenarios:
+            with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_", ignore_cleanup_errors=True) as td:
+                h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
+                try:
+                    elapsed_ms, cli_calls, warn = run_scenario_with_budget(
+                        sid, fn, h, worker=worker, budget_scale=budget_scale, cold_spawn=cold_spawn
+                    )
+                    results.append(ScenarioResult(sid, "PASS", elapsed_ms=elapsed_ms, cli_calls=cli_calls, warning=warn))
+                except Exception as exc:
+                    detail = str(exc).strip()
+                    if not detail:
+                        frame = traceback.extract_tb(exc.__traceback__)[-1]
+                        detail = f"{Path(frame.filename).name}:{frame.lineno} {frame.line}"
+                    if isinstance(exc, BlockedDocError) or type(exc).__name__ == "BlockedDocError":
+                        results.append(ScenarioResult(sid, "BLOCKED-DOC", detail))
+                    else:
+                        results.append(ScenarioResult(
+                            sid, "FAIL", f"{type(exc).__name__}: {detail}",
+                            checker_violation=isinstance(exc, CheckerViolation),
+                        ))
+    return results
 
 
 if __name__ == "__main__":
