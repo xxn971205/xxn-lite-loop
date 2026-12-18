@@ -118,11 +118,19 @@ _NEGATION_PREFIX_RE = re.compile(
 _DOUBLE_NEGATION_PREFIX_RE = re.compile(
     r"(?:不可|不能|不得|不应|并非|不是|绝非|无|非|未尝)\s*(?:不|无|非)\s*$"
 )
-_CLAUSE_BREAK_RE = re.compile(
-    r"[，,。；;！？!?\n：:）】》”’)\]}]|(?:以防|以免|防止|否则|从而|导致|以便|用于|确保|保证)"
-)
-_REVERSING_SUFFIX_RE = re.compile(
-    r"(?:被)?(?:遗漏|漏掉|遗失|缺失|缺少|跳过|忽略|绕过|失效|失败|不生效|没生效|未生效|未执行|未启用|未开启|未落地|无法生效|无法执行|落空|中断|取消|移除|关闭|删除|丢弃|禁用|弱化|放宽|破坏)"
+_PARALLEL_ZERO_BINDING_ITEM_RE = re.compile(
+    rf"(?:{_FIXED_MODEL_PHRASE_RE.pattern}"
+    r"|(?:(?:硬编码|写死|写入|内置|绑定|固定|指定|引入|泄露|包含|携带|输出|暴露|依赖)\s*)?"
+    r"(?:"
+    r"(?:宿主|模型|token)\s*/\s*(?:模型|宿主|token)(?:\s*(?:绑定|价格表|单价表?|配置))?|"
+    r"(?:模型|token)\s*(?:价格表|单价表?|费用表|费率表|绑定|名称?|词项)|"
+    r"(?:特定|私有|具体|固定)?宿主(?:工具|名称?|映射|参数|绑定|命令)?|"
+    r"(?:固定|静态|硬编码)?(?:价格表|单价表?|费用表|费率表)|"
+    r"(?:本机|本地|私有|绝对)(?:绝对)?路径|"
+    r"私有(?:工具|配置|绑定)|"
+    r"固定绑定"
+    r"))\s*(?:、|或者|以及|或|与|及|和)\s*$",
+    re.IGNORECASE,
 )
 
 
@@ -192,13 +200,20 @@ def _find_extra_local_abs_paths(text: str) -> list[str]:
     return found
 
 
+def _has_direct_negation_prefix(prefix: str) -> bool:
+    cur = prefix
+    while True:
+        if _NEGATION_PREFIX_RE.search(cur) is not None:
+            return _DOUBLE_NEGATION_PREFIX_RE.search(cur) is None
+        m = _PARALLEL_ZERO_BINDING_ITEM_RE.search(cur)
+        if m is None or m.start() >= len(cur):
+            return False
+        cur = cur[:m.start()]
+
+
 def _find_unnegated_model_binding_phrase(text: str) -> str | None:
     for m in _FIXED_MODEL_PHRASE_RE.finditer(text):
-        prefix = text[:m.start()]
-        if _NEGATION_PREFIX_RE.search(prefix) is None or _DOUBLE_NEGATION_PREFIX_RE.search(prefix) is not None:
-            return m.group(0)
-        clause_tail = _CLAUSE_BREAK_RE.split(text[m.end():], maxsplit=1)[0]
-        if _REVERSING_SUFFIX_RE.search(clause_tail) is not None:
+        if not _has_direct_negation_prefix(text[:m.start()]):
             return m.group(0)
     return None
 
