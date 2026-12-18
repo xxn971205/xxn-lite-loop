@@ -355,13 +355,15 @@ def _parse_paginated_endpoint(
     if platform == "github":
         parts = [p for p in path.split("/") if p]
         if len(parts) >= 4 and parts[0] == "repos":
-            gh_repo_tail = ("repos", f"{parts[1]}/{parts[2]}".lower(), "/".join(parts[3:]))
+            slug = extract_repo_slug_from_endpoint("github", endpoint)
+            gh_repo_tail = ("repos", (slug if slug is not None else f"{parts[1]}/{parts[2]}").lower(), "/".join(parts[3:]))
         elif len(parts) >= 3 and parts[0] == "repositories" and parts[1].isascii() and parts[1].isdigit():
             gh_repo_tail = ("repositories", parts[1], "/".join(parts[2:]))
     qsl = parse_qsl(query, keep_blank_values=True)
     fixed_buckets: dict[str, list[str]] = {}
     page_vals: list[str] = []
     has_cursor = False
+    page_invalid = False
     for k, v in qsl:
         if k == "page":
             page_vals.append(v)
@@ -374,7 +376,6 @@ def _parse_paginated_endpoint(
             fixed_buckets.setdefault(k, []).append(v)
     fixed_map = {k: tuple(sorted(vs)) for k, vs in fixed_buckets.items()}
     page_num: int | None = None
-    page_invalid = False
     if len(page_vals) > 1:
         page_invalid = True
     elif len(page_vals) == 1:
@@ -917,7 +918,8 @@ class CliHttpClient:
         parts = [p for p in norm_path.split("/") if p]
         if len(parts) == 3 and parts[0] == "repos" and isinstance(resp.body_json, Mapping):
             raw_id = resp.body_json.get("id")
-            req_slug = f"{parts[1]}/{parts[2]}".lower()
+            slug = extract_repo_slug_from_endpoint("github", endpoint)
+            req_slug = (slug if slug is not None else f"{parts[1]}/{parts[2]}").lower()
             full_name = str(resp.body_json.get("full_name") or "").strip().lower()
             if isinstance(raw_id, int) and not isinstance(raw_id, bool) and raw_id > 0 and full_name == req_slug:
                 with self._verified_repo_id_lock:

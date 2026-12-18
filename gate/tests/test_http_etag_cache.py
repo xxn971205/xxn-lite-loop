@@ -1169,6 +1169,9 @@ class TestHttpEtagCache(unittest.TestCase):
             tampered_cases = [
                 ("page_skip_with_cursor", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=3&cursor=abc>; rel="next"'),
                 ("page2_with_injected_cursor", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=2&cursor=abc>; rel="next"'),
+                ("page2_with_empty_cursor", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=2&cursor=>; rel="next"'),
+                ("page2_with_blank_after", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=2&after=%20>; rel="next"'),
+                ("empty_and_nonempty_after", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&after=&after=c2>; rel="next"'),
                 ("invalid_page_with_cursor", f'<https://api.github.com/repos/{repo}/issues/1/comments?per_page=1&page=bad&cursor=abc>; rel="next"'),
                 ("unverified_numeric_repo_id", '<https://api.github.com/repositories/999/issues/1/comments?per_page=1&page=2>; rel="next"'),
             ]
@@ -1181,7 +1184,7 @@ class TestHttpEtagCache(unittest.TestCase):
                         items = client.paginate_list(ep1)
                     self.assertEqual([x["id"] for x in items], [1, 2, 3])
                     self.assertEqual(calls[0], (ep1, '"p1"'))
-                    self.assertFalse(any("cursor=" in ep or "repositories/999/" in ep for ep, _ in calls), calls)
+                    self.assertFalse(any("cursor=" in ep or "after=" in ep or "repositories/999/" in ep for ep, _ in calls), calls)
                     self.assertTrue(all(inm is None for _, inm in calls[1:]), calls)
                     self.assertEqual(len(calls[1:]), 3, calls)
 
@@ -1320,6 +1323,9 @@ class TestHttpEtagCache(unittest.TestCase):
             cache_file1.parent.mkdir(parents=True, exist_ok=True)
             for label, bad_link in (
                 ("cursor_page_skip", f'<https://api.github.com/repos/{repo}/commits/abc/check-runs?per_page=1&page=3&cursor=x>; rel="next"'),
+                ("empty_cursor", f'<https://api.github.com/repos/{repo}/commits/abc/check-runs?per_page=1&page=2&cursor=>; rel="next"'),
+                ("blank_after", f'<https://api.github.com/repos/{repo}/commits/abc/check-runs?per_page=1&page=2&after=%20>; rel="next"'),
+                ("empty_and_nonempty_after", f'<https://api.github.com/repos/{repo}/commits/abc/check-runs?per_page=1&after=&after=c2>; rel="next"'),
                 ("unverified_repo_id", '<https://api.github.com/repositories/999/commits/abc/check-runs?per_page=1&page=2>; rel="next"'),
             ):
                 with self.subTest(case=label):
@@ -1346,7 +1352,7 @@ class TestHttpEtagCache(unittest.TestCase):
                     self.assertIsNone(err_resp)
                     assert items is not None
                     self.assertEqual([x["id"] for x in items], [1, 2, 3])
-                    self.assertFalse(any("cursor=" in ep or "repositories/999/" in ep for ep, _ in calls), calls)
+                    self.assertFalse(any("cursor=" in ep or "after=" in ep or "repositories/999/" in ep for ep, _ in calls), calls)
                     self.assertEqual(calls[0], (ep1, '"cr1"'))
                     self.assertTrue(all(inm is None for _, inm in calls[1:]), calls)
                     self.assertEqual(len(calls[1:]), 3, calls)

@@ -1632,6 +1632,58 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
         self.assertEqual(ok_res["status"], "ok", ok_res)
         self.assertEqual(ok_res["unlinked_commits"], [])
 
+        # Positive (B1 regression): TE-9 fix PR merged into baseline with inline merged_pr while open
+        # same-repo mainline PR (base_branch="main") updates its head to follow baseline tip V_fix -> ok
+        ml_follow_data = _make_single_commit_data(
+            pr_is_fork=False, pr_same_repo=True, pr_repo=REPO, commit_merged_pr=f"{REPO}#15"
+        )
+        ml_follow_data["repos"][REPO]["extra_prs"] = [
+            {
+                "pr": f"{REPO}#20",
+                "repo": REPO,
+                "state": "open",
+                "merged": False,
+                "is_fork": False,
+                "same_repo": True,
+                "head": v_merge,
+                "head_branch": baseline,
+                "base_branch": "main",
+            }
+        ]
+        ok_ml_follow = inspect_fake_baseline_integrity(
+            ml_follow_data, REPO, baseline, anchor_sha=anchor, expected_landed_commits=(v_merge,), require_anchor=True,
+        )
+        self.assertEqual(ok_ml_follow["status"], "ok", ok_ml_follow)
+        self.assertEqual(ok_ml_follow["unlinked_commits"], [])
+        self.assertEqual(ok_ml_follow["missing_expected_commits"], [])
+
+        # Positive (B1 regression): multi-commit merged PR intermediate commit whose SHA is also the head
+        # of another open same-repo PR -> ok
+        c_mid = _sha("r2-c-mid")
+        multi_commit_data = _make_single_commit_data(
+            pr_is_fork=False, pr_same_repo=True, pr_repo=REPO, commit_merged_pr=f"{REPO}#15"
+        )
+        multi_commit_data["repos"][REPO]["extra_prs"].append(
+            {
+                "pr": f"{REPO}#21",
+                "repo": REPO,
+                "state": "open",
+                "merged": False,
+                "is_fork": False,
+                "same_repo": True,
+                "head": c_mid,
+                "base_branch": baseline,
+            }
+        )
+        multi_commit_data["repos"][REPO]["baselines"][baseline]["commits"].insert(
+            0, {"sha": c_mid, "merged_pr": f"{REPO}#15", "base_branch": baseline, "parents": [anchor]}
+        )
+        ok_multi = inspect_fake_baseline_integrity(
+            multi_commit_data, REPO, baseline, anchor_sha=anchor, expected_landed_commits=(v_merge,), require_anchor=True,
+        )
+        self.assertEqual(ok_multi["status"], "ok", ok_multi)
+        self.assertEqual(ok_multi["unlinked_commits"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
