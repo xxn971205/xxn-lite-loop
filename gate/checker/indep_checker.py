@@ -304,7 +304,8 @@ class _Issue:
         self._history_cache={} if _history_cache is None else _history_cache
         self._write_log_entries=None if write_log_entries is None else list(write_log_entries)
         self._allow_unlogged_duplicates=allow_unlogged_duplicates
-        exclude_ids={int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
+        exclude_ids=frozenset(int(x) for x in exclude_comment_ids or ())
+        self._excluded_comment_ids=exclude_ids
         inflight_ids={int(x) for x in inflight_cids} if inflight_cids else set()
         raw_comments_by_cid={}
         raw,malformed=[],[]
@@ -471,7 +472,8 @@ class _Issue:
         return next((s for s in self.sessions if s.unit==unit and s.attempt==attempt),None)
 
     def before(self,comment_id,exclude_comment_ids=None):
-        exclude=frozenset(int(x) for x in exclude_comment_ids) if exclude_comment_ids else frozenset()
+        inherited=frozenset(cid for cid in self._excluded_comment_ids if cid<comment_id)
+        exclude=inherited.union(int(x) for x in exclude_comment_ids or ())
         cache_key=(comment_id,exclude)
         if cache_key not in self._history_cache:
             issue=dict(self.issue)
@@ -493,7 +495,8 @@ class _Issue:
                     repo: _historical_mainline_evidence(item, comment_id) for repo, item in evidence.items()
                 }
             self._history_cache[cache_key]=_Issue(
-                self.ref,issue,self.owner,self._history_cache,write_log_entries=self._write_log_entries,
+                self.ref,issue,self.owner,self._history_cache,exclude_comment_ids=exclude,
+                write_log_entries=self._write_log_entries,
                 allow_unlogged_duplicates=self._allow_unlogged_duplicates,
             )
         return self._history_cache[cache_key]

@@ -593,6 +593,23 @@ class Counterexamples(unittest.TestCase):
         self.assertIn(f.i, state.corrupt)
         self.assertEqual(_problem_snapshot(state)[0], {})
 
+    def test_R3A_interleaved_reviews_preserve_lateness_in_both_read_orders(self):
+        f = self.fixture()
+        units = ["3.1", "3.2"]
+        f.plan(units)
+        for unit in units:
+            f.brief(unit)
+        for unit in units:
+            f.add("review", f"review:{unit}#1-r1", unit, 1, round=1, blocking=0, **{"pass": True})
+        for unit in units:
+            f.receipt(unit)
+
+        for order in (units, units[::-1]):
+            with self.subTest(order=order):
+                state = _Issue(REF, f.issue, OWNER)
+                late = {unit: state.session_for(unit, 1).late_delivery for unit in order}
+                self.assertEqual(late, {"3.1": True, "3.2": False})
+
     def test_R1_B3a1_phase5_finished_without_user(self):
         f=self.fixture(); f.plan(["5"]); f.brief("5"); f.receipt("5",stop=True)
         a=f.action("5","记收尾",{"key":f"close:{REF}:完成","result":"完成"})
