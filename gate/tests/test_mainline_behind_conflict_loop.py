@@ -1476,7 +1476,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                 self.assertEqual(bad_fork["status"], "mismatch", bad_fork)
                 self.assertTrue(len(bad_fork["unlinked_commits"]) > 0, bad_fork)
 
-        # Negative B: cross-repo PR -> mismatch!
+        # Negative B: cross-repo PR (in extra_prs OR stored inside issue.prs) -> mismatch!
         for with_flag in (False, True):
             with self.subTest(cross_repo_with_commit_flag=with_flag):
                 bad_cross = inspect_fake_baseline_integrity(
@@ -1485,6 +1485,19 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                 )
                 self.assertEqual(bad_cross["status"], "mismatch", bad_cross)
                 self.assertTrue(len(bad_cross["unlinked_commits"]) > 0, bad_cross)
+
+        # Negative C: cross-repo PR stored inside issues["1"]["prs"] with commit carrying via_pr=True (no merged_pr) -> mismatch!
+        issue_pr_data = _build_data(pr_is_fork=False, pr_same_repo=True, pr_repo="other/app", commit_with_merged_pr=False)
+        moved_pr = issue_pr_data["repos"][REPO]["extra_prs"].pop()
+        issue_pr_data["repos"][REPO]["issues"] = {
+            "1": {"repo": REPO, "prs": {"3.修-B1#1": moved_pr}}
+        }
+        issue_pr_data["repos"][REPO]["baselines"][baseline]["commits"][-1]["via_pr"] = True
+        bad_issue_cross = inspect_fake_baseline_integrity(
+            issue_pr_data, REPO, baseline, anchor_sha=anchor, expected_landed_commits=(s1, v_merge), require_anchor=True,
+        )
+        self.assertEqual(bad_issue_cross["status"], "mismatch", bad_issue_cross)
+        self.assertTrue(len(bad_issue_cross["unlinked_commits"]) > 0, bad_issue_cross)
 
 
 if __name__ == "__main__":

@@ -553,7 +553,9 @@ def cmd_merge_mainline(
                 p_base = settled["base"]
                 live_landed = settled["landed_sha"]
                 live_merged_at = settled["merged_at"]
-                p_rec_cmd = f"loop merge --mainline --issue {issue_ref} --repo {p_repo} --pr {p_pr_id}"
+                p_rec_cmd = _build_mainline_merge_cmd(
+                    issue_ref, p_repo, pr_id=p_pr_id, update_branch=False, merge_method=resolved_merge_method,
+                )
                 p_landed = str(pending.get("landed_sha") or "").strip()
                 p_merged_at = str(pending.get("merged_at") or "").strip()
                 p_dt = _parse_iso_dt(p_merged_at)
