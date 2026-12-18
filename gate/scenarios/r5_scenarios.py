@@ -1246,8 +1246,7 @@ def scenario_r5_exhaustive_2_stale_merge_pr_swap_status(h: Harness) -> None:
 # R5 收口补丁回归场景（方案 A：P-1 ～ P-7）
 # ===========================================================================
 
-def scenario_r5_patch_p1_late_delivery_and_design_invalidation(h: Harness) -> None:
-    """P-1: 单一迟到判定覆盖改设计/阶段5代记问题竞态；未合入交付单元遇改设计重审一律作废重开并沿用 -r1 与原开放 PR"""
+def scenario_r5_patch_p1a_late_delivery(h: Harness) -> None:
     # Part 1: 3.1#1 在跑时改设计要求停旧，3.1#1 抢交回执（附 reviews）-> 判迟到不合并旧 PR，新设计确认后重开 3.1#2（-r1 + 沿用 PR #10）
     iss1, b31 = _open_stage31(
         h,
@@ -1337,7 +1336,10 @@ def scenario_r5_patch_p1_late_delivery_and_design_invalidation(h: Harness) -> No
     act_5_2_n4 = h.next(iss3)["actions"][0]
     assert act_5_2_n4["type"] == "开会话" and act_5_2_n4["unit"] == "5" and act_5_2_n4["attempt"] == 2, act_5_2_n4
 
-    # Part 3a (Opus 注记 5 确认前): 3.1#1 正常交回并 stopped、已发合并提问但尚未答复时改设计 -> 旧合并提问作废，确认新设计后重开 3.1#2（沿用 -r1 与 PR #10）
+
+def scenario_r5_patch_p1b_design_invalidation(h: Harness) -> None:
+    design_v2 = FULL_DESIGN_MD.replace("- 手机号字段脱敏处理", "- 删除手机号列")
+    # Part 3a (确认前): 3.1#1 正常交回并 stopped、已发合并提问但尚未答复时改设计 -> 旧合并提问作废，确认新设计后重开 3.1#2（沿用 -r1 与 PR #10）
     iss4, b4_31 = _open_stage31(
         h,
         "P1-未合入确认前改设计作废",
@@ -1400,6 +1402,8 @@ def scenario_r5_patch_p1_late_delivery_and_design_invalidation(h: Harness) -> No
     b5_32_2 = h.execute_action(h.next(iss5)["actions"][0])
     assert b5_32_2["key"] == "brief:3.2#2", b5_32_2
 
+
+def scenario_r5_patch_p1c_late_recovery(h: Harness) -> None:
     # Part 4a (P-1 A2 外部误关单瞬态边界): 3.1#1 带开放 PR 在跑 -> 外部误关单 -> loop next 给 stop:...:3.1#1 ->
     # 3.1#1 抢交完成回执 -> 落盘 late=True 且 late_delivery=True -> 执行 stop 与 external-close 门铃 ->
     # 搭档重开 issue.state="open" -> 绝不自动确认/合入 3.1#1，重开 3.1#2 沿用 -r1 与原开放 PR 并走完合并
@@ -1909,21 +1913,23 @@ R5_SCENARIOS = [
     ("R5-H4", "R5-H4: 停止触发条件已存在后的迟到回执仅留痕冻结、丢弃附带记录与推进效力、停会话后执行原定处置", scenario_r5_h4_late_delivery_discarded),
     ("R5-R1", "R5-R1: loop close --result 完成对搭档与调度一律强校验 D1 全部前置条件，中途暂停/放弃允许", scenario_r5_r1_close_done_preconditions),
     ("R5-R2", "R5-R2: 回需求规划新路线强校验 stages 含 2 和 4 且 2 在 4 之前（CLI 与折叠生效复查双重校验）", scenario_r5_r2_back_to_planning_stages_order),
-    ("R5-R3", "R5-R3: review_limit 永久绑定 attempt，后续路线调高或取消上限不解锁且裁决仍仅允许超出授权", scenario_r5_r3_review_limit_permanent_lock),
+    ("R5-R3", "R5-R3: review_limit 永久绑定 attempt，调高或取消上限不解锁，attempt=1 禁放行和改计划，仅允许返工或超出授权，attempt>=2 仅允许超出授权", scenario_r5_r3_review_limit_permanent_lock),
     ("R5-R4", "R5-R4: 阶段 4 按有效问题台账校验（遗留待修阻断通过回执；交有问题允许直接引用遗留待修）", scenario_r5_r4_stage4_legacy_pending_problems),
     ("R5-R5-R8", "R5-R5/R8: 跨仓同号分支不碰撞；常规返工沿用 -r1 并自动继承 PR；redo/reset 递增 -r2 不继承旧 PR", scenario_r5_r5_r8_branch_isolation_and_pr_carryover),
     ("R5-R6", "R5-R6: 合并确认同时绑定 PR 号与完整 head SHA，同 SHA 换 PR 确认作废且答复旧 ask 不错绑新 PR", scenario_r5_r6_merge_confirm_binds_pr_and_head),
     ("R5-R7", "R5-R7: 双向写入日志对账检出平台缺失评论；巡检检出对账不符与正文哈希不符并停推进", scenario_r5_r7_bidirectional_reconcile_and_patrol),
     ("R5-R9", "R5-R9: 用户验收拒绝登记问题走修复批次（含阶段 4 复测闭环与无阶段 4 直接重开 5#2）", scenario_r5_r9_user_acceptance_fix_loop),
     ("R5-R10", "R5-R10: 全局主线/跟进会话并发上限（FIFO 排队与等名额，单需求过滤服从全局上限，非法值拒收）", scenario_r5_r10_global_concurrency_limits),
-    ("R5-R11", "R5-R11: 确认后改设计按变化项精准重问需求设计/测试期望，运行中阶段 3+ 先停会话，关开关自动确认", scenario_r5_r11_design_change_reconfirm),
+    ("R5-R11", "R5-R11: 确认后改测试期望或正文均按需求设计开关重问，运行中阶段 3+ 先停会话，关开关自动确认", scenario_r5_r11_design_change_reconfirm),
     ("R5-P1", "R5-P1: 默认方法论与用户覆盖生效、4 层优先级与让位声明写入简报，空 models 输出 model=None", scenario_r5_p1_methods_and_optional_models),
     ("R5-P2", "R5-P2: loop guard 双平台（POSIX/PowerShell/cmd）拦截与放行、loop where、loop doctor 与 Windows 长路径", scenario_r5_p2_guard_where_doctor_and_longpath),
     ("R5-P3", "R5-P3: plan.tier 枚举校验、自动只升不降与 loop ask-downgrade 经用户同意降档", scenario_r5_p3_plan_tier_upgrade_and_downgrade),
     ("R5-P4", "R5-P4: macOS 大小写不敏感文件系统 XXN_LOOP_HOME 磁盘大小写规范化", scenario_r5_p4_macos_case_canonicalization),
     ("R5-Exhaustive-1-stop-fail-blocks-follow-open", "I4/R5-S2: 未解除 bell:stop-fail 暂停本需求一切推进动作（含禁开跟进），修复 void 且停完后恢复", scenario_r5_exhaustive_1_stop_fail_blocks_follow_open),
     ("R5-Exhaustive-2-stale-merge-pr-swap-status", "R5-R6: PR 号或 head 变更后旧合并动作记失败并要求重新交回，无关过时仍返回已失效", scenario_r5_exhaustive_2_stale_merge_pr_swap_status),
-    ("R5-Patch-P1", "P-1: 单一迟到判定（改设计/阶段5代记问题竞态）与未合入交付单元遇改设计重审作废重开（沿用 -r1 与开放 PR）", scenario_r5_patch_p1_late_delivery_and_design_invalidation),
+    ("R5-Patch-P1a", "改设计与阶段 5 搭档代记问题后识别迟到回执", scenario_r5_patch_p1a_late_delivery),
+    ("R5-Patch-P1b", "改设计后作废重开未合入单元，保留已合入单元", scenario_r5_patch_p1b_design_invalidation),
+    ("R5-Patch-P1c", "外部关单、损坏记录与裁决会话的迟到交回及恢复", scenario_r5_patch_p1c_late_recovery),
     ("R5-Patch-P2", "P-2: 阶段 5 运行中搭档代记验收问题（含/不含阶段 4 非竞态路径）正常停 5#1→3.修-B1→(4#2)→5#2→收尾", scenario_r5_patch_p2_stage5_running_partner_problem),
     ("R5-Patch-P3", "P-3: 新版路线省略 tier 自动继承上一版有效档位（CLI 与折叠对齐），初版省略默认定型后无确认降直行被拒", scenario_r5_patch_p3_plan_tier_inheritance),
     ("R5-Patch-P4", "P-4: 删除「推倒重来」自由文本子串匹配，否定句沿用 -r1 与开放 PR，仅结构化 reset=true 切 -r2", scenario_r5_patch_p4_no_chinese_substring_reset),

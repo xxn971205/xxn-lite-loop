@@ -122,7 +122,6 @@ CORE_SCENARIO_IDS: frozenset[str] = frozenset(
 
 DEFAULT_MAX_CLI_CALLS_PER_SCENARIO = 90
 LEGACY_CLI_CALL_CEILINGS: dict[str, int] = {
-    "R5-Patch-P1": 189,
     "V3-STATUS-1": 124,
     "V3-B3-1": 112,
 }
@@ -3625,7 +3624,7 @@ SCENARIOS = [
     ("S10", "run=off 打 loop:已停；在跑会话存在时 idle=False & patrol_needed=True；回执后 idle=True", scenario_s10),
     ("S11", "其余表项探针（A3/A7/B4两步换新/B5偏离+轮数合并累计/B7放行与超出授权/跟进开停/sync/A1+void）", scenario_s11),
     ("S12", "裁决超出授权→选改计划→带 refs+redo=[2] 新路线→2#2 重做→3.1#2→收尾", scenario_s12),
-    ("S13", "confirm.需求设计=关 + 测试期望=开 → 需求设计自动通过、测试期望问用户→进交付仍停", scenario_s13),
+    ("S13", "confirm.需求设计=关（旧测试期望=开兼容忽略）→ 阶段 2 完成需求设计自动通过 → 进交付仍停确认开工", scenario_s13),
     ("S14", "上线准备 5#1 合并主分支被拒→5#2 附答复→5#2 仍需确认合并主分支→同意后收尾", scenario_s14),
     ("S15", "阶段 3.1 暂停收尾（loop close 只记 close → A4 分步停跟/关单/打待复盘 → A5 复盘 6 → 已结束）", scenario_s15),
     # Astra A1–A24

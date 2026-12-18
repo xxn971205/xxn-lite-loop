@@ -187,15 +187,19 @@ class TestScenarioBudgetGuard(unittest.TestCase):
         )
         self.assertEqual(len(find_alias_shell_scenarios(forged_shell, "forged_scenarios.py")), 1)
 
-        # Track A: deterministic CLI call hard ceiling (> 90 fails; legacy R5-Patch-P1 frozen at 189)
+        # Track A: deterministic CLI call hard ceiling (> 90 fails)
         self.assertIsNone(run_scenarios.check_scenario_runtime_budget("S1", cli_calls=90, elapsed_ms=100.0, budget_scale=1.0))
         with self.assertRaises(run_scenarios.ScenarioBudgetError):
             run_scenarios.check_scenario_runtime_budget("S1", cli_calls=91, elapsed_ms=100.0, budget_scale=1.0)
-        self.assertIsNone(
-            run_scenarios.check_scenario_runtime_budget("R5-Patch-P1", cli_calls=189, elapsed_ms=100.0, budget_scale=1.0)
-        )
-        with self.assertRaises(run_scenarios.ScenarioBudgetError):
-            run_scenarios.check_scenario_runtime_budget("R5-Patch-P1", cli_calls=190, elapsed_ms=100.0, budget_scale=1.0)
+        ids = {sid for sid, _, _ in run_scenarios.build_all_scenarios()}
+        self.assertNotIn("R5-Patch-P1", ids)
+        self.assertEqual(set(run_scenarios.LEGACY_CLI_CALL_CEILINGS), {"V3-STATUS-1", "V3-B3-1"})
+        for sid in ("R5-Patch-P1a", "R5-Patch-P1b", "R5-Patch-P1c"):
+            self.assertIn(sid, ids - run_scenarios.CORE_SCENARIO_IDS)
+            with self.assertRaises(run_scenarios.ScenarioBudgetError):
+                run_scenarios.check_scenario_runtime_budget(sid, cli_calls=91, elapsed_ms=100, budget_scale=1)
+            with self.assertRaises(run_scenarios.ScenarioBudgetError):
+                run_scenarios.check_scenario_runtime_budget(sid, cli_calls=90, elapsed_ms=8001, budget_scale=1)
 
         # Track B: adaptive soft warning vs hard fuse (POSIX 1.0x vs Windows 3.0x + cold-spawn 3.0x multiplier)
         warn_posix = run_scenarios.check_scenario_runtime_budget("S1", cli_calls=10, elapsed_ms=1600.0, budget_scale=1.0)
