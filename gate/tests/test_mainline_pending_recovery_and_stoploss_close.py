@@ -201,8 +201,9 @@ def _seed_issue_fixture(
     store_path = root / "forge.json"
     config_path = root / "config.json"
     cfg: dict[str, Any] = {"owner": OWNER, "repos": [REPO]}
+    cfg["repos_config"] = {REPO: {"allow_mainline_merge": True}}
     if repos_config is not None:
-        cfg["repos_config"] = repos_config
+        cfg["repos_config"][REPO].update(repos_config.get(REPO, {}))
     config_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
 
     issue_body = "# S2 Test\n\n## 需求目标\n验证 S-2 交付。\n"

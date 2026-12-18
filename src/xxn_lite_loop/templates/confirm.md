@@ -10,6 +10,7 @@ answer: "已核对范围、检查结果与风险说明，同意继续推进。"
 # 模式 2（受控代合：仅限主干合并确认且用户明确授权由 Loop 代合时使用，须绑定完整 targets 快照）：
 # decision: 同意
 # answer: "已核对目标分支、候选版本、改动范围、检查结果与合并方式，授权代合主分支。"
+# 受控代合须在本次确认中写明 `delegate_merge: true`，并在 `.loop-config.json` 的 `repos_config.<目标仓>` 下显式设置 `allow_mainline_merge: true`（默认关闭）。
 # delegate_merge: true
 # targets:
 #   owner/repo:

@@ -55,6 +55,7 @@ def render_config_template(scope: str = "personal") -> str:
                     "host": "github.com",
                     "required_ci": [],
                     "allow_no_ci": False,
+                    "allow_mainline_merge": False,
                     "merge_method": "squash",
                 }
             },

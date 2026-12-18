@@ -5,11 +5,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import Any, Callable, Iterator, Literal, Sequence
+from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 from .forge import (
-    AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
+    ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
     extract_pr_repo, find_pr_auto_close_match, format_fq_key, format_issue_ref, issue_assignees,
@@ -17,7 +18,7 @@ from .forge import (
     validate_baseline_branch, validate_create_mainline_pr_args, validate_create_pr_args,
 )
 from .forge_http import is_loop_label
-from .forge_merge import classify_mainline_pr_merge_state, make_merge_result
+from .forge_merge import classify_mainline_pr_merge_state, lookup_repo_config, make_merge_result, required_ci_names
 
 _OPTIONAL_PR_FLAGS = (
     "merge_no_effect", "close_fail", "lookup_fail",
@@ -40,6 +41,19 @@ def _default_session(*, state: str = "running", exit_reason: str | None = None) 
 
 _FAKE_CI_PENDING: frozenset[str] = frozenset({"pending", "running", "in_progress", "queued"})
 _FAKE_CI_MISSING: frozenset[Any] = frozenset({None, "", "missing"})
+
+
+def _fake_branch_unprotected(repo: Mapping[str, Any], branch: str) -> bool:
+    if not branch or repo.get("branch_protected") is not False or repo.get("protection_unverifiable"):
+        return False
+    rules = repo.get("protected_branches", [])
+    if not isinstance(rules, list):
+        return False
+    for rule in rules:
+        pattern = rule.get("name") if isinstance(rule, Mapping) else rule
+        if not isinstance(pattern, str) or not pattern or pattern == branch or fnmatchcase(branch, pattern):
+            return False
+    return True
 
 
 def _fake_pr_has_other_pending(pr: dict[str, Any]) -> bool:
@@ -191,7 +205,11 @@ class FakeForge:
 
     self_hydrated_prs: bool = True
 
-    def __init__(self, path: str | Path, *, default_author: str = "", read_only: bool = False) -> None:
+    def __init__(
+        self, path: str | Path, *, default_author: str = "", read_only: bool = False,
+        repos_config: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        self.repos_config = repos_config or {}
         self.path = Path(path)
         self.default_author = default_author
         self.read_only = bool(read_only)
@@ -1455,8 +1473,23 @@ class FakeForge:
         ci_head = pr.get("ci_head")
         if isinstance(ci_head, str) and ci_head.strip() and ci_head.strip() != str(pr.get("head") or ""):
             return False, "缺必需的 CI 结果", f"{resolved_pr_id} CI 结果属于旧提交 {ci_head!r}，与当前 HEAD {pr.get('head')!r} 不符"
-        if "required_ci" in pr:
-            req = pr.get("required_ci")
+        slug = str(pr.get("repo") or repo or "")
+        cfg = lookup_repo_config(self.repos_config, slug)
+        policy = self.data["repos"].get(slug, {})
+        configured = cfg.get("required_ci")
+        required = policy.get("required_ci")
+        req = pr.get("required_ci", {})
+        if (
+            allow_no_ci is not False and cfg.get("allow_no_ci") is True
+            and not configured and not required and req == {}
+            and "ci" not in pr and not pr.get("checks") and not pr.get("other_checks")
+            and _fake_branch_unprotected(policy, str(pr.get("base_branch") or ""))
+        ):
+            return True, None, f"{resolved_pr_id} 无 CI 检查（已显式允许 {ALLOW_NO_CI_DETAIL_MARKER}）"
+        if "required_ci" in pr or configured or required:
+            if isinstance(req, dict) and (configured or required):
+                names = required_ci_names(configured) + required_ci_names(required)
+                req = {**dict.fromkeys(names), **req}
             if not isinstance(req, dict) or not req:
                 if _fake_pr_has_other_pending(pr):
                     return False, CI_PENDING_REASON, f"{resolved_pr_id} 必需 CI 尚未上报，当前提交仍有其他检查运行中"
@@ -1483,7 +1516,7 @@ class FakeForge:
             if missing:
                 return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少必需的 CI 结果：{missing}"
             return True, None, ""
-        if allow_no_ci is False:
+        if allow_no_ci is False or unit_attempt_key.startswith("mainline:"):
             if _fake_pr_has_other_pending(pr):
                 return False, CI_PENDING_REASON, f"{resolved_pr_id} 主干 PR 必需 CI 尚未上报，当前提交仍有检查运行中"
             return False, "缺必需的 CI 结果", f"{resolved_pr_id} 主干合并禁止免 CI，缺少绑定当前 HEAD 的非 skipped 必需 CI 检查"

@@ -96,8 +96,9 @@ def _seed_stage5_ready_issue(
     store_path = root / "forge.json"
     config_path = root / "config.json"
     cfg: dict[str, Any] = {"owner": OWNER, "repos": [REPO]}
+    cfg["repos_config"] = {REPO: {"allow_mainline_merge": True}}
     if repos_config is not None:
-        cfg["repos_config"] = repos_config
+        cfg["repos_config"][REPO].update(repos_config.get(REPO, {}))
     config_path.write_text(json.dumps(cfg, ensure_ascii=False), encoding="utf-8")
 
     forge = FakeForge(store_path, default_author=OWNER)
@@ -296,12 +297,121 @@ class TestSchemaAndStage5Reask(unittest.TestCase):
 
 
 class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
+    def test_mainline_authorization_before_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
+            root = Path(td)
+            _, store, path, partner, _, ref, _, _ = _seed_stage5_ready_issue(
+                root, mainline_pr_required_ci={"build": "pass"}
+            )
+            original = store.read_bytes()
+            for flags in ({}, {"allow_mainline_merge": False}, {"allow_mainline_merge": "true"}):
+                path.write_text(json.dumps({"owner": OWNER, "repos": [REPO], "repos_config": {REPO: flags}}))
+                for extra in ([], ["--update-branch"]):
+                    with self.subTest(flags=flags, extra=extra):
+                        rc, out, err = _run_cli(partner, store, path, [
+                            "merge", "--mainline", "--issue", ref, "--repo", REPO, *extra,
+                        ], env_home=td)
+                        self.assertEqual(rc, 1, (out, err))
+                        self.assertIn("allow_mainline_merge", err)
+                        self.assertNotIn(td, err)
+                        self.assertEqual(original, store.read_bytes())
+                        for cls in (MergePendingStore, MergeWitnessStore):
+                            self.assertFalse(cls(fallback_dir=root).path_for(ref, f"mainline:{REPO}").exists())
+
+    def test_fake_no_ci_requires_explicit_unprotected_branch_and_no_signals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _, store, _, _, _, ref, _, _ = _seed_stage5_ready_issue(Path(td))
+            flags = {"allow_no_ci": True}
+            forge = FakeForge(store, repos_config={REPO.upper(): flags})
+            policy = forge.data["repos"][REPO]
+            key = f"mainline:{REPO}"
+            pr = {"pr": f"{REPO}#77", "repo": REPO, "base_branch": "main", "head": STAGE_LANDED}
+            policy["extra_prs"] = [pr]
+
+            def check(unit=key):
+                return forge.check_pr_required_ci(ref, unit, repo=REPO, pr_id=pr["pr"])
+
+            self.assertFalse(check()[0])
+            self.assertFalse(check("3.1#1")[0])
+            policy["branch_protected"] = False
+            self.assertIn("allow_no_ci", check()[2])
+            for field, value in (
+                ("protection_unverifiable", True), ("protected_branches", ["main"]),
+                ("protected_branches", [{"name": "ma*"}]), ("required_ci", ["build"]),
+            ):
+                with self.subTest(field=field):
+                    policy[field] = value
+                    self.assertFalse(check()[0])
+                    del policy[field]
+            for status, reason in (("fail", "CI 不过"), ("skipped", "缺必需的 CI 结果"), ("running", "CI 运行中")):
+                pr["required_ci"] = {"build": status}
+                self.assertEqual(check()[:2], (False, reason))
+            pr.pop("required_ci")
+            pr["checks"] = {"optional": "pending"}
+            self.assertEqual(check()[:2], (False, "CI 运行中"))
+            flags["required_ci"] = ["build"]
+            pr["required_ci"] = {"other": "pass"}
+            self.assertFalse(check()[0])
+            pr["required_ci"]["build"] = "pass"
+            self.assertEqual(check(), (True, None, ""))
+
+    def test_final_ci_refusal_clears_prepared_without_witness(self) -> None:
+        from xxn_lite_loop.forge_merge import make_merge_result
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
+            root = Path(td)
+            forge, store, path, partner, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                root, mainline_pr_required_ci={"build": "pass"},
+            )
+            pr = forge.create_mainline_pr(REPO, head_branch=baseline, base_branch="main", title="merge", body="")
+            for state, expected in (("ci_still_running", 3), ("ci_must_pass", 1)):
+                result = make_merge_result("failed", repo=REPO, pr_id=pr["pr"], merge_state=state, detail=state)
+                with mock.patch.object(FakeForge, "merge_mainline_pr", return_value=result) as merge:
+                    rc, out, err = _run_cli(partner, store, path, [
+                        "merge", "--mainline", "--issue", ref, "--repo", REPO, "--json"
+                    ], env_home=td)
+                merge.assert_called_once()
+                self.assertEqual(rc, expected, (out, err))
+                if rc == 3:
+                    self.assertEqual(json.loads(out)["status"], "等待CI")
+                for cls in (MergePendingStore, MergeWitnessStore):
+                    self.assertIsNone(cls(fallback_dir=root).load(ref, f"mainline:{REPO}"))
+
+    def test_no_ci_witness_direct_and_after_crash(self) -> None:
+        for crash in (False, True):
+            with self.subTest(crash=crash), tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
+                root = Path(td)
+                forge, store, path, partner, _, ref, _, _ = _seed_stage5_ready_issue(
+                    root, repos_config={REPO: {"allow_no_ci": True, "merge_method": "squash"}},
+                )
+                forge.data["repos"][REPO]["branch_protected"] = False
+                forge.save()
+                argv = ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--json"]
+                key = f"mainline:{REPO}"
+                evidence = []
+                if crash:
+                    with mock.patch.object(MergeWitnessStore, "save", side_effect=OSError("disk full")):
+                        rc, out, err = _run_cli(partner, store, path, argv, env_home=td)
+                    self.assertEqual(rc, 4, (out, err))
+                    pending = MergePendingStore(fallback_dir=root).load(ref, key)
+                    self.assertEqual(pending["phase"], "executed_verified")
+                    evidence.append(pending)
+                    path.write_text(json.dumps({"owner": OWNER, "repos": [REPO]}))
+                    partner = root / "roles" / "调度"
+                rc, out, err = _run_cli(partner, store, path, argv, env_home=td)
+                self.assertEqual(rc, 0, (out, err))
+                evidence.extend([json.loads(out), MergeWitnessStore(fallback_dir=root).load(ref, key)])
+                for row in evidence:
+                    self.assertIs(row["allow_no_ci"], True)
+                    self.assertIn("allow_no_ci", row["ci_detail"])
+                    self.assertEqual(row["ci_detail"], evidence[0]["ci_detail"])
+
     def test_three_state_pending_recovery_deleted_baseline_and_consecutive_neutral_retries(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
             root = Path(td)
             forge, store_path, config_path, partner_dir, sched_dir, ref, baseline, confirm_cid = _seed_stage5_ready_issue(
                 root,
-                repos_config={REPO: {"merge_method": "squash"}},
+                repos_config={REPO: {"merge_method": "squash", "allow_mainline_merge": False}},
                 with_ask=True,
                 with_confirm=True,
                 delegate_merge=True,
@@ -584,6 +694,8 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
         }
         pr_merged = {**pr_raw, "state": "closed", "merged": True, "merged_at": "2026-12-12T10:05:00Z", "merge_commit_sha": MAINLINE_LANDED}
 
+        runs = []
+
         def _fake_request(method: str, path: str, **kwargs: Any) -> HttpApiResponse:
             if method == "GET" and path == "user":
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"login": OWNER}, returncode=0, stderr="")
@@ -603,7 +715,7 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
                     stderr="",
                 )
             if method == "GET" and f"/commits/{STAGE_LANDED}/check-runs" in path:
-                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"check_runs": []}, returncode=0, stderr="")
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"check_runs": runs}, returncode=0, stderr="")
             if method == "GET" and f"/commits/{STAGE_LANDED}/statuses" in path:
                 return HttpApiResponse(status=200, headers={}, body_text="[]", body_json=[], returncode=0, stderr="")
             if method == "GET" and path == f"repos/{REPO}/branches/main":
@@ -644,6 +756,20 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
             ok_ml, reason_ml, _ = gh.check_pr_required_ci(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}#55", allow_no_ci=False)
             self.assertFalse(ok_ml)
             self.assertEqual(reason_ml, "缺必需的 CI 结果")
+            gh._repos_config = {REPO.upper(): {"allow_no_ci": True, "required_ci": ["build"]}}
+
+            def check():
+                return gh.check_pr_required_ci(
+                    f"{REPO}#1", f"mainline:{REPO}", repo=REPO, pr_id=f"{REPO}#55", allow_no_ci=True
+                )
+
+            self.assertFalse(check()[0])
+            runs.append({"name": "build", "status": "completed", "conclusion": "skipped"})
+            runs.append({"name": "optional", "status": "completed", "conclusion": "success"})
+            self.assertFalse(check()[0])
+            runs[0]["conclusion"] = "success"
+            runs[1]["conclusion"] = "failure"
+            self.assertEqual(check(), (True, None, ""))
             # merge_mainline_pr returns landed_sha, merge_method, merged_at
             mres = gh.merge_mainline_pr(
                 f"{REPO}#1", repo=REPO, pr_id=f"{REPO}#55",
@@ -691,6 +817,8 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
             "head_pipeline": None,
         }
 
+        protected = []
+
         def _fake_gl(method: str, path: str, **kwargs: Any) -> HttpApiResponse:
             if method == "GET" and path == "user":
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"username": OWNER, "id": 1}, returncode=0, stderr="")
@@ -698,6 +826,8 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"default_branch": "main"}, returncode=0, stderr="")
             if method == "GET" and path == "projects/org%2Fapp/repository/branches/main":
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"commit": {"id": ANCHOR}, "protected": False}, returncode=0, stderr="")
+            if method == "GET" and path.startswith("projects/org%2Fapp/protected_branches?"):
+                return HttpApiResponse(status=200, headers={}, body_text="[]", body_json=protected, returncode=0, stderr="")
             if method == "GET" and path == "projects/org%2Fapp/protected_branches/main":
                 return HttpApiResponse(status=404, headers={}, body_text="{}", body_json={"message": "404 Not found"}, returncode=0, stderr="")
             if method == "GET" and path.split("?", 1)[0] == "projects/org%2Fapp/merge_requests/12":
@@ -724,6 +854,26 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
             ok_ml, reason_ml, _ = gl.check_pr_required_ci(f"{REPO}#1", "mainline:org/app", repo=REPO, pr_id=f"{REPO}!12", allow_no_ci=False)
             self.assertFalse(ok_ml)
             self.assertEqual(reason_ml, "缺必需的 CI 结果")
+            def check():
+                return gl.check_pr_required_ci(f"{REPO}#1", f"mainline:{REPO}", repo=REPO, pr_id=f"{REPO}!12", allow_no_ci=True)
+
+            gl._repos_config = {REPO.upper(): {"allow_no_ci": True}}
+            self.assertIn("allow_no_ci", check()[2])
+            protected.append({"name": "ma*"})
+            self.assertFalse(check()[0])
+            protected.clear()
+            for state, reason in (("ci_still_running", "CI 运行中"), ("ci_must_pass", "缺必需的 CI 结果")):
+                mr_raw["detailed_merge_status"] = state
+                self.assertEqual(check()[:2], (False, reason))
+                gl._client.request.reset_mock()
+                refused = gl.merge_mainline_pr(
+                    f"{REPO}#1", repo=REPO, pr_id=f"{REPO}!12", expected_head=STAGE_LANDED,
+                    expected_base_branch="main", merge_method="squash", confirm_cid=12,
+                )
+                self.assertFalse(refused.merged)
+                self.assertEqual(refused.merge_state, state)
+                self.assertFalse(any(call.args[0] == "PUT" for call in gl._client.request.call_args_list))
+            mr_raw["detailed_merge_status"] = "mergeable"
             mres = gl.merge_mainline_pr(
                 f"{REPO}#1", repo=REPO, pr_id=f"{REPO}!12",
                 expected_head=STAGE_LANDED, expected_base_branch="main",

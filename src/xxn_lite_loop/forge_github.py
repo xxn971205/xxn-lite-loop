@@ -30,6 +30,7 @@ from .forge_merge import (
     classify_merge_rejection,
     decode_get_json_response,
     extract_error_message,
+    lookup_repo_config,
     make_merge_result,
     prepare_mainline_merge_server_date_window,
     prepare_merge_server_date_window,
@@ -413,7 +414,7 @@ def evaluate_github_ci(
     all_signals = [(f"check_run({n}, app_id={aid})", st, sk) for (n, aid), (_, st, sk) in latest_cr.items()]
     all_signals.extend((f"commit_status({ctx})", st, False) for ctx, (_, st) in latest_cs.items())
     if not all_signals:
-        if allow_no_ci:
+        if allow_no_ci and not check_runs and not commit_statuses:
             return True, None, f"{pr_id} 无 CI 检查（已显式允许 {ALLOW_NO_CI_DETAIL_MARKER}）"
         return False, "缺必需的 CI 结果", f"{pr_id} 未上报任何 CI 检查结果"
     if failed := [f"{lbl}=fail" for lbl, st, _ in all_signals if st == "fail"]:
@@ -1157,7 +1158,7 @@ class GitHubForge:
         raise err
 
     def _query_branch_ci_policy(self, repo: str, base_branch: str) -> tuple[list[RequiredCheckSpec], bool, bool]:
-        repo_cfg = self._repos_config.get(repo, {})
+        repo_cfg = lookup_repo_config(self._repos_config, repo)
         required_specs: list[RequiredCheckSpec] = []
         branch_protected: bool | None = None
         rules_empty, protection_unverifiable = False, not base_branch
@@ -1196,7 +1197,8 @@ class GitHubForge:
         required_specs.extend(_parse_required_specs_from_config(repo_cfg))
         dedup_specs = list(dict.fromkeys(required_specs))
         effective_allow_no_ci = bool(
-            repo_cfg.get("allow_no_ci") is True and branch_protected is False and rules_empty and not dedup_specs and not protection_unverifiable
+            repo_cfg.get("allow_no_ci") is True and branch_protected is False and rules_empty
+            and not repo_cfg.get("required_ci") and not dedup_specs and not protection_unverifiable
         )
         return dedup_specs, effective_allow_no_ci, protection_unverifiable
 
@@ -1232,7 +1234,7 @@ class GitHubForge:
         return evaluate_github_ci(
             resolved_pr_id, check_runs, commit_statuses,
             required_checks=required_specs, allow_no_ci=effective_allow_no_ci, head_sha=head_sha,
-            require_non_skipped=(allow_no_ci is False),
+            require_non_skipped=unit_attempt_key.startswith("mainline:") or allow_no_ci is False,
         )
 
     def create_mainline_pr(

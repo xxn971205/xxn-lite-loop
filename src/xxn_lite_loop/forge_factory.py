@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import urlparse
 
+from .config_schema import validate_repos_config_flags
 from .forge import (
     ClosePrResult,
     ForgeAuthError,
@@ -26,7 +27,7 @@ from .forge_http import (
     run_readonly_bounded,
     validate_repo_slug,
 )
-from .forge_merge import normalize_merge_method
+from .forge_merge import lookup_repo_config, normalize_merge_method
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url
 from .paths import active_loop_home
 from .schema import ValidationError
@@ -642,18 +643,30 @@ def _repo_config_map(config: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     }
 
 
+def _dedupe_slugs_ci(slugs: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for slug in slugs:
+        key = slug.lower()
+        if key not in seen:
+            seen.add(key)
+            result.append(slug)
+    return result
+
+
 def _repo_names(config: Mapping[str, Any]) -> list[str]:
+    validate_repos_config_flags(config)
     raw_repos = config.get("repos")
     listed = (
         [r.strip() for r in raw_repos if isinstance(r, str) and r.strip()]
         if isinstance(raw_repos, list) else []
     )
-    return list(dict.fromkeys([*listed, *_repo_config_map(config)]))
+    return _dedupe_slugs_ci([*listed, *_repo_config_map(config)])
 
 
 def infer_config_forge(config: Mapping[str, Any]) -> RealForgeKind | None:
     main_name = next(iter(_repo_names(config)), "")
-    main_config = _repo_config_map(config).get(main_name, {})
+    main_config = lookup_repo_config(_repo_config_map(config), main_name)
     if main_config.get("forge"):
         return _normalize_real_forge_kind(main_config["forge"], field_desc=f"repos_config.{main_name}.forge")
     return _infer_forge_from_host(str(config.get("host") or main_config.get("host") or ""))
@@ -664,7 +677,7 @@ def origin_target_defaults(
 ) -> tuple[str | None, str | None]:
     main_name = next(iter(_repo_names(config)), "")
     if origin and origin.repo == main_name and origin.forge in (None, mode) and not config.get("host"):
-        main_config = _repo_config_map(config).get(main_name, {})
+        main_config = lookup_repo_config(_repo_config_map(config), main_name)
         if not main_config.get("host") and str(main_config.get("forge") or mode).strip().lower() == mode:
             return origin.host, origin.scheme
     return None, None
@@ -685,11 +698,7 @@ def resolve_repo_targets(
 
     targets: dict[str, RepoTargetConfig] = {}
     for rname in _repo_names(config):
-        rc = repos_config_map.get(rname, {})
-        if "allow_no_ci" in rc and not isinstance(rc["allow_no_ci"], bool):
-            raise ValidationError(
-                f"repos_config.{rname}.allow_no_ci 必须是布尔值 true/false，收到 {rc['allow_no_ci']!r}"
-            )
+        rc = dict(lookup_repo_config(repos_config_map, rname))
         r_forge = _normalize_real_forge_kind(rc.get("forge") or default_forge, field_desc=f"repos_config.{rname}.forge")
         if "merge_method" in rc and rc["merge_method"] is not None:
             normalize_merge_method(
@@ -998,6 +1007,7 @@ def build_cli_runtime(
         )
         forge_store_arg = str(store_path) if cwd is not None else getattr(args, "store", str(store_path))
         forge = fake_forge_cls(forge_store_arg)
+        forge.repos_config = _repo_config_map(config)
         write_log: WriteLogStore = JsonlWriteLogStore(fallback_dir=store_path.parent)
         return CliRuntime(mode="fake", forge=forge, host_store=forge, config=config, write_log=write_log)
 

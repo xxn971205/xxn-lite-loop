@@ -18,6 +18,7 @@ from .config_schema import (
     _discover_repo_dir_from_cwd,
     _norm_path,
     reject_legacy_json_preferences,
+    validate_repos_config_flags,
     validate_loop_home_layout,
     validate_preferences_for_doctor,
 )
@@ -239,6 +240,7 @@ def run_doctor(
             if not isinstance(cfg, dict):
                 raise ValidationError(f"配置文件 {active_cfg_path} 根节点必须是 JSON 对象")
             loaded_cfg = cfg
+            validate_repos_config_flags(cfg)
             reject_legacy_json_preferences(cfg, source_label=str(active_cfg_path))
             checks.append(
                 {

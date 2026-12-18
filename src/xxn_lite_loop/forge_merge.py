@@ -84,6 +84,18 @@ class CriticalCommentWindow:
     unparseable_cid: int | None = None
 
 
+def required_ci_names(raw_cfg: Any) -> list[str]:
+    if not isinstance(raw_cfg, Sequence) or isinstance(raw_cfg, (str, bytes)):
+        return []
+    names = [
+        item.strip() if isinstance(item, str) else (
+            str(item.get("name") or item.get("context") or "").strip() if isinstance(item, Mapping) else ""
+        )
+        for item in raw_cfg
+    ]
+    return list(dict.fromkeys(n for n in names if n))
+
+
 def lookup_repo_config(
     repos_config: Mapping[str, Mapping[str, Any]] | None, repo: str
 ) -> Mapping[str, Any]:
