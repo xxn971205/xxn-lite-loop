@@ -534,6 +534,14 @@ def _evaluate_loop_cli(
             return False, f"调度禁止执行 loop {subcmd}", "请由对应角色执行该命令"
         if subcmd == "merge" and _has_flag_token(rest, "--mainline") and _has_flag_token(rest, "--action"):
             return False, "loop merge 的 --mainline 与 --action 互斥", "请分开指定 --action（阶段合基线）或 --mainline（受控合主干）"
+        if subcmd == "merge" and _has_flag_token(rest, "--update-branch") and (
+            not _has_flag_token(rest, "--mainline") or _has_flag_token(rest, "--action")
+        ):
+            return (
+                False,
+                "loop merge --update-branch 必须与 --mainline 同用且与 --action 互斥",
+                "请使用 loop merge --mainline --update-branch --issue <仓#号>（禁止混用 --action）",
+            )
         if subcmd == "sync" and _has_flag_token(rest, "--adopt-log"):
             return False, "调度禁止执行 loop sync --adopt-log（I5）", "冷机写入日志接管仅允许由搭档执行"
         if subcmd == "record" and subarg not in ("ask", "confirm", "bell", "follow"):
@@ -542,6 +550,14 @@ def _evaluate_loop_cli(
         if subcmd not in ("init", "new", "design", "reask", "ask-downgrade", "void", "merge", "close", "sync", "record"):
             return False, f"搭档禁止执行 loop {subcmd}", "请由调度或对应工作会话执行该命令"
         if subcmd == "merge":
+            if _has_flag_token(rest, "--update-branch") and (
+                not _has_flag_token(rest, "--mainline") or _has_flag_token(rest, "--action")
+            ):
+                return (
+                    False,
+                    "loop merge --update-branch 必须与 --mainline 同用且与 --action 互斥",
+                    "请使用 loop merge --mainline --update-branch --issue <仓#号>（禁止混用 --action）",
+                )
             if not _has_flag_token(rest, "--mainline") or _has_flag_token(rest, "--action"):
                 return (
                     False,

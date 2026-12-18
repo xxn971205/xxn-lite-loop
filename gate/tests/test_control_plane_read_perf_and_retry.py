@@ -331,8 +331,8 @@ class TestReadonlySkipMergedPrsContract(unittest.TestCase):
                 self.assertEqual(rc_sj, 0)
                 self.assertEqual(out_sj, expected_status_json)
                 sj_pr_eps = [str(c.get("endpoint", "")) for c in server.calls if pr_path_token in str(c.get("endpoint", ""))]
-                self.assertFalse(any(ep.endswith("/31") or ep.endswith("/32") for ep in sj_pr_eps), sj_pr_eps)
-                self.assertTrue(any(ep.endswith("/33") for ep in sj_pr_eps), sj_pr_eps)
+                self.assertFalse(any(ep.split("?", 1)[0].endswith("/31") or ep.split("?", 1)[0].endswith("/32") for ep in sj_pr_eps), sj_pr_eps)
+                self.assertTrue(any(ep.split("?", 1)[0].endswith("/33") for ep in sj_pr_eps), sj_pr_eps)
 
                 # 3. cmd_status (default non-json): 0 PR GETs for 31 & 32, live GET for 33, byte-for-byte identical
                 server.calls.clear()
@@ -341,8 +341,8 @@ class TestReadonlySkipMergedPrsContract(unittest.TestCase):
                 )
                 self.assertEqual(rc_sd, 0)
                 sd_pr_eps = [str(c.get("endpoint", "")) for c in server.calls if pr_path_token in str(c.get("endpoint", ""))]
-                self.assertFalse(any(ep.endswith("/31") or ep.endswith("/32") for ep in sd_pr_eps), sd_pr_eps)
-                self.assertTrue(any(ep.endswith("/33") for ep in sd_pr_eps), sd_pr_eps)
+                self.assertFalse(any(ep.split("?", 1)[0].endswith("/31") or ep.split("?", 1)[0].endswith("/32") for ep in sd_pr_eps), sd_pr_eps)
+                self.assertTrue(any(ep.split("?", 1)[0].endswith("/33") for ep in sd_pr_eps), sd_pr_eps)
                 with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(sub_home)}):
                     _, live_folded = hydrate_and_fold_issue(
                         forge, raw, "alice", write_log=self.wl, ignore_corrupt_log=True, readonly_skip_merged_prs=False
@@ -357,8 +357,8 @@ class TestReadonlySkipMergedPrsContract(unittest.TestCase):
                 self.assertEqual(rc_nx, 0)
                 self.assertEqual(out_nx, expected_next_json)
                 nx_pr_eps = [str(c.get("endpoint", "")) for c in server.calls if pr_path_token in str(c.get("endpoint", ""))]
-                self.assertFalse(any(ep.endswith("/31") or ep.endswith("/32") for ep in nx_pr_eps), nx_pr_eps)
-                self.assertTrue(any(ep.endswith("/33") for ep in nx_pr_eps), nx_pr_eps)
+                self.assertFalse(any(ep.split("?", 1)[0].endswith("/31") or ep.split("?", 1)[0].endswith("/32") for ep in nx_pr_eps), nx_pr_eps)
+                self.assertTrue(any(ep.split("?", 1)[0].endswith("/33") for ep in nx_pr_eps), nx_pr_eps)
 
     def test_te3_prefilled_merged_prs_and_fallback_matrix(self) -> None:
         """TE-3: Pre-filled `merged_prs` without local witness skips `get_pr`; cold machine, pending record,

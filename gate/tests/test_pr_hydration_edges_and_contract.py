@@ -361,7 +361,7 @@ class TestUntrustedVoidAndHttpRoundTripParity(unittest.TestCase):
             hydrated_gl = hydrate_issue_prs(gl_forge, raw_gl, "alice", write_log=gl_wl)
         self.assertEqual(hydrated_gl["prs"]["3.1#1"]["pr"], "o/r!51")
         gl_list_calls = [c for c in gl_server.calls if c.get("method") == "GET" and "/merge_requests?" in str(c.get("endpoint", ""))]
-        gl_detail_calls = [c for c in gl_server.calls if c.get("method") == "GET" and str(c.get("endpoint", "")).endswith("/merge_requests/51")]
+        gl_detail_calls = [c for c in gl_server.calls if c.get("method") == "GET" and str(c.get("endpoint", "")).split("?", 1)[0].endswith("/merge_requests/51")]
         self.assertEqual(len(gl_list_calls), 1, f"expected 1 GitLab MR list GET, got {gl_list_calls}")
         self.assertEqual(len(gl_detail_calls), 1, f"expected 1 GitLab MR detail GET, got {gl_detail_calls}")
 

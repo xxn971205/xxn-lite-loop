@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import threading
 import time
 from typing import Any, Callable, Literal, Mapping, Sequence
@@ -187,10 +188,21 @@ def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
     diff_refs = raw_mr.get("diff_refs")
     diff_head = str(diff_refs.get("head_sha") or "") if isinstance(diff_refs, Mapping) else ""
     diff_start = str(diff_refs.get("start_sha") or "") if isinstance(diff_refs, Mapping) else ""
-    dms = str(raw_mr.get("detailed_merge_status") or "")
-    ms = str(raw_mr.get("merge_status") or "")
+    dms = str(raw_mr.get("detailed_merge_status") or "").strip().lower()
+    ms = str(raw_mr.get("merge_status") or "").strip().lower()
     merged_at = raw_mr.get("merged_at")
-    return {
+    raw_div = raw_mr.get("diverged_commits_count")
+    diverged_count = raw_div if (isinstance(raw_div, int) and not isinstance(raw_div, bool) and raw_div >= 0) else 0
+    conflict = bool(raw_mr.get("has_conflicts") is True or dms == "conflict")
+    behind = bool((not conflict) and (dms == "need_rebase" or diverged_count > 0))
+    is_checking = (
+        state == "open"
+        and not conflict
+        and not behind
+        and (ms in _CHECKING_MERGE_STATUSES or dms in _CHECKING_DETAILED_STATUSES)
+    )
+    merge_state = "conflict" if conflict else ("behind" if behind else ("unknown" if is_checking else "clean"))
+    out: dict[str, Any] = {
         "repo": repo, "pr": f"{repo}!{iid_int}", "head": str(raw_mr.get("sha") or "") or diff_head,
         "head_branch": str(raw_mr.get("source_branch") or ""), "base_branch": str(raw_mr.get("target_branch") or ""),
         "base_sha": diff_start or None,
@@ -198,16 +210,22 @@ def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
         "merge_commit_sha": str(raw_mr.get("merge_commit_sha") or "") or None,
         "squash_commit_sha": str(raw_mr.get("squash_commit_sha") or "") or None,
         "squash": bool(raw_mr.get("squash") is True),
-        "conflict": bool(raw_mr.get("has_conflicts") is True or dms == "conflict"),
+        "conflict": conflict, "behind": behind, "merge_state": merge_state,
+        "diverged_commits_count": diverged_count,
         "draft": bool(raw_mr.get("draft") or raw_mr.get("work_in_progress")), "altered": False,
         "auto_merge": bool(
             raw_mr.get("auto_merge_enabled") or raw_mr.get("auto_merge") or raw_mr.get("merge_when_pipeline_succeeds")
         ),
         "queued": bool(dms == "merge_train_waiting" or raw_state == "locked"),
         "url": str(raw_mr.get("web_url") or ""),
+        "title": str(raw_mr.get("title") or ""),
         "body": "" if raw_mr.get("description") is None else str(raw_mr["description"]),
         "_gitlab_raw_state": raw_state, "_gitlab_detailed_merge_status": dms, "_gitlab_merge_status": ms,
     }
+    raw_cf = raw_mr.get("conflict_files")
+    if isinstance(raw_cf, list):
+        out["conflict_files"] = [str(f) for f in raw_cf if isinstance(f, str) and f.strip()]
+    return out
 
 
 def _resolve_mr_iid(pr_id: str, mr_iid: int | None) -> int | None:
@@ -676,14 +694,15 @@ class GitLabForge:
         enc = _encode_project(repo)
         last_headers: Mapping[str, str] = {}
         for attempt in range(self._checking_retries + 1):
+            mr_ep = f"projects/{enc}/merge_requests/{iid}?include_diverged_commits_count=true"
             if token_provider is not None:
                 resp = self._client.request(
-                    "GET", f"projects/{enc}/merge_requests/{iid}",
+                    "GET", mr_ep,
                     before_retry=before_retry, pinned_token_override=token_provider,
                 )
             else:
                 resp = self._client.request(
-                    "GET", f"projects/{enc}/merge_requests/{iid}", before_retry=before_retry
+                    "GET", mr_ep, before_retry=before_retry
                 )
             if resp.status == 404:
                 return None, resp.headers
@@ -1272,6 +1291,28 @@ class GitLabForge:
             )
 
         raise classify_http_error("gitlab", resp, secrets=secrets)
+
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
+    ) -> dict[str, Any]:
+        validate_repo_slug("gitlab", repo)
+        clean_head = (expected_head or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", clean_head):
+            raise ValueError(f"expected_head 必须为 40 位完整提交号，收到 {expected_head!r}")
+        clean_base = (expected_base_branch or "").strip()
+        if not clean_base or clean_base.startswith("loop/"):
+            raise ValueError(f"expected_base_branch 必须为非 loop/* 默认主干分支，收到 {expected_base_branch!r}")
+        raise ForgeError(
+            f"GitLab REST API 无非变基双亲 MR update-branch 接口（严禁调用改写 loop/* 历史的 /rebase，{pr_id}）；"
+            "请由搭档记问题（triage: 修）转入 3.修 独立工作树正向合并最新默认主干，并以 --merge-method merge 合回 loop/*",
+            code="unsupported_update_branch",
+            retryable=False,
+        )
 
     def merge_mainline_pr(
         self,

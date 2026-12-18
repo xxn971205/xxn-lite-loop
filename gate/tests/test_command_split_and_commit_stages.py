@@ -123,6 +123,13 @@ class _NoAttrForgeWrapper:
             repo, head_branch=head_branch, base_branch=base_branch, title=title, body=body,
         )
 
+    def update_mainline_pr_branch(
+        self, repo: str, pr_id: str, *, expected_head: str, expected_base_branch: str,
+    ) -> dict[str, Any]:
+        return self._inner.update_mainline_pr_branch(
+            repo, pr_id, expected_head=expected_head, expected_base_branch=expected_base_branch,
+        )
+
     def merge_mainline_pr(
         self, issue_ref: str, *, repo: str, pr_id: str, expected_head: str, expected_base_branch: str,
         allow_auto_merge: bool = False, allow_merge_queue: bool = False,

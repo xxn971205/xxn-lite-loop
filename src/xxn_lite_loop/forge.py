@@ -460,6 +460,15 @@ class Forge(Protocol):
         body: str = "",
     ) -> dict[str, Any]: ...
 
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
+    ) -> dict[str, Any]: ...
+
     def merge_mainline_pr(
         self,
         issue_ref: str,

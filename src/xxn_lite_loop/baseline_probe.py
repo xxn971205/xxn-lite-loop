@@ -935,6 +935,34 @@ def _extract_gitlab_commit_parents(item: Mapping[str, Any]) -> list[str] | None:
     return out
 
 
+def _find_pr_ancestor_witnesses(
+    compare_shas: Sequence[str],
+    pr_verified_lower: set[str],
+    parents_by_sha: Mapping[str, list[str] | None],
+) -> dict[str, str]:
+    """Return `{unlinked_sha_lower: witness_pr_sha_lower}` for commits in `compare_shas` that are
+    provable ancestors (via immutable commit parent pointers inside `compare_shas`) of at least
+    one verified same-repo baseline PR commit `V in pr_verified_lower`."""
+    if not pr_verified_lower:
+        return {}
+    compare_low = {s.lower() for s in compare_shas}
+    witness_by_u: dict[str, str] = {}
+    for v_low in sorted(pr_verified_lower & compare_low):
+        visited: set[str] = {v_low}
+        stack: list[str] = [v_low]
+        while stack:
+            cur = stack.pop()
+            for raw_p in parents_by_sha.get(cur) or ():
+                p_low = _clean_sha(raw_p).lower()
+                if not p_low or p_low in visited or p_low not in compare_low:
+                    continue
+                visited.add(p_low)
+                if p_low not in pr_verified_lower:
+                    witness_by_u.setdefault(p_low, v_low)
+                stack.append(p_low)
+    return witness_by_u
+
+
 def _resolve_github_forward_sync(
     client: CliHttpClient,
     repo: str,
@@ -965,7 +993,7 @@ def _resolve_github_forward_sync(
                     parents_by_sha[sha.lower()] = p_list
 
     unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
-    missing_parent_shas = [s for s in unlinked_shas if s.lower() not in parents_by_sha]
+    missing_parent_shas = [s for s in compare_shas if s.lower() not in parents_by_sha]
 
     def _fetch_gh_parents(sha: str) -> tuple[str, Any]:
         try:
@@ -989,7 +1017,8 @@ def _resolve_github_forward_sync(
         isinstance(parents_by_sha.get(s.lower()), list) and len(parents_by_sha[s.lower()] or ()) == 2
         for s in unlinked_shas
     )
-    if not has_two_parent:
+    fix_pr_witnesses = _find_pr_ancestor_witnesses(compare_shas, pr_verified_lower, parents_by_sha)
+    if not has_two_parent and not fix_pr_witnesses:
         fallback_unlinked = [
             {"sha": s, "reason": f"基线提交 {s[:12]} 未关联任何已合入 {baseline_branch} 的同仓 PR（疑似私推或跨 fork PR）"}
             for s in unlinked_shas
@@ -1509,6 +1538,27 @@ def _resolve_github_forward_sync(
         if not progressed:
             break
 
+    # Controlled conflict-fix PR upstream-ancestor exemption:
+    # A commit U in compare(anchor_sha...loop/*) is exempted iff U is BOTH an ancestor of a
+    # verified same-repo baseline PR commit V (in pr_verified_lower) AND a verified upstream
+    # default_branch ancestor (subject to the same post-mainline anti-self-reference guard).
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        witness_v = fix_pr_witnesses.get(sha_low)
+        if not witness_v:
+            continue
+        ok_up, up_trunc, up_rej, up_unavail = _verify_gh_p2_on_protected_default(witness_v, sha)
+        if up_unavail:
+            return [], sync_truncated, sync_merges, default_branch, up_unavail
+        if up_trunc:
+            sync_truncated = True
+        if ok_up:
+            sync_upstream_exempted.add(sha_low)
+        elif up_rej:
+            rejection_reasons.setdefault(sha_low, up_rej)
+
     remaining_unlinked: list[dict[str, Any]] = []
     unlinked_low_set: set[str] = set()
     for sha in compare_shas:
@@ -1566,7 +1616,7 @@ def _resolve_gitlab_forward_sync(
                     parents_by_sha[sha.lower()] = p_list
 
     unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
-    missing_parent_shas = [s for s in unlinked_shas if s.lower() not in parents_by_sha]
+    missing_parent_shas = [s for s in compare_shas if s.lower() not in parents_by_sha]
 
     def _fetch_gl_parents(sha: str) -> tuple[str, Any]:
         try:
@@ -1590,7 +1640,8 @@ def _resolve_gitlab_forward_sync(
         isinstance(parents_by_sha.get(s.lower()), list) and len(parents_by_sha[s.lower()] or ()) == 2
         for s in unlinked_shas
     )
-    if not has_two_parent:
+    fix_pr_witnesses = _find_pr_ancestor_witnesses(compare_shas, pr_verified_lower, parents_by_sha)
+    if not has_two_parent and not fix_pr_witnesses:
         fallback_unlinked = [
             {"sha": s, "reason": f"基线提交 {s[:12]} 未关联任何已合入 {baseline_branch} 的同仓 MR（疑似私推）"}
             for s in unlinked_shas
@@ -2013,6 +2064,24 @@ def _resolve_gitlab_forward_sync(
         if not progressed:
             break
 
+    # Controlled conflict-fix MR upstream-ancestor exemption (symmetric with GitHub).
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        witness_v = fix_pr_witnesses.get(sha_low)
+        if not witness_v:
+            continue
+        ok_up, up_trunc, up_rej, up_unavail = _verify_gl_p2_on_protected_default(witness_v, sha)
+        if up_unavail:
+            return [], sync_truncated, sync_merges, default_branch, up_unavail
+        if up_trunc:
+            sync_truncated = True
+        if ok_up:
+            sync_upstream_exempted.add(sha_low)
+        elif up_rej:
+            rejection_reasons.setdefault(sha_low, up_rej)
+
     remaining_unlinked: list[dict[str, Any]] = []
     unlinked_low_set: set[str] = set()
     for sha in compare_shas:
@@ -2145,7 +2214,14 @@ def _resolve_fake_forward_sync(
     )
     unlinked_shas = [s for s in compare_shas if s.lower() not in pr_verified_lower]
     has_two_parent = any(len(ancestry_map.get(s.lower()) or ()) == 2 for s in unlinked_shas)
-    if not has_two_parent or not _is_full_sha40(clean_anchor):
+    fix_pr_witnesses: dict[str, str] = {}
+    if pr_verified_lower and ancestry_map:
+        unlinked_low_lookup = {s.lower() for s in unlinked_shas}
+        for v_low in sorted(pr_verified_lower):
+            anc_v = _fake_ancestors_set(ancestry_map, v_low) - {v_low}
+            for u_low in sorted(anc_v & unlinked_low_lookup):
+                fix_pr_witnesses.setdefault(u_low, v_low)
+    if (not has_two_parent and not fix_pr_witnesses) or not _is_full_sha40(clean_anchor):
         return (
             [{"sha": s, "reason": f"基线提交 {s[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"} for s in unlinked_shas],
             {},
@@ -2319,6 +2395,19 @@ def _resolve_fake_forward_sync(
                 rejection_reasons[sha_low] = outcome.reason
         if not progressed:
             break
+
+    for sha in compare_shas:
+        sha_low = sha.lower()
+        if sha_low in pr_verified_lower or sha_low in sync_merge_verified_set or sha_low in sync_upstream_exempted:
+            continue
+        witness_v = fix_pr_witnesses.get(sha_low)
+        if not witness_v:
+            continue
+        ok_up, up_rej = _verify_fake_p2_on_default(witness_v, sha)
+        if ok_up:
+            sync_upstream_exempted.add(sha_low)
+        elif up_rej:
+            rejection_reasons.setdefault(sha_low, up_rej)
 
     remaining_unlinked: list[dict[str, Any]] = []
     unlinked_low: set[str] = set()

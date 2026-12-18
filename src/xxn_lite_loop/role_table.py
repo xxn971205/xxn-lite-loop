@@ -81,6 +81,7 @@ def resolve_main_checkout_command_role(
     variant: str | None = None,
     action: str | None = None,
     mainline: bool = False,
+    update_branch: bool = False,
     kind: str | None = None,
     result: str | None = None,
     cleanup_obsolete_prs: bool = False,
@@ -120,6 +121,8 @@ def resolve_main_checkout_command_role(
     if cmd == "merge":
         has_action = bool(action and str(action).strip())
         if has_action and mainline:
+            return None
+        if update_branch and (not mainline or has_action):
             return None
         if mainline:
             return MAIN_CHECKOUT_COMMAND_ROLE_TABLE.get(("merge", "mainline"))

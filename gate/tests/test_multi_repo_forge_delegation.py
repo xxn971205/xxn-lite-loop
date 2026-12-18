@@ -195,6 +195,29 @@ class _RecordingForgeAdapter:
             "base_branch": base_branch,
         }
 
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
+    ) -> dict[str, Any]:
+        self._record(
+            "update_mainline_pr_branch",
+            (repo, pr_id),
+            {"expected_head": expected_head, "expected_base_branch": expected_base_branch},
+        )
+        return {
+            "updated": True,
+            "adapter": self.name,
+            "repo": repo,
+            "pr": pr_id,
+            "previous_head": expected_head,
+            "new_head": "f" * 40,
+            "base_branch": expected_base_branch,
+        }
+
     def merge_mainline_pr(
         self,
         issue_ref: str,
@@ -577,6 +600,13 @@ class TestMultiRepoForgeDelegation(unittest.TestCase):
         exercised.add("inspect_mainline_landing")
         self.assertEqual(land_main["adapter"], "gh-main")
         self.assertEqual(land_sub["adapter"], "gl-sub")
+
+        # update_mainline_pr_branch delegates to main & sub repo adapters respectively
+        upd_main = router.update_mainline_pr_branch(main_repo, f"{main_repo}#99", expected_head="4" * 40, expected_base_branch="main")
+        upd_sub = router.update_mainline_pr_branch(sub_repo, f"{sub_repo}!99", expected_head="4" * 40, expected_base_branch="main")
+        exercised.add("update_mainline_pr_branch")
+        self.assertEqual(upd_main["adapter"], "gh-main")
+        self.assertEqual(upd_sub["adapter"], "gl-sub")
 
         # Guard against future Forge Protocol additions escaping delegation tests
         self.assertEqual(exercised, proto_methods)

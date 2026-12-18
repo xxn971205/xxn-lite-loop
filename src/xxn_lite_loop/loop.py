@@ -296,6 +296,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mg.add_argument("--action", help="阶段合基线动作 key（来自 loop next --json，仅调度，与 --mainline 互斥）")
     p_mg.add_argument("--mainline", action="store_true", help="执行受控主干合并（搭档/调度，须配合 --issue 且需有效 delegate_merge=true 主干确认）")
+    p_mg.add_argument("--update-branch", dest="update_branch", action="store_true", help="主干 PR 仅落后（behind）无冲突时执行受控双亲正向同步，触发 CI 重跑并返回 rc=3（须与 --mainline 同用，与 --action 互斥）")
     p_mg.add_argument("--issue", help="全限定需求号（--mainline 模式必填）")
     p_mg.add_argument("--repo", help="目标仓库 slug（多仓或显式指定主干合并目标仓）")
     p_mg.add_argument("--pr", help="已有主干 PR 编号或 URL（按需精确复用或恢复待决合并）")

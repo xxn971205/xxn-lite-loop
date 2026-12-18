@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -181,18 +182,42 @@ def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     base_obj = raw.get("base") if isinstance(raw.get("base"), Mapping) else {}
     merged = bool(raw.get("merged") is True or bool(raw.get("merged_at")))
     state = "merged" if merged else ("open" if str(raw.get("state") or "").lower() == "open" else "closed")
-    conflict = bool(raw.get("mergeable") is False or str(raw.get("mergeable_state") or "").lower() == "dirty")
-    return {
+    has_mergeable_key = "mergeable" in raw
+    raw_mergeable = raw.get("mergeable")
+    mergeable_state = str(raw.get("mergeable_state") or "").strip().lower()
+    conflict = bool(raw_mergeable is False or mergeable_state == "dirty")
+    behind = bool((not conflict) and mergeable_state == "behind")
+    if conflict:
+        merge_state = "conflict"
+    elif behind:
+        merge_state = "behind"
+    elif state == "open" and (
+        (has_mergeable_key and raw_mergeable is None)
+        or mergeable_state == "unknown"
+        or (not has_mergeable_key and not mergeable_state)
+    ):
+        merge_state = "unknown"
+    else:
+        merge_state = "clean"
+    out: dict[str, Any] = {
         "repo": repo, "pr": format_issue_ref(repo, number),
         "head": str(head_obj.get("sha") or ""), "head_branch": str(head_obj.get("ref") or ""),
         "base_branch": str(base_obj.get("ref") or ""), "base_sha": str(base_obj.get("sha") or "") or None,
         "state": state, "merged": merged, "merged_at": raw.get("merged_at") if merged else None,
         "merge_commit_sha": str(raw.get("merge_commit_sha") or "") or None,
-        "conflict": conflict, "draft": bool(raw.get("draft")), "altered": False,
+        "conflict": conflict, "behind": behind, "merge_state": merge_state,
+        "mergeable": raw_mergeable if has_mergeable_key else None,
+        "mergeable_state": mergeable_state,
+        "draft": bool(raw.get("draft")), "altered": False,
         "auto_merge": raw.get("auto_merge") is not None, "queued": _extract_raw_queued(raw),
         "url": str(raw.get("html_url") or raw.get("url") or ""),
+        "title": str(raw.get("title") or ""),
         "body": "" if raw.get("body") is None else str(raw["body"]),
     }
+    raw_cf = raw.get("conflict_files")
+    if isinstance(raw_cf, list):
+        out["conflict_files"] = [str(f) for f in raw_cf if isinstance(f, str) and f.strip()]
+    return out
 
 
 def _pr_matches_filters(
@@ -986,8 +1011,37 @@ class GitHubForge:
         pr = _normalize_pr(target_repo, raw)
         if not _pr_matches_filters(pr, head_branch=branch, base_branch=base_branch):
             return None
+        self._enrich_blocked_behind_state(target_repo, pr)
         self._hydrate_open_prs_queued(target_repo, [pr])
         return pr
+
+    def _enrich_blocked_behind_state(self, repo: str, pr: dict[str, Any]) -> None:
+        """When GitHub reports `mergeable_state == 'blocked'` on a non-conflicting open PR,
+        compare `base_branch...head` to detect whether the PR is also behind the base branch."""
+        if (
+            pr.get("state") != "open"
+            or pr.get("conflict") is True
+            or pr.get("behind") is True
+            or pr.get("mergeable") is False
+            or str(pr.get("mergeable_state") or "").lower() != "blocked"
+        ):
+            return
+        base_ref = str(pr.get("base_branch") or "").strip()
+        head_sha = str(pr.get("head") or "").strip()
+        if not base_ref or not head_sha:
+            return
+        ep = f"repos/{repo}/compare/{quote(base_ref, safe='')}...{quote(head_sha, safe='')}"
+        try:
+            cmp_data = self._client.get_json(ep)
+        except ForgeNotFoundError:
+            return
+        if not isinstance(cmp_data, Mapping):
+            return
+        behind_by = cmp_data.get("behind_by")
+        if isinstance(behind_by, int) and not isinstance(behind_by, bool) and behind_by > 0:
+            pr["behind"] = True
+            pr["conflict"] = False
+            pr["merge_state"] = "behind"
 
     def _paginate_pages(
         self, endpoint: str, extract_items: Callable[[Any], list[Any] | None], desc: str, *, optional_first_page: bool = False,
@@ -1157,6 +1211,93 @@ class GitHubForge:
                 f"实际 {pr['head_branch']!r} -> {pr['base_branch']!r}"
             )
         return pr
+
+    def update_mainline_pr_branch(
+        self,
+        repo: str,
+        pr_id: str,
+        *,
+        expected_head: str,
+        expected_base_branch: str,
+    ) -> dict[str, Any]:
+        validate_repo_slug("github", repo)
+        parsed = _try_parse_github_pr_id(pr_id)
+        if parsed is None or parsed[0] != repo:
+            raise ForgeConflictError(f"GitHub update_mainline_pr_branch PR 标识非法或跨仓：{pr_id!r} (repo={repo!r})")
+        pr_num = parsed[1]
+        clean_head = (expected_head or "").strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", clean_head):
+            raise ValueError(f"expected_head 必须为 40 位完整提交号，收到 {expected_head!r}")
+        clean_base = (expected_base_branch or "").strip()
+        if not clean_base or clean_base.startswith("loop/"):
+            raise ValueError(f"expected_base_branch 必须为非 loop/* 默认主干分支，收到 {expected_base_branch!r}")
+
+        _, write_tok = self._ensure_write_owner_with_token()
+        raw_pr = self._fetch_pr_detail(repo, pr_num, retry_mergeable=True)
+        if raw_pr is None or not _is_same_repo_pr(raw_pr, repo):
+            raise ForgeNotFoundError(f"GitHub 未找到同仓主干 PR：{pr_id}")
+        pr = _normalize_pr(repo, raw_pr)
+        if pr["state"] != "open":
+            raise ForgeConflictError(f"主干 PR {pr_id} 当前状态为 {pr['state']!r}，无法更新分支")
+        if not str(pr.get("head_branch") or "").startswith("loop/"):
+            raise ForgeConflictError(f"主干 PR {pr_id} 源分支必须以 loop/ 开头，收到 {pr.get('head_branch')!r}")
+        if str(pr.get("base_branch") or "") != clean_base:
+            raise ForgeConflictError(
+                f"主干 PR {pr_id} 目标分支 {pr.get('base_branch')!r} != {clean_base!r}"
+            )
+        if str(pr.get("head") or "") != clean_head:
+            raise ForgeConflictError(
+                f"主干 PR {pr_id} 当前 head {pr.get('head')!r} != expected_head {clean_head!r}"
+            )
+        if pr.get("conflict") is True:
+            raise ForgeConflictError(f"主干 PR {pr_id} 存在代码冲突，禁止执行 update-branch")
+
+        secrets = self._client._secrets(write_tok)
+        resp = self._client.request(
+            "PUT",
+            f"repos/{repo}/pulls/{pr_num}/update-branch",
+            json_body={"expected_head_sha": clean_head},
+            pinned_token_override=write_tok,
+        )
+        if resp.status not in (200, 202):
+            raise classify_http_error("github", resp, secrets=secrets)
+        if resp.returncode != 0:
+            raise ForgeNetworkError(
+                redact_secrets(
+                    f"github update_mainline_pr_branch HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}",
+                    secrets,
+                ),
+                sent=True,
+            )
+        message = str(resp.body_json.get("message") or "") if isinstance(resp.body_json, Mapping) else ""
+        new_head = ""
+        if isinstance(resp.body_json, Mapping):
+            cand_sha = str(resp.body_json.get("sha") or resp.body_json.get("head_sha") or "").strip()
+            if re.fullmatch(r"[0-9a-fA-F]{40}", cand_sha) and cand_sha != clean_head:
+                new_head = cand_sha
+        if not new_head:
+            for idx in range(3):
+                if idx > 0:
+                    self._retry_sleep(0.25 * idx)
+                try:
+                    post_raw = self._fetch_pr_detail(repo, pr_num, retry_mergeable=False)
+                except ForgeError:
+                    break
+                if isinstance(post_raw, Mapping):
+                    post_pr = _normalize_pr(repo, post_raw)
+                    post_head = str(post_pr.get("head") or "").strip()
+                    if re.fullmatch(r"[0-9a-fA-F]{40}", post_head) and post_head != clean_head:
+                        new_head = post_head
+                        break
+        return {
+            "updated": True,
+            "repo": repo,
+            "pr": pr_id,
+            "previous_head": clean_head,
+            "new_head": new_head,
+            "base_branch": clean_base,
+            "message": message or "GitHub update-branch accepted",
+        }
 
     def merge_mainline_pr(
         self,
