@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -488,22 +489,36 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "SIGALRM deadline runs on macOS/Linux")
     def test_c6_deadline_alarm_during_git_cleanup_and_layer1_timeout(self) -> None:
-        fake_git_dir = self.root / "cleanup-git-bin"
-        fake_git_dir.mkdir()
-        git_pid_file = self.root / "cleanup-git.pid"
-        fake_git = fake_git_dir / "git"
-        fake_git.write_text(f"#!/bin/sh\necho $$ > '{git_pid_file}'\nexec /bin/sleep 8\n", encoding="utf-8")
-        fake_git.chmod(fake_git.stat().st_mode | stat.S_IXUSR)
+        def slow_git(name: str) -> tuple[Path, Path]:
+            bin_dir = self.root / f"{name}-bin"
+            bin_dir.mkdir()
+            pid = self.root / f"{name}.pid"
+            git = bin_dir / "git"
+            git.write_text(
+                f"#!/bin/sh\nset -e\necho $$ > '{pid}.tmp'\nmv '{pid}.tmp' '{pid}'\nexec /bin/sleep 30\n",
+                encoding="utf-8",
+            )
+            git.chmod(git.stat().st_mode | stat.S_IXUSR)
+            return bin_dir, pid
 
+        fake_git_dir, git_pid_file = slow_git("cleanup-git")
         real_kill = subprocess.Popen.kill
+        cleanup_pids = []
+        alarms = []
 
         def delayed_kill(proc: subprocess.Popen) -> None:
-            time.sleep(0.5)
-            real_kill(proc)
+            try:
+                until = time.monotonic() + 3
+                while time.monotonic() < until and not (git_pid_file.exists() and alarms):
+                    time.sleep(0.01)
+                if git_pid_file.exists():
+                    cleanup_pids.append((proc.pid, int(git_pid_file.read_text())))
+            finally:
+                real_kill(proc)
 
         def early_remaining() -> float | None:
             rem = get_remaining_deadline_seconds()
-            return None if rem is None else rem - 0.5
+            return None if rem is None else max(0.25, rem - 0.5)
 
         t0 = time.monotonic()
         with (
@@ -512,6 +527,13 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             self.assertRaises(GuardTimeoutError),
             InternalDeadlineGuard(1.5),
         ):
+            handler = signal.getsignal(signal.SIGALRM)
+
+            def observe_alarm(signum, frame):
+                handler(signum, frame)
+                alarms.append(signum)
+
+            signal.signal(signal.SIGALRM, observe_alarm)
             guard_git._run_git_readonly(
                 ["rev-parse", "--git-dir"],
                 repo_dir=str(self.root),
@@ -519,17 +541,22 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
                 env_override={"PATH": f"{fake_git_dir}:/usr/bin:/bin"},
             )
         self.assertLess(time.monotonic() - t0, 5)
-        self.assertTrue(_wait_pid_dead(int(git_pid_file.read_text(encoding="utf-8"))))
+        self.assertEqual(alarms, [signal.SIGALRM])
+        self.assertEqual(len(cleanup_pids), 1)
+        child, published = cleanup_pids[0]
+        self.assertEqual(child, published)
+        self.assertTrue(_wait_pid_dead(published))
 
         # Layer-1 internal deadline terminates slow git child cleanly
         shell_exe = self.posix_shells[0][1]
+        layer1_dir, layer1_pid = slow_git("layer1-git")
         layer1_env = base_env(
             self.dirs["loop_home"],
             loop_bin=self.loop_exe,
             extra={
-                "PATH": f"{fake_git_dir}:/usr/bin:/bin",
+                "PATH": f"{layer1_dir}:/usr/bin:/bin",
                 "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "30",
-                "XXN_LOOP_GUARD_INTERNAL_TIMEOUT_SECONDS": "0.35",
+                "XXN_LOOP_GUARD_INTERNAL_TIMEOUT_SECONDS": "1.2",
             },
         )
         r_l1 = run_posix_hook(
@@ -543,6 +570,9 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
         l1_obj = json.loads(decode_utf8(r_l1.stdout))
         self.assertEqual(l1_obj["decision"], "deny")
         self.assertRegex(l1_obj["reason"], "guard (超过内部超时预算|内部截止时间)")
+
+        self.assertTrue(layer1_pid.exists(), "layer 1 did not publish a git PID")
+        self.assertTrue(_wait_pid_dead(int(layer1_pid.read_text())))
 
     def test_powershell_wrapper_protocol_matrix(self) -> None:
         if not self.ps_shells:

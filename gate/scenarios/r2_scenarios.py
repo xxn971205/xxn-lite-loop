@@ -366,7 +366,7 @@ def scenario_r2_a14_a22_cross_repo(h: Harness) -> None:
 
 
 def scenario_r2_a_nb1_review_limit_ruling(h: Harness) -> None:
-    """R2-A-NB1-review-limit-ruling 超评审上限开裁决：I3 拒收放行只收超出授权；用户放行后 B8 仍走合并进基线确认并由 B9 合并 # Covers N3b-0"""
+    """R2-A-NB1-review-limit-ruling 超评审上限开裁决：5.2 I3 在 attempt=1 拒收放行，允许返工或超出授权；用户放行后 B8 仍走合并进基线确认并由 B9 合并 # Covers N3b-0"""
     iss, b1 = _auto_open_31(h, "R2-NB1-评审上限裁决授权", review_limit=1, confirm={"合并进基线": "开"}, retro=False)
     h.submit_receipt(
         b1["fq_key"],
@@ -384,7 +384,7 @@ def scenario_r2_a_nb1_review_limit_ruling(h: Harness) -> None:
     )
 
     rb = h.execute_action(h.next(iss)["actions"][0])
-    # I3: review_limit exceeded -> ruling rejects 放行 and 返工
+    # 5.2 I3 在 attempt=1 触限时拒收放行，允许返工或超出授权
     h.submit_ruling(rb["fq_key"], '---\noutcome: 放行\ninstructions: "放行"\n---\n放行', workdir=rb["workdir"], expect_ok=False)
     h.submit_ruling(rb["fq_key"], '---\noutcome: 超出授权\ninstructions: "超评审上限需用户裁决"\n---\n超出授权', workdir=rb["workdir"])
 
@@ -1035,7 +1035,7 @@ R2_SCENARIOS = [
     ("R2-A-10-a12-follow-2step", "Astra R2-10: A4① 停跟拆两步，仅写完 follow(停) 崩溃后仍先补停跟门铃再关单", scenario_r2_a10_a12_follow_2step),
     ("R2-A-11-a4a-corrupt-and-close", "Astra R2-11: 活跃阶段坏记录/收尾均先停手并保巡检直至停妥", scenario_r2_a11_a4a_corrupt_and_close),
     ("R2-A-14-a22-cross-repo", "Astra R2-14: 跨仓双单同 3.1#1 照简报全限定命令从副仓目录交回不串单", scenario_r2_a14_a22_cross_repo),
-    ("R2-A-NB1-review-limit-ruling", "Astra 新阻塞 1: 超评审上限裁决拒收放行；用户放行后仍过合并进基线确认再合并", scenario_r2_a_nb1_review_limit_ruling),
+    ("R2-A-NB1-review-limit-ruling", "5.2 I3 首次触限拒收放行，允许返工或超出授权，用户放行后走 B8/B9 确认并合并进基线", scenario_r2_a_nb1_review_limit_ruling),
     ("R2-A-NB2-retro-exit", "Astra 新阻塞 2: 复盘 6#1 待您裁决选收尾直接结束复盘不重复记 close，去待复盘打已结束", scenario_r2_a_nb2_retro_exit),
     ("R2-A-NB3-follow-recipient", "Astra 新阻塞 3: 跟进换新第 2 次后停跟门铃收件方取 brief:跟进#2 会话标题", scenario_r2_a_nb3_follow_recipient),
     ("N1", "Carbon N1: 修复会话照 5.3 简报交回（不写 problem）→ 合并后自动折叠已修 → D7 复测", scenario_n1),

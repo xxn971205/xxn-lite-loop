@@ -24,6 +24,7 @@ for _p in (str(SRC_DIR), str(TESTS_DIR)):
         sys.path.insert(0, _p)
 
 from test_forge_github import MockGitHubServer, _proc  # noqa: E402
+from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from xxn_lite_loop import doctor as doctor_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.config_layers import (  # noqa: E402
