@@ -582,6 +582,17 @@ class Counterexamples(unittest.TestCase):
         f.add("problem", "problem:P1:1", by="搭档", pid="P1", triage="修", state="待修", baseline="sha1")
         self.assertIn(receipt_id, _Issue(REF, f.issue, OWNER).corrupt)
 
+    def test_R3A_late_batch_cannot_supply_its_own_pending_problem(self):
+        f = self.fixture()
+        f.plan(["4"])
+        f.brief("4")
+        f.patrol("4", finding="上下文过长")
+        f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修")
+        f.receipt("4", result="有问题", checks=[{"id": "C1", "ok": False, "evidence": "保存返回 500"}])
+        state = _Issue(REF, f.issue, OWNER)
+        self.assertIn(f.i, state.corrupt)
+        self.assertEqual(_problem_snapshot(state)[0], {})
+
     def test_R1_B3a1_phase5_finished_without_user(self):
         f=self.fixture(); f.plan(["5"]); f.brief("5"); f.receipt("5",stop=True)
         a=f.action("5","记收尾",{"key":f"close:{REF}:完成","result":"完成"})
@@ -3641,7 +3652,7 @@ class R5PatchContract(unittest.TestCase):
         f.receipt("3.1")
         with mock.patch.object(checker,"_exit_reason",return_value="新增加的停机原因") as exit_reason:
             state=_Issue(f.ref,f.issue,OWNER)
-        self.assertTrue(state.session_for("3.1",1).late_delivery)
+            self.assertTrue(state.session_for("3.1",1).late_delivery)
         pre_state,pre_session=exit_reason.call_args.args
         self.assertFalse(pre_state.records_of("review"))
         self.assertIsNone(pre_session.delivery)

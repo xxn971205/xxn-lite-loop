@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections import Counter
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -531,7 +532,7 @@ class _Session:
         self.state,self.brief=state,brief
         self.unit,self.attempt=_unit_attempt(brief)
         self.key=brief["key"]; self.role=brief.get("session") or _unit_role(self.unit)
-        self.end=None; self.stop=None; self.delivery=None; self.late_delivery=False
+        self.end=None; self.stop=None; self.delivery=None
         for rec in state.records:
             if rec["_id"]<=brief["_id"]: continue
             kind=rec["kind"]
@@ -545,7 +546,11 @@ class _Session:
                 rec.get("key")==f"{delivery}:{self.unit}#{self.attempt}"):
                 self.delivery=rec
                 if self.end is None: self.end=rec
-                self.late_delivery=_late_at(state,self,rec)
+
+    @cached_property
+    def late_delivery(self):
+        return self.delivery is not None and _late_at(self.state, self, self.delivery)
+
     @property
     def running(self): return self.stop is None
     @property
