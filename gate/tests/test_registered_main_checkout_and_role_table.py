@@ -23,6 +23,7 @@ if str(SRC_DIR) not in sys.path:
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from gate.tests.claim_git_helpers import init_main_checkout  # noqa: E402
 from xxn_lite_loop import loop  # noqa: E402
 from xxn_lite_loop.engine.fold import fold_issue  # noqa: E402
 from xxn_lite_loop.retro_apply import apply_retro_plan, build_approval_template, compute_plan_sha256  # noqa: E402
@@ -59,14 +60,7 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _init_main_checkout(path: Path, *, origin_url: str | None = None) -> Path:
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    (path / "README.md").write_text("# repo\n", encoding="utf-8")
-    _git(path, "add", "README.md")
-    _git(path, "commit", "-m", "init")
-    if origin_url:
-        _git(path, "remote", "add", "origin", origin_url)
-    return path
+    return init_main_checkout(path, "repo", origin_url)
 
 
 def _add_worktree(main_repo: Path, wt_dir: Path, branch: str) -> Path:

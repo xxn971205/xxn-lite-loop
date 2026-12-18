@@ -42,10 +42,21 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
         self.assertEqual(serial, {"test_hooks_fastpath_bench"})
         self.assertTrue(serial <= modules)
         for win in (True, False):
-            weights = unit_runner.default_module_weights(is_windows=win)
+            with mock.patch("shutil.which", return_value=None):
+                weights = unit_runner.default_module_weights(is_windows=win)
             self.assertEqual(set(weights), modules - serial)
             self.assertTrue(all(weight > 0 for weight in weights.values()))
             self.assertEqual(weights["test_hooks_powershell_e2e"] > weights["test_hooks_e2e"], win)
+
+    def test_posix_pwsh_starts_in_first_wave_only_when_available(self) -> None:
+        modules = set(unit_runner.discover_test_modules()) - set(unit_runner.SERIAL_MODULES)
+        for pwsh in (None, "/usr/bin/pwsh"):
+            with self.subTest(pwsh=pwsh), mock.patch("shutil.which", return_value=pwsh):
+                weights = unit_runner.default_module_weights(is_windows=False)
+                plans = unit_runner.plan_buckets(sorted(modules), jobs=4, weights=weights, dynamic=True)
+                first = [p.modules[0] for p in plans]
+                self.assertEqual("test_hooks_powershell_e2e" in first, bool(pwsh), first)
+                self.assertIn("test_hooks_e2e", first)
 
     def test_resolve_unit_jobs_rejects_out_of_range_and_non_int(self) -> None:
         for bad_cli in (0, -1, 9, 99, True, False):

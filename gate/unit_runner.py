@@ -148,7 +148,11 @@ WINDOWS_MODULE_WEIGHT_OVERRIDES = {
 
 def default_module_weights(*, is_windows: bool | None = None) -> dict[str, float]:
     windows = os.name == "nt" if is_windows is None else is_windows
-    return MODULE_WEIGHT_SECONDS | (WINDOWS_MODULE_WEIGHT_OVERRIDES if windows else {})
+    if windows:
+        return MODULE_WEIGHT_SECONDS | WINDOWS_MODULE_WEIGHT_OVERRIDES
+    if shutil.which("pwsh"):
+        return MODULE_WEIGHT_SECONDS | {"test_hooks_powershell_e2e": 35.0}
+    return MODULE_WEIGHT_SECONDS.copy()
 
 
 @dataclass(frozen=True)

@@ -21,7 +21,7 @@ if str(TESTS_DIR) not in sys.path:
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
-from claim_git_helpers import run_git as _git  # noqa: E402
+from claim_git_helpers import init_main_checkout, run_git as _git  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.claim_marker import (  # noqa: E402
     MARKER_FILENAME,
@@ -48,13 +48,7 @@ from xxn_lite_loop.write_ops import _require_workdir_ctx  # noqa: E402
 
 
 def _init_main_repo(repo_dir: Path, *, remote_url: str = "https://github.com/team/api.git") -> Path:
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    _git(repo_dir, "init", "-b", "main")
-    (repo_dir / "README.md").write_text("# demo\n", encoding="utf-8")
-    _git(repo_dir, "add", "README.md")
-    _git(repo_dir, "commit", "-m", "init")
-    _git(repo_dir, "remote", "add", "origin", remote_url)
-    return repo_dir
+    return init_main_checkout(repo_dir, "demo", remote_url)
 
 
 def _add_worktree(main_repo: Path, wt_dir: Path, branch: str) -> Path:
