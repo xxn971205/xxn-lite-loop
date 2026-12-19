@@ -970,7 +970,7 @@ def scenario_r5_r11_design_change_reconfirm(h: Harness) -> None:
 # ===========================================================================
 
 def scenario_r5_p1_methods_and_optional_models(h: Harness) -> None:
-    """R5-P1: 默认方法论与用户覆盖生效、4 层优先级与让位声明写入简报；models 留空时 model=None 绝不输出假占位名"""
+    """R5-P1: 只读随包方法论并忽略历史覆盖、4 层优先级与让位声明写入简报；models 留空时 model=None 绝不输出假占位名"""
     h.clear_preferences()
     iss = h.new_issue("R5-P1-方法论与空模型配置", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"}, tier="实证", retro=False), cwd_role=ROLE_PARTNER)
@@ -981,8 +981,8 @@ def scenario_r5_p1_methods_and_optional_models(h: Harness) -> None:
     assert act_open["type"] == "开会话" and act_open["model"] is None, act_open
     b1 = h.execute_action(act_open)
     brief = b1["brief"]
-    assert "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。" in brief, brief
-    assert "个人方法论 > 宿主全局规则" not in brief, brief
+    assert "规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。" in brief, brief
+    assert "方法论覆盖规则" not in brief, brief
     assert "实证" in brief and "全局个人规则若与 Loop 规范" in brief and "只允许提交一次" in brief, brief
     assert "`loop help --method delivery --bundle`" in brief, brief
     assert "`loop help --method common`" in brief and "`loop help --method delivery`" in brief, brief
@@ -998,9 +998,9 @@ def scenario_r5_p1_methods_and_optional_models(h: Harness) -> None:
     assert "CUSTOM_OVERRIDE_MARKER_R5P1" not in b2["brief"], b2["brief"]
     assert "`loop help --method delivery --bundle`" in b2["brief"], b2["brief"]
     method_out = h.cli("help", "--method", "delivery").stdout
-    assert "CUSTOM_OVERRIDE_MARKER_R5P1" in method_out, method_out
+    assert "Loop 硬协议" in method_out and "CUSTOM_OVERRIDE_MARKER_R5P1" not in method_out, method_out
     bundle_out = h.cli("help", "--method", "delivery", "--bundle").stdout
-    assert "common.md" in bundle_out and "CUSTOM_OVERRIDE_MARKER_R5P1" in bundle_out, bundle_out
+    assert "common.md" in bundle_out and method_out.strip() in bundle_out and "CUSTOM_OVERRIDE_MARKER_R5P1" not in bundle_out, bundle_out
 
 
 # ===========================================================================
@@ -1895,14 +1895,14 @@ def scenario_r5_no_host_late_push(h: Harness) -> None:
 
 
 def scenario_r5_patch_p7_brief_four_layer_priority(h: Harness) -> None:
-    """P-7: 逐字断言简报四层规则优先级为 Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论，保留冲突让位声明且不含旧第四层文案"""
+    """P-7: 逐字断言简报四层规则优先级为 Loop 规范 > 工程规范 > 随包方法论 > 提示词，保留冲突让位声明且不含旧第四层文案"""
     iss, b1 = _open_stage31(h, "P7-四层规则优先级文案", retro=False)
     brief = b1["brief"]
-    expected_line = "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。"
+    expected_line = "规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。"
     assert expected_line in brief, brief
-    assert "个人方法论 > 宿主全局规则" not in brief, brief
+    assert "方法论覆盖规则" not in brief, brief
     assert "全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准" in brief, brief
-    assert "个人 `common.md` 优先于个人 `<阶段>.md`" in brief, brief
+    assert "Loop 硬协议不可覆盖" in brief and "默认内环实践自动让位" in brief, brief
 
 
 R5_SCENARIOS = [
@@ -1923,7 +1923,7 @@ R5_SCENARIOS = [
     ("R5-R9", "R5-R9: 用户验收拒绝登记问题走修复批次（含阶段 4 复测闭环与无阶段 4 直接重开 5#2）", scenario_r5_r9_user_acceptance_fix_loop),
     ("R5-R10", "R5-R10: 全局主线/跟进会话并发上限（FIFO 排队与等名额，单需求过滤服从全局上限，非法值拒收）", scenario_r5_r10_global_concurrency_limits),
     ("R5-R11", "R5-R11: 确认后改测试期望或正文均按需求设计开关重问，运行中阶段 3+ 先停会话，关开关自动确认", scenario_r5_r11_design_change_reconfirm),
-    ("R5-P1", "R5-P1: 默认方法论与用户覆盖生效、4 层优先级与让位声明写入简报，空 models 输出 model=None", scenario_r5_p1_methods_and_optional_models),
+    ("R5-P1", "R5-P1: 只读随包方法论并忽略历史覆盖、4 层优先级与让位声明写入简报，空 models 输出 model=None", scenario_r5_p1_methods_and_optional_models),
     ("R5-P2", "R5-P2: loop guard 双平台（POSIX/PowerShell/cmd）拦截与放行、loop where、loop doctor 与 Windows 长路径", scenario_r5_p2_guard_where_doctor_and_longpath),
     ("R5-P3", "R5-P3: plan.tier 枚举校验、自动只升不降与 loop ask-downgrade 经用户同意降档", scenario_r5_p3_plan_tier_upgrade_and_downgrade),
     ("R5-P4", "R5-P4: macOS 大小写不敏感文件系统 XXN_LOOP_HOME 磁盘大小写规范化", scenario_r5_p4_macos_case_canonicalization),
@@ -1937,5 +1937,5 @@ R5_SCENARIOS = [
     ("R5-Patch-P4", "P-4: 删除「推倒重来」自由文本子串匹配，否定句沿用 -r1 与开放 PR，仅结构化 reset=true 切 -r2", scenario_r5_patch_p4_no_chinese_substring_reset),
     ("R5-Patch-P5", "P-5: 附带 problems 的拒绝确认原样重放严格幂等（已存在、零新增评论、不生 problem:P1:2、不开 3.修-B2）", scenario_r5_patch_p5_confirm_with_problems_replay_idempotent),
     ("R5-Patch-P6", "P-6: 评审超限允许交卡住带全量连续评审并锁死转裁决（拒完成/待确认）；历史已交回尝试不受后续降上限回溯", scenario_r5_patch_p6_review_limit_stuck_history_and_anchor),
-    ("R5-Patch-P7", "P-7: 简报四层规则优先级逐字断言（Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论）", scenario_r5_patch_p7_brief_four_layer_priority),
+    ("R5-Patch-P7", "P-7: 简报四层规则优先级逐字断言（Loop 规范 > 工程规范 > 随包方法论 > 提示词）", scenario_r5_patch_p7_brief_four_layer_priority),
 ]

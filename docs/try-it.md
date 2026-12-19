@@ -16,7 +16,7 @@ loop-install --dry-run
 loop-install
 ```
 
-如需指定非默认技能目录（默认 `~/.agents/skills`）或同时注册 22 个随包辅助技能，可在 `loop-install` 后追加 `--target <目录>` 或 `--with-helper-skills`。
+如需指定非默认技能目录（默认 `~/.agents/skills`）或同时注册 25 个随包辅助技能，可在 `loop-install` 后追加 `--target <目录>` 或 `--with-helper-skills`。
 
 **离线或受限网络兜底**（完全离线环境需预先准备兼容的 Python `>=3.11` 运行时）：
 
@@ -139,11 +139,13 @@ loop help --json
 
 ### 2. 随包只读向导 `xxn-lite-loop-help` 与复盘技能 `xxn-lite-loop-retro`
 
-`loop-install`（以及离线安装脚本）会默认注册主技能 `xxn-lite-loop` 及两个原生技能 `xxn-lite-loop-help`、`xxn-lite-loop-retro`（如需同时注册全部 22 个随包辅助技能，可在安装时加 `--with-helper-skills` / `-WithHelperSkills`）。
+`loop-install`（以及离线安装脚本）会默认注册主技能 `xxn-lite-loop` 及两个原生技能 `xxn-lite-loop-help`、`xxn-lite-loop-retro`（如需同时注册全部 25 个随包辅助技能，可在安装时加 `--with-helper-skills` / `-WithHelperSkills`）。
 
 - `xxn-lite-loop-help` 全程只读、零写入，用来把 `loop help --json` 的结果翻译成业务大白话，并给出可直接复制发给搭档的话术。
 - `xxn-lite-loop-retro` 只读汇总已结束需求的指标和便签，给出跨需求复盘建议。用 `loop help --skill xxn-lite-loop-retro --json` 查看步骤和确认边界。
-- 用 `loop help --skills` 列出全部随包或个人覆盖技能，用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。
+- 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
+- 用 `loop help --method delivery --bundle` 查看通用与交付方法论，随后是仓库和个人提示词。旧 `<loop_home>/methods/` 文件保留但不再加载。`loop doctor` 和 `loop config check` 会提醒迁移，可把提醒写进 `hints.md`。
+- 用 `loop help --skills` 查看 27 项技能（25 项 MIT 改编技能和 2 项原生技能）。用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。
 
 ### 3. 日常速查与流程档位
 

@@ -32,7 +32,7 @@ TEMPLATE_NAMES: tuple[str, ...] = ("design", "brief", "receipt", "ruling", "bell
 _TEMPLATE_FILENAMES: dict[str, str] = {"retro": "retro.json"}
 _BRIEF_UNIT_ATTEMPT_RE = re.compile(r"^(?:[^:\s]+:)?brief:(.+)#([1-9]\d*)$")
 COMPACTION_REREAD_CLAUSE = "中途发生上下文压缩须先重读本简报和本阶段记录。"
-PRIORITY_DECLARATION = "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。"
+PRIORITY_DECLARATION = "规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。"
 GLOBAL_YIELD_DECLARATION = "全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准"
 
 _BELL_LINE_RE = re.compile(r"^【Loop】(?P<obj>[^：\n]+)：(?P<event>.+?)，见\s+(?P<link>\S+)")

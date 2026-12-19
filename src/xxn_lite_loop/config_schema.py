@@ -233,7 +233,7 @@ REPO_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
 
 PERSONAL_TOP_LEVEL_KEYS: frozenset[str] = REPO_TOP_LEVEL_KEYS | frozenset({"concurrency", "models"})
 
-ASSET_SUBDIRS: tuple[str, ...] = ("methods", "templates", "handoff", "skills")
+ASSET_SUBDIRS: tuple[str, ...] = ("templates", "handoff", "skills")
 
 UNCLOSABLE_BASELINES: tuple[dict[str, str], ...] = (
     {
@@ -842,7 +842,7 @@ def validate_asset_rel_paths(rel_paths: Sequence[str]) -> list[str]:
 
 
 def validate_loop_home_layout(loop_home: str | Path) -> list[str]:
-    """Read-only scan of `<loop_home>` top-level entries and `methods/`/`templates/`/`handoff/` trees.
+    """Read-only scan of `<loop_home>` top-level entries and `templates/`/`handoff/`/`skills/` trees.
 
     Never creates directories and returns `[]` when `<loop_home>` does not exist or when POSIX runs
     with a simulated Windows-style path. Does not traverse runtime directories (`work/`, `locks/`,

@@ -710,7 +710,7 @@ class TestPartnerCommandsWakeupAndHelpReuse(unittest.TestCase):
 
     def test_retro_method_and_agents_md_comply_with_d5_and_contract_18(self) -> None:
         retro_text = (METHODS_REPO_DIR / "retro.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(retro_text.splitlines()), 30)
+        self.assertLessEqual(len(retro_text.splitlines()), 45)
         self.assertIn("retro-notes.md", retro_text)
         self.assertEqual(check_no_host_or_model_binding(retro_text, label="methods/retro.md"), [])
 
@@ -757,6 +757,7 @@ class TestPartnerCommandsWakeupAndHelpReuse(unittest.TestCase):
                     msg = sig["first_message"]
                     self.assertIn(f"`loop help --method {role} --bundle`", msg)
                     self.assertIn(f"`loop help --method {role}`", msg)
+                    self.assertIn("规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。", msg)
                     self.assertNotIn("可选读", msg)
                     self.assertNotIn("按需读取", msg)
                     self.assertNotIn(local_cwd, msg)

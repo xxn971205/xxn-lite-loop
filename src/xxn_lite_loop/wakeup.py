@@ -9,6 +9,7 @@ from typing import Any
 
 from .claim_marker import inspect_linked_worktree
 from .config_schema import resolve_runtime_model_slot
+from .messages import PRIORITY_DECLARATION
 from .paths import parse_loop_workdir
 from .session_context import classify_path_context
 
@@ -214,23 +215,25 @@ def _build_role_signal(
         title = f"【Loop 调度】推进 {issue_ref}" if issue_ref else "【Loop 调度】全局推进"
         first_message = (
             f"你是 Loop 调度会话{focus}。开工先运行 `loop help --method scheduler --bundle` 加载生效方法论与提示词"
-            "（个人 `<loop_home>/methods/` 覆盖优先、缺失回退随包默认，并自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`；"
+            "（只读随包方法论，自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`；"
             "单查可用 `loop help --method scheduler`），再运行全仓 `loop next --json` 排干全部即时可做动作；"
             "开新单元会话时按动作中的标题、仓库、简报与模型规则开顶层会话：无候选池时应用动作返回的 `model`（非空选用、空值沿用当前默认）；"
             "提供候选池 `model_candidates` 时，若有带用途说明（use）且与当前卡点/阶段/任务语义明显匹配的候选则优先选用，否则按列表顺位取首选（即 `model`）；"
             "所选不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档；"
             "启动后休眠等待异步完成回调与门铃事件，禁止短超时循环死等；"
-            "仅当全仓 `loop next --json` 返回 `idle=true` 且复查一次仍无待办与在途会话时，向搭档发送单次结构化业务汇总并自行退场。"
+            f"{PRIORITY_DECLARATION}"
+            "仅当全仓 `loop next --json` 返回 `idle=true` 且复查一次仍无待办与在途会话时，若本轮 0 条状态变更且待用户确认项无变化则静默退场，否则向搭档发送单次结构化业务汇总并自行退场。"
         )
     else:
         interval_minutes = _resolve_patrol_interval_minutes(config)
         title = f"【Loop 巡检】巡检 {issue_ref}" if issue_ref else "【Loop 巡检】全局巡检"
         first_message = (
             f"你是 Loop 巡检会话{focus}。开工先运行 `loop help --method patrol --bundle` 加载生效方法论与提示词"
-            "（个人 `<loop_home>/methods/` 覆盖优先、缺失回退随包默认，并自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`；"
+            "（只读随包方法论，自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`；"
             f"单查可用 `loop help --method patrol`），按每 {interval_minutes} 分钟周期"
             f"（patrol.interval_minutes={interval_minutes}）对全部已登记仓库做分层只读筛查与异常复核"
             "（优先 0-token 预筛，有脚本跑脚本、有数据源读数据源、有会话读会话生成标准快照，无数据源则直接跑 `loop patrol` 兜底）；"
+            f"{PRIORITY_DECLARATION}"
             "仅当全仓扫描返回 `patrol_should_stop=true` 且复查一次仍无活跃会话与待办时，移交剩余等待项并自行退场。"
         )
     sig = {

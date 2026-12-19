@@ -333,7 +333,7 @@ def scenario_req7_help_1(h: Harness) -> None:
     assert p_skills.returncode == 0, _diagnostic("skills", p_skills)
     skills_pl = json.loads(p_skills.stdout)
     assert skills_pl["topic"] == "skills", _diagnostic("skills", p_skills)
-    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 24, _diagnostic("skills", p_skills)
+    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 27, _diagnostic("skills", p_skills)
     assert "fix-merge-conflicts" in {s["name"] for s in skills_pl["skills"]}, _diagnostic("skills", p_skills)
     _assert_help_contract(skills_pl, (h.dir, cold_root), "REQ7-HELP-1:skills-all")
 
