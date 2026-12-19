@@ -1171,41 +1171,17 @@ class Position:
         for session in state.sessions:
             if session.role != "裁决" or not session.delivery or session.late_delivery:
                 continue
-            kind, target = checker._trigger(state, session.unit)
+            kind, _, unit, number = checker._policy_trigger(state, session.unit)
             if kind not in ("unit", "merge"):
                 continue
-            unit, number = checker._target_attempt(state, target)
             if unit == stage and number < attempt:
                 previous = max(previous, session.delivery["_id"])
         if not previous:
             return False
 
-        def signature(until):
-            plan, tier = state.effective_plan_tier(until)
-            plan = plan or {}
-            return (tier, plan.get("stages") or [], plan.get("gates") or {}, plan.get("confirm") or {},
-                    plan.get("review_limit"), plan.get("prod_verify", False), plan.get("mainline_merge", False))
-
-        redo_stage = "4" if stage.startswith("3.修-B") else stage
-        for row in state.records:
-            if row["_id"] <= previous or row["kind"] not in ("plan", "confirm"):
-                continue
-            plan = state.effective_plan(row["_id"])
-            if plan and redo_stage in plan.get("redo", []) and plan is not state.effective_plan(previous):
-                return False
-        if signature(previous) != signature(None):
-            return False
-
-        def baseline(until):
-            designs, confirmed = checker._design_state(state, until)
-            if confirmed:
-                return confirmed.get("需求设计"), confirmed.get("测试期望")
-            if stage == "2" and designs:
-                return design_hashes(designs[-1])
-            return None
-
-        current = baseline(None)
-        return current is None or current == baseline(previous)
+        old_plan, old_design = checker._ruling_premise(state, stage, previous)
+        plan, design = checker._ruling_premise(state, stage, None)
+        return old_plan == plan and (design is None or old_design == design)
 
     def rulings(self, key):
         unit = self.get(key)["stage"]

@@ -21,10 +21,10 @@
 | 本地 `fast` | `uv run --locked python gate/run.py fast` | 日常开发快检（`boundary` + `unit` + `checker` + `core-scenarios`） |
 | 本地 `local` / `full` | `uv run --locked python gate/run.py local` / `full` | 按需自查与排障，不作为合并前置 |
 | `loop/**` PR CI | `pull_request`（目标分支非 `main`，`tier=loop`） | 每次在 `ubuntu-latest` 与 `windows-latest` 执行 `Fast Gate`；改动打包路径（`packaging=true`）时追加 `Wheel Cleanroom Cold Install (ubuntu-latest)`，改动引擎路径（`engine=true`）时追加 `Full Gate - Scenarios (ubuntu-latest)`；零 `macos-latest` 占用且不跑 `Full Gate - Exhaustive`，由 `CI Result` 按 `tier=loop` 真值表汇总放行 |
-| `main` PR CI | `pull_request`（目标分支为 `main`，`tier=full`） | 每次执行双平台 `Fast Gate` + 双平台 wheel 洁净舱冷装；改动引擎路径（`src/`、`gate/checker/`、`gate/scenarios/`、`gate/exhaustive/`、`gate/run.py`、`gate/unit_runner.py`、`gate/cli_worker.py`、`gate/health_gate.py`、`.github/workflows/ci.yml`，单独改动 `src/xxn_lite_loop/__init__.py` 除外）时追加双平台 `Full Gate - Scenarios` 与 `Full Gate - Exhaustive (ubuntu-latest)`；macOS 侧在单一 `Fast Gate (macos-latest)` 作业内顺序执行 `Fast Gate -> Wheel Cleanroom -> Full Gate - Scenarios (engine=true)`，仅占 1 次 macOS runner 排队，Windows 与 Ubuntu 侧并行执行；`CI Result` 汇总为唯一必过检查，合并前分支须与 `main` 同步，PR 验证即主干验证，合入后不再重跑 |
+| `main` PR CI | `pull_request`（目标分支为 `main`，`tier=full`） | macOS 与 Windows 每次执行 Fast Gate 和 wheel 洁净舱冷装，`engine=true` 时两端追加 Full Gate - Scenarios。macOS 在单个 `fast-gate-macos` 作业内依次执行三步，Windows 分作业执行。Ubuntu 仅执行 `changes`、`ci-result` 和引擎变更时的 `full-gate-exhaustive`。引擎与打包路径以 `.github/workflows/ci.yml` 的 `changes` 为准。唯一必过检查为 `CI Result`，合并前分支须与 `main` 同步，合入后不重跑 |
 | 手动 CI | `workflow_dispatch`（强制 `tier=full`、`engine=true`、`packaging=true`） | 改动 CI 自身，或需在任意分支复核双平台全量与 macOS 单作业顺序链路时手动触发 |
 
-- **日常 PR 推进节奏**：本地仅跑 `fast` 与改动定向单测（不与 CI 重复跑全量场景），并在本地独立分支/工作树完成非作者独立验证、修完阻断项后再一次性推送开 PR 触发双平台 CI，避免未验先推导致 CI 反复取消重跑。
+- **日常 PR 推进节奏**：本地仅跑 `fast` 与改动定向单测（不与 CI 重复跑全量场景），并在本地独立分支/工作树完成非作者独立验证、修完阻断项后再一次性推送开 PR 触发对应档位的 CI，避免未验先推导致 CI 反复取消重跑。
 - **工程体检与「软途硬关」入口**：唯一规范见 `docs/testing-health-standard.md`，受保护基线见 `policy/health-check.json`，执行脚本见 `gate/health_gate.py`。日常 `gate/run.py fast` 尾部仅离线观测提醒；新业务需求启动前必跑 `uv run --locked python gate/health_gate.py check --target-issue <N> --milestone <vM.m>`，越线或取证不全返回 `2` 阻断；CI `changes` 作业运行受信基线 `verify-policy` 守护受保护文件。
 
 ## 4. 5 类高危风险面
@@ -48,7 +48,8 @@
 - **先场景后代码**：新增或修改对外行为前，先补齐最小可复现单测或黑盒场景；细节回归优先下沉 `gate/tests/` 与 `gate/checker/`，避免黑盒场景膨胀。
 - **先硬化后提示词**：发现同类问题反复发生时，优先固化为静态检查、运行时校验或 CI 门禁，确无法静态校验时才补充方法论文字。
 - **4 张防老化清单**：新增 CLI 子命令、动作前缀、记录类型或 Forge/Host 接口方法时，必须同步更新所有消费端与 `gate/tests/test_anti_rot_inventories.py`。
-- **场景预算棘轮**：严格遵守场景总数、核心场景数、CLI 调用次数预算与耗时软告警/硬熔断（由 `gate/tests/test_scenario_budget_guard.py` 强制守护）。
+- **场景预算棘轮**：核心场景不超过 58 个，总场景不超过 198 个。遵守 CLI 调用次数预算与耗时软告警/硬熔断（由 `gate/tests/test_scenario_budget_guard.py` 强制守护）。
+- **跨仓通用性**：本仓 CI 作业名、门禁命令与校验器实现细节留在工程层，不写入通用产品和使用文档。校验自由正文时按协议解析结构化字段，避免用本仓关键词误拦外部仓。由 `gate/tests/` 随快检验证文案边界、跨模块协议一致性和外部仓零配置首单。
 - **仓库自举通道**：本仓仅维护 `.xxn-loop/hints.md` 作为轻量入口提醒，不提交 `.xxn-loop/preferences.yaml` 或 `.xxn-loop/redact.yaml`，避免覆盖零个人配置默认基线。
 
 ## 7. v2 遗留资产退场边界
