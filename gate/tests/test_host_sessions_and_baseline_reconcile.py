@@ -131,6 +131,40 @@ class TestFileHostSessionStore(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.snap_path = self.root / "host-sessions.json"
 
+    def test_stop_snapshot_trigger_precedes_age_fallback(self):
+        now = datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc)
+        store = FileHostSessionStore(self.snap_path, now_fn=lambda: now)
+        _write_snapshot(self.snap_path, updated_at="2026-12-18T11:56:00Z")
+        snap = store.query_sessions()
+        for trigger, expected in (("2026-12-18T19:56:00.999+08:00", True),
+                                  ("2026-12-18T11:55:59Z", True), ("2026-12-18T11:56:01Z", False),
+                                  ("invalid", False), (None, False)):
+            fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger)
+            self.assertEqual((fresh, age), (expected, 240), (trigger, reason))
+        _write_snapshot(self.snap_path, updated_at="2026-12-18T11:59:30Z")
+        store.refresh()
+        for trigger in (None, "2026-12-18T12:01:01Z"):
+            self.assertTrue(store.is_snapshot_fresh_for_stop(store.query_sessions(), trigger_at=trigger)[0])
+
+    def test_refresh_configuration_is_lazy_and_bounded(self):
+        for command in ('"unterminated', 123, ["cmd", 3], [sys.executable, "-c", "raise SystemExit(2)"]):
+            store = resolve_host_session_store(None, {"host_refresh_cmd": command}, env={}, home_dir=self.root)
+            self.assertIsInstance(store, FileHostSessionStore)
+            self.assertFalse(store.query_sessions().trusted)
+            ok, reason = store.try_refresh_external_snapshot()
+            self.assertFalse(ok)
+            self.assertTrue(reason)
+        store = FileHostSessionStore(self.snap_path, refresh_cmd=[sys.executable, "-c", "import time; time.sleep(10)"],
+                                     refresh_timeout_seconds=0.1)
+        self.assertFalse(store.try_refresh_external_snapshot()[0])
+        with mock.patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0)) as run:
+            store = FileHostSessionStore(self.snap_path, refresh_cmd=["refresh", "two words"])
+            self.assertTrue(store.try_refresh_external_snapshot()[0])
+            self.assertEqual(run.call_args.args[0], ["refresh", "two words"])
+            self.assertFalse(run.call_args.kwargs["shell"])
+            for stream in ("stdin", "stdout", "stderr"):
+                self.assertEqual(run.call_args.kwargs[stream], subprocess.DEVNULL)
+
     def test_protocol_conformance_and_readonly_h6_modes(self) -> None:
         store = FileHostSessionStore(self.snap_path)
         self.assertIsInstance(store, HostSessionStore)

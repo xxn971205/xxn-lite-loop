@@ -814,7 +814,7 @@ def record_entry(
         if kind == "review"
         else False
     )
-    validate_record(rec, body, carry_over_rework=carry_over_locked)
+    validate_record(rec, body, carry_over_rework=carry_over_locked, require_receipt_evidence=(kind == "receipt"))
 
     # Contextual validation (I3 & 5.1/5.3)
     if kind == "confirm":

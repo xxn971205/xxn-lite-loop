@@ -39,6 +39,8 @@ __all__ = [
     "DEFAULT_HOST_SESSIONS_FILENAME",
     "DEFAULT_MAX_AGE_SECONDS",
     "ENV_HOST_SESSIONS",
+    "ENV_HOST_REFRESH_CMD",
+    "STOP_SNAPSHOT_FRESH_MAX_AGE_SECONDS",
     "ENV_HOST_TERMINATE_CMD",
     "FileHostSessionStore",
     "is_readonly_h6_only",
@@ -49,6 +51,8 @@ __all__ = [
 DEFAULT_HOST_SESSIONS_FILENAME = "host-sessions.json"
 DEFAULT_MAX_AGE_SECONDS = 300.0
 MAX_FUTURE_SKEW_SECONDS = 60.0
+STOP_SNAPSHOT_FRESH_MAX_AGE_SECONDS = 30.0
+ENV_HOST_REFRESH_CMD = "XXN_LOOP_HOST_REFRESH_CMD"
 ENV_HOST_SESSIONS = "XXN_LOOP_HOST_SESSIONS"
 ENV_HOST_TERMINATE_CMD = "XXN_LOOP_HOST_TERMINATE_CMD"
 VALID_HOST_SESSION_STATES = frozenset({"running", "exited"})
@@ -177,6 +181,10 @@ class FileHostSessionStore:
         *,
         terminate_cmd: Sequence[str] | str | None = None,
         terminate_callback: Callable[[str], bool] | None = None,
+        refresh_cmd: Sequence[str] | str | None = None,
+        refresh_callback: Callable[[], bool] | None = None,
+        refresh_timeout_seconds: float = 5.0,
+        stop_max_age_seconds: float = STOP_SNAPSHOT_FRESH_MAX_AGE_SECONDS,
         timeout_seconds: float = 30.0,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
         now_fn: Callable[[], datetime] | None = None,
@@ -186,6 +194,10 @@ class FileHostSessionStore:
         self._snapshot_path = Path(snapshot_path)
         self._terminate_cmd = _normalize_terminate_cmd(terminate_cmd)
         self._terminate_callback = terminate_callback
+        self._refresh_cmd = refresh_cmd
+        self._refresh_callback = refresh_callback
+        self._refresh_timeout_seconds = refresh_timeout_seconds
+        self._stop_max_age_seconds = stop_max_age_seconds
         self._timeout_seconds = float(timeout_seconds)
         self._runner = runner or _default_subprocess_runner
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
@@ -202,6 +214,58 @@ class FileHostSessionStore:
     @property
     def mode(self) -> Literal["readonly_h6", "full_h6_h9"]:
         return "full_h6_h9" if self.supports_termination else "readonly_h6"
+
+    @property
+    def supports_refresh(self) -> bool:
+        return self._refresh_callback is not None or self._refresh_cmd is not None
+
+    def try_refresh_external_snapshot(self) -> tuple[bool, str | None]:
+        if self._refresh_callback is not None:
+            try:
+                if not self._refresh_callback():
+                    return False, "快照刷新回调未成功"
+            except Exception as exc:
+                return False, f"快照刷新回调失败（{type(exc).__name__}）"
+        else:
+            cmd = self._refresh_cmd
+            if cmd is None:
+                return False, "未配置快照刷新命令"
+            try:
+                if isinstance(cmd, str):
+                    cmd = _split_command_string(cmd)
+                if (not isinstance(cmd, Sequence) or not cmd or not all(isinstance(arg, str) for arg in cmd)
+                        or not cmd[0].strip()):
+                    return False, "host_refresh_cmd 必须是非空命令字符串或字符串参数列表"
+                proc = subprocess.run(
+                    list(cmd), shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=self._refresh_timeout_seconds, check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return False, f"快照刷新超时（{self._refresh_timeout_seconds:g} 秒）"
+            except (OSError, ValueError, TypeError) as exc:
+                return False, f"快照刷新命令解析或执行失败（{type(exc).__name__}）"
+            if proc.returncode:
+                return False, f"快照刷新命令退出码为 {proc.returncode}"
+        self.refresh()
+        return True, None
+
+    def is_snapshot_fresh_for_stop(
+        self, snap: HostSessionSnapshot, *, trigger_at: str | None = None,
+    ) -> tuple[bool, float | None, str | None]:
+        updated = _parse_iso_utc(snap.updated_at)
+        if not snap.trusted or updated is None:
+            return False, None, snap.error or "快照不可信或缺少更新时间"
+        now = self._now_fn()
+        if now.tzinfo is None:
+            now = now.replace(tzinfo=timezone.utc)
+        age = (now - updated).total_seconds()
+        trigger = _parse_iso_utc(trigger_at)
+        if trigger is not None and (trigger - now).total_seconds() <= MAX_FUTURE_SKEW_SECONDS:
+            if updated.replace(microsecond=0) < trigger.replace(microsecond=0):
+                return False, age, f"快照早于停止触发记录（{trigger_at}）"
+        elif age > self._stop_max_age_seconds:
+            return False, age, f"缺少有效触发时间且快照账龄超过 {self._stop_max_age_seconds:g} 秒"
+        return True, age, None
 
     def _read_snapshot_from_disk(self) -> HostSessionSnapshot:
         path = self._snapshot_path
@@ -575,11 +639,9 @@ def resolve_host_session_store(
     else:
         term_cmd = None
 
-    if snap_path is not None:
-        if snap_source != "default":
-            return FileHostSessionStore(snap_path, terminate_cmd=term_cmd)
-        if snap_path.is_file() or term_cmd is not None:
-            return FileHostSessionStore(snap_path, terminate_cmd=term_cmd)
+    refresh_cmd = eff_env.get(ENV_HOST_REFRESH_CMD) or config.get("host_refresh_cmd")
+    if snap_path is not None and (snap_source != "default" or snap_path.is_file() or term_cmd or refresh_cmd):
+        return FileHostSessionStore(snap_path, terminate_cmd=term_cmd, refresh_cmd=refresh_cmd)
 
     return UnavailableHostSessionStore(
         "真实 Forge 模式未配置本机宿主会话注册表（H6 不可验证，按 fail-closed 停机）"

@@ -7,13 +7,15 @@ description: 独立复盘一批已结束需求，先只读汇报，等待用户�
 
 ## 第一步 只读盘点
 
-运行 `loop retro metrics --all-ended --since-watermark --json` 与 `loop retro notes --json`。指定起点时用 `--since-issue <仓#号>` 替代水位过滤，单个需求复盘用 `loop retro metrics --issue <仓#号> --json`。
+开工先运行 `loop help --method retro --bundle` 加载生效的 `common.md`、`retro.md` 和已有的 `hints.md`。再运行 `loop retro metrics --all-ended --since-watermark --json` 与 `loop retro notes --json`。指定起点时用 `--since-issue <仓#号>` 替代水位过滤，单个需求复盘用 `loop retro metrics --issue <仓#号> --json`。
 
 - 逐仓列出水位区间、实际单号和建议水位。说明 pending_issues 中哪些低号还在途，哪些本轮补入。没有新结单时如实报告。
 - 按质量与缺陷、返工与驳回、耗时与瓶颈、成本与效率列四维客观指标。成本按有效交付、审稿返工、控制面三分账列出。四段耗时分别列有效施工、审稿返工、控制面调度、外部 CI 与人工等待，区分调度活跃与静默空窗，注明样本量、分母和未提供项。对照审稿遏制信号与逃逸缺陷，避免把少审直接视为提效。
 - 将摩擦按工程/引擎、流程/方法论、个人/配置归因。每项给出可复查的单号或便签、影响、建议处置和验证方法，分清事实与推断。
 
-**到此停步，等待用户逐项确认。** 盘点回合零文件修改、零笔记或水位写入、零建单，不把建议当授权。
+汇报前，将结构化复盘草案写到系统临时目录，运行 `loop retro validate --file <临时草案.json|.md> --json` 自检。修正并通过校验后再汇报，清理临时文件。
+
+**到此停步，等待用户逐项确认。** 盘点回合零工作区和配置修改、零笔记或水位写入、零建单，不把建议当授权。
 
 ## 第二步 按批准项执行
 

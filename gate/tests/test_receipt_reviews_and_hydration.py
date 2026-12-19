@@ -20,7 +20,8 @@ from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import messages  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, default_workdir, fold_issue  # noqa: E402
 from xxn_lite_loop.record_validate import validate_receipt_against_context  # noqa: E402
-from xxn_lite_loop.schema import parse_comment_record, render_record_comment  # noqa: E402
+from xxn_lite_loop.write_ops import record_entry
+from xxn_lite_loop.schema import ValidationError, parse_comment_record, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
@@ -183,20 +184,54 @@ def _seed_unit_brief(
     return forge, wl, store_path, config_path, ref, f"{ref}:{bkey}", wd
 
 
+BAD_EVIDENCE = (["TODO"], "- TODO", "TBD", "待补充", "", "1. TODO", "- [ ] TODO", "- TODO\n- TBD",
+                "> 1) [x] 待补充", "* [] TBD", {"text": "ok"}, 5, True)
+GOOD_EVIDENCE = ("- OK", "1. pass", "- 2.0 passed", "2.0", "- TODO\n- 实跑 12 项全绿")
+
+
 class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
+    def test_direct_receipt_evidence(self):
+        for unit in ("2", "3.1", "4"):
+            with self.subTest(unit=unit), tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                os.environ, {"XXN_LOOP_HOME": str(Path(td) / "home")}
+            ):
+                forge, wl, _, cfg, ref, _, wd = _seed_unit_brief(Path(td), unit_id=unit)
+                before = forge.get_issue(ref)["comments"]
+                fields = {"key": f"receipt:{unit}#1", "stage": unit, "attempt": 1,
+                          "refs": [f"brief:{unit}#1"], "status": "完成"}
+                if unit == "4":
+                    fields["result"] = "通过"
+                issue = forge.get_issue(ref)
+                folded = fold_issue(issue, OWNER)
+                if unit == "3.1":
+                    folded.unit_attempts[unit][1].reviews.append({"round": 1, "pass": True, "blocking": 0})
+
+                def submit(value, dry_run=False):
+                    fields["checks"] = [{"id": "C1", "ok": True, "evidence": value}]
+                    return record_entry(forge, json.loads(cfg.read_text(encoding="utf-8")), ref, "receipt",
+                                        fields, "实证", cwd=str(wd), write_log=wl, dry_run=dry_run,
+                                        pre_folded=(issue, folded))
+
+                for value in BAD_EVIDENCE:
+                    with self.subTest(value=value), self.assertRaisesRegex(ValidationError, "evidence"):
+                        submit(value)
+                self.assertEqual(forge.get_issue(ref)["comments"], before)
+                for value in GOOD_EVIDENCE:
+                    submit(value, dry_run=True)
+
     def test_placeholder_evidence_rejected_before_write(self):
-        for unit, late in (("3.1", False), ("3.1", True), ("4", False)):
+        for unit, late in (("2", False), ("3.1", False), ("3.1", True), ("4", False)):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td)
                 forge, _, store, cfg, ref, brief, wd = _seed_unit_brief(root, unit_id=unit, mark_late_patrol=late)
                 before = forge.get_issue(ref)["comments"]
-                md = _receipt_md(unit_id=unit, reviews=None if unit == "4" else [
+                md = _receipt_md(unit_id=unit, reviews=None if unit != "3.1" else [
                     {"round": 1, "pass": True, "blocking": 0, "summary": "ok"}])
                 if unit == "4":
                     md = md.replace("checks:", "result: 通过\nchecks:")
-                for value in ("- TODO", "TBD", "待补充", ""):
+                for value in BAD_EVIDENCE:
                     file = wd / "bad.md"
-                    file.write_text(md.replace("pytest 12 passed", value), encoding="utf-8")
+                    file.write_text(md.replace('"pytest 12 passed"', json.dumps(value, ensure_ascii=False)), encoding="utf-8")
                     for prefix in (["template", "receipt", "--validate"], ["receipt"]):
                         rc, out, err = _run_cli(wd, store, cfg, [*prefix, "--brief", brief, "--file", str(file)],
                                                 env_home=str(root / "home"))
@@ -204,6 +239,12 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                         self.assertIn("evidence", out + err)
                 forge.reload()
                 self.assertEqual(forge.get_issue(ref)["comments"], before)
+
+                file.write_text(md.replace("pytest 12 passed", "- 2.0 passed"), encoding="utf-8")
+                for prefix in (["template", "receipt", "--validate"], ["receipt"]):
+                    rc, out, err = _run_cli(wd, store, cfg, [*prefix, "--brief", brief, "--file", str(file)],
+                                            env_home=str(root / "home"))
+                    self.assertEqual(rc, 0, (out, err))
 
     def test_te4_cases_1_2_4_5_6_offline_and_online_parity(self) -> None:
         pass_rev = {"round": 1, "pass": True, "blocking": 0, "summary": "非作者独立实证验收通过"}
@@ -423,6 +464,33 @@ class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
                 self.assertIsNotNone(att.receipt)
                 self.assertIs(att.receipt.get("late"), True)
                 self.assertEqual(att.reviews, [])
+
+    def test_stage4_old_receipt_replays_without_live_evidence_rules(self):
+        for result, evidence in (("通过", ""), ("通过", ["TODO"]), ("通过", "1. TODO"), ("有问题", "1. TODO")):
+            with self.subTest(result=result, evidence=evidence), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                forge, wl, store, cfg, ref, brief, wd = _seed_unit_brief(root, unit_id="4")
+                if result == "有问题":
+                    problem = {"v": 1, "kind": "problem", "key": "problem:P1:1", "by": "搭档", "stage": "",
+                               "refs": [], "pid": "P1", "triage": "修", "state": "待修", "baseline": "a" * 40,
+                               "repro": "超时", "at": "2026-12-15T01:00:05Z"}
+                    body = render_record_comment("TE4-4", problem, "超时")
+                    comment = forge.add_comment(ref, body, author=OWNER, created_at=problem["at"])
+                    wl.append(ref, comment, problem)
+                fields = {"status": "完成", "result": result,
+                          "checks": [{"id": "C1", "ok": result == "通过", "evidence": evidence}]}
+                record = {**fields, "v": 1, "kind": "receipt", "key": "receipt:4#1", "by": "阶段",
+                          "stage": "4", "attempt": 1, "refs": ["brief:4#1"], "at": "2026-12-15T01:01:00Z"}
+                body = render_record_comment("TE4-4", record, "验证结果")
+                receipt = forge.add_comment(ref, body, author=OWNER, created_at=record["at"])
+                self.assertFalse(fold_issue(forge.get_issue(ref), OWNER).corrupted)
+                file = wd / "old.md"
+                file.write_text("---\n" + json.dumps(fields, ensure_ascii=False) + "\n---\n验证结果", encoding="utf-8")
+                rc, out, err = _run_cli(wd, store, cfg, ["receipt", "--brief", brief, "--file", str(file)],
+                                        env_home=str(root / "home"))
+                self.assertEqual(rc, 0, (out, err))
+                self.assertIn("已恢复", out)
+                self.assertIn(receipt["id"], wl.load_issue_entries(ref))
 
     def test_te4_case8_cross_upgrade_unlogged_legacy_receipt_pure_backfill_and_history_fold(self) -> None:
         for unit_id in ("3.1", "3.修-B1"):

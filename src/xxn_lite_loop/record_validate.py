@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -193,6 +194,15 @@ def _check_auto_close_keywords(record: dict[str, Any], body: str) -> None:
     for item in record.get("outputs") or []:
         if isinstance(item, str) and AUTO_CLOSE_RE.search(item):
             raise ValidationError("outputs 包含自动关单关键词（Close/Fix/Resolve #<num>），已拒绝")
+
+
+_EVIDENCE_PREFIX = re.compile(r"^(?:(?:[-*+•·>]|\[[ xX]?\])\s*|\d+[.)](?:\s+|$))+")
+
+
+def _is_placeholder_receipt_evidence(evidence: Any) -> bool:
+    if not isinstance(evidence, str):
+        return True
+    return all(_is_placeholder(_EVIDENCE_PREFIX.sub("", line.strip())) for line in evidence.splitlines())
 
 
 def validate_record(
@@ -467,7 +477,11 @@ def validate_record(
                     if reports_problems and (not isinstance(cid, str) or not cid.strip()):
                         raise ValidationError(f"receipt.checks[{idx}].id 必须为非空字符串")
                     evidence = check["evidence"]
-                    if not isinstance(evidence, str) or _is_placeholder(evidence):
+                    missing = (
+                        _is_placeholder_receipt_evidence(evidence) if require_receipt_evidence
+                        else not isinstance(evidence, str) or _is_placeholder(evidence)
+                    )
+                    if missing:
                         raise ValidationError(f"回执 {cid} 的 evidence 不能为空或占位符：{evidence!r}")
             failed = [c["id"] for c in checks if not c["ok"]]
             if failed and not reports_problems:

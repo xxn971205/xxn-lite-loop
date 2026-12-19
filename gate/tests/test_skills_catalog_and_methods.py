@@ -49,6 +49,28 @@ from xxn_lite_loop.skills_catalog import (  # noqa: E402
 
 
 class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
+    def test_independent_retro_first_step(self) -> None:
+        from xxn_lite_loop.design_validate import check_no_host_call_table
+
+        partner = (METHODS_REPO_DIR / "partner.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(partner.splitlines()), 29)
+        self.assertNotRegex(partner, r"\bloop\s+(?:help|retro)\b")
+        for token in ("xxn-lite-loop-retro", "preferences.yaml", "models.retro", "独立复盘会话",
+                      "只读盘点", "逐项", "子任务代跑", "跳过"):
+            self.assertIn(token, partner.split("## 2.")[0])
+        skill = (SKILLS_REPO_DIR / "xxn-lite-loop-retro/SKILL.md").read_text(encoding="utf-8")
+        first = skill.split("## 第一步")[1].split("## 第二步")[0]
+        steps = ("loop help --method retro --bundle", "loop retro metrics",
+                 "loop retro validate --file", "停步，等待用户逐项确认")
+        positions = [first.index(step) for step in steps]
+        self.assertEqual(positions, sorted(positions))
+        for text in (partner, skill):
+            self.assertEqual(check_no_host_call_table(text), [])
+            self.assertEqual(check_no_host_or_model_binding(text), [])
+            self.assertTrue(check_no_host_call_table(text + "\nt3_thread_launch"))
+            self.assertTrue(check_no_host_or_model_binding(text + "\ngpt-5"))
+        self.assertFalse(validate_bundled_skills_and_methods(require_native=True).errors)
+
     def test_config_location_and_notification_boundaries(self) -> None:
         base = SRC_DIR / "xxn_lite_loop"
         for path in ("methods/partner.md", "methods/release.md", "templates/confirm.md"):

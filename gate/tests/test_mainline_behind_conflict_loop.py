@@ -344,6 +344,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
             )
             self.assertEqual(rc_u, 3, err_u)
             payload_u = json.loads(out_u)
+            self.assertNotIn("merge_method_notice", payload_u)
             self.assertEqual(payload_u["status"], "已更新分支待CI与重确认")
             self.assertFalse(payload_u["merged"])
             self.assertTrue(payload_u["ci_pending"])
