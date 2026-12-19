@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
@@ -71,7 +72,7 @@ __all__ = [
 ]
 
 CONFIG_LOCATION_HINT = (
-    "真实平台默认读 Loop 主目录的 .loop-config.json，FakeForge 离线测试默认读当前目录同名文件。"
+    "真实平台默认读 Loop 主目录的 .loop-config.json，离线测试默认读当前目录同名文件。"
     "指定 --config 或 LOOP_CONFIG 时以指定文件为准。"
 )
 
@@ -101,6 +102,11 @@ MODEL_ROLE_GUIDANCE: Mapping[str, dict[str, str]] = MappingProxyType({
     "retro": _role_guidance("汇总指标并分析根因", "阶段 6 复盘时生效，不回退 stage", "选擅长分析长记录的模型"),
     "patrol": _role_guidance("定期分层巡检和对账", "唤醒巡检时生效，不回退 stage", "选适合高频检查的低成本模型"),
     "scheduler": _role_guidance("编排会话并执行全部待办动作", "唤醒调度时生效，不回退 stage", "选能稳定执行多步指令的轻量模型"),
+    "subagent": _role_guidance(
+        "阶段 1、2、交付和修复的内环子代理",
+        "不回退 stage，未配时沿用当前会话默认模型，在独立上下文执行，可遵循工程或个人本地路由",
+        "按 use 匹配用途，独立验收、审稿和设计对抗优先选与主会话不同厂商或模型的候选，不可用时按池内顺位降级",
+    ),
 })
 MODEL_ROLE_KEYS: tuple[str, ...] = tuple(MODEL_ROLE_GUIDANCE)
 VALID_MODEL_ROLES: frozenset[str] = frozenset(MODEL_ROLE_KEYS)
@@ -160,9 +166,10 @@ TIER_PLAN_PRESETS: dict[str, dict[str, Any]] = {
         "mainline_merge": True,
     },
     "定型": {
-        "gates": dict(DEFAULT_GATES),
-        "confirm": dict(DEFAULT_CONFIRM),
-        "retro": True,
+        "gates": {**DEFAULT_GATES, "进入阶段交付": "自动", "进入上线准备": "自动"},
+        "confirm": {**DEFAULT_CONFIRM, "承接": "关", "确认开工": "关"},
+        "retro": False,
+        "review_limit": 2,
         "prod_verify": False,
     },
     "实证": {
@@ -176,18 +183,8 @@ TIER_PLAN_PRESETS: dict[str, dict[str, Any]] = {
 
 def copy_tier_plan_presets() -> dict[str, dict[str, Any]]:
     """Return a fresh deep copy of built-in `TIER_PLAN_PRESETS` for safe mutation/serialization."""
-    out: dict[str, dict[str, Any]] = {}
-    for tier_name, preset in TIER_PLAN_PRESETS.items():
-        copied: dict[str, Any] = {
-            "gates": dict(preset["gates"]),
-            "confirm": dict(preset["confirm"]),
-            "retro": bool(preset["retro"]),
-            "prod_verify": bool(preset["prod_verify"]),
-        }
-        if "mainline_merge" in preset:
-            copied["mainline_merge"] = bool(preset["mainline_merge"])
-        out[tier_name] = copied
-    return out
+    return deepcopy(TIER_PLAN_PRESETS)
+
 
 PATROL_FIELDS: frozenset[str] = frozenset(
     {
@@ -233,7 +230,7 @@ REPO_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
 
 PERSONAL_TOP_LEVEL_KEYS: frozenset[str] = REPO_TOP_LEVEL_KEYS | frozenset({"concurrency", "models"})
 
-ASSET_SUBDIRS: tuple[str, ...] = ("methods", "templates", "handoff", "skills")
+ASSET_SUBDIRS: tuple[str, ...] = ("templates", "handoff", "skills")
 
 UNCLOSABLE_BASELINES: tuple[dict[str, str], ...] = (
     {
@@ -842,7 +839,7 @@ def validate_asset_rel_paths(rel_paths: Sequence[str]) -> list[str]:
 
 
 def validate_loop_home_layout(loop_home: str | Path) -> list[str]:
-    """Read-only scan of `<loop_home>` top-level entries and `methods/`/`templates/`/`handoff/` trees.
+    """Read-only scan of `<loop_home>` top-level entries and `templates/`/`handoff/`/`skills/` trees.
 
     Never creates directories and returns `[]` when `<loop_home>` does not exist or when POSIX runs
     with a simulated Windows-style path. Does not traverse runtime directories (`work/`, `locks/`,

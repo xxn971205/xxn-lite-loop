@@ -336,6 +336,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
             self.assertEqual(payload_b["merge_state"], "behind")
             self.assertIn("--update-branch", payload_b["update_branch_cmd"])
             self.assertIn("--update-branch", err_b)
+            self.assertIn("通知搭档", err_b)
 
             # 2) With --update-branch, performs controlled forward-sync creating H_sync, triggers CI, returns rc=3 (NO merge!)
             rc_u, out_u, err_u = self._run_cli(
@@ -347,6 +348,8 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
             self.assertNotIn("merge_method_notice", payload_u)
             self.assertEqual(payload_u["status"], "已更新分支待CI与重确认")
             self.assertFalse(payload_u["merged"])
+            self.assertIn("通知搭档", payload_u["detail"])
+            self.assertIn("loop reask", payload_u["detail"])
             self.assertTrue(payload_u["ci_pending"])
             self.assertEqual(payload_u["previous_head"], s1)
             h_sync = payload_u["new_head"]
@@ -366,6 +369,7 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
             )
             self.assertEqual(rc_preconf, 1)
             self.assertIn("loop reask", err_preconf)
+            self.assertIn("仅搭档", err_preconf)
 
             # 3b) Reask & confirm H_sync, while CI is still pending -> MUST return rc=3 (等待CI), NEVER merge!
             rc_reask, out_reask, err_reask = self._run_cli(

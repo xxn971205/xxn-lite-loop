@@ -335,6 +335,120 @@ class TestDeliveryHandoff(unittest.TestCase):
                 self.assertFalse(fold_issue(h.issue_data(issue), OWNER).corrupted)
                 self.assertEqual(h.next(issue)["actions"][0]["unit"], "3.修-B1")
 
+    def test_repair_real_git_followup_squash(self):
+        from xxn_lite_loop.baseline_probe import inspect_fake_default_ancestor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            _git(repo, "init", "-b", "trunk")
+            change = repo / "feature"
+            def edit(text):
+                change.write_text(text, encoding="utf-8")
+                _git(repo, "add", "feature")
+                return _commit(repo, text)
+            edit("start")
+            _git(repo, "switch", "-c", "loop/work")
+            edit("ours")
+            _git(repo, "switch", "trunk")
+            anchor = edit("theirs")
+            _git(repo, "switch", "-c", "repair", "loop/work")
+            with self.assertRaises(subprocess.CalledProcessError):
+                _git(repo, "merge", "trunk")
+            edit("resolved")
+            head = _commit(repo, "review")
+            _git(repo, "switch", "trunk")
+            _commit(repo, "later")
+            _git(repo, "switch", "loop/work")
+
+            def probe():
+                graph = {}
+                for line in _git(repo, "rev-list", "--parents", "--all").splitlines():
+                    sha, *parents = line.split()
+                    graph[sha] = parents
+                project = dict(ancestry=graph, default_branch="trunk",
+                               branch_heads={ref: _git(repo, "rev-parse", ref) for ref in ("trunk", "loop/work")})
+                return inspect_fake_default_ancestor(project, head, "loop/work")
+
+            self.assertEqual(probe()["ancestor_sha"], anchor)
+            _git(repo, "merge", "--no-ff", "repair", "-m", "keep history")
+            self.assertEqual(probe()["status"], "absent")
+            _git(repo, "switch", "trunk")
+            _git(repo, "merge", "--squash", "loop/work")
+            self.assertEqual(change.read_text(encoding="utf-8"), "resolved")
+            self.assertEqual(_git(repo, "ls-files", "-u"), "")
+
+    def test_repair_dual_parent_merge(self):
+        for pending in (False, True):
+            with self.subTest(pending=pending), tempfile.TemporaryDirectory() as tmp:
+                h = Harness(Path(tmp), "repair-merge")
+                issue, first = _open_stage4(h, "双亲合并", confirm={"合并进基线": "关"}, retro=False)
+                problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "超时"}
+                report = _receipt_done_md("有问题", problems=[problem], failed_evidence="扫码超时")
+                h.submit_receipt(first["fq_key"], report, workdir=first["workdir"])
+                fix = h.drain_auto_open(issue)
+                unit = "3.修-B1#1"
+                head, synced, ancestor, tip, base = (c * 40 for c in "abcde")
+                h.ensure_pr(issue, unit, head=head)
+                h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fix["workdir"])
+                h.drain_merge_auto_confirm(issue, "3.修-B1", do_merge=False)
+                action = h.next(issue)["actions"][0]["key"]
+                repo = issue.split("#")[0]
+                cfg = json.loads(h.config.read_text(encoding="utf-8"))
+                cfg["repos_config"] = {repo: {"merge_method": "squash"}}
+                h.config.write_text(json.dumps(cfg), encoding="utf-8")
+                h.forge.reload()
+                project = h.forge.data["repos"][repo]
+                branch = default_baseline_branch(h.issue_data(issue))
+                project.update(default_branch="trunk", branch_heads={"trunk": tip, branch: base},
+                               ancestry={head: [synced], synced: [base, ancestor], tip: [ancestor], ancestor: [base]})
+                if pending:
+                    project["issues"][issue.split("#")[1]]["prs"][unit]["merge_unknown_outcome"] = "queued"
+                h.forge.save()
+                def merge(*flags):
+                    return h.cli("merge", "--action", action, *flags, cwd_role=ROLE_SCHED, expect_ok=None)
+                project["ancestry"][head] = [base]
+                h.forge.save()
+                self.assertIn("锁定", merge("--merge-method", "merge").stderr)
+                h.forge.reload()
+                project = h.forge.data["repos"][repo]
+                project["ancestry"][head] = [synced]
+                project["branch_heads"]["trunk"] = "f" * 40
+                h.forge.save()
+                unknown = merge()
+                self.assertEqual(unknown.returncode, 3, unknown)
+                self.assertIn("祖先探测", unknown.stdout)
+                h.forge.reload()
+                project = h.forge.data["repos"][repo]
+                project["branch_heads"]["trunk"] = tip
+                h.forge.save()
+                for method in ("squash", "rebase"):
+                    rejected = merge("--merge-method", method)
+                    self.assertEqual(rejected.returncode, 1, rejected)
+                    self.assertIn("双亲", rejected.stderr)
+                if pending:
+                    flags = ("--merge-method", "merge")
+                    for _ in range(2):
+                        result = merge(*flags)
+                        self.assertEqual(result.returncode, 3, result)
+                        self.assertTrue(json.loads(result.stdout)["pending"])
+                    h.forge.reload()
+                    h.forge.mark_pr_merged(issue, unit, pr_id=h.forge.get_pr(issue, unit)["pr"],
+                                           repo=repo, head=head, base_branch=branch, baseline_tip_sha=base)
+                    result = merge(*flags)
+                    self.assertEqual(result.returncode, 3, result)
+                    self.assertIn(ancestor, result.stdout)
+                    h.forge.reload()
+                    h.forge.data["repos"][repo]["branch_heads"][branch] = head
+                    h.forge.save()
+                    result = merge(*flags)
+                    self.assertTrue(json.loads(result.stdout)["settled_from_pending"], result)
+                else:
+                    result = merge()
+                    h.forge.reload()
+                    self.assertEqual(h.forge.get_pr(issue, unit).get("merge_method"), "merge", result)
+                self.assertEqual(result.returncode, 0, result)
+                self.assertTrue(json.loads(result.stdout)["merged"])
+
     def test_stage4_failed_check_pauses_release_until_retest(self) -> None:
         for with_release in (True, False):
             with self.subTest(with_release=with_release), tempfile.TemporaryDirectory() as tmp:

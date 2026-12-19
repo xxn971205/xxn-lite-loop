@@ -240,7 +240,7 @@ def onboard_repo_card(decision: EntryDecision, repo: RepoFacts) -> tuple[str, di
         cmd_part = f"；会沿用其中的验证命令：{repo.known_verify_cmd}" if repo.known_verify_cmd else ""
         summary = f"这个仓库（{slug}）已经有团队提示文件，但本机还没登记{cmd_part}。确认一次就能接入。"
     else:
-        summary = f"这个仓库（{slug}）还没在本机登记。接入前需要你确认几件事：单仓还是多仓、没有 CI 时是否放行、本地验证命令。"
+        summary = f"这个仓库（{slug}）还没在本机登记。接入前请确认单仓还是多仓、没有 CI 时是否放行、是否允许代合主干，以及本地验证命令。"
 
     rec = {
         "priority": "high",

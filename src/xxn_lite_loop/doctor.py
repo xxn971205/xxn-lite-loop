@@ -6,9 +6,7 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -50,8 +48,6 @@ __all__ = [
 _CLI_TOOL_NAMES: tuple[str, ...] = ("git", "uv", "gh", "glab")
 _SAMPLE_WIN_LONG_PATH = "C:\\Users\\demo\\.xxn-loop\\work\\team+api-1\\3.1#1\\team+api"
 
-_REAL_SUBPROCESS_RUN = subprocess.run
-_TOOL_PROBE_CACHE: dict[tuple[str, str], bool] = {}
 
 
 def detect_os_name() -> str:
@@ -87,53 +83,7 @@ def probe_windows_long_paths_enabled() -> bool | None:
 
 
 def _default_tool_probe(name: str) -> bool:
-    exe = shutil.which(name)
-    if not exe:
-        return False
-    use_cache = subprocess.run is _REAL_SUBPROCESS_RUN
-    cache_key = (name, os.path.abspath(exe))
-    if use_cache and cache_key in _TOOL_PROBE_CACHE:
-        return _TOOL_PROBE_CACHE[cache_key]
-    probe_env = os.environ.copy()
-    probe_env["GH_NO_UPDATE_NOTIFIER"] = "1"
-    probe_env["GH_NO_EXTENSION_UPDATE_NOTIFIER"] = "1"
-    probe_env["GH_PROMPT_DISABLED"] = "1"
-    probe_env["GLAB_CHECK_UPDATE"] = "false"
-    probe_env["GIT_TERMINAL_PROMPT"] = "0"
-    timed_out = False
-    try:
-        with tempfile.TemporaryDirectory(prefix="xxn-loop-probe-", ignore_cleanup_errors=True) as probe_dir:
-            for env_key in (
-                "HOME",
-                "USERPROFILE",
-                "XDG_CONFIG_HOME",
-                "XDG_STATE_HOME",
-                "XDG_CACHE_HOME",
-                "GH_CONFIG_DIR",
-                "GLAB_CONFIG_DIR",
-                "APPDATA",
-                "LOCALAPPDATA",
-            ):
-                probe_env[env_key] = probe_dir
-            proc = subprocess.run(
-                [exe, "--version"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=probe_env,
-                timeout=10,
-                check=False,
-            )
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        ok = False
-    except OSError:
-        ok = False
-    else:
-        ok = proc.returncode == 0
-    if use_cache and not timed_out:
-        _TOOL_PROBE_CACHE[cache_key] = ok
-    return ok
+    return shutil.which(name) is not None
 
 
 def probe_cli_tools(tool_probe: Callable[[str], str | bool | None] | None = None) -> dict[str, bool]:
@@ -160,6 +110,10 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
         f"Windows 长路径：{wlp_cn}（扩展路径 helper={'正常' if wlp.get('helper_ok') else '异常'}）",
         f"命令行工具：{tools_str}",
         f"守门 Hook 脚本：{'已就绪' if hooks.get('scripts_ready') else '缺失'}（POSIX: {hooks.get('posix_script')} | PowerShell: {hooks.get('powershell_script')}）",
+        f"随包脚本：{'就绪' if hooks.get('bundled_scripts_ready') else '缺失'} | "
+        f"稳定副本：{'已同步' if hooks.get('stable_hooks_synced') else '未同步，可运行 loop-install'} | "
+        "宿主命令前拦截：挂载状态未知，需在宿主核对",
+        f"守门协议自检（仅检查 stdin JSON）：{hooks.get('self_check')}",
         f"全局规则隔离：{report.get('rule_isolation') or GENERIC_RULE_ISOLATION_GUIDANCE}",
     ]
     lines.extend(_format_methods_and_hints_lines(report))
@@ -179,6 +133,7 @@ def run_doctor(
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
     host_sessions: str | None = None,
+    host_terminate_cmd: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run strictly read-only environment, CLI tool, config, preference, method, and hook diagnostics."""
     env_map = os.environ if env is None else env
@@ -287,9 +242,7 @@ def run_doctor(
             "common_path": methods["common_path"],
             "total": methods_overrides["total"],
             "override_count": methods_overrides["override_count"],
-            "aligned_count": methods_overrides["aligned_count"],
-            "drifted_count": methods_overrides["drifted_count"],
-            "untracked_count": methods_overrides["untracked_count"],
+            "ignored": methods_overrides["ignored"],
         }
     )
 
@@ -317,6 +270,7 @@ def run_doctor(
 
     patrol_probe = probe_zero_token_patrol_capability(
         host_sessions=host_sessions,
+        host_terminate_cmd=host_terminate_cmd,
         config=loaded_cfg,
         loop_home=resolved_home,
         env=env_map,
@@ -334,8 +288,12 @@ def run_doctor(
     )
 
     windows_long_path = {"applicable": os.name == "nt", "enabled": probe_windows_long_paths_enabled(), "helper_ok": helper_ok}
-    raw_hooks = hook_script_paths()
+    raw_hooks = hook_script_paths(env=env_map)
     hooks = {
+        "bundled_scripts_ready": raw_hooks["bundled_scripts_ready"],
+        "stable_hooks_synced": raw_hooks["stable_hooks_synced"],
+        "host_mount_status": "unknown",
+        "self_check": """echo '{"tool_name":"shell","tool_input":{"command":"git status"}}' | loop guard --stdin-json --protocol decision-json""",
         "posix_script": raw_hooks["posix"],
         "powershell_script": raw_hooks["powershell"],
         "scripts_ready": bool(raw_hooks["posix_exists"] and raw_hooks["powershell_exists"]),
@@ -373,6 +331,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     rc, report = run_doctor(
         config_path=cfg_arg,
         config_explicit=config_explicit,
+        host_terminate_cmd=getattr(args, "host_terminate_cmd", None),
         host_sessions=raw_hs if isinstance(raw_hs, str) else None,
     )
     fmt = "json" if getattr(args, "json_flag", False) else (getattr(args, "format", "json") or "json")

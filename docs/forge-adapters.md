@@ -8,14 +8,14 @@ The `--forge` top-level option selects the backend (precedence: `--forge` > `LOO
 
 | Value | Behavior |
 | --- | --- |
-| `auto` (default) | Uses `FakeForge` when `--store` or `LOOP_STORE` is explicitly set or `.fake-forge.json` exists; otherwise inspects `repos_config` or `git remote get-url origin` to select `github` or `gitlab`. |
-| `fake` | Local file-backed `FakeForge` (for offline tests and black-box scenarios). |
+| `auto` (default) | Uses the offline adapter when `--store` or `LOOP_STORE` is explicitly set or `.fake-forge.json` exists; otherwise inspects `repos_config` or `git remote get-url origin` to select `github` or `gitlab`. |
+| `fake` | Local file-backed adapter (for offline tests and black-box scenarios). |
 | `github` | Real GitHub REST adapter (`GitHubForge` via `gh api -i`). |
 | `gitlab` | Real GitLab REST v4 adapter (`GitLabForge` via `glab api -i`). |
 
 The CLI uses `--config` or `LOOP_CONFIG` when supplied. Otherwise it checks `$XXN_LOOP_HOME/.loop-config.json` for backend selection.
-Once FakeForge is selected, an existing working-directory `.loop-config.json` overrides the Loop-home file when no explicit config path was supplied.
-An explicit FakeForge selection with no explicit config path reads the working-directory file directly.
+Once the offline adapter is selected, an existing working-directory `.loop-config.json` overrides the Loop-home file when no explicit config path was supplied.
+An explicit `--forge fake` selection with no explicit config path reads the working-directory file directly.
 
 Host session monitoring and termination are optional. Without a trusted snapshot, `loop stop` records the end of ledger write access and marks the host state as unchecked. A trusted snapshot showing a session still running keeps the stop pending. Reconciliation and closure use the ledger and check for contradictions whenever a trusted snapshot is available.
 
@@ -25,8 +25,8 @@ You do not need a personal configuration directory or pre-authored `.loop-config
 
 ```bash
 # Inside any cloned GitHub or GitLab repository (after `gh auth login` or `glab auth login`)
-uv run --locked python -m xxn_lite_loop status --json
-uv run --locked python -m xxn_lite_loop next --json
+loop status --json
+loop next --json
 ```
 
 When `.loop-config.json` is absent or omits `owner` / `repos`:
@@ -50,7 +50,7 @@ For multi-repository demands (including mixed GitHub + self-hosted GitLab setups
       "forge": "github",
       "host": "github.com",
       "owner": "alice_gh",
-      "required_ci": ["Fast Gate (macos-latest)", "Fast Gate (windows-latest)"],
+      "required_ci": ["build", "unit-tests"],
       "allow_no_ci": false,
       "merge_method": "squash"
     },

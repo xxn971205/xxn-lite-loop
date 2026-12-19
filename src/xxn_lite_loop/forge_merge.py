@@ -19,6 +19,7 @@ from .forge import (
     MergeResult,
     MergeStatus,
     extract_pr_repo,
+    is_full_commit_sha,
 )
 from .forge_http import (
     HttpApiResponse,
@@ -40,7 +41,6 @@ _T = TypeVar("_T")
 VALID_MERGE_METHODS: frozenset[str] = frozenset({"merge", "squash", "rebase"})
 GITLAB_VALID_MERGE_METHODS: frozenset[str] = frozenset({"merge", "squash"})
 
-_FULL_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
 _QUEUE_OR_AUTO_RE = re.compile(
     r"(?:merge\s+queue|must\s+be\s+merged\s+via|merge\s+train|auto[-_ ]?merge)",
     re.IGNORECASE,
@@ -152,15 +152,8 @@ def resolve_merge_method_policy(
     repos_config: Mapping[str, Mapping[str, Any]] | None,
     *,
     cli_merge_method: str | None = None,
+    preserve_dual_parent: bool = False,
 ) -> str | None:
-    """Resolve effective merge_method with strict precedence:
-    `repos_config[repo].merge_method > cli_merge_method > None (platform default)`.
-
-    Raises `ValidationError` (Stage A rc=1) when:
-    - configured or requested merge_method is invalid;
-    - platform is GitLab and configured or requested merge_method is `rebase`;
-    - repo has a locked `repos_config[repo].merge_method` and CLI passes a conflicting value.
-    """
     repo_cfg = lookup_repo_config(repos_config, repo)
     configured = repo_cfg.get("merge_method")
     locked: str | None = None
@@ -173,6 +166,10 @@ def resolve_merge_method_policy(
         requested = normalize_merge_method(
             cli_merge_method, platform=platform, field_desc="--merge-method"
         )
+    if preserve_dual_parent:
+        if requested not in (None, "merge"):
+            raise ValidationError("修复分支含尚未进入基线的主干祖先，须保留双亲，请使用 --merge-method merge")
+        return "merge"
     if locked is not None and requested is not None and requested != locked:
         raise ValidationError(
             f"仓库 {repo!r} 已在 repos_config 中锁定 merge_method={locked!r}，"
@@ -292,7 +289,7 @@ def validate_merge_local_invariants(
             detail=f"pr_id {pr_id!r} 与目标仓库 {repo!r} 不匹配或格式非法",
         )
 
-    if not isinstance(expected_head, str) or not _FULL_SHA_RE.fullmatch(expected_head):
+    if not is_full_commit_sha(expected_head):
         return None, make_merge_result(
             "head_mismatch",
             pr_id=pr_id,
@@ -344,7 +341,7 @@ def validate_mainline_merge_local_invariants(
             detail=f"pr_id {pr_id!r} 与目标仓库 {repo!r} 不匹配或格式非法",
         )
 
-    if not isinstance(expected_head, str) or not _FULL_SHA_RE.fullmatch(expected_head):
+    if not is_full_commit_sha(expected_head):
         return None, make_merge_result(
             "head_mismatch",
             pr_id=pr_id,
@@ -684,6 +681,7 @@ def classify_merge_rejection(
     platform: PlatformKind,
     *,
     http_status: int,
+    preserve_dual_parent: bool = False,
     err_msg: str,
     repo: str,
     pr_id: str,
@@ -755,6 +753,9 @@ def classify_merge_rejection(
         if platform == "github" and reread_pr is None and _GITHUB_NOT_MERGEABLE_RE.search(err_msg):
             return _out("conflict")
 
+    if preserve_dual_parent and http_status in (405, 422):
+        return _out("failed", f"{detail}。请检查 {platform} 仓库设置是否允许 Merge Commit（双亲合并），"
+                    "本次已放行 Loop 合并策略锁，请勿改用 squash 或 rebase。")
     if is_merge_method_rejection(http_status, err_msg):
         return _out("failed", f"{detail}。{format_merge_method_config_guidance(repo, platform)}")
     return _out("failed")

@@ -1,65 +1,25 @@
 ---
 name: thermo-nuclear-code-quality-review
-description: "Strict independent maintainability review targeting structural simplification, 1k-line file sprawl, spaghetti branching, boundary leaks, and abstraction quality."
+description: 独立深审变更引入的结构复杂度、职责边界和状态一致性。
 ---
 
-# Thermo-Nuclear Code Quality Review
+# 代码质量深审
 
-Perform an unusually strict, independent maintainability audit focused on implementation architecture, modularity, abstraction hygiene, and long-term codebase health. Gather `git diff <base>...HEAD` and full contents of changed files, apply the rubric strictly to what the diff touches, and trace cross-file impact at module boundaries.
+固定目标基线与候选提交。查看 `git diff <base>...HEAD`，逐个读改动文件的上下文，沿真实入口追到状态写入点与下游消费者。只评价本次变更及其直接影响。
 
-Above all, be **ambitious about structural simplification**. Actively hunt for "code judo" restructurings that preserve behavior while making the design dramatically smaller, simpler, and more direct.
+## 审查顺序
 
-## Non-Negotiable Standards
+1. 画出一条正常路径和一条失败路径。标明谁拥有状态、谁能改、谁负责验证。检查两条路径是否遵守同一契约。
+2. 对新增开关、可空字段和分支列出可达组合。找出互相矛盾的状态、重复判断与静默回退。试着用一个明确的状态或一张决策表删掉整组分支。
+3. 对照相邻模块。找出重复解析、只转发参数的包装、绕开公共入口的特例和跨层依赖。检查新接口的所有调用者、测试替身、文档和示例是否一致。
+4. 逐步检查多次写入。若中途失败，下一次调用会看到什么？核对重试是否重复生效、部分结果能否恢复、并行任务是否改写同一目标。
+5. 大文件按职责与共同变化原因检查。指出一次修改需要跨越哪些无关职责，给出可以独立验证的拆分位置。仅凭行数或风格不阻断，执行仓库明确规定的限制。
+6. 用最小正常输入验证怀疑点。记录基线与候选的实际差异。若现有测试漏掉契约，给出能在错误版本失败的断言。
 
-0. **Hunt for structural simplification ("code judo").** Do not stop at surface naming cleanup. Look for reframings that eliminate whole branches, modes, flags, or indirection layers altogether.
-1. **Enforce the 1k-line file boundary.** Treat pushing any file from under 1,000 lines to over 1,000 lines as a presumptive blocker unless there is a compelling structural justification; prefer cohesive module decomposition first.
-2. **Reject spaghetti-condition growth.** Treat ad-hoc special-case `if` branches bolted onto existing flows as design flaws, not style nits. Push state/policy into explicit models, tables, helpers, or dedicated modules.
-3. **Prefer deleting complexity over rearranging it.** Never rubber-stamp "it works" code that leaves surrounding flows harder to trace or spreads the same complexity across extra wrappers.
-4. **Prefer direct, boring, legible code over magic.** Flag thin pass-through wrappers, speculative generality, and brittle implicit conventions.
-5. **Enforce explicit types and boundaries.** Question unnecessary casts, loose dicts/objects, redundant optionality, or silent fallbacks that hide broken invariants.
-6. **Keep logic in its canonical layer.** Flag feature logic leaking into shared paths and bespoke helpers duplicating existing repository utilities.
-7. **Flag avoidable orchestration brittleness.** Call out unnecessary sequential bottlenecks and non-atomic multi-step updates that can leave half-applied state.
+## 交回
 
-## What to Escalate Aggressively
+按影响排序，每项写出文件与行号、入口、触发条件、后果、复现证据和最小修法。说明能删除哪些分支、哪些行为必须保持及如何复测。将简化建议与阻塞分开，阻塞必须对应真实缺陷、失败门禁或错误文档，并遵守简报的评审上限与复审范围。没有阻塞时列出已查路径和未验证项。
 
-- Missed opportunities to delete whole categories of branching via a cleaner data model.
-- Files pushed past 1,000 lines when clean decomposition is obvious.
-- One-off booleans, nullable modes, or temporary branches bolted onto busy shared paths.
-- Thin identity wrappers or abstractions that add indirection without reducing cognitive load.
-- Copy-pasted logic or custom helpers duplicating canonical utilities.
-- Feature checks leaking into general-purpose modules or cross-layer boundary violations.
+## Loop 会话边界
 
-## Preferred Remedies
-
-- Delete unnecessary indirection layers rather than polishing them.
-- Reframe state models so special-case conditionals disappear.
-- Replace branching chains with typed models, tables, or explicit dispatchers.
-- Extract pure functions, split oversized modules, and reuse canonical utilities.
-- Separate orchestration from pure business logic and make related updates atomic.
-
-## Output Expectations and Priority Order
-
-Be direct, serious, and high-conviction—skip cosmetic nits when structural problems exist. Prioritize findings in order:
-
-1. Structural code-quality regressions
-2. Missed opportunities for dramatic simplification ("code judo")
-3. Spaghetti / branching complexity growth
-4. Boundary, abstraction, or type-contract weaknesses
-5. File-size growth and decomposition issues
-6. Modularity, layering, and duplication issues
-7. Legibility and maintainability concerns
-
-For large multi-subsystem audits, layer the deliverable cleanly: keep the top-level summary readable in one sitting (verdict, concise prose paragraphs per finding with `file:line` evidence, remediation order) and place deep command outputs or worked refactor sketches in companion detail files if needed.
-
-## Approval Bar
-
-Do not approve merely because tests pass. Treat as presumptive blockers unless clearly justified:
-- Unnecessary incidental complexity where a simpler model is clearly available.
-- Pushing a file past 1,000 lines without decomposition.
-- Ad-hoc branching tangling an existing shared flow.
-- Feature logic leaking into shared paths or duplicating canonical helpers.
-- Unnecessary wrappers or weak type boundaries obscuring real invariants.
-
-## Loop Session Guardrail
-
-In a Loop session, subagents must never write to Git and must never send external messages (在 Loop 会话内，子代理严禁写 Git、严禁对外发消息).
+子代理严禁写 Git、修改工作仓、写台账或对外发消息。只向主会话返回结论与证据。

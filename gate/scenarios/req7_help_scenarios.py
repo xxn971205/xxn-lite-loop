@@ -333,7 +333,7 @@ def scenario_req7_help_1(h: Harness) -> None:
     assert p_skills.returncode == 0, _diagnostic("skills", p_skills)
     skills_pl = json.loads(p_skills.stdout)
     assert skills_pl["topic"] == "skills", _diagnostic("skills", p_skills)
-    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 24, _diagnostic("skills", p_skills)
+    assert len(skills_pl["skills"]) == len(ALL_BUNDLED_SKILLS) == 27, _diagnostic("skills", p_skills)
     assert "fix-merge-conflicts" in {s["name"] for s in skills_pl["skills"]}, _diagnostic("skills", p_skills)
     _assert_help_contract(skills_pl, (h.dir, cold_root), "REQ7-HELP-1:skills-all")
 
@@ -415,11 +415,11 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
     assert p_dry0.returncode == 0, _diagnostic("dry-run", p_dry0)
     d0 = json.loads(p_dry0.stdout)
     assert d0["registration"]["status"] == "unregistered", _diagnostic("dry-run", p_dry0)
-    assert d0["needs_answers"] == ["mode", "allow_no_ci", "verify_cmd"], _diagnostic("dry-run", p_dry0)
+    assert d0["needs_answers"] == ["mode", "allow_no_ci", "allow_mainline_merge", "verify_cmd"], _diagnostic("dry-run", p_dry0)
     assert d0["confirm_argv"] is None, _diagnostic("dry-run", p_dry0)
 
     p_dry1 = _run(
-        ["init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes", "--verify-cmd", "uv run pytest", "--dry-run", "--json"],
+        ["init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes", "--allow-mainline-merge=no", "--verify-cmd", "uv run pytest", "--dry-run", "--json"],
         cwd=repo_a,
     )
     assert p_dry1.returncode == 0, _diagnostic("preview", p_dry1)

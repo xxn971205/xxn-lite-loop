@@ -431,6 +431,13 @@ class MultiRepoForge:
             confirm_cid=confirm_cid,
         )
 
+    def inspect_unmerged_default_branch_ancestor(
+        self, repo: str, *, head_sha: str, base_branch: str,
+    ) -> dict[str, Any]:
+        return self.adapter_for_repo(repo).inspect_unmerged_default_branch_ancestor(
+            repo, head_sha=head_sha, base_branch=base_branch,
+        )
+
     def merge_pr(
         self,
         issue_ref: str,
@@ -443,6 +450,7 @@ class MultiRepoForge:
         allow_auto_merge: bool = False,
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
+        preserve_dual_parent: bool = False,
     ) -> MergeResult:
         self._assert_write_owner_configured(repo, "merge_pr")
         return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).merge_pr(
@@ -455,6 +463,7 @@ class MultiRepoForge:
             allow_auto_merge=allow_auto_merge,
             allow_merge_queue=allow_merge_queue,
             merge_method=merge_method,
+            preserve_dual_parent=preserve_dual_parent,
         )
 
     def is_pr_merged(
@@ -945,7 +954,7 @@ def build_cli_runtime(
     trusted_config_path: Path | None = None
     if config_explicit:
         trusted_config_path = config_path
-    elif not fake_selected:
+    elif not fake_selected or getattr(args, "prescreen", False):
         home_dir = (
             resolve_loop_storage_dir()
             if (env is None or env is os.environ)

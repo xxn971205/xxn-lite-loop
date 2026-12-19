@@ -156,7 +156,7 @@ def run_lark_readonly(
     if is_simulated:
         if not raw_cmd:
             raise ValidationError(
-                "模拟账本（FakeForge）模式下禁止回落真实 lark-cli 只读查询，"
+                "模拟账本模式下禁止回落真实 lark-cli 只读查询，"
                 f"请提供离线读桩 {FOLLOW_LARK_READ_CMD_ENV} 或 Python read_transport_fn"
             )
         argv = split_env_command(raw_cmd, FOLLOW_LARK_READ_CMD_ENV)

@@ -1,18 +1,18 @@
 # Third-Party Notices
 
-`src/xxn_lite_loop/skills/` bundles 22 host-neutral, model-neutral auxiliary skills adapted from MIT-licensed upstream work across three upstream sources. The full license texts and copyright notices travel beside this file.
+`src/xxn_lite_loop/skills/` bundles 25 host-neutral, model-neutral auxiliary skills adapted from MIT-licensed upstream work across three upstream sources. The full license texts and copyright notices travel beside this file.
 
 ## Upstream Sources and License Mapping
 
 | Upstream Source | Copyright | License File | Bundled Skills |
 | --- | --- | --- | --- |
-| [cursor/plugins/pstack](https://github.com/cursor/plugins) & [pstack-claude](https://github.com/michael-denyer/pstack-claude) | Copyright (c) 2026 Lauren Tan; Copyright (c) 2026 Michael Denyer | [LICENSE](LICENSE) | `how`, `why`, `reframe`, `sharpen`, `blast-radius`, `architect`, `figure-it-out`, `arena`, `interrogate`, `tdd`, `no-comments`, `create-verification-skill`, `recall`, `reflect`, `bro`, `ketchup` |
+| [cursor/plugins/pstack](https://github.com/cursor/plugins) & [pstack-claude](https://github.com/michael-denyer/pstack-claude) | Copyright (c) 2026 Lauren Tan; Copyright (c) 2026 Michael Denyer | [LICENSE](LICENSE) | `how`, `why`, `reframe`, `sharpen`, `blast-radius`, `architect`, `figure-it-out`, `arena`, `interrogate`, `tdd`, `no-comments`, `create-verification-skill`, `recall`, `reflect`, `bro`, `ketchup`, `benchmark-checklist`, `unslop`, `technical-writing` |
 | [cursor/plugins/cursor-team-kit](https://github.com/cursor/plugins) | Copyright (c) 2026 Cursor | [LICENSE-cursor-team-kit](LICENSE-cursor-team-kit) | `deslop`, `fix-merge-conflicts`, `make-pr-easy-to-review` |
 | [cursor/plugins/thermos](https://github.com/cursor/plugins) | Copyright (c) 2026 Cursor | [LICENSE-thermos](LICENSE-thermos) | `thermo-nuclear-review`, `thermo-nuclear-code-quality-review`, `thermos` |
 
 ## Per-Skill Provenance
 
-### 1. pstack / pstack-claude Derivatives (`LICENSE`, 16 skills)
+### 1. pstack / pstack-claude Derivatives (`LICENSE`, 19 skills)
 
 - `how` — codebase architecture & runtime flow walkthrough
 - `why` — historical design rationale & decision provenance from commits/PRs/records
@@ -30,6 +30,9 @@
 - `reflect` — session and ledger mining for durable structural improvements
 - `bro` — plain-language restatement without technical jargon
 - `ketchup` — plain-language progress catch-up and actionable decision brief
+- `benchmark-checklist` — measurement validity and reproducibility
+- `unslop` — plain language and removal of unsupported claims
+- `technical-writing` — task-oriented documentation and review guidance
 
 ### 2. cursor-team-kit Derivatives (`LICENSE-cursor-team-kit`, 3 skills)
 
@@ -45,7 +48,7 @@
 
 ## Adaptations in `xxn-lite-loop`
 
-All 22 bundled skills have been adapted under the same MIT license terms to remove host-specific tool tables, runtime-specific scripts, and fixed model/effort bindings, and to enforce Loop session guardrails (subagents never write to Git and never send external messages).
+All 25 bundled skills have been adapted under the same MIT license terms to remove host-specific tool tables, runtime-specific scripts, and fixed model/effort bindings, and to enforce Loop session guardrails (subagents never write to Git and never send external messages).
 
 ## Loop-Native Skills Attribution
 

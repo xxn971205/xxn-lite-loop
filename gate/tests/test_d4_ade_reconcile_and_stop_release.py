@@ -27,6 +27,7 @@ if str(TESTS_DIR) not in sys.path:
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from claim_git_helpers import init_offline_repo, run_git as _git  # noqa: E402
 from xxn_lite_loop import commands_session, forge_factory, loop as loop_cli  # noqa: E402
 from xxn_lite_loop.claim_store import find_claim_indices_for_issue  # noqa: E402
@@ -233,7 +234,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
 
                 def runtime(args, **kwargs):
                     rt = build(args, **kwargs)
-                    return replace(rt, host_store=resolve_host_session_store(args, rt.config, env=env))
+                    return replace(rt, host_store=resolve_host_session_store(args, rt.config, env=env, home_dir=self.home))
 
                 def running(age):
                     at = datetime.now(timezone.utc) - timedelta(seconds=age)
@@ -259,17 +260,37 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
                         self.assertEqual((self.store_path.read_bytes(), log.read_bytes()), before)
                         check_after_write(FakeForge(self.store_path), self.home, OWNER, argv, scheduler,
                                           {"rc": rc, "stdout": out, "stderr": err}, config=self.config)
-                    if case in ("expired", "replay"):
+                    if case == "expired":
                         running(305)
                     if case == "replay":
+                        env["XXN_LOOP_HOST_SESSIONS"] = ""
                         rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
                         self.assertEqual(rc, 0, err)
                         self.assertFalse(json.loads(out)["host_verified"])
+                        env["XXN_LOOP_HOST_SESSIONS"] = str(path)
                         running(240)
                         rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
                         self.assertEqual(rc, 0, err)
                         self.assertTrue(json.loads(out)["claim_marker_retained"])
                         self.assertFalse(json.loads(out)["host_verified"])
+                    if case in ("stale", "replay"):
+                        for state in ("exited", None, "running"):
+                            for meta in ({}, {"incomplete": True}, {"verified": False},
+                                         {"scan_scope": "partial"}, {"scan_scope": "first_line_only"}):
+                                at = datetime.now(timezone.utc) - timedelta(seconds=0 if meta else 120)
+                                path.write_text(json.dumps(dict(v=1, trusted=True, updated_at=at.isoformat(),
+                                    sessions={fq: {"state": state}} if state else {}, probe_meta=meta)), encoding="utf-8")
+                                rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
+                                self.assertEqual(rc, 0 if case == "replay" else 3, (state, meta, out, err))
+                                self.assertFalse(json.loads(out)["host_verified"])
+                                self.assertTrue(marker.exists())
+                        for code in ("pass", "raise SystemExit(1)"):
+                            env["XXN_LOOP_HOST_REFRESH_CMD"] = join([sys.executable, "-c", code])
+                            running(120)
+                            rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
+                            self.assertEqual(rc, 0 if case == "replay" else 3, err)
+                            self.assertFalse(json.loads(out)["host_verified"])
+                            self.assertTrue(marker.exists())
                     self.assertTrue(marker.exists())
                     env["XXN_LOOP_HOST_REFRESH_CMD"] = join([sys.executable, str(script), str(path), str(counter)])
                     if case == "missing":
@@ -323,11 +344,15 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
                     rc, out, err = self._run_cli(["stop", "--action", key], cwd=sched,
                                                 extra_env={"XXN_LOOP_PATROL_PRESCREEN_CMD": "unused-prescreen"})
                 external.assert_not_called()
-                self.assertEqual(rc, 0, err)
+                self.assertEqual(rc, 3 if state == "untrusted" else 0, err)
                 self.assertEqual(calls, [fq, fq])
                 result = json.loads(out)
                 self.assertEqual(result["host_verified"], state != "untrusted")
-                self.assertEqual(result["claim_release_required"], state == "untrusted")
+                if state == "untrusted":
+                    self.assertTrue(result["retryable"] and marker.exists())
+                    self.assertFalse(result["stopped"] or result["authority_revoked"])
+                    continue
+                self.assertFalse(result["claim_release_required"])
                 self.assertEqual(marker.exists(), state not in {"exited", "absent"})
                 if state in {"running", "background"}:
                     self.assertTrue(result["bell_key"].startswith("bell:stop-fail"))
@@ -558,7 +583,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         index_path = Path(claim_data["index_path"])
 
         forge = FakeForge(self.store_path)
-        wl = JsonlWriteLogStore(fallback_dir=self.root)
+        wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
         iss = forge.get_issue(issue_ref)
         folded = fold_issue(iss, OWNER)
 
@@ -628,7 +653,6 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         (legacy_wt / ".git").write_text("gitdir: /tmp/legacy-wt\n", encoding="utf-8")
 
         forge = FakeForge(self.store_path)
-        wl = JsonlWriteLogStore(fallback_dir=self.root)
         iss = forge.get_issue(issue_ref)
         folded = fold_issue(iss, OWNER)
         st_leg, mm_leg = evaluate_issue_worktrees(iss, folded, loop_home=self.home, require_all_cleaned=True)

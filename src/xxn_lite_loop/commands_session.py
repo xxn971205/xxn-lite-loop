@@ -2383,30 +2383,27 @@ def _host_confirmed_stopped(snap: HostSessionSnapshot | None, fq_brief: str) -> 
 
 
 def _verify_stop_snapshot(
-    store: Any, snap: HostSessionSnapshot, fq_brief: str, trigger_at: str | None,
-) -> tuple[HostSessionSnapshot, dict[str, Any] | None]:
+    store: Any, snap: HostSessionSnapshot, trigger_at: str | None,
+) -> tuple[HostSessionSnapshot | None, dict[str, Any] | None]:
     if not isinstance(store, FileHostSessionStore):
         return snap, None
-    refresh_error = None
-    for refreshed in (False, True):
-        if _host_confirmed_stopped(snap, fq_brief):
-            return snap, None
-        fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger_at)
-        if fresh:
-            return snap, None
-        if refreshed or not store.supports_refresh:
-            break
-        ok, refresh_error = store.try_refresh_external_snapshot()
-        if not ok:
-            store.refresh()
-        snap = store.query_sessions()
-
-    if not snap.trusted:
+    fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger_at)
+    if fresh:
         return snap, None
-    diagnostic = f"{reason}，快照账龄 {age:.1f} 秒"
-    if refresh_error:
-        diagnostic += f"，{refresh_error}"
-    return snap, {
+    diagnostic = reason or "快照不可信"
+    if store.supports_refresh:
+        ok, error = store.try_refresh_external_snapshot()
+        if ok:
+            snap = store.query_sessions()
+            fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger_at)
+            if fresh:
+                return snap, None
+            diagnostic = reason or "刷新后快照不可信"
+        elif error:
+            diagnostic += f"，{error}"
+    if age is not None:
+        diagnostic += f"，快照账龄 {age:.1f} 秒"
+    return None, {
         "snapshot_stale": True, "snapshot_age_seconds": age,
         "snapshot_updated_at": snap.updated_at, "snapshot_diagnostic": diagnostic,
     }
@@ -2595,13 +2592,16 @@ def cmd_stop(
                     if exist_unit and exist_att is not None
                     else None
                 )
-                if has_local_exist or (ua_exist is not None and getattr(ua_exist, "had_any_claim", False)):
+                if (isinstance(hstore, FileHostSessionStore) or has_local_exist
+                        or (ua_exist is not None and getattr(ua_exist, "had_any_claim", False))):
                     if hstore is not forge and hasattr(hstore, "refresh"):
                         hstore.refresh()
                     exist_snap = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
                     exist_fq = f"{issue_ref}:{exist_brief}"
                     if exist_snap is not None:
-                        exist_snap, _ = _verify_stop_snapshot(hstore, exist_snap, exist_fq, rec_exist.get("at"))
+                        exist_snap, diagnostic = _verify_stop_snapshot(hstore, exist_snap, rec_exist.get("at"))
+                        if diagnostic:
+                            out_exist.update(diagnostic)
                     out_exist["host_verified"] = _host_confirmed_stopped(exist_snap, exist_fq)
                     out_exist.update(
                         _apply_post_stop_claim_release(
@@ -2643,7 +2643,7 @@ def cmd_stop(
                 break
 
         trigger_at = _stop_trigger_at(refs, local_brief_key, stop_folded.by_key)
-        host_snap, stale = _verify_stop_snapshot(hstore, host_snap, fq_brief, trigger_at)
+        host_snap, stale = _verify_stop_snapshot(hstore, host_snap, trigger_at)
         if stale:
             print(
                 f"{stale['snapshot_diagnostic']}。请刷新 --host-sessions 指向的快照后重试，"
@@ -2652,7 +2652,7 @@ def cmd_stop(
             )
             retry_cmd = [*_retry_command_prefix(args), "stop", "--action", args.action]
             print(json.dumps({
-                "status": "待刷新快照重试", "stopped": False, "authority_revoked": False,
+                "status": "待刷新快照重试", "host_verified": False, "stopped": False, "authority_revoked": False,
                 "retryable": True, "retry_after_seconds": 30, **stale,
                 "recovery_cmd": _format_cli_command(retry_cmd),
             }, ensure_ascii=False))

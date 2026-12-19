@@ -110,6 +110,111 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         self.assertEqual(rc, 0, out.getvalue())
         return json.loads(out.getvalue())
 
+    def test_prescreen_keys(self):
+        from xxn_lite_loop.patrol import _prescreen_keys
+
+        unit = dict(issue="org/app#1", unit="3.1", attempt=2)
+        ask = dict(issue="org/app#1", type="bell_reminder", to="搭档")
+        report = dict(findings=[unit], suspects=[unit], would_record=[unit, dict(issue="a", finding="对账不符", target="issue")],
+            reminders=[unit, dict(ask, ref="ask:a"), dict(ask, fq_key="ask:b"), dict(ask, action_key="act"),
+                       dict(type="management_context_high", session_key="s"), dict(type="new", value=1)],
+            takeover_pending=[dict(issue="b")], view_sync=[dict(issue="a", status="tampered"), dict(status="in_sync")],
+            patrol_should_stop=True, partner_handoff_user_waits=[dict(fq_key="ask:c")],
+            session_diagnostics=[dict(issue="a", activity_unavailable=True)])
+        keys = _prescreen_keys(report)
+        self.assertEqual(len(keys), 12, keys)
+        self.assertEqual({k["ref"] for k in keys if k["group"] == "wait_reminder"}, {"ask:a", "ask:b"})
+        for item in report["reminders"]:
+            item["elapsed_minutes"] = 50
+        self.assertEqual(keys, _prescreen_keys(report))
+
+    def test_prescreen_without_host_registry_and_with_damaged_registry(self):
+        from xxn_lite_loop.host_sessions import resolve_host_session_store
+        from xxn_lite_loop.schema import ValidationError
+
+        args = loop_cli.build_parser().parse_args(["patrol", "--dry-run", "--prescreen", "--json"])
+        missing = resolve_host_session_store(args, self.config, env={}, home_dir=self.home)
+        snapshot = self.home / "host-sessions.json"
+        with contextlib.chdir(self.root), mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            for force, expected in ((False, 0), (False, 10), (True, 0)):
+                args.force = force
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = cmd_patrol(args, self.forge, self.config, write_log=self.wl, host_store=missing)
+                self.assertEqual(rc, expected)
+                self.assertTrue(json.loads(out.getvalue())["patrol_should_stop"])
+            snapshot.write_text("{", encoding="utf-8")
+            damaged = resolve_host_session_store(args, self.config, env={}, home_dir=self.home)
+            with self.assertRaises(ValidationError):
+                cmd_patrol(args, self.forge, self.config, write_log=self.wl, host_store=damaged)
+
+    def test_prescreen_diagnostics_cooldown(self):
+        from xxn_lite_loop.patrol import _prescreen
+
+        now = datetime.now(timezone.utc)
+        store = PatrolRuntimeStore(path=self.home / "state/patrol-runtime.json")
+        grace = dict(issue="org/app#1", target="brief:3.1#1", transient_grace_active=True,
+                     remaining_seconds=90, reason="剩余 90s")
+        activity = dict(issue="org/app#2", target="brief:3.1#1", activity_unavailable=True, turns=3)
+        report = dict(interval_minutes=5, session_diagnostics=[grace, activity])
+        self.assertEqual(_prescreen(report, store, force=False, now=now), 0)
+        grace.update(remaining_seconds=30, reason="剩余 30s")
+        activity.update(turns=5)
+        self.assertEqual(_prescreen(report, store, force=False, now=now + timedelta(minutes=1)), 10)
+        grace.update(target="brief:3.2#1")
+        self.assertEqual(_prescreen(report, store, force=False, now=now + timedelta(minutes=2)), 0)
+
+    def test_prescreen_cli_shared_state_and_checker(self):
+        from gate.checker.indep_checker import check_after_write
+        from gate.tests.claim_git_helpers import init_offline_repo, run_git
+
+        main, _ = init_offline_repo(self.root, "app", remote_url=f"https://github.com/{REPO}.git")
+        self.config["repos_config"] = {REPO: {"local_path": str(main)}}
+        wt = self.root / "wt"
+        run_git(main, "worktree", "add", "--detach", str(wt), "HEAD")
+        self.forge.save()
+        cfg = self.home / ".loop-config.json"
+        cfg.write_text(json.dumps(self.config), encoding="utf-8")
+        state = self.home / "state/patrol-prescreen-state.json"
+        patrol = self.home / "roles/巡检"
+
+        def run(cwd, expected, *flags):
+            argv = ["patrol", "--dry-run", "--prescreen", "--json", *flags]
+            before = self.store_path.read_bytes(), self.wl.path.read_bytes() if self.wl.path.exists() else None
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.chdir(cwd), mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), \
+                    contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = loop_cli.main(["--store", str(self.store_path), *argv])
+            self.assertEqual(rc, expected, (out.getvalue(), err.getvalue()))
+            after = self.store_path.read_bytes(), self.wl.path.read_bytes() if self.wl.path.exists() else None
+            self.assertEqual(before, after)
+            check_after_write(self.forge, self.home, OWNER, ["loop", "--store", str(self.store_path), *argv], cwd, dict(
+                rc=rc, stdout=out.getvalue(), stderr=err.getvalue(), git_changed=before != after), config=self.config)
+
+        run(patrol, 0)
+        self.assertTrue(state.is_file())
+        run(self.root, 10)
+        run(main, 10)
+        run(wt, 1)
+        expired = json.loads(state.read_text(encoding="utf-8"))
+        expired["last_wake_at"] = "2000-01-01T00:00:00Z"
+        state.write_text(json.dumps(expired), encoding="utf-8")
+        run(main, 0)
+        run(self.root, 0, "--force")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(loop_cli.main(["patrol", "--prescreen"]), 1)
+            self.assertIn("--dry-run", err.getvalue())
+        for role in ("搭档", "调度"):
+            run(self.home / "roles" / role, 1)
+        self._seed_running_issue("mismatch")
+        entries = self.wl.load_all_entries()
+        entries[0]["digest"] = "0" * len(entries[0]["digest"])
+        self.wl.path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        run(patrol, 0)
+        self.assertIn("issue_finding", state.read_text(encoding="utf-8"))
+        run(self.root, 10)
+        state.write_text("{", encoding="utf-8")
+        run(self.root, 1)
+
     def test_persistent_view_lag_round1_no_stop_round2_upgrades_before_stop(self) -> None:
         """DaBiaoshi Condition 2: Round 1 refresh failure does NOT declare 对账不符 or stop session; Round 2 upgrades to 对账不符."""
         ref, _ = self._seed_running_issue("PersistentLag")
@@ -472,9 +577,8 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         self.assertIn("80%", rems_both[0]["message"])
         self.assertIn("65 轮", rems_both[0]["message"])
 
-        # 5) methods/partner.md stays <= 29 lines, includes handoff & skip-stage-1 rules, zero host binding
         partner_text = (METHODS_REPO_DIR / "partner.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(partner_text.splitlines()), 29)
+        self.assertLessEqual(len(partner_text.splitlines()), 45)
         self.assertEqual(check_no_host_or_model_binding(partner_text, label="methods/partner.md"), [])
         for phrase in ("loop status --json", "管理会话满量交接", "默认省略阶段", "plan.md", "design.md"):
             self.assertIn(phrase, partner_text)

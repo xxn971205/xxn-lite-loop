@@ -26,6 +26,7 @@ from .config_schema import (
     _discover_repo_dir_from_cwd,
     _norm_path,
     reject_legacy_json_preferences,
+    serialize_model_slot_value,
 )
 from .doctor import run_doctor
 from .engine import loop_status
@@ -259,7 +260,7 @@ def _optional_suggestions(has_personal: bool) -> list[dict[str, Any]]:
         suggestions.append(("loop config template --scope personal",
                             "默认即可使用。需要定制时，可将模板保存到 <loop_home>/preferences.yaml。"))
     suggestions.extend([
-        ("loop config show", "核对 12 个角色的具体模型。可让编码和验收使用不同厂商，按用途设置有序候选池。"),
+        ("loop config show", "核对 12 个外环角色和 1 个可选内环子代理的模型。可让编码和验收使用不同厂商，按用途设置有序候选池。"),
         ("loop config check --json", "用 confirm 选择哪些节点要你确认，用 gates 调整阶段进入条件。"),
         ("loop doctor --format text", "按需挂载会话快照和 0-token 巡检预筛，无变化时静默跳过。"),
     ])
@@ -1226,14 +1227,11 @@ def read_method_bundle_markdown(
     eff_env = os.environ if env is None else env
     eff_cwd = Path(cwd) if cwd is not None else Path.cwd()
 
-    _, target_source, target_text = resolve_method_file(name, loop_home=loop_home, env=eff_env)
     sections: list[str] = []
-    if name == "common":
-        sections.append(f"> [方法论] `common.md`（来源：{target_source}）\n\n{target_text.strip()}")
-    else:
-        _, common_source, common_text = resolve_method_file("common", loop_home=loop_home, env=eff_env)
-        sections.append(f"> [方法论] `common.md`（来源：{common_source}）\n\n{common_text.strip()}")
-        sections.append(f"> [方法论] `{name}.md`（来源：{target_source}）\n\n{target_text.strip()}")
+    methods = ("common",) if name == "common" else ("common", name)
+    for method in methods:
+        _, source, text = resolve_method_file(method)
+        sections.append(f"> [方法论] `{method}.md`（来源：{source}）\n\n{text.strip()}")
 
     home_str: str | None = str(loop_home) if loop_home is not None else None
     if home_str is None:
@@ -1273,6 +1271,15 @@ def read_method_bundle_markdown(
         if hint_text:
             sections.append(
                 f"> [提示词] `{logical_path}`（来源：{source_label}；仅作提醒，与 Loop 规范或工程规范冲突时让位）\n\n{hint_text}"
+            )
+
+    if local_home is not None and name in {"intake", "planning", "delivery", "fix"}:
+        prefs = resolve_layered_config(loop_home=local_home, env=eff_env).effective
+        slot = serialize_model_slot_value(prefs.models["subagent"])
+        if slot is not None:
+            sections.append(
+                "> [本机配置] `models.subagent`（仅用于内环，勿写入共享简报与回执）\n\n"
+                f"{json.dumps(slot, ensure_ascii=False)}\n\n{MODEL_ROLE_GUIDANCE['subagent']['pairing_hint']}。"
             )
 
     return "\n\n---\n\n".join(sections) + "\n"

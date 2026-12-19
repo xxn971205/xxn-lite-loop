@@ -271,6 +271,77 @@ class TestFirstMergeAnchorDurability(unittest.TestCase):
 class TestDualPlatformMergeProtocolAnd11Statuses(unittest.TestCase):
     """Verify REST PUT payload invariants, B7/local guards, merge_method resolution, and all 11 MergeStatus."""
 
+    def test_repair_topology_and_locked_put_both_platforms(self):
+        repo, base, head, anchor = "org/app", "loop/work", "a" * 40, "b" * 40
+        locked = {repo: {"merge_method": "squash"}}
+        gh = MockGitHubServer(active_token="ghp_alice_ok_1234", active_login="alice")
+        gl = _OfflineGitLabServer()
+        for gitlab, forge in (
+            (False, GitHubForge(owner="alice", repos_config=locked, runner=gh, base_env={}, retry_sleep=lambda _: None)),
+            (True, GitLabForge(host="gitlab.example.local", owner="alice", repos_config=locked,
+                               runner=gl.runner, base_env={}, retry_sleep=lambda _: None)),
+        ):
+            with self.subTest(gitlab=gitlab):
+                field = "id" if gitlab else "sha"
+                delta = {"commits": [{field: anchor}, {field: head}], "ahead_by": 2,
+                         "status": "ahead", "total_commits": 2}
+                common = {"id": anchor} if gitlab else dict(delta, merge_base_commit={"sha": anchor})
+                probe = forge.inspect_unmerged_default_branch_ancestor
+                with mock.patch.object(forge._client, "get_json", side_effect=[
+                    delta, {"default_branch": "production"}, common, delta,
+                    dict(delta, truncated=True), ForgeNetworkError("down", sent=False),
+                    dict(delta, commits=[], status="behind", ahead_by=0, total_commits=0), {"id": anchor},
+                ]) as get:
+                    self.assertEqual(probe(repo, head_sha=head, base_branch=base),
+                                     {"status": "confirmed", "ancestor_sha": anchor})
+                    self.assertIn("production", get.call_args_list[2].args[0])
+                    self.assertIn(anchor, get.call_args.args[0])
+                    for _ in range(2):
+                        self.assertEqual(probe(repo, head_sha=head, base_branch=base)["status"], "inconclusive")
+                    self.assertTrue(probe(repo, head_sha=anchor, base_branch=base)["head_in_base"])
+                issue = forge.create_issue(repo, "repair", "sync", "alice", labels=["loop"])
+                seed = gl.seed_mr if gitlab else gh.seed_pr
+                pr = seed(repo, number=11, head=head, head_branch="loopwork/repair", base_branch=base)
+                result = forge.merge_pr(issue["ref"], "3.修-B1#1", repo=repo, pr_id=pr,
+                                        expected_head=head, expected_base_branch=base, preserve_dual_parent=True)
+                self.assertTrue(result.merged, result)
+                puts = [c for c in (gl.calls if gitlab else gh.calls) if c.get("method") == "PUT"]
+                self.assertEqual(len(puts), 1)
+                if gitlab:
+                    self.assertIs(puts[0]["payload"]["squash"], False)
+                else:
+                    self.assertEqual(puts[0]["body"]["merge_method"], "merge")
+
+    def test_repair_topology_uses_ancestry_beyond_first_page(self):
+        head, anchor = "a" * 40, "b" * 40
+        forge = GitHubForge(owner="alice", base_env={})
+        large = dict(status="diverged", ahead_by=400, total_commits=400,
+                     commits=[{"sha": f"{i:040x}"} for i in range(250)], merge_base_commit={"sha": anchor})
+        landed = dict(status="behind", ahead_by=0, total_commits=0, commits=[])
+        for response, expected in ((large, "confirmed"), (landed, "absent"),
+                                   (dict(large, truncated=True), "inconclusive"),
+                                   (dict(large, ahead_by=0), "inconclusive"),
+                                   (dict(large, commits=[]), "inconclusive")):
+            with self.subTest(expected=expected), mock.patch.object(forge._client, "get_json", side_effect=[
+                large, {"default_branch": "trunk"}, large, response,
+            ]) as get:
+                result = forge.inspect_unmerged_default_branch_ancestor("org/app", head_sha=head, base_branch="loop/base")
+                self.assertEqual(result["status"], expected)
+                self.assertTrue(get.call_args.args[0].endswith("loop%2Fbase..." + anchor))
+
+    def test_repair_platform_policy_diagnostic(self):
+        from xxn_lite_loop.forge_merge import classify_merge_rejection
+
+        for platform in ("github", "gitlab"):
+            for status in (405, 422):
+                result = classify_merge_rejection(
+                    platform, http_status=status, repo="org/app", pr_id="org/app#1", expected_head="a" * 40,
+                    expected_base_branch="loop/work", reread_pr=None, err_msg="merge commits are disabled",
+                    preserve_dual_parent=True,
+                )
+                self.assertIn("Merge Commit", result.detail)
+                self.assertIn("仓库设置", result.detail)
+
     def test_github_rest_put_payload_merge_method_and_b7_local_guards(self) -> None:
         server = MockGitHubServer(active_token="ghp_alice_ok_1234", active_login="alice")
         server.repo_settings["team/squash-only"] = {

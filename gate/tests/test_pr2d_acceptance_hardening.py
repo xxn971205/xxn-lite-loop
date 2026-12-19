@@ -166,49 +166,12 @@ class TestArgvAndPosixHookPreservation(unittest.TestCase):
 
 
 class TestDefect4DoctorToolProbeEnv(unittest.TestCase):
-    """Defect 4: _default_tool_probe disables gh/glab update notifiers & prompts to prevent Windows CI hangs."""
-
-    def test_default_tool_probe_sets_non_interactive_no_update_env(self) -> None:
-        captured: dict[str, object] = {}
-
-        def _fake_run(cmd, **kwargs):
-            captured["cmd"] = cmd
-            captured["kwargs"] = kwargs
-            return subprocess.CompletedProcess(cmd, 0)
-
-        with mock.patch("xxn_lite_loop.doctor.shutil.which", return_value="/usr/bin/gh"):
-            with mock.patch("xxn_lite_loop.doctor.subprocess.run", side_effect=_fake_run):
-                self.assertTrue(_default_tool_probe("gh"))
-
-        self.assertEqual(captured["cmd"], ["/usr/bin/gh", "--version"])
-        kwargs = captured["kwargs"]
-        assert isinstance(kwargs, dict)
-        self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
-        self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
-        self.assertEqual(kwargs["stderr"], subprocess.DEVNULL)
-        self.assertEqual(kwargs["timeout"], 10)
-        self.assertFalse(kwargs["check"])
-        probe_env = kwargs["env"]
-        assert isinstance(probe_env, dict)
-        self.assertEqual(probe_env["GH_NO_UPDATE_NOTIFIER"], "1")
-        self.assertEqual(probe_env["GH_NO_EXTENSION_UPDATE_NOTIFIER"], "1")
-        self.assertEqual(probe_env["GH_PROMPT_DISABLED"], "1")
-        self.assertEqual(probe_env["GLAB_CHECK_UPDATE"], "false")
-        self.assertEqual(probe_env["GIT_TERMINAL_PROMPT"], "0")
-        isolated_dir = probe_env["GH_CONFIG_DIR"]
-        self.assertTrue(isolated_dir and "xxn-loop-probe-" in isolated_dir)
-        for key in (
-            "HOME",
-            "USERPROFILE",
-            "XDG_CONFIG_HOME",
-            "XDG_STATE_HOME",
-            "XDG_CACHE_HOME",
-            "GLAB_CONFIG_DIR",
-            "APPDATA",
-            "LOCALAPPDATA",
+    def test_default_tool_probe_never_launches_interactive_tools(self) -> None:
+        with mock.patch("xxn_lite_loop.doctor.shutil.which", side_effect=[sys.executable, None]), mock.patch(
+            "subprocess.run", side_effect=AssertionError("doctor must not launch tools")
         ):
-            self.assertEqual(probe_env[key], isolated_dir)
-        self.assertFalse(Path(isolated_dir).exists())
+            self.assertTrue(_default_tool_probe("gh"))
+            self.assertFalse(_default_tool_probe("glab"))
 
     def test_default_tool_probe_does_not_write_to_caller_home_or_xdg(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -227,9 +190,8 @@ class TestDefect4DoctorToolProbeEnv(unittest.TestCase):
                 "XDG_CACHE_HOME": str(root / "xdg-cache"),
             }
             with mock.patch.dict(os.environ, env_patch, clear=False):
-                with mock.patch("xxn_lite_loop.doctor._TOOL_PROBE_CACHE", {}):
-                    for tool in ("git", "uv", "gh", "glab"):
-                        _default_tool_probe(tool)
+                for tool in ("git", "uv", "gh", "glab"):
+                    _default_tool_probe(tool)
             created = [str(p.relative_to(root)) for p in sorted(root.rglob("*")) if p.is_file()]
             self.assertEqual(created, [], f"Tool probe must not write into caller HOME/XDG dirs: {created}")
 

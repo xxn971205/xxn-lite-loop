@@ -15,6 +15,7 @@ from .config_schema import (
     DEFAULT_CONFIRM,
     DEFAULT_GATES,
     DEPRECATED_CONFIRM_NODES,
+    MODEL_ROLE_GUIDANCE,
     MODEL_ROLE_KEYS,
     TIER_PLAN_PRESETS,
     UNCLOSABLE_BASELINES,
@@ -491,7 +492,7 @@ def hydrate_runtime_config(
     )
 
     eff = result.effective
-    non_empty_models = {k: serialize_model_slot_value(v) for k, v in eff.models.items() if v is not None}
+    non_empty_models = {k: serialize_model_slot_value(v) for k, v in eff.models.items() if k != "subagent" and v is not None}
     if non_empty_models or "models" in config:
         config["models"] = non_empty_models
 
@@ -631,7 +632,7 @@ def apply_plan_defaults(
             "confirm": dict(preset["confirm"]),
             "retro": bool(preset["retro"]),
             "prod_verify": bool(preset["prod_verify"]),
-            "review_limit": None,
+            "review_limit": preset.get("review_limit"),
         }
         if "mainline_merge" in preset:
             base["mainline_merge"] = bool(preset["mainline_merge"])
@@ -642,6 +643,8 @@ def apply_plan_defaults(
         else:
             _overlay_plan_patch(base, personal_patch)
             _overlay_plan_patch(base, repo_patch)
+        if base["review_limit"] is None:
+            base["review_limit"] = preset.get("review_limit")
     else:
         eff = (
             effective
@@ -793,6 +796,7 @@ def format_config_show_text(payload: Mapping[str, Any]) -> str:
         f"复盘/生产验证/评审上限：retro={eff['retro']} | prod_verify={eff['prod_verify']} | review_limit={eff['review_limit']}",
         f"并发上限（concurrency）：{json.dumps(eff['concurrency'], ensure_ascii=False)}",
         f"角色模型（models）：{json.dumps(eff['models'], ensure_ascii=False)}",
+        MODEL_ROLE_GUIDANCE["subagent"]["pairing_hint"],
         f"巡检阈值（patrol）：{json.dumps(eff['patrol'], ensure_ascii=False)}",
         f"跟进偏好（follow）：{json.dumps(eff['follow'], ensure_ascii=False)}",
         *_format_conflicts_lines(list(payload.get("conflicts") or [])),
@@ -835,23 +839,10 @@ def _format_methods_and_hints_lines(payload: Mapping[str, Any]) -> list[str]:
     methods_ov = payload.get("methods_overrides")
     if isinstance(methods_ov, Mapping):
         total = int(methods_ov.get("total", 0))
-        ov_cnt = int(methods_ov.get("override_count", 0))
-        aligned = int(methods_ov.get("aligned_count", 0))
-        drifted = int(methods_ov.get("drifted_count", 0))
-        untracked = int(methods_ov.get("untracked_count", 0))
-        lines.append(
-            f"方法论覆盖清单（只读提醒，不改变退出码）：共 {total} 份 | 个人覆盖={ov_cnt}"
-            f"（已对齐={aligned}，已漂移={drifted}，未标注={untracked}）"
-        )
-        for entry in methods_ov.get("entries") or ():
-            if isinstance(entry, Mapping) and entry.get("source") == "个人":
-                base_note = f"，基线={entry['base_token']}" if entry.get("base_token") else "，未标注基线"
-                lines.append(
-                    f"  - {entry.get('filename')}：个人覆盖（状态={entry.get('drift_status')}，默认摘要={entry.get('default_sha256')}{base_note}）"
-                )
+        lines.append(f"随包方法论共 {total} 份，仅使用内置文件。")
     drift_warnings = list(payload.get("drift_warnings") or [])
     if drift_warnings:
-        lines.append("方法论漂移提醒（只读非阻塞）：")
+        lines.append("方法论迁移提醒（只读非阻塞）：")
         lines.extend(f"  - {w}" for w in drift_warnings)
     hints_summary = payload.get("hints_summary")
     if isinstance(hints_summary, Mapping):
@@ -871,6 +862,9 @@ def format_config_check_text(payload: Mapping[str, Any]) -> str:
         f"Loop 根目录：{payload.get('loop_home') or '(非法)'}",
         f"工程目录：{payload.get('repo_dir') or '(未指定)'}",
     ]
+    if payload.get("effective"):
+        models = payload["effective"]["models"]
+        lines.append(f"内环子代理（models.subagent）：{json.dumps(models['subagent'], ensure_ascii=False)}")
     layout_errs = list(payload.get("layout_errors") or [])
     config_errs = list(payload.get("config_errors") or [])
     hints_errs = list(payload.get("hints_errors") or [])
@@ -885,6 +879,7 @@ def format_config_check_text(payload: Mapping[str, Any]) -> str:
     lines.extend(_format_methods_and_hints_lines(payload))
     lines.append(f"提示词说明：{payload.get('hints_notice', HINTS_ADVISORY_NOTICE)}")
     lines.append(f"全局规则隔离：{payload.get('rule_isolation', GENERIC_RULE_ISOLATION_GUIDANCE)}")
+    lines.append(MODEL_ROLE_GUIDANCE["subagent"]["pairing_hint"])
     lines.append("五条不可关闭底线：")
     lines.extend(f"  - {b['name']}：{b['rule']}" for b in payload.get("unclosable_baselines") or UNCLOSABLE_BASELINES)
     return "\n".join(lines)
@@ -992,6 +987,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         payload: dict[str, Any] = {
             "ok": ok,
             "action": "check",
+            "subagent_guidance": MODEL_ROLE_GUIDANCE["subagent"]["pairing_hint"],
             "loop_home": resolved_home,
             "repo_dir": str(resolved_repo) if resolved_repo is not None else None,
             "layout_errors": layout_errors,
@@ -1063,6 +1059,7 @@ def cmd_config(args: argparse.Namespace) -> int:
     payload = {
         "ok": True,
         "action": "show",
+        "subagent_guidance": MODEL_ROLE_GUIDANCE["subagent"]["pairing_hint"],
         **layered.to_dict(),
     }
     print(json.dumps(payload, ensure_ascii=False, indent=2) if as_json else format_config_show_text(payload))

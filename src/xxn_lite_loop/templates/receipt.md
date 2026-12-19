@@ -12,7 +12,7 @@ checks:
     evidence: "<请填入真实命令输出或产物链接>"
 # 交付小阶段（3.x）与修复批次（3.修-B<k>）随回执一次附带逐轮评审/非作者实证结论（非迟到 status=完成 必填）：
 # 凡 blocking > 0 必须附等长 blocking_items（每项必填 anchor/trigger_surface/scope_origin，可选单行 summary）：
-# - anchor 须绑定契约或高危面标识：AC-N / TE-N / CN / HR-1..5 / 高危面#1..5 / I1..I8
+# - anchor 须绑定契约或高危面标识：大写字母开头的前缀（可含大写字母、数字、下划线）加 -N，或 CN / IN / 高危面#N。N 为无前导零的正整数，如 AC-1、TE-2、SEC-1、ARCH_BOUNDARY-2、HR-6、C1、I9、高危面#6。
 # - trigger_surface 仅允许：public_cli_or_api / external_untrusted_payload / normal_repo_workflow（排除面禁入 blocking）
 # - scope_origin：R1 允许 r1_initial / r1_unfixed / r1_fix_regression / normal_entry_contract_miss；
 #   round >= 2 或沿用原分支返工（attempt >= 2）启动限域锁，仅允许后三者（禁填 r1_initial）
@@ -32,7 +32,8 @@ checks:
 #     summary: "第 2 轮复核清零通过"
 # R1 申诉通道：路线 review_limit >= 2（或未设上限）且 round=1 遇违背设计/明确不防的阻塞项时，
 # 可推分支并执行 loop pr create 锁定候选 PR，再填 status: 卡住、reason: 争议 并附 round=1 真实评审与反证直达完整权限独立裁决。
-# 阶段 1/2 随回执附带设计正文（或改用 CLI 参数 --design-file）：
+# 阶段 1 只需在正文写可行性、事实、涉及仓库、范围与风险，无需完整设计。
+# 阶段 2 先跑 loop design-check --tier <档位> --file <设计文件>，随回执附设计正文（或用 --design-file）：
 # design:
 #   origin: "design.md"
 #   body: |
@@ -45,6 +46,8 @@ checks:
 #     state: 待修
 #     baseline: rel-1
 #     repro: "复现步骤与现象"
+# 阶段 5 只读，不解冲突。附上线与回滚清单及目标分支、候选版本、改动范围、检查结果、合并方式。
+# 阶段 6 先运行 loop retro validate，拟出仓草案另跑 loop retro redact --check，禁止执行 loop retro apply。
 # 修复批次（3.修-B<k>）必填 fixes（清单内每个问题逐题标 修好 / 没修好）：
 # fixes:
 #   P1: 修好

@@ -483,22 +483,69 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         self.assertEqual(rc_r31, 0, f"{out_r31}\n{err_r31}")
         self.assertEqual(json.loads(out_r31)["status"], "新记")
 
-    def test_te2_bundled_methods_static_gates_line_limits_and_24_skill_closure(self) -> None:
+    def test_stage_briefs_explain_handoff_and_validate_offline(self) -> None:
+        ref = self._seed_issue(title="阶段交回")
+        folded = fold_issue(FakeForge(self.store_path).get_issue(ref), OWNER)
+        brief = self.root / "brief.md"
+        for unit, clauses in {
+            "1": ("可行性", "风险"),
+            "2": ("loop design-check --tier 定型 --file", "--design-file"),
+            "3.1": ("loop pr create",),
+            "5": ("只读", "解冲突", "目标分支", "候选版本", "改动范围", "检查结果", "合并方式"),
+            "6": ("loop retro validate", "loop retro redact --check", "严禁执行 `loop retro apply`"),
+        }.items():
+            with self.subTest(unit=unit):
+                session = "复盘" if unit == "6" else "阶段"
+                _, body, _ = render_brief_body(folded, session, unit, 1, [], branch="loopwork/demo" if unit == "3.1" else None)
+                self.assertIn("必读仓根 `AGENTS.md`", body)
+                for clause in clauses:
+                    self.assertIn(clause, body)
+                if unit == "1":
+                    self.assertNotIn("--design-file", body)
+                    self.assertNotIn("设计正文须", body)
+                brief.write_text(body, encoding="utf-8")
+                rc, out, err = self._run_cli(
+                    ["template", "brief", "--validate", "--session", session, "--unit", unit, "--file", str(brief)],
+                    cwd=self.repo_dir,
+                )
+                self.assertEqual(rc, 0, out + err)
+
+    def test_brief_priority_cli_and_explorer(self) -> None:
+        from gate.exhaustive.explore import World
+
+        ref = self._seed_issue(title="四层优先级")
+        folded = fold_issue(FakeForge(self.store_path).get_issue(ref), OWNER)
+        _, body, _ = render_brief_body(folded, "阶段", "3.1", 1, [], branch="loopwork/demo")
+        priority = "规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。"
+        self.assertIn(priority, body)
+        self.assertIn("本地完整工程方法论", body)
+        self.assertIn("无需重复", body)
+        brief = self.root / "brief.md"
+        brief.write_text(body, encoding="utf-8")
+        rc, out, err = self._run_cli(["template", "brief", "--validate", "--file", str(brief)], cwd=self.repo_dir)
+        self.assertEqual(rc, 0, out + err)
+        world = World(self.root / "explore", deadline=None)
+        record = {"kind": "brief", "stage": "3.1", "key": "brief:3.1#1"}
+        for candidate in (body, body.replace(priority, ""), body.replace("Loop 硬协议不可覆盖", "")):
+            comment = {"body": candidate + "\n<!-- loop:v1\n" + json.dumps(record) + "\n-->"}
+            world.check_written_briefs("交付", [comment], [record])
+        self.assertEqual(world.stats["证实/P-7 简报规则优先级"], 1)
+        self.assertEqual(world.stats["补充检查告警/P-7"], 2)
+
+    def test_te2_bundled_methods_static_gates_line_limits_and_27_skill_closure(self) -> None:
         report = validate_bundled_skills_and_methods(require_native=True)
         self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
         self.assertEqual(report.errors, ())
         self.assertEqual(report.checked_methods, EXPECTED_METHOD_FILES)
         self.assertEqual(report.checked_skills, ALL_BUNDLED_SKILLS)
-        self.assertEqual(len(ALL_BUNDLED_SKILLS), 24)
+        self.assertEqual(len(ALL_BUNDLED_SKILLS), 27)
 
         referenced: set[str] = set()
         for fname in EXPECTED_METHOD_FILES:
             text = (METHODS_REPO_DIR / fname).read_text(encoding="utf-8")
             nlines = len(text.splitlines())
-            if fname == "common.md":
-                self.assertLessEqual(nlines, 35)
-            elif fname != "follow.md":
-                self.assertLessEqual(nlines, 30)
+            if fname != "follow.md":
+                self.assertLessEqual(nlines, 45)
             self.assertEqual(check_no_host_or_model_binding(text, label=fname), [])
             referenced.update(extract_method_skill_refs(text))
         self.assertEqual(referenced, set(ALL_BUNDLED_SKILLS))
@@ -720,7 +767,7 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         self.assertEqual(check_no_host_or_model_binding(brief_tpl, label="templates/brief.md"), [])
 
         planning_md = (METHODS_REPO_DIR / "planning.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(planning_md.splitlines()), 30)
+        self.assertLessEqual(len(planning_md.splitlines()), 45)
         self.assertIn("review_limit", planning_md)
         self.assertIn("按需单次", planning_md)
         self.assertIn("0 轮对抗", planning_md)

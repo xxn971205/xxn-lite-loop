@@ -34,9 +34,10 @@ from .forge import (
     ForgeRateLimitError,
     extract_pr_repo,
     issue_visible_to_owner,
+    is_full_commit_sha,
 )
 from .forge_http import PlatformKind
-from .forge_merge import lookup_repo_config, resolve_merge_method_policy
+from .forge_merge import lookup_repo_config, normalize_merge_method, resolve_merge_method_policy
 from .forge_remote import _infer_forge_from_host
 from .paths import is_fix_batch_unit
 from .pr_hydration import (
@@ -110,12 +111,14 @@ def _resolve_target_platform(forge: Any, config: dict[str, Any], target_repo: st
 
 
 def _resolve_and_validate_merge_method(
-    forge: Any, config: dict[str, Any], target_repo: str, cli_merge_method: str | None
+    forge: Any, config: dict[str, Any], target_repo: str, cli_merge_method: str | None,
+    *, preserve_dual_parent: bool = False,
 ) -> str | None:
     repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
     target_platform = _resolve_target_platform(forge, config, target_repo)
     return resolve_merge_method_policy(
-        target_platform, target_repo, repos_cfg, cli_merge_method=cli_merge_method
+        target_platform, target_repo, repos_cfg, cli_merge_method=cli_merge_method,
+        preserve_dual_parent=preserve_dual_parent,
     )
 
 
@@ -290,6 +293,9 @@ def cmd_merge(
     if not getattr(args, "action", None):
         raise ValidationError("loop merge 必须指定 --action <动作 key> 或 --mainline")
 
+    cli_merge_method = getattr(args, "merge_method", None)
+    if cli_merge_method is not None:
+        cli_merge_method = normalize_merge_method(cli_merge_method, field_desc="--merge-method")
     owner = config["owner"]
     cwd = os.getcwd()
     ctx, _ = _require_management_ctx(cwd, config=config, command="merge", variant="action", action_label="loop merge")
@@ -349,6 +355,7 @@ def cmd_merge(
             "attempt": target_attempt,
             "pr": target_pr_id,
             "reason": reason,
+            "detail": detail,
             "key": res["key"],
             "url": res["url"],
         }
@@ -370,6 +377,7 @@ def cmd_merge(
         trigger_status: str,
         trigger_detail: str,
         from_pending: bool,
+        required_ancestor_sha: str,
         open_is_no_effect_failure: bool = False,
     ) -> int:
         """B2 locked read-back loop: unified verification for immediate merge, pending re-entry, and uncertain outcomes."""
@@ -399,6 +407,8 @@ def cmd_merge(
                     expected_head=expected_head,
                     expected_base_branch=expected_base,
                     status=pending_status,
+                    preserve_dual_parent=bool(required_ancestor_sha),
+                    required_ancestor_sha=required_ancestor_sha,
                     detail=detail,
                 )
             except OSError as exc:
@@ -465,6 +475,26 @@ def cmd_merge(
                             err_prefix="阶段 B 待决合并归属漂移记录持久化失败",
                             recovery=f"请核查平台 PR {pr_id} 归属并按提示补齐溯源标记后重跑 `loop merge --action {args.action}`",
                         )
+                    if required_ancestor_sha:
+                        checks = [required_ancestor_sha]
+                        if _resolve_target_platform(forge, config, repo) == "gitlab":
+                            squashed = reread.get("squash") is True or bool(reread.get("squash_commit_sha"))
+                            landed = reread.get("merge_commit_sha") or expected_head
+                            checks.append("" if squashed else landed)
+                        for sha in checks:
+                            try:
+                                proof = forge.inspect_unmerged_default_branch_ancestor(
+                                    repo, head_sha=sha, base_branch=expected_base,
+                                ) if sha else {}
+                            except ForgeError:
+                                proof = {}
+                            if proof.get("head_in_base") is not True:
+                                return _persist_pending_and_return(
+                                    "ancestor_unverified",
+                                    f"{pr_id} 已合并，但未核实 {sha or 'GitLab 非压缩合并提交'} 进入 {expected_base} 祖先链",
+                                    err_prefix="合并祖先核验待决记录持久化失败",
+                                    recovery=f"核实平台基线后重跑 loop merge --action {args.action}，勿重复合并",
+                                )
                     if not getattr(forge, "self_hydrated_prs", False):
                         order_err: str | None = None
                         try:
@@ -651,13 +681,15 @@ def cmd_merge(
         )
         _, pre_folded_gate = hydrate_and_fold_issue(forge, pre_raw_issue, owner, write_log=wl_store)
         require_issue_has_intake(hinted_issue_ref, pre_folded_gate, action_label="合并 PR")
-        cli_merge_method = getattr(args, "merge_method", None)
         # Step 0 (B2): Settle persisted pending 4-tuple read-only BEFORE regular open prechecks or new merge_pr
         if hinted_ua_key and "#" in hinted_ua_key:
             pending_rec = pending_store.load(hinted_issue_ref, hinted_ua_key)
             if pending_rec is not None:
                 pending_repo = str(pending_rec["repo"])
-                _resolve_and_validate_merge_method(forge, config, pending_repo, cli_merge_method)
+                _resolve_and_validate_merge_method(
+                    forge, config, pending_repo, cli_merge_method,
+                    preserve_dual_parent=pending_rec["preserve_dual_parent"],
+                )
                 raw_u, raw_a = hinted_ua_key.rsplit("#", 1)
                 p_unit = str(pending_rec.get("unit") or raw_u)
                 p_att = int(pending_rec.get("attempt") or (int(raw_a) if raw_a.isdigit() else 1))
@@ -673,6 +705,7 @@ def cmd_merge(
                     trigger_status=str(pending_rec.get("status") or "pending"),
                     trigger_detail=str(pending_rec.get("detail") or ""),
                     from_pending=True,
+                    required_ancestor_sha=pending_rec["required_ancestor_sha"],
                 )
 
         st, issue_ref, act = _recheck_action(
@@ -706,9 +739,10 @@ def cmd_merge(
         if not expected_base.startswith("loop/"):
             raise ValidationError(f"期望合并基线分支必须以 loop/ 开头，收到 {expected_base!r}（严禁合并到默认分支）")
 
-        resolved_merge_method = _resolve_and_validate_merge_method(
-            forge, config, target_repo, cli_merge_method
-        )
+        required_ancestor_sha = ""
+        repair = is_fix_batch_unit(unit_id)
+        if not repair:
+            resolved_merge_method = _resolve_and_validate_merge_method(forge, config, target_repo, cli_merge_method)
 
         report = reconcile_issue(
             issue,
@@ -880,6 +914,23 @@ def cmd_merge(
                         return 3
                     fail_reason = ci_reason
 
+        if repair and fail_reason is None:
+            try:
+                topology = forge.inspect_unmerged_default_branch_ancestor(
+                    target_repo, head_sha=confirmed_head, base_branch=expected_base,
+                )
+            except ForgeError:
+                topology = {}
+            if topology.get("status") == "confirmed":
+                required_ancestor_sha = str(topology.get("ancestor_sha") or "")
+            if topology.get("status") != "absent" and not is_full_commit_sha(required_ancestor_sha):
+                print(json.dumps({"status": "待重试", "merged": False, "retryable": True, "pr": pr_id,
+                                  "detail": "主干祖先探测不确定，可能比较截断或平台读取失败，未发起合并"}, ensure_ascii=False))
+                return 3
+            resolved_merge_method = _resolve_and_validate_merge_method(
+                forge, config, target_repo, cli_merge_method, preserve_dual_parent=bool(required_ancestor_sha),
+            )
+
         if report.pending_duplicates:
             commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
@@ -938,6 +989,7 @@ def cmd_merge(
                 allow_auto_merge=False,
                 allow_merge_queue=False,
                 merge_method=resolved_merge_method,
+                preserve_dual_parent=bool(required_ancestor_sha),
             )
         except (ForgeNetworkError, ForgeRateLimitError) as exc:
             if getattr(exc, "sent", None) is False:
@@ -967,6 +1019,7 @@ def cmd_merge(
                 trigger_status="unknown_outcome",
                 trigger_detail=str(exc),
                 from_pending=False,
+                required_ancestor_sha=required_ancestor_sha,
             )
         except ForgeConflictError as exc:
             return _write_merge_failure_for(issue_ref, unit_id, attempt, ua_key, pr_id, "冲突", str(exc))
@@ -1019,6 +1072,7 @@ def cmd_merge(
                 trigger_status=m_status,
                 trigger_detail=merge_res.detail,
                 from_pending=False,
+                required_ancestor_sha=required_ancestor_sha,
             )
 
         # m_status == "merged": persist local causal witness ONLY when merge_pr actually merged (D3.2)
@@ -1057,5 +1111,6 @@ def cmd_merge(
             trigger_status="merged",
             trigger_detail=merge_res.detail,
             from_pending=False,
+            required_ancestor_sha=required_ancestor_sha,
             open_is_no_effect_failure=True,
         )

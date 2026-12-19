@@ -234,6 +234,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
             + format_patrol_prescreen_contract_text()
         ),
     )
+    p_pat.add_argument("--prescreen", action="store_true", help="与 --dry-run 同用，维护本机冷却状态，0 唤醒、10 静默、1 降级")
+    p_pat.add_argument("--force", action="store_true", help="强制唤醒并更新预筛状态")
     p_pat.add_argument("--issue")
     p_pat.add_argument("--ignore-grace", action="store_true")
     p_pat.add_argument("--dry-run", dest="dry_run", action="store_true")
@@ -372,7 +374,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
         description="命令执行前守门检查与打包 Hook 入口协议说明（支持 CLI 直接校验或 --stdin-json 宿主中立协议）",
         epilog=(
             "打包守门 Hook 脚本（hooks/loop-guard.sh 与 hooks/loop-guard.ps1）获取与挂载：\n"
-            "  loop guard --print-hook-paths\n\n"
+            "  loop guard --print-hook-paths（stable 为稳定路径，bundled 为随包路径，同步时优先使用稳定副本）\n\n"
             "宿主中立 stdin JSON 协议示例（直接通过管道喂给 loop-guard.sh / loop-guard.ps1 或 loop guard --stdin-json）：\n"
             "  1) exit-code 协议（--protocol exit-code；退出码 0 放行且 stdout 洁净，退出码 2 拦截）：\n"
             '     受管目录拦截示例：{"hook_event_name": "PreToolUse", "tool_name": "shell", "cwd": "/path/to/managed/dir", "tool_input": {"command": "git push --force origin main"}}\n'
@@ -420,6 +422,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_init.add_argument("--mode", choices=["single", "multi"])
     p_init.add_argument("--extra-repo", dest="extra_repo", action="append", default=[])
     p_init.add_argument("--allow-no-ci", dest="allow_no_ci", choices=["yes", "no"])
+    p_init.add_argument("--allow-mainline-merge", choices=["yes", "no"],
+                        help="是否允许经确认后代合主干（首次省略默认 no，重跑省略保留原值）")
     p_init.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None)
     p_init.add_argument("--verify-cmd", dest="verify_cmd")
     p_init.add_argument("--confirm", "--yes", dest="confirm", action="store_true")
@@ -435,11 +439,12 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fcur.add_argument("--save-poll-cursor", dest="save_poll_cursor")
     p_fcur.add_argument("--claim")
     p_fcur.add_argument("--json", action="store_true")
+    reply_scenarios = ("normal", "need-confirm", "defect-triage", "tech-sync")
     p_fchk = _add_sub(fol_sub, "check-reply")
     p_fchk.add_argument("--issue", required=True)
     p_fchk.add_argument("--group")
     p_fchk.add_argument("--file", required=True)
-    p_fchk.add_argument("--scenario", choices=["normal", "need-confirm", "defect-triage", "tech-sync"], default="normal")
+    p_fchk.add_argument("--scenario", choices=reply_scenarios, default="normal")
     p_fchk.add_argument("--markdown", action="store_true")
     p_fchk.add_argument("--reply-to", dest="reply_to")
     p_fchk.add_argument("--reply-in-thread", dest="reply_in_thread", action="store_true")
@@ -448,7 +453,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fsnd.add_argument("--issue", required=True)
     p_fsnd.add_argument("--group", required=True)
     p_fsnd.add_argument("--file", required=True)
-    p_fsnd.add_argument("--scenario", choices=["normal", "need-confirm", "defect-triage", "tech-sync"], required=True)
+    p_fsnd.add_argument("--scenario", choices=reply_scenarios, required=True)
     p_fsnd.add_argument("--expected-sha256", dest="expected_sha256", default=None)
     p_fsnd.add_argument("--idempotency-key", dest="idempotency_key", default=None)
     p_fsnd.add_argument("--dry-run", dest="dry_run", action="store_true")
@@ -503,10 +508,13 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_ds.add_argument("--json", action="store_true")
 
     p_tpl = _add_sub(sub, "template")
-    p_tpl.add_argument("name", choices=["design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro"])
+    p_tpl.add_argument("name", choices=["design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro", "follow"])
     p_tpl.add_argument("--repo-dir", dest="repo_dir")
     p_tpl.add_argument("--validate", action="store_true")
     p_tpl.add_argument("--file")
+    p_tpl.add_argument("--scenario", choices=reply_scenarios, default="normal", help="follow 回复场景，默认 normal")
+    p_tpl.add_argument("--title", help="follow 需求名称，省略时从稿件开头的【需求名称】读取")
+    p_tpl.add_argument("--markdown", action="store_true", help="按 Markdown 校验 follow 回复中的图片")
     p_tpl.add_argument("--brief", help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att> for offline validation")
     p_tpl.add_argument("--session")
     p_tpl.add_argument("--unit")
@@ -537,12 +545,13 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_hlp.add_argument("--skills", action="store_true")
     p_hlp.add_argument(
         "--method",
-        help="只读输出指定内置方法论 Markdown（支持 13 份去 .md 名称，优先 <loop_home>/methods/，缺失回退随包默认）",
+        help="只读输出指定内置方法论 Markdown（支持 13 份去 .md 名称，只读随包文件）",
     )
     p_hlp.add_argument(
         "--bundle",
         action="store_true",
-        help="配合 --method 一次打包输出生效的 common.md、<名称>.md 及若存在的仓库/个人 hints.md（纯 Markdown，缺文件静默跳过）",
+        help="配合 --method 一次打包输出生效的 common.md、<名称>.md 及若存在的仓库/个人 hints.md（纯 Markdown，缺文件静默跳过）。"
+             "intake、planning、delivery、fix 还会在配置非空时附上本机 models.subagent。",
     )
     p_hlp.add_argument("--repo-dir", dest="repo_dir")
     p_hlp.add_argument("--json", action="store_true")
@@ -713,6 +722,8 @@ def main(argv: list[str] | None = None) -> int:
 
             return cmd_retro(args)
 
+        if args.cmd == "patrol" and args.prescreen and not args.dry_run:
+            raise ValidationError("--prescreen 须与 --dry-run 配合使用")
         runtime = build_cli_runtime(args, fake_forge_cls=FakeForge, config_loader=load_config)
         config = runtime.config
         forge = runtime.forge
@@ -818,7 +829,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except (ForgeNetworkError, ForgeRateLimitError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 3
+        return 1 if args.cmd == "patrol" and args.prescreen else 3
     except (
         ForgeError,
         ValidationError,

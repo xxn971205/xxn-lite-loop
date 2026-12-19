@@ -198,6 +198,7 @@ class TestOnboardingDocsContract(unittest.TestCase):
                 "retro",
                 "patrol",
                 "scheduler",
+                "subagent",
             ),
         )
         self.assertIn("loop doctor --format text", block)

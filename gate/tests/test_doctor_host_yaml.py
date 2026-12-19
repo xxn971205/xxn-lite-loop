@@ -289,13 +289,26 @@ class TestReadonlyDoctor(unittest.TestCase):
                         parser.parse_args(bad_argv)
                 self.assertEqual(ctx.exception.code, 2)
 
-    def test_probe_cli_tools_handles_timeout_and_nonzero_exit(self) -> None:
-        with mock.patch("xxn_lite_loop.doctor.shutil.which", return_value="/usr/bin/fake"):
-            with mock.patch(
-                "xxn_lite_loop.doctor.subprocess.run",
-                side_effect=subprocess.TimeoutExpired(cmd=["fake", "--version"], timeout=10),
-            ):
-                self.assertFalse(doctor_mod._default_tool_probe("gh"))
+    def test_blank_refresh_env_uses_config(self):
+        config_path = self.outside / ".loop-config.json"
+        config = {"owner": "alice", "repos": ["team/api"], "host_refresh_cmd": [sys.executable, "-V"]}
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        env = {"XXN_LOOP_HOME": str(self.loop_home), "XXN_LOOP_HOST_REFRESH_CMD": "   "}
+        _, report = run_doctor(config_path=config_path, env=env, tool_probe=_all_tools_ok)
+        self.assertTrue(report["zero_token_patrol"]["host_refresh_cmd"]["executable"])
+
+    def test_doctor_static_commands(self):
+        env = {"XXN_LOOP_HOME": str(self.loop_home), "XXN_LOOP_HOST_REFRESH_CMD": f'"{sys.executable}" -V',
+               "XXN_LOOP_HOST_TERMINATE_CMD": "missing-executable-261"}
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, env), redirect_stdout(out), mock.patch("subprocess.run") as run:
+            loop_mod.main(["--host-terminate-cmd", f'"{sys.executable}" -V', "doctor", "--json"])
+            run.assert_not_called()
+        probe = json.loads(out.getvalue())["zero_token_patrol"]
+        for name in ("host_refresh_cmd", "host_terminate_cmd"):
+            self.assertTrue(probe[name]["executable"])
+        self.assertEqual(probe["contract"]["snapshot_v1_extensions"]["rejected_scan_scopes"],
+                         ["first_line_only", "partial"])
 
         tools = probe_cli_tools(lambda name: name in {"git", "gh"})
         self.assertEqual(tools, {"git": True, "uv": False, "gh": True, "glab": False})

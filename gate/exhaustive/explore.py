@@ -45,7 +45,7 @@ ISSUE = f"{REPO}#1"
 BLOCK = re.compile(r"<!--\s*loop:v1\s*(.*?)-->", re.S)
 UNIT_NAMES = {"1": "需求承接", "2": "需求规划", "3.1": "交付一", "3.2": "交付二",
               "4": "环境验证", "5": "上线准备"}
-METHOD_PRIORITY = "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。"
+METHOD_PRIORITY = "规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。"
 GLOBAL_RULES = "全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准"
 DESIGN = """# Bounded demo
 
@@ -756,9 +756,9 @@ class World:
                 continue
             body = comment["body"]
             if METHOD_PRIORITY not in body or GLOBAL_RULES not in body or not all(
-                phrase in body for phrase in ("common.md", "本阶段例外：")
+                phrase in body for phrase in ("common.md", "Loop 硬协议不可覆盖", "默认内环实践自动让位")
             ):
-                self.flag("P-7", step, f"{brief['key']} 简报缺少四层规则、内部覆盖顺序或全局规则让位声明")
+                self.flag("P-7", step, f"{brief['key']} 简报缺少四层规则、硬协议与内环让位边界或全局规则让位声明")
             else:
                 self.stats["证实/P-7 简报规则优先级"] += 1
 
@@ -1171,41 +1171,17 @@ class Position:
         for session in state.sessions:
             if session.role != "裁决" or not session.delivery or session.late_delivery:
                 continue
-            kind, target = checker._trigger(state, session.unit)
+            kind, _, unit, number = checker._policy_trigger(state, session.unit)
             if kind not in ("unit", "merge"):
                 continue
-            unit, number = checker._target_attempt(state, target)
             if unit == stage and number < attempt:
                 previous = max(previous, session.delivery["_id"])
         if not previous:
             return False
 
-        def signature(until):
-            plan, tier = state.effective_plan_tier(until)
-            plan = plan or {}
-            return (tier, plan.get("stages") or [], plan.get("gates") or {}, plan.get("confirm") or {},
-                    plan.get("review_limit"), plan.get("prod_verify", False), plan.get("mainline_merge", False))
-
-        redo_stage = "4" if stage.startswith("3.修-B") else stage
-        for row in state.records:
-            if row["_id"] <= previous or row["kind"] not in ("plan", "confirm"):
-                continue
-            plan = state.effective_plan(row["_id"])
-            if plan and redo_stage in plan.get("redo", []) and plan is not state.effective_plan(previous):
-                return False
-        if signature(previous) != signature(None):
-            return False
-
-        def baseline(until):
-            designs, confirmed = checker._design_state(state, until)
-            if confirmed:
-                return confirmed.get("需求设计"), confirmed.get("测试期望")
-            if stage == "2" and designs:
-                return design_hashes(designs[-1])
-            return None
-
-        current = baseline(None)
-        return current is None or current == baseline(previous)
+        old_plan, old_design = checker._ruling_premise(state, stage, previous)
+        plan, design = checker._ruling_premise(state, stage, None)
+        return old_plan == plan and (design is None or old_design == design)
 
     def rulings(self, key):
         unit = self.get(key)["stage"]

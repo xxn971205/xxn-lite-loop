@@ -10,7 +10,7 @@ import os
 import re
 import shlex
 import sys
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,7 +35,8 @@ from .guard_hook import (
     resolve_requested_protocol,
     resolve_timeout_budgets,
 )
-from .paths import is_merge_unit, is_windows_style_path
+from .hook_assets import BUNDLED_HOOKS, HOOK_NAMES, hook_matches
+from .paths import active_loop_home, is_merge_unit, is_windows_style_path
 from .schema import AUTO_CLOSE_RE
 
 __all__ = [
@@ -75,7 +76,7 @@ _LOOP_PUBLIC_HELP_SUBACTIONS: dict[str, frozenset[str]] = {
     "follow": frozenset({"cursor", "check-reply", "poll", "send", "fetch-media"}),
     "retro": frozenset({"metrics", "validate", "redact", "apply", "notes"}),
     "config": frozenset({"show", "check", "plan-defaults", "template"}),
-    "template": frozenset({"design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro"}),
+    "template": frozenset({"design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro", "follow"}),
     "record": frozenset({"intake", "plan", "run", "confirm", "ask", "bell", "follow", "problem", "patrol"}),
 }
 _LOOP_GLOBAL_VALUE_FLAGS = frozenset(
@@ -131,16 +132,24 @@ _EXE_SUFFIXES = (".exe", ".cmd", ".bat", ".ps1", ".com")
 _PYTHON_EXE_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|py(?:\d+(?:\.\d+)?)?)$")
 
 
-def hook_script_paths() -> dict[str, Any]:
-    """Return canonical paths, existence flags, and supported protocols for packaged guard hooks."""
-    hooks_dir = (Path(__file__).resolve().parent / "hooks").resolve()
-    posix_path = hooks_dir / "loop-guard.sh"
-    ps_path = hooks_dir / "loop-guard.ps1"
+def hook_script_paths(*, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Return selected posix/powershell entry points, both path sets and sync status."""
+    try:
+        home = active_loop_home(env=env)
+    except ValueError:
+        home = None
+    bundled = {key: str(BUNDLED_HOOKS / name) for key, name in HOOK_NAMES.items()}
+    stable = {key: str(Path(home) / "hooks" / name) for key, name in HOOK_NAMES.items()} if home else {}
+    synced = bool(stable) and all(hook_matches(Path(bundled[k]), Path(stable[k])) for k in HOOK_NAMES)
+    selected = stable if synced else bundled
     return {
-        "posix": str(posix_path),
-        "powershell": str(ps_path),
-        "posix_exists": posix_path.is_file(),
-        "powershell_exists": ps_path.is_file(),
+        **selected,
+        "bundled": bundled,
+        "stable": stable,
+        "bundled_scripts_ready": all(Path(path).is_file() for path in bundled.values()),
+        "stable_hooks_synced": synced,
+        "posix_exists": Path(selected["posix"]).is_file(),
+        "powershell_exists": Path(selected["powershell"]).is_file(),
         "protocols": ["auto", "exit-code", "decision-json", "cli"],
     }
 
@@ -447,6 +456,11 @@ def _evaluate_loop_cli(
             f"{role or '未识别角色'}会话禁止执行 loop claim（I5）",
             "不能从角色目录认领单元简报，请在单元工作区目录执行",
         )
+
+    if subcmd == "patrol" and "--prescreen" in rest and (
+        "--dry-run" not in rest or _has_flag_token(rest, "--record-finding")
+    ):
+        return False, "预筛只能只读扫描", "请使用 loop patrol --dry-run --prescreen"
 
     if subcmd == "pr":
         if not rest or (subarg in {"-h", "--help"} and len(rest) == 1):

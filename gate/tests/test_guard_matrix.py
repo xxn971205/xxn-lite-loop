@@ -184,6 +184,13 @@ class TestFourGuardrailsAndWrappers(unittest.TestCase):
                     ok, reason, _ = evaluate_guard_command(allowed_cmd, role=role)
                     self.assertTrue(ok, f"Expected allow for {role!r}: {allowed_cmd} ({reason})")
 
+    def test_prescreen_role_and_dry_run(self):
+        for role in ("搭档", "调度", "巡检", "阶段", "修复"):
+            self.assertEqual(evaluate_guard_command("loop patrol --dry-run --prescreen", role=role)[0], role == "巡检")
+            self.assertFalse(evaluate_guard_command("loop patrol --prescreen", role=role)[0])
+        for finding in ("--record-finding 失联", "--record-finding=失联"):
+            self.assertFalse(evaluate_guard_command(f"loop patrol --dry-run --prescreen {finding}", role="巡检")[0])
+
     def test_doctor_is_readonly_for_all_roles(self) -> None:
         for role in ("搭档", "调度", "巡检", "阶段", "修复", "裁决", "跟进", "复盘", None):
             self.assertTrue(evaluate_guard_command("loop doctor --format text", role=role)[0])
@@ -454,7 +461,7 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
             "follow cursor", "follow check-reply", "follow poll", "follow send", "follow fetch-media",
             "retro metrics", "retro validate", "retro redact", "retro apply",
             "template design", "template brief", "template receipt", "template ruling",
-            "template bell", "template plan", "template confirm", "template retro",
+            "template bell", "template plan", "template confirm", "template retro", "template follow",
         ]
         for role in all_roles:
             for sub in second_level_cmds:

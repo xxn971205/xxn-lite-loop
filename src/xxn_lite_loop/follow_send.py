@@ -194,7 +194,7 @@ def _prepare_send_transport(
     if is_simulated:
         if not raw_cmd:
             raise ValidationError(
-                "模拟账本（FakeForge）模式下禁止回落真实 lark-cli 发送群消息，"
+                "模拟账本模式下禁止回落真实 lark-cli 发送群消息，"
                 f"请提供离线传输器 {FOLLOW_TRANSPORT_CMD_ENV} 或 Python transport_fn"
             )
         argv = _split_transport_cmd(raw_cmd)

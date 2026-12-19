@@ -381,6 +381,51 @@ def _run_cli(argv: list[str], *, cwd: Path, home: Path) -> tuple[int, str, str]:
 
 
 class TestI3FirstRoundReworkRelaxation(unittest.TestCase):
+    def test_explorer_repeated_ruling_matches_checker(self):
+        from gate.exhaustive.explore import Position
+
+        for case, unit, expected in (
+            ("none", "3.1", False), ("late", "3.1", False), ("unchanged", "3.1", True),
+            ("merge-key", "3.1", True), ("pending", "3.1", True), ("activated-redo", "3.1", False),
+            ("restored", "3.1", True), ("same-redo", "3.1", False), ("other-redo", "3.1", True),
+            ("fix-redo", "3.修-B1", False), ("fix-unchanged", "3.修-B1", True),
+            ("design_hash", "2", False), ("te_hash", "2", False),
+        ):
+            with self.subTest(case=case):
+                b = _LedgerBuilder()
+                stages = ["2", "3.1", "4"]
+                b.plan(1, stages, redo=["3.1"] if case == "same-redo" else [])
+                hashes = {"design_hash": "d", "te_hash": "t"}
+                if unit == "2":
+                    hashes[case] = ""
+                    b.design(1, **hashes)
+                if case != "none":
+                    b.brief(unit, session="修复" if unit.startswith("3.修-") else "阶段")
+                    trigger = b.receipt(unit, status="卡住", reason="争议")["key"]
+                    if case == "merge-key":
+                        trigger = b.add("merge", "merge:3.1#1:失败", by="调度", reason="冲突")["key"]
+                    ruling = "裁决:" + trigger
+                    brief = b.brief(ruling, session="裁决", refs=[trigger])
+                    b.add("ruling", f"ruling:{ruling}#1", by="裁决", stage=ruling, attempt=1,
+                          refs=[brief["key"]], outcome="返工", instructions="修复阻塞", late=case == "late")
+                    b.stop(ruling, 1)
+                if case in ("activated-redo", "restored", "pending"):
+                    ask = "ask:改计划:3.1#1"
+                    b.add("ask", ask, stage=unit, attempt=1, topic="改计划")
+                    b.plan(2, stages, refs=[ask], redo=[] if case == "restored" else ["3.1"])
+                    b.plan(3, stages, review_limit=5 if case == "restored" else None)
+                    if case != "pending":
+                        b.add("confirm", "confirm:" + ask, by="用户", refs=[ask], choice="改计划")
+                elif case in ("same-redo", "fix-redo", "other-redo"):
+                    b.plan(2, stages, redo=["3.1" if case == "same-redo" else "4"])
+                elif unit == "2":
+                    b.design(2, **hashes)
+                pos = Position.__new__(Position)
+                pos.ref, pos.issue = b.ref, b.issue
+                reference = checker._repeated_ruling(b.checker_state(), unit, 2, None)
+                self.assertEqual(reference, expected)
+                self.assertEqual(pos.repeated_ruling(unit, 2), reference)
+
     def test_second_ruling_requires_material_change(self):
         from gate.exhaustive.explore import Position, read_records
 

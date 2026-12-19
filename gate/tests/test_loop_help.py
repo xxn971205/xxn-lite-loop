@@ -84,6 +84,27 @@ def _assert_no_internal_leaks_or_host_bindings(tc: unittest.TestCase, payload: d
 
 
 class TestLoopHelpWizard(unittest.TestCase):
+    def test_private_subagent_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            env = {"XXN_LOOP_HOME": str(home)}
+            for value in ("null", "private-light", "[{model: private-light, use: 取证}, {model: private-heavy, use: 深审}]"):
+                (home / "preferences.yaml").write_text(f"models:\n  subagent: {value}\n", encoding="utf-8")
+                for method in ("intake", "planning", "delivery", "fix", "scheduler", "patrol", "verification"):
+                    rc, out, err = _run_loop_cli(["help", "--method", method, "--bundle"], cwd=root, env_overrides=env)
+                    self.assertEqual(rc, 0, err)
+                    shown = value != "null" and method in ("intake", "planning", "delivery", "fix")
+                    self.assertEqual("private-light" in out, shown)
+                    if shown:
+                        self.assertIn("不同厂商", out)
+                        self.assertEqual("private-heavy" in out, "private-heavy" in value)
+                for action in ("show", "check"):
+                    rc, out, err = _run_loop_cli(["config", action], cwd=root, env_overrides=env)
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual("private-light" in out, value != "null")
+
     def test_config_topic_reports_effective_slots_without_model_names_or_writes(self) -> None:
         from xxn_lite_loop.config_schema import MODEL_ROLE_KEYS
 
@@ -118,7 +139,7 @@ class TestLoopHelpWizard(unittest.TestCase):
                 self.assertEqual(bool(summary["deprecation_notices"]), configured)
                 self.assertTrue(summary["optional_suggestions"])
                 overview = summary["models_overview"]
-                self.assertEqual(overview["total_slots"], 12)
+                self.assertEqual(overview["total_slots"], 13)
                 self.assertEqual(overview["configured_count"], 3 if configured else 0)
                 self.assertIs(overview["stage_fallback_active"], configured)
                 slots = {s["role"]: s for s in overview["slots"]}
@@ -370,7 +391,7 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertEqual(rc_all, 0, err_all)
             all_skills = json.loads(out_all)["skills"]
             self.assertEqual(len(all_skills), len(ALL_BUNDLED_SKILLS))
-            self.assertEqual(len(all_skills), 24)
+            self.assertEqual(len(all_skills), 27)
 
             # Invalid/unknown skill returns rc=1.
             for bad in ("../how", "unknown-skill-xyz"):
@@ -590,8 +611,8 @@ class TestLoopHelpWizard(unittest.TestCase):
                 )
                 self.assertEqual(rc_sk2, 0, err_sk2)
                 p_sk2 = json.loads(out_sk2)
-                self.assertEqual(len(p_sk2["skills"]), 24)
-                self.assertIn("全部 24 个", p_sk2["plain_summary"])
+                self.assertEqual(len(p_sk2["skills"]), 27)
+                self.assertIn("全部 27 个", p_sk2["plain_summary"])
 
             rc, out, err = _run_loop_cli(["help", "--topic", "retro", "--json"], cwd=work_empty, env_overrides=env_base)
             self.assertEqual(rc, 0, err)
@@ -1049,7 +1070,7 @@ class TestLoopHelpWizard(unittest.TestCase):
         self.assertFalse(hasattr(loop_help_mod, "_load_status_readonly"))
         self.assertTrue(callable(getattr(loop_help_mod, "_load_status_readonly_with_meta", None)))
 
-    def test_help_method_reads_bundled_and_personal_override_without_repo_or_config(self) -> None:
+    def test_help_method_ignores_legacy_methods_without_repo_or_config(self) -> None:
         from xxn_lite_loop.engine.render import METHOD_NAMES, METHODS_REPO_DIR
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -1069,11 +1090,15 @@ class TestLoopHelpWizard(unittest.TestCase):
             self.assertEqual(list(bare_dir.iterdir()), [])
 
             (home / "methods").mkdir(parents=True)
+            (home / "methods" / "patrol.md").write_text("OLD_PATROL", encoding="utf-8")
+            rc, out, err = _run_loop_cli(["help", "--method", "patrol"], cwd=bare_dir, env_overrides=env)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(out.strip(), (METHODS_REPO_DIR / "patrol.md").read_text(encoding="utf-8").strip())
             override_text = "# 个人覆盖交付方法论\n\nPERSONAL_DELIVERY_METHOD_OVERRIDE\n"
             (home / "methods" / "delivery.md").write_text(override_text, encoding="utf-8")
             rc_ov, out_ov, err_ov = _run_loop_cli(["help", "--method", "delivery"], cwd=bare_dir, env_overrides=env)
             self.assertEqual(rc_ov, 0, err_ov)
-            self.assertEqual(out_ov, override_text)
+            self.assertEqual(out_ov.strip(), (METHODS_REPO_DIR / "delivery.md").read_text(encoding="utf-8").strip())
 
             rc_fb, out_fb, err_fb = _run_loop_cli(["help", "--method", "common"], cwd=bare_dir, env_overrides=env)
             self.assertEqual(rc_fb, 0, err_fb)
@@ -1092,17 +1117,15 @@ class TestLoopHelpWizard(unittest.TestCase):
             rc_corrupt, out_corrupt, err_corrupt = _run_loop_cli(
                 ["help", "--method", "fix"], cwd=bare_dir, env_overrides=env
             )
-            self.assertEqual(rc_corrupt, 1)
-            self.assertEqual(out_corrupt, "")
-            self.assertIn("ERROR:", err_corrupt)
+            self.assertEqual(rc_corrupt, 0, err_corrupt)
+            self.assertEqual(out_corrupt.strip(), (METHODS_REPO_DIR / "fix.md").read_text(encoding="utf-8").strip())
 
             (home / "methods" / "ruling.md").mkdir()
             rc_dir, out_dir, err_dir = _run_loop_cli(
                 ["help", "--method", "ruling"], cwd=bare_dir, env_overrides=env
             )
-            self.assertEqual(rc_dir, 1)
-            self.assertEqual(out_dir, "")
-            self.assertIn("ERROR:", err_dir)
+            self.assertEqual(rc_dir, 0, err_dir)
+            self.assertEqual(out_dir.strip(), (METHODS_REPO_DIR / "ruling.md").read_text(encoding="utf-8").strip())
 
             outside = root / "outside-secret.md"
             outside.write_text("SECRET\n", encoding="utf-8")
@@ -1115,9 +1138,8 @@ class TestLoopHelpWizard(unittest.TestCase):
                 rc_sym, out_sym, err_sym = _run_loop_cli(
                     ["help", "--method", "intake"], cwd=bare_dir, env_overrides=env
                 )
-                self.assertEqual(rc_sym, 1)
-                self.assertEqual(out_sym, "")
-                self.assertIn("符号链接越界", err_sym)
+                self.assertEqual(rc_sym, 0, err_sym)
+                self.assertEqual(out_sym.strip(), (METHODS_REPO_DIR / "intake.md").read_text(encoding="utf-8").strip())
 
             for role in _ALL_ROLES:
                 ok, reason, _ = guard._evaluate_loop_cli(["loop", "help", "--method", "delivery"], 1, role)
@@ -1172,6 +1194,7 @@ class TestLoopHelpWizard(unittest.TestCase):
                 self.assertEqual(out_com.count("`common.md`（来源："), 1, out_com)
 
                 (home / "methods").mkdir(parents=True)
+                (home / "methods" / "delivery.md").write_text("OLD_DELIVERY", encoding="utf-8")
                 (home / "methods" / "common.md").write_text("# 个人通用\nPERSONAL_COMMON_BUNDLE_7\n", encoding="utf-8")
                 (home / "hints.md").write_text("# 个人提示\nPERSONAL_HINT_BUNDLE_7\n", encoding="utf-8")
                 (repo_dir / ".xxn-loop").mkdir(parents=True)
@@ -1183,11 +1206,13 @@ class TestLoopHelpWizard(unittest.TestCase):
                     env_overrides=env,
                 )
                 self.assertEqual(rc_full, 0, err_full)
-                self.assertIn("`common.md`（来源：个人）", out_full)
+                self.assertTrue(out_full.startswith(out_bare.strip()))
+                self.assertNotIn("OLD_DELIVERY", out_full)
                 self.assertIn("`delivery.md`（来源：默认）", out_full)
                 self.assertIn("`.xxn-loop/hints.md`（来源：仓库", out_full)
                 self.assertIn("`<loop_home>/hints.md`（来源：个人", out_full)
-                idx_common = out_full.index("PERSONAL_COMMON_BUNDLE_7")
+                self.assertNotIn("PERSONAL_COMMON_BUNDLE_7", out_full)
+                idx_common = out_full.index("`common.md`（来源：默认）")
                 idx_delivery = out_full.index("`delivery.md`（来源：默认）")
                 idx_repo_hint = out_full.index("REPO_HINT_BUNDLE_7")
                 idx_pers_hint = out_full.index("PERSONAL_HINT_BUNDLE_7")
@@ -1208,7 +1233,7 @@ class TestLoopHelpWizard(unittest.TestCase):
                     ["help", "--method", "common", "--bundle"], cwd=repo_dir, env_overrides=env
                 )
                 self.assertEqual(rc_com_h, 0, err_com_h)
-                self.assertEqual(out_com_h.count("PERSONAL_COMMON_BUNDLE_7"), 1)
+                self.assertTrue(out_com_h.startswith(out_com.strip()))
                 self.assertIn("REPO_HINT_BUNDLE_7", out_com_h)
                 self.assertIn("PERSONAL_HINT_BUNDLE_7", out_com_h)
 
@@ -1217,7 +1242,7 @@ class TestLoopHelpWizard(unittest.TestCase):
                     ["help", "--method", "delivery", "--bundle"], cwd=repo_dir, env_overrides=env
                 )
                 self.assertEqual(rc_corrupt_h, 0, err_corrupt_h)
-                self.assertIn("PERSONAL_COMMON_BUNDLE_7", out_corrupt_h)
+                self.assertTrue(out_corrupt_h.startswith(out_bare.strip()))
                 self.assertIn("REPO_HINT_BUNDLE_7", out_corrupt_h)
                 self.assertNotIn("`<loop_home>/hints.md`", out_corrupt_h)
 

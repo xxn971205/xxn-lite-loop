@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,8 +17,7 @@ from .paths import _is_valid_fs_segment, active_loop_home, is_windows_style_path
 
 __all__ = [
     "ALL_BUNDLED_SKILLS", "BUNDLED_MIT_SKILLS", "CatalogValidationReport",
-    "EXPECTED_METHOD_FILES", "LICENSE_ATTRIBUTION_FILES", "METHOD_BASE_TAG_RE", "METHODS_REPO_DIR",
-    "MethodDriftStatus", "MethodOverrideEntry",
+    "EXPECTED_METHOD_FILES", "LICENSE_ATTRIBUTION_FILES", "METHODS_REPO_DIR",
     "NATIVE_SKILLS", "RETIRED_SKILL_NAMES", "ResolvedSkill", "SKILLS_REPO_DIR", "SKILL_REGISTRY",
     "SkillSpec", "check_no_host_or_model_binding", "extract_method_skill_refs",
     "find_retired_skill_overrides", "inspect_methods_overrides", "list_available_skills",
@@ -69,35 +68,10 @@ class CatalogValidationReport:
     errors: tuple[str, ...]
 
 
-MethodDriftStatus = Literal["default", "aligned", "drifted", "untracked_override"]
-METHOD_BASE_TAG_RE = re.compile(r"<!--\s*loop-method-base:\s*([^\s>]+)\s*-->")
-
-
-@dataclass(frozen=True)
-class MethodOverrideEntry:
-    name: str
-    filename: str
-    source: Literal["默认", "个人"]
-    path: str
-    default_sha256: str
-    base_token: str | None
-    drift_status: MethodDriftStatus
-    warning: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "filename": self.filename,
-            "source": self.source,
-            "path": self.path,
-            "default_sha256": self.default_sha256,
-            "base_token": self.base_token,
-            "drift_status": self.drift_status,
-            "warning": self.warning,
-        }
-
-
 _SPECS: tuple[SkillSpec, ...] = (
+    SkillSpec("benchmark-checklist", "核对测量范围、瓶颈、错误与重复性", "LICENSE", _PSTACK, ("需求规划", "采集分析复盘")),
+    SkillSpec("unslop", "去掉空话和重复表达，保留事实与限制", "LICENSE", _PSTACK, ("通用",)),
+    SkillSpec("technical-writing", "按读者任务组织技术文档、提交说明与审稿指引", "LICENSE", _PSTACK, ("通用",)),
     SkillSpec("how", "梳理代码架构、调用链路与模块归属（只读）", "LICENSE", _PSTACK, ("需求承接", "修复")),
     SkillSpec("why", "查证提交、PR 与记录中的历史决策与约束", "LICENSE", _PSTACK, ("需求承接", "修复", "裁决")),
     SkillSpec("reframe", "用专业术语消除需求歧义并补齐盲区", "LICENSE", _PSTACK, ("需求承接",)),
@@ -118,7 +92,7 @@ _SPECS: tuple[SkillSpec, ...] = (
     SkillSpec("fix-merge-conflicts", "无交互解决合并冲突、核验双边意图并验证构建与测试通过", "LICENSE-cursor-team-kit", _TEAM_KIT, ("阶段交付", "修复")),
     SkillSpec("make-pr-easy-to-review", "整理 PR/MR 提交层次、审稿指引与上线风险说明", "LICENSE-cursor-team-kit", _TEAM_KIT, ("上线准备",)),
     SkillSpec("thermo-nuclear-review", "独立深审变更的正确性、安全性、Devex 与功能门控", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
-    SkillSpec("thermo-nuclear-code-quality-review", "严苛审稿结构简化、千行红线与反面条化可维护性", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
+    SkillSpec("thermo-nuclear-code-quality-review", "独立深审职责边界、状态一致性与可维护性", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
     SkillSpec("thermos", "并行运行安全正确性与代码质量双路深审并汇总结论", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
     SkillSpec("xxn-lite-loop-help", "只读向导：检查状态配置并给出大白话建议与搭档话术", "", "xxn-lite-loop (inspired by poteto-help)", ("通用", "搭档沟通"), bundled_native=True),
     SkillSpec("xxn-lite-loop-retro", "独立复盘，先只读盘点并等待用户逐项确认", "", "xxn-lite-loop", ("复盘",), bundled_native=True),
@@ -150,7 +124,7 @@ _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Model name", re.compile(r"\b(?:opus|sonnet|haiku|fable|o1|o3|o4-mini|gpt-[a-z0-9][a-z0-9._-]*|gemini-[a-z0-9][a-z0-9._-]*|deepseek-[a-z0-9][a-z0-9._-]*)\b", re.IGNORECASE)),
 )
 _UNBUNDLED_UPSTREAM_SKILL_RE = re.compile(
-    r"(?:`|\B/)(maintain-verification-skill|unslop|show-me-your-work|session-pickup|automate-me|in-your-own-words|comment-sicko|principle-[a-z0-9-]+)(?:`|\b)"
+    r"(?:`|\B/)(maintain-verification-skill|show-me-your-work|session-pickup|automate-me|in-your-own-words|comment-sicko|principle-[a-z0-9-]+)(?:`|\b)"
 )
 _BACKTICK_SLUG_RE = re.compile(r"`([a-z][a-z0-9-]*)`")
 _METHOD_NON_SKILL_TOKENS: frozenset[str] = frozenset({
@@ -250,109 +224,36 @@ def _resolve_local_home_dir(
     return Path(home_str)
 
 
-def _sha256_lf_digest(text: str) -> tuple[str, str]:
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    full_hex = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
-    return full_hex, full_hex[:12]
-
-
 def inspect_methods_overrides(
     *,
     loop_home: str | Path | None = None,
     env: Mapping[str, str] | None = None,
-    methods_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Read-only scan of all 13 built-in methods for personal overrides and default-version drift."""
-    mdir = METHODS_REPO_DIR if methods_dir is None else Path(methods_dir)
-    home_path = _resolve_local_home_dir(loop_home=loop_home, env=env)
-    user_methods_dir = (home_path / "methods") if home_path is not None else None
-    resolved_user_dir = user_methods_dir.resolve() if (user_methods_dir is not None and user_methods_dir.exists()) else None
-
-    entries: list[MethodOverrideEntry] = []
-    for fname in EXPECTED_METHOD_FILES:
-        stem = fname.removesuffix(".md")
-        default_path = mdir / fname
-        default_full = ""
-        default_sha = ""
-        if default_path.is_file():
-            try:
-                default_full, default_sha = _sha256_lf_digest(default_path.read_text(encoding="utf-8"))
-            except (OSError, UnicodeDecodeError):
-                default_full, default_sha = "", ""
-
-        user_file = (user_methods_dir / fname) if user_methods_dir is not None else None
-        if user_file is not None and (user_file.is_symlink() or user_file.exists()):
-            effective_path_str = str(user_file)
-            base_token: str | None = None
-            drift_status: MethodDriftStatus = "untracked_override"
-            warning: str | None = None
-            try:
-                resolved_file = user_file.resolve()
-                if resolved_user_dir is not None and not resolved_file.is_relative_to(resolved_user_dir):
-                    raise ValidationError(f"符号链接越界：{user_file}")
-                if not user_file.is_file():
-                    raise OSError("非普通文件或悬空链接")
-                effective_path_str = str(resolved_file)
-                personal_text = user_file.read_text(encoding="utf-8")
-            except (ValidationError, OSError, UnicodeDecodeError) as exc:
-                warning = f"个人覆盖 methods/{fname} 无法只读解析（{exc}）"
+    """Report retired method names without reading files or traversing directory links."""
+    home = _resolve_local_home_dir(loop_home=loop_home, env=env)
+    ignored: list[str] = []
+    warnings: list[str] = []
+    if home is not None:
+        legacy = home / "methods"
+        try:
+            info = legacy.lstat()
+            if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_reparse_tag", 0):
+                ignored = sorted(p.name for p in legacy.iterdir() if p.suffix.lower() == ".md")
             else:
-                m = METHOD_BASE_TAG_RE.search(personal_text)
-                if m:
-                    raw_token = m.group(1).strip()
-                    base_token = raw_token
-                    norm_token = raw_token.lower()
-                    if default_sha and norm_token in {default_sha, default_full}:
-                        drift_status = "aligned"
-                        warning = None
-                    else:
-                        drift_status = "drifted"
-                        warning = (
-                            f"个人覆盖 methods/{fname} 标注基线 {raw_token} 与当前随包默认摘要 {default_sha} 不一致，"
-                            f"建议核对随包更新（参考 `loop help --method {stem}`）"
-                        )
-                else:
-                    drift_status = "untracked_override"
-                    warning = (
-                        f"个人覆盖 methods/{fname} 未标注 loop-method-base（当前随包默认摘要 {default_sha}），"
-                        f"可添加 <!-- loop-method-base: {default_sha} --> 跟踪随包默认更新"
-                    )
-            entries.append(
-                MethodOverrideEntry(
-                    name=stem,
-                    filename=fname,
-                    source="个人",
-                    path=effective_path_str,
-                    default_sha256=default_sha,
-                    base_token=base_token,
-                    drift_status=drift_status,
-                    warning=warning,
-                )
-            )
-        else:
-            entries.append(
-                MethodOverrideEntry(
-                    name=stem,
-                    filename=fname,
-                    source="默认",
-                    path=str(default_path),
-                    default_sha256=default_sha,
-                    base_token=None,
-                    drift_status="default",
-                    warning=None,
-                )
-            )
-
+                ignored = ["methods/"]
+        except FileNotFoundError:
+            pass
+        except OSError:
+            warnings.append("旧 methods/ 目录无法检查，已忽略。仅加载随包方法论。")
+    if ignored:
+        warnings.append(
+            f"已忽略旧方法论 {', '.join(ignored)}。请将不冲突的提醒迁移到 hints.md，工程实践可用本地辅助技能。"
+        )
     return {
-        "total": len(entries),
-        "override_count": sum(1 for e in entries if e.source == "个人"),
-        "aligned_count": sum(1 for e in entries if e.drift_status == "aligned"),
-        "drifted_count": sum(1 for e in entries if e.drift_status == "drifted"),
-        "untracked_count": sum(1 for e in entries if e.drift_status == "untracked_override"),
-        "entries": [e.to_dict() for e in entries],
-        "drift_warnings": [e.warning for e in entries if e.warning],
-        "priority_rule": "个人 <loop_home>/methods/<名称>.md 整份替换随包默认版；四层优先级：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
-        "base_marker_hint": "可在个人覆盖文件内添加 <!-- loop-method-base: <default_sha256> --> 跟踪随包默认方法论版本漂移。",
+        "total": len(EXPECTED_METHOD_FILES),
+        "override_count": 0,
+        "ignored": ignored,
+        "drift_warnings": warnings,
     }
 
 
@@ -546,10 +447,8 @@ def validate_bundled_skills_and_methods(
         checked_methods.append(fname)
         text = mpath.read_text(encoding="utf-8")
         nlines = len(text.splitlines())
-        if fname == "common.md" and nlines > 35:
-            errors.append(f"{label} 超出行数上限（{nlines} > 35）")
-        elif fname not in {"common.md", "follow.md"} and nlines > 30:
-            errors.append(f"{label} 超出行数上限（{nlines} > 30）")
+        if fname != "follow.md" and nlines > 45:
+            errors.append(f"{label} 超出行数上限（{nlines} > 45）")
         _check_doc_hygiene(text, label, errors)
         for skill_ref in extract_method_skill_refs(text):
             if skill_ref not in SKILL_REGISTRY:

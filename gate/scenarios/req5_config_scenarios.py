@@ -772,7 +772,7 @@ def scenario_req5_cfg_2_layout_naming_and_worktree_detection(h: Harness) -> None
     # 3) On POSIX (`os.name != "nt"`), create real reserved-device filenames on disk and verify live scan + recovery
     if os.name != "nt":
         bad_disk_files = [
-            h.loop_home / "methods" / "NUL.md",
+            h.loop_home / "skills" / "NUL.md",
             h.loop_home / "templates" / "CON .txt",
             h.loop_home / "handoff" / "COM\u00b9.txt",
         ]
