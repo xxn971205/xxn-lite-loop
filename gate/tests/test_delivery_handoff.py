@@ -296,26 +296,44 @@ class TestDeliveryHandoff(unittest.TestCase):
                 self.assertEqual(data["merged_prs"]["3.1#2"]["head"], current["head"])
 
     def test_stage4_problem_receipt_rejects_bad_evidence_before_writing(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "stage4-evidence")
-            issue, brief = _open_stage4(h, "验证失败证据")
-            before = h.issue_data(issue)["comments"]
-            problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "扫码超时"}
-            for status in (
-                {"status": "完成"},
-                {"status": "待确认", "after_confirm": "完成", "question": "确认修复？", "options": ["确认", "再查"]},
-            ):
-                for evidence in ("<请填入真实命令输出或产物链接>", "TODO", " ", None):
+        problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "扫码超时"}
+        for status in (
+            {"status": "完成"},
+            {"status": "待确认", "after_confirm": "完成", "question": "确认修复？", "options": ["确认", "再查"]},
+        ):
+            with self.subTest(status=status["status"]), tempfile.TemporaryDirectory() as tmp:
+                h = Harness(Path(tmp), "stage4-evidence")
+                issue, brief = _open_stage4(h, "验证失败证据")
+                before = h.issue_data(issue)["comments"]
+
+                def report(evidence: str | None) -> str:
                     checks = [{"id": "C1", "ok": False, "evidence": evidence}]
                     fields = {**status, "result": "有问题", "problems": [problem], "checks": checks}
-                    report = "---\n" + json.dumps(fields, ensure_ascii=False) + "\n---\n扫码失败"
-                    result = h.submit_receipt(brief["fq_key"], report, workdir=brief["workdir"], expect_ok=False)
+                    return "---\n" + json.dumps(fields, ensure_ascii=False) + "\n---\n扫码失败"
+
+                validate = ("template", "receipt", "--validate", "--brief", brief["fq_key"], "--file")
+                for evidence in ("<请填入真实命令输出或产物链接>", "TODO", " ", None, "- TODO"):
+                    invalid = report(evidence)
+                    with self.subTest(evidence=evidence, entry="template"):
+                        path = h.write_md("receipt", invalid)
+                        offline = h.cli(*validate, str(path), cwd_role=brief["workdir"], expect_ok=False)
+                        self.assertEqual(offline.returncode, 1)
+                        self.assertIn("evidence", offline.stdout)
+                    result = h.submit_receipt(brief["fq_key"], invalid, workdir=brief["workdir"], expect_ok=False)
                     self.assertEqual(result.returncode, 1, result.stdout)
                     self.assertIn("evidence", result.stderr)
                     self.assertEqual(h.issue_data(issue)["comments"], before)
-            valid = _receipt_done_md("有问题", problems=[problem], failed_evidence="扫码 30 秒后超时")
-            h.submit_receipt(brief["fq_key"], valid, workdir=brief["workdir"])
-            self.assertEqual(h.next(issue)["actions"][0]["unit"], "3.修-B1")
+
+                valid = report("- 扫码 30 秒后超时")
+                h.cli(*validate, str(h.write_md("receipt", valid)), cwd_role=brief["workdir"])
+                h.submit_receipt(brief["fq_key"], valid, workdir=brief["workdir"], auto_stop=False)
+                self.assertTrue(h.stop_delivered(brief["fq_key"])["stopped"])
+                if status["status"] == "待确认":
+                    ask = h.execute_action(h.next(issue)["actions"][0])["ask_key"]
+                    self.assertEqual(ask, "ask:回执提问:4#1")
+                    h.record("confirm", issue, _confirm_md(choice="确认"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.assertFalse(fold_issue(h.issue_data(issue), OWNER).corrupted)
+                self.assertEqual(h.next(issue)["actions"][0]["unit"], "3.修-B1")
 
     def test_stage4_failed_check_pauses_release_until_retest(self) -> None:
         for with_release in (True, False):
