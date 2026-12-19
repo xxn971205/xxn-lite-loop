@@ -45,7 +45,7 @@ ISSUE = f"{REPO}#1"
 BLOCK = re.compile(r"<!--\s*loop:v1\s*(.*?)-->", re.S)
 UNIT_NAMES = {"1": "需求承接", "2": "需求规划", "3.1": "交付一", "3.2": "交付二",
               "4": "环境验证", "5": "上线准备"}
-METHOD_PRIORITY = "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。"
+METHOD_PRIORITY = "规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。"
 GLOBAL_RULES = "全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准"
 DESIGN = """# Bounded demo
 
@@ -756,9 +756,9 @@ class World:
                 continue
             body = comment["body"]
             if METHOD_PRIORITY not in body or GLOBAL_RULES not in body or not all(
-                phrase in body for phrase in ("common.md", "本阶段例外：")
+                phrase in body for phrase in ("common.md", "Loop 硬协议不可覆盖", "默认内环实践自动让位")
             ):
-                self.flag("P-7", step, f"{brief['key']} 简报缺少四层规则、内部覆盖顺序或全局规则让位声明")
+                self.flag("P-7", step, f"{brief['key']} 简报缺少四层规则、硬协议与内环让位边界或全局规则让位声明")
             else:
                 self.stats["证实/P-7 简报规则优先级"] += 1
 

@@ -394,7 +394,7 @@ class TestSourceEliminations(unittest.TestCase):
             self.assertNotIn("三档：直行 / 定型 / 实证", body)
             self.assertIn("`loop help --method common`", body)
             self.assertIn("`loop help --method delivery`", body)
-            self.assertIn("<loop_home>/methods/", body)
+            self.assertNotIn("<loop_home>/methods/", body)
             self.assertIn(".xxn-loop/hints.md", body)
             self.assertIn("<loop_home>/hints.md", body)
             self.assertNotIn("个人通用方法论正文", body)

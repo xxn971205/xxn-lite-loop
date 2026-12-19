@@ -287,9 +287,7 @@ def run_doctor(
             "common_path": methods["common_path"],
             "total": methods_overrides["total"],
             "override_count": methods_overrides["override_count"],
-            "aligned_count": methods_overrides["aligned_count"],
-            "drifted_count": methods_overrides["drifted_count"],
-            "untracked_count": methods_overrides["untracked_count"],
+            "ignored": methods_overrides["ignored"],
         }
     )
 

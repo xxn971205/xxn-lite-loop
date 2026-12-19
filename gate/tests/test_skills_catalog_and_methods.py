@@ -1,4 +1,4 @@
-"""PR 1A contract tests: 5.9 default methods, 22 MIT skills, licenses, skills_catalog, and wheel manifest."""
+"""PR 1A contract tests: 5.9 default methods, 25 MIT skills, licenses, skills_catalog, and wheel manifest."""
 
 from __future__ import annotations
 
@@ -49,11 +49,44 @@ from xxn_lite_loop.skills_catalog import (  # noqa: E402
 
 
 class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
+    def test_protocol_boundaries_and_local_practice(self) -> None:
+        methods = {f: (METHODS_REPO_DIR / f).read_text(encoding="utf-8") for f in EXPECTED_METHOD_FILES}
+        for name, text in methods.items():
+            if name in {"scheduler.md", "patrol.md", "follow.md"}:
+                self.assertIn("全篇为 Loop 硬协议", text)
+                self.assertNotIn("默认内环实践", text)
+            else:
+                hard, practice = text.split("## 默认内环实践", 1)
+                self.assertIn("## Loop 硬协议", hard)
+                self.assertTrue(practice.partition("\n")[2].strip())
+        for name in ("common.md", "intake.md", "planning.md"):
+            self.assertIn("只读取证", methods[name])
+            self.assertIn("并行", methods[name])
+        self.assertIn("增量", methods["planning.md"])
+        self.assertIn("不增评审轮次", methods["common.md"])
+        for name in ("common.md", "delivery.md", "fix.md"):
+            self.assertIn("同一 `HEAD`", methods[name])
+            self.assertIn("基线", methods[name])
+        for name in ("delivery.md", "fix.md"):
+            self.assertIn("共享工作树", methods[name])
+            self.assertIn("并发重跑", methods[name])
+        self.assertIn("信任边界", methods["fix.md"])
+        root = (REPO_ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for text in (root, methods["common.md"]):
+            self.assertIn("本地完整工程方法论", text)
+            self.assertIn("无需重复", text)
+        for text in (root, (SKILLS_REPO_DIR / "xxn-lite-loop-retro/SKILL.md").read_text(encoding="utf-8")):
+            for token in ("models.retro", "独立顶层", "子任务代跑"):
+                self.assertIn(token, text)
+        first = methods["retro.md"].split("2. **")[0]
+        for skill in ("reframe", "sharpen", "benchmark-checklist"):
+            self.assertIn(skill, first)
+
     def test_independent_retro_first_step(self) -> None:
         from xxn_lite_loop.design_validate import check_no_host_call_table
 
         partner = (METHODS_REPO_DIR / "partner.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(partner.splitlines()), 29)
+        self.assertLessEqual(len(partner.splitlines()), 45)
         self.assertNotRegex(partner, r"\bloop\s+(?:help|retro)\b")
         for token in ("xxn-lite-loop-retro", "preferences.yaml", "models.retro", "独立复盘会话",
                       "只读盘点", "逐项", "子任务代跑", "跳过"):
@@ -90,9 +123,9 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
         self.assertTrue(report.ok, f"Unexpected validation errors: {report.errors}")
         self.assertEqual(report.errors, ())
         self.assertEqual(report.checked_methods, EXPECTED_METHOD_FILES)
-        self.assertEqual(len(report.checked_skills), 24)
+        self.assertEqual(len(report.checked_skills), 27)
         self.assertEqual(report.checked_skills, ALL_BUNDLED_SKILLS)
-        self.assertEqual(len(ALL_BUNDLED_SKILLS), 24)
+        self.assertEqual(len(ALL_BUNDLED_SKILLS), 27)
         self.assertEqual(NATIVE_SKILLS, ("xxn-lite-loop-help", "xxn-lite-loop-retro"))
         self.assertEqual(set(SKILL_REGISTRY.keys()), set(ALL_BUNDLED_SKILLS))
 
@@ -116,7 +149,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
             lines = text.splitlines()
             if fname == "common.md":
-                self.assertLessEqual(len(lines), 35, f"{fname} has {len(lines)} lines")
+                self.assertLessEqual(len(lines), 45, f"{fname} has {len(lines)} lines")
                 self.assertIn("非作者", text)
                 self.assertIn("独立实证", text)
                 self.assertIn("高危按需深审", text)
@@ -143,7 +176,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("pending_high_priority_commitments", text)
                 self.assertIn("收到，这件事需要负责人确认，确认后在群里回复。", text)
             else:
-                self.assertLessEqual(len(lines), 30, f"{fname} has {len(lines)} lines")
+                self.assertLessEqual(len(lines), 45, f"{fname} has {len(lines)} lines")
                 if fname == "patrol.md":
                     for anchor in (
                         "有脚本跑脚本",
@@ -172,7 +205,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     ):
                         self.assertIn(anchor, text, f"methods/scheduler.md missing required clause: {anchor}")
                 elif fname == "partner.md":
-                    self.assertLessEqual(len(lines), 29, f"{fname} has {len(lines)} lines (must be <= 29)")
+                    self.assertLessEqual(len(lines), 45, f"{fname} has {len(lines)} lines (must be <= 45)")
                     for anchor in (
                         "先只读预览",
                         "轻触探",
@@ -234,7 +267,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 )
 
         expected_refs = {
-            "common.md": {"bro", "ketchup", "xxn-lite-loop-help", "fix-merge-conflicts", "why", "blast-radius"},
+            "common.md": {"technical-writing", "unslop", "bro", "ketchup", "xxn-lite-loop-help", "fix-merge-conflicts", "why", "blast-radius"},
             "partner.md": {"bro", "ketchup"},
             "intake.md": {"how", "reframe", "why", "blast-radius", "sharpen", "figure-it-out"},
             "planning.md": {"architect", "interrogate", "arena"},
@@ -244,12 +277,12 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 "fix-merge-conflicts", "why", "blast-radius",
             },
             "fix.md": {
-                "how", "why", "blast-radius", "tdd", "fix-merge-conflicts",
+                "deslop", "no-comments", "how", "why", "blast-radius", "tdd", "fix-merge-conflicts",
                 "thermo-nuclear-review", "thermo-nuclear-code-quality-review", "thermos",
             },
             "verification.md": {"create-verification-skill", "fix-merge-conflicts", "why", "blast-radius"},
             "release.md": {"make-pr-easy-to-review", "blast-radius"},
-            "retro.md": {"recall", "reflect", "xxn-lite-loop-retro"},
+            "retro.md": {"reframe", "sharpen", "benchmark-checklist", "recall", "reflect", "xxn-lite-loop-retro"},
             "ruling.md": {"why", "blast-radius"},
         }
         all_referenced_skills: set[str] = set()
@@ -260,7 +293,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
         self.assertEqual(all_referenced_skills, set(ALL_BUNDLED_SKILLS))
 
     def test_licenses_and_third_party_notices_complete(self) -> None:
-        self.assertEqual(len(BUNDLED_MIT_SKILLS), 22)
+        self.assertEqual(len(BUNDLED_MIT_SKILLS), 25)
         self.assertIn("fix-merge-conflicts", BUNDLED_MIT_SKILLS)
         self.assertEqual(SKILL_REGISTRY["fix-merge-conflicts"].license_file, "LICENSE-cursor-team-kit")
         for fname in LICENSE_ATTRIBUTION_FILES:
@@ -306,9 +339,8 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
             self.assertEqual(via_env.source, "个人")
             self.assertEqual(via_env.path, override_file.resolve())
 
-            # list_available_skills returns all 24 bundled skills and marks override source accurately.
             available = list_available_skills(loop_home=missing_home)
-            self.assertEqual(len(available), 24)
+            self.assertEqual(len(available), 27)
             by_name = {item.name: item for item in available}
             self.assertEqual(by_name["how"].source, "个人")
             self.assertEqual(by_name["why"].source, "默认")
@@ -678,11 +710,11 @@ class TestNegativeViolationDetection(unittest.TestCase):
             # Inject real violations across each category and prove every single one fails.
             (tmp_skills / "LICENSE-thermos").write_text("MIT License\nNo copyright line\n", encoding="utf-8")
             (tmp_skills / "how" / "SKILL.md").write_text(
-                "---\nname: how\n---\nSee [broken](../missing/SKILL.md) and scripts/find-transcript.mjs and `unslop`.\n",
+                "---\nname: how\n---\nSee [broken](../missing/SKILL.md) and scripts/find-transcript.mjs and `automate-me`.\n",
                 encoding="utf-8",
             )
             (tmp_skills / "reflect" / "bad.mjs").write_text("console.log(1)\n", encoding="utf-8")
-            (tmp_methods / "ruling.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(35)), encoding="utf-8")
+            (tmp_methods / "ruling.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(45)), encoding="utf-8")
             (tmp_skills / "xxn-lite-loop-help" / "SKILL.md").unlink()
             (tmp_methods / "intake.md").write_text("# 需求承接\n- 用 `xxn-lite-loop-help` 和 `how`\n", encoding="utf-8")
 
@@ -692,8 +724,8 @@ class TestNegativeViolationDetection(unittest.TestCase):
             self.assertIn("LICENSE-thermos", joined)
             self.assertIn("悬空相对链接", joined)
             self.assertIn(".mjs", joined)
-            self.assertIn("unslop", joined)
-            self.assertIn("methods/ruling.md 超出行数上限", joined)
+            self.assertIn("引用了未随包附带的上游 skill: 'automate-me'", joined)
+            self.assertIn("methods/ruling.md 超出行数上限（46 > 45）", joined)
             self.assertIn("skills/xxn-lite-loop-help/SKILL.md", joined)
 
 

@@ -835,23 +835,10 @@ def _format_methods_and_hints_lines(payload: Mapping[str, Any]) -> list[str]:
     methods_ov = payload.get("methods_overrides")
     if isinstance(methods_ov, Mapping):
         total = int(methods_ov.get("total", 0))
-        ov_cnt = int(methods_ov.get("override_count", 0))
-        aligned = int(methods_ov.get("aligned_count", 0))
-        drifted = int(methods_ov.get("drifted_count", 0))
-        untracked = int(methods_ov.get("untracked_count", 0))
-        lines.append(
-            f"方法论覆盖清单（只读提醒，不改变退出码）：共 {total} 份 | 个人覆盖={ov_cnt}"
-            f"（已对齐={aligned}，已漂移={drifted}，未标注={untracked}）"
-        )
-        for entry in methods_ov.get("entries") or ():
-            if isinstance(entry, Mapping) and entry.get("source") == "个人":
-                base_note = f"，基线={entry['base_token']}" if entry.get("base_token") else "，未标注基线"
-                lines.append(
-                    f"  - {entry.get('filename')}：个人覆盖（状态={entry.get('drift_status')}，默认摘要={entry.get('default_sha256')}{base_note}）"
-                )
+        lines.append(f"随包方法论共 {total} 份，仅使用内置文件。")
     drift_warnings = list(payload.get("drift_warnings") or [])
     if drift_warnings:
-        lines.append("方法论漂移提醒（只读非阻塞）：")
+        lines.append("方法论迁移提醒（只读非阻塞）：")
         lines.extend(f"  - {w}" for w in drift_warnings)
     hints_summary = payload.get("hints_summary")
     if isinstance(hints_summary, Mapping):

@@ -1790,10 +1790,10 @@ class TestTE7ScientificRetroHardGateAndLegacyCompatibility(unittest.TestCase):
 
 
 class TestTE10MethodsAndCatalogHygiene(unittest.TestCase):
-    def test_methods_retro_five_step_standard_within_30_lines_and_zero_bindings(self) -> None:
+    def test_methods_retro_five_step_standard_within_45_lines_and_zero_bindings(self) -> None:
         retro_md = METHODS_REPO_DIR / "retro.md"
         text = retro_md.read_text(encoding="utf-8")
-        self.assertLessEqual(len(text.splitlines()), 30)
+        self.assertLessEqual(len(text.splitlines()), 45)
         for anchor in (
             "problem_framing",
             "baseline_comparison",

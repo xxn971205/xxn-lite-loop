@@ -1226,14 +1226,11 @@ def read_method_bundle_markdown(
     eff_env = os.environ if env is None else env
     eff_cwd = Path(cwd) if cwd is not None else Path.cwd()
 
-    _, target_source, target_text = resolve_method_file(name, loop_home=loop_home, env=eff_env)
     sections: list[str] = []
-    if name == "common":
-        sections.append(f"> [方法论] `common.md`（来源：{target_source}）\n\n{target_text.strip()}")
-    else:
-        _, common_source, common_text = resolve_method_file("common", loop_home=loop_home, env=eff_env)
-        sections.append(f"> [方法论] `common.md`（来源：{common_source}）\n\n{common_text.strip()}")
-        sections.append(f"> [方法论] `{name}.md`（来源：{target_source}）\n\n{target_text.strip()}")
+    methods = ("common",) if name == "common" else ("common", name)
+    for method in methods:
+        _, source, text = resolve_method_file(method)
+        sections.append(f"> [方法论] `{method}.md`（来源：{source}）\n\n{text.strip()}")
 
     home_str: str | None = str(loop_home) if loop_home is not None else None
     if home_str is None:

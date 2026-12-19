@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -10,13 +9,9 @@ from typing import Any
 from ..design_validate import ValidationError, compute_design_hashes, extract_test_expectations
 from ..follow import resolve_follow_brief_metadata
 from ..forge import format_fq_key
-from ..messages import COMPACTION_REREAD_CLAUSE
-from ..paths import (
-    active_loop_home,
-    is_delivery_substage,
-    is_fix_batch_unit,
-    is_windows_style_path,
-)
+from ..messages import COMPACTION_REREAD_CLAUSE, GLOBAL_YIELD_DECLARATION, PRIORITY_DECLARATION
+from ..paths import is_delivery_substage, is_fix_batch_unit
+from ..skills_catalog import EXPECTED_METHOD_FILES, METHODS_REPO_DIR
 
 from .state import (
     MERGE_RELEASE_NOTICE,
@@ -102,12 +97,7 @@ def render_ledger_body(folded: FoldedIssue) -> str:
     return "\n".join(lines)
 
 
-METHODS_REPO_DIR = Path(__file__).resolve().parent.parent / "methods"
-METHOD_NAMES: tuple[str, ...] = (
-    "common", "partner", "scheduler", "patrol",
-    "intake", "planning", "delivery", "fix",
-    "verification", "release", "retro", "ruling", "follow",
-)
+METHOD_NAMES = tuple(filename.removesuffix(".md") for filename in EXPECTED_METHOD_FILES)
 
 
 def _stage_method_filename(session: str, unit_id: str) -> str:
@@ -132,44 +122,18 @@ def _stage_method_filename(session: str, unit_id: str) -> str:
     return "delivery.md"
 
 
-def _resolve_user_methods_dir(
-    loop_home: str | Path | None = None,
-    *,
-    env: Mapping[str, str] | None = None,
-) -> Path | None:
-    try:
-        home_str = str(loop_home) if loop_home is not None else active_loop_home(env=env)
-        if home_str and not (os.name != "nt" and is_windows_style_path(home_str)):
-            return Path(home_str) / "methods"
-    except ValueError:
-        return None
-    return None
-
-
 def resolve_method_file(
     name: str,
     *,
     loop_home: str | Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[Path, str, str]:
-    """Resolve one built-in method Markdown file (personal `<loop_home>/methods/` override > bundled default)."""
+    """Read only the packaged method, regardless of local configuration."""
     if not isinstance(name, str) or name not in METHOD_NAMES:
         raise ValidationError(
             f"非法方法论名称：{name!r}（仅支持去掉 .md 后缀的 13 份内置名称：{', '.join(METHOD_NAMES)}）"
         )
     filename = f"{name}.md"
-    user_methods_dir = _resolve_user_methods_dir(loop_home=loop_home, env=env)
-    if user_methods_dir is not None:
-        user_file = user_methods_dir / filename
-        if user_file.is_symlink() or user_file.exists():
-            resolved_dir = user_methods_dir.resolve()
-            resolved_file = user_file.resolve()
-            if not resolved_file.is_relative_to(resolved_dir):
-                raise ValidationError(f"个人方法论符号链接越界：{user_file}")
-            if not user_file.is_file():
-                raise OSError(f"个人方法论路径不可读取（非普通文件或悬空链接）：{user_file}")
-            return resolved_file, "个人", user_file.read_text(encoding="utf-8")
-
     repo_file = METHODS_REPO_DIR / filename
     if repo_file.is_symlink() or repo_file.exists():
         resolved_repo_dir = METHODS_REPO_DIR.resolve()
@@ -198,8 +162,7 @@ def load_methods_for_unit(
     unit_id: str,
     loop_home: str | None = None,
 ) -> dict[str, Any]:
-    """Load common.md and <stage-or-session>.md.
-    If <loop_home>/methods/<name> exists, it replaces the repo default whole-file."""
+    """Load the packaged common and unit protocols for diagnostics."""
 
     def _load_one(filename: str) -> tuple[str, str, str]:
         name = filename.removesuffix(".md")
@@ -242,12 +205,10 @@ def _render_methods_block(session: str, unit_id: str) -> str:
     stage_fname = _stage_method_filename(session, unit_id)
     stage_name = stage_fname.removesuffix(".md")
     lines = [
-        "规则优先级（四层）：Loop 规范 > 工程规范 > 个人方法论 > Loop 默认方法论。",
-        "方法论覆盖规则：本机 `<loop_home>/methods/` 同名文件整份替换仓库默认版；"
-        "个人 `common.md` 优先于个人 `<阶段>.md`（除非个人 `<阶段>.md` 写明「本阶段例外：」）；"
-        "个人 `<阶段>.md` 优先于默认 `common.md`。",
-        "冲突声明：全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准。",
-        f"开工必读方法论与提示词（个人覆盖优先、缺失回退随包默认；正文不内联进共享简报）："
+        PRIORITY_DECLARATION,
+        "随包上半段或全篇标注的 Loop 硬协议不可覆盖。已装本地完整工程方法论或辅助技能时，下半段默认内环实践自动让位，无需重复执行。未配置时按默认步骤执行，例如用 `loop help --skill tdd` 查询技能。",
+        f"冲突声明：{GLOBAL_YIELD_DECLARATION}。交付与修复不盯远端 CI、不私合、子代理不写 Git、内部升级不代裁决。保留结构标题，工作树不留临时清单。",
+        "开工必读方法论与提示词（只读随包方法论，正文不内联进共享简报）："
         f"先运行 `loop help --method {stage_name} --bundle` 一次加载 `common.md`、`{stage_fname}` 及本机存在的 `hints.md`（单查某份可用 `loop help --method common` 或 `loop help --method {stage_name}`）。",
         "提示词边界（`hints.md`）：仅作提醒，冲突时让位于 Loop 规范与工程规范；"
         "上述 `--bundle` 会自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`（缺文件静默跳过，正文不内联进共享简报）。",

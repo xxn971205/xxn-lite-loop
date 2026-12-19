@@ -398,7 +398,7 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
                 for p in (REPO_ROOT / "src" / "xxn_lite_loop" / "skills").iterdir()
                 if p.is_dir() and (p / "SKILL.md").is_file() and p.name not in installer.NATIVE_SKILLS
             )
-            self.assertEqual(len(BUNDLED_MIT_SKILLS), 22)
+            self.assertEqual(len(BUNDLED_MIT_SKILLS), 25)
             self.assertEqual(sorted(BUNDLED_MIT_SKILLS), on_disk_helpers)
             for target_root in expected_dual:
                 self.assertTrue((target_root / "xxn-lite-loop" / "SKILL.md").is_file())

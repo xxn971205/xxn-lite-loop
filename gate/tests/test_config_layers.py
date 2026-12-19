@@ -340,7 +340,10 @@ class TestDualPlatformLayoutValidation(unittest.TestCase):
             self.assertEqual(validate_loop_home_layout(home), [])
 
             if os.name != "nt":
-                (home / "methods" / "NUL.md").write_text("bad\n", encoding="utf-8")
+                (home / "methods" / "NUL.md").write_text("ignored\n", encoding="utf-8")
+                self.assertEqual(validate_loop_home_layout(home), [])
+                (home / "skills").mkdir()
+                (home / "skills" / "NUL.md").write_text("bad\n", encoding="utf-8")
                 (home / "templates" / "com1.yaml").write_text("bad\n", encoding="utf-8")
                 (home / "handoff" / "trailing.").write_text("bad\n", encoding="utf-8")
                 errs = validate_loop_home_layout(home)
@@ -826,11 +829,11 @@ class TestConfigCliDoctorAndGuard(unittest.TestCase):
 
             # 2) Schema violation + hints host-call-table violation + layout violation -> all reported, rc=1
             home = root / "bad-home"
-            (home / "methods").mkdir(parents=True)
+            (home / "skills").mkdir(parents=True)
             (home / "preferences.yaml").write_text("confirm:\n  合并主分支: 关\n", encoding="utf-8")
             (home / "hints.md").write_text("调用请用 t3_thread_launch\n", encoding="utf-8")
             if os.name != "nt":
-                (home / "methods" / "NUL.md").write_text("bad\n", encoding="utf-8")
+                (home / "skills" / "NUL.md").write_text("bad\n", encoding="utf-8")
 
             out2 = io.StringIO()
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}, clear=True), redirect_stdout(out2):
@@ -1486,9 +1489,9 @@ class TestR1BlockerRegressions(unittest.TestCase):
         if os.name != "nt":
             with tempfile.TemporaryDirectory() as tmp:
                 home = Path(tmp) / "edge-home"
-                (home / "methods").mkdir(parents=True)
-                (home / "methods" / "CON .txt").write_text("bad\n", encoding="utf-8")
-                (home / "methods" / "COM\u00b9.txt").write_text("bad\n", encoding="utf-8")
+                (home / "skills").mkdir(parents=True)
+                (home / "skills" / "CON .txt").write_text("bad\n", encoding="utf-8")
+                (home / "skills" / "COM\u00b9.txt").write_text("bad\n", encoding="utf-8")
                 errs = validate_loop_home_layout(home)
                 self.assertEqual(len(errs), 2, errs)
                 joined = "\n".join(errs)
@@ -2193,12 +2196,8 @@ class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
             [{"model": "m1", "use": "u1"}, {"model": "m2"}],
         )
 
-    def test_te8_methods_overrides_drift_and_hints_summary_readonly(self) -> None:
-        from xxn_lite_loop.skills_catalog import (
-            EXPECTED_METHOD_FILES,
-            check_no_host_or_model_binding,
-            inspect_methods_overrides,
-        )
+    def test_legacy_methods_migration_and_hints_summary_readonly(self) -> None:
+        from xxn_lite_loop.skills_catalog import METHODS_REPO_DIR, check_no_host_or_model_binding
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -2237,9 +2236,6 @@ class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
                 mo = payload["methods_overrides"]
                 self.assertEqual(mo["total"], 13, label)
                 self.assertEqual(mo["override_count"], 0, label)
-                self.assertEqual([e["filename"] for e in mo["entries"]], list(EXPECTED_METHOD_FILES), label)
-                self.assertTrue(all(e["source"] == "默认" and e["drift_status"] == "default" for e in mo["entries"]), label)
-                self.assertTrue(all(len(e["default_sha256"]) == 12 for e in mo["entries"]), label)
                 self.assertEqual(payload["drift_warnings"], [], label)
                 self.assertEqual(payload["hints_summary"]["active_sources"], [], label)
                 self.assertIn("仅作提醒", payload["hints_summary"]["boundary"])
@@ -2249,21 +2245,17 @@ class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
             self.assertEqual(doc_m_chk0["common_source"], "默认")
             self.assertTrue(Path(doc_m_chk0["common_path"]).is_file())
 
-            baseline = inspect_methods_overrides(loop_home=home)
-            common_sha = next(e["default_sha256"] for e in baseline["entries"] if e["name"] == "common")
-            (home / "methods").mkdir(parents=True)
-            (home / "methods" / "common.md").write_text(
-                f"<!-- loop-method-base: {common_sha} -->\r\n# 个人通用方法论\r\n- 实证优先\r\n",
-                encoding="utf-8",
-            )
-            (home / "methods" / "delivery.md").write_text(
-                "<!-- loop-method-base: deadbeef0000 -->\n# 个人交付方法论\n- 旧基线\n",
-                encoding="utf-8",
-            )
-            (home / "methods" / "fix.md").write_text(
-                "# 个人修复方法论\n- 未标注基线\n",
-                encoding="utf-8",
-            )
+            legacy = home / "methods"
+            legacy.mkdir(parents=True)
+            (legacy / "common.md").write_bytes(b"\xff")
+            (legacy / "delivery.md").write_text("LEGACY_DELIVERY", encoding="utf-8")
+            (legacy / "patrol.md").write_text("LEGACY_PATROL", encoding="utf-8")
+            outside = root / "outside.md"
+            outside.write_text("PRIVATE_CONTENT", encoding="utf-8")
+            try:
+                (legacy / "fix.md").symlink_to(outside)
+            except (OSError, NotImplementedError):
+                pass
             (home / "hints.md").write_text("# 个人提示\n- 记住核对单测\n", encoding="utf-8")
             (repo / ".xxn-loop").mkdir(parents=True)
             (repo / ".xxn-loop" / "hints.md").write_text("# 仓库提示\n- 运行 fast 门禁\n", encoding="utf-8")
@@ -2288,24 +2280,11 @@ class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
                 self.assertTrue(payload["ok"], label)
                 mo = payload["methods_overrides"]
                 self.assertEqual(mo["total"], 13, label)
-                self.assertEqual(mo["override_count"], 3, label)
-                self.assertEqual(mo["aligned_count"], 1, label)
-                self.assertEqual(mo["drifted_count"], 1, label)
-                self.assertEqual(mo["untracked_count"], 1, label)
-                by_name = {e["name"]: e for e in mo["entries"]}
-                self.assertEqual(by_name["common"]["source"], "个人")
-                self.assertEqual(by_name["common"]["drift_status"], "aligned")
-                self.assertEqual(by_name["common"]["base_token"], common_sha)
-                self.assertIsNone(by_name["common"]["warning"])
-                self.assertEqual(by_name["delivery"]["drift_status"], "drifted")
-                self.assertEqual(by_name["delivery"]["base_token"], "deadbeef0000")
-                self.assertIn("deadbeef0000", by_name["delivery"]["warning"])
-                self.assertEqual(by_name["fix"]["drift_status"], "untracked_override")
-                self.assertIsNone(by_name["fix"]["base_token"])
-                self.assertIn("loop-method-base", by_name["fix"]["warning"])
-                self.assertEqual(by_name["partner"]["source"], "默认")
-                self.assertEqual(by_name["partner"]["drift_status"], "default")
-                self.assertEqual(len(payload["drift_warnings"]), 2, label)
+                self.assertEqual(mo["override_count"], 0, label)
+                self.assertEqual(sorted(mo["ignored"]), sorted(p.name for p in legacy.iterdir()))
+                self.assertIn("迁移", " ".join(payload["drift_warnings"]))
+                self.assertNotIn("PRIVATE_CONTENT", str(payload))
+                self.assertNotIn("outside.md", str(payload))
                 hs = payload["hints_summary"]
                 self.assertTrue(hs["repo"]["exists"] and hs["repo"]["active"], label)
                 self.assertTrue(hs["personal"]["exists"] and hs["personal"]["active"], label)
@@ -2313,14 +2292,14 @@ class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
 
             doc_m_chk1 = next(c for c in d_doc1["checks"] if c["name"] == "methods")
             self.assertTrue(doc_m_chk1["ok"])
-            self.assertEqual(doc_m_chk1["common_source"], "个人")
-            self.assertEqual(Path(doc_m_chk1["common_path"]).resolve(), (home / "methods" / "common.md").resolve())
+            self.assertEqual(doc_m_chk1["common_source"], "默认")
+            self.assertEqual(Path(doc_m_chk1["common_path"]).resolve(), (METHODS_REPO_DIR / "common.md").resolve())
 
             for txt_label, txt in (("doctor_text", out_doc1_txt), ("config_check_text", out_cfg1_txt)):
-                self.assertIn("方法论覆盖清单", txt, txt_label)
+                self.assertIn("随包方法论", txt, txt_label)
                 self.assertIn("delivery.md", txt, txt_label)
-                self.assertIn("drifted", txt, txt_label)
-                self.assertIn("方法论漂移提醒", txt, txt_label)
+                self.assertIn("已忽略", txt, txt_label)
+                self.assertIn("方法论迁移提醒", txt, txt_label)
                 self.assertIn("提示词来源", txt, txt_label)
                 self.assertIn("提示词边界", txt, txt_label)
                 self.assertEqual(check_no_host_or_model_binding(txt, label=txt_label), [])
@@ -2334,9 +2313,9 @@ class TestV401TwelveSlotModelCandidatePool(unittest.TestCase):
             d_cfg_err = json.loads(out_cfg_err)
             self.assertFalse(d_doc_err["ok"])
             self.assertFalse(d_cfg_err["ok"])
-            self.assertEqual(d_doc_err["methods_overrides"]["override_count"], 3)
-            self.assertEqual(d_cfg_err["methods_overrides"]["override_count"], 3)
-            self.assertEqual(len(d_cfg_err["drift_warnings"]), 2)
+            self.assertEqual(d_doc_err["methods_overrides"]["override_count"], 0)
+            self.assertEqual(d_cfg_err["methods_overrides"]["override_count"], 0)
+            self.assertTrue(d_cfg_err["drift_warnings"])
             self.assertEqual(d_cfg_err["hints_summary"]["active_sources"], ["仓库", "个人"])
 
 
