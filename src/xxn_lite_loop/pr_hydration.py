@@ -29,7 +29,7 @@ from .engine import (
     requires_mainline_landing,
 )
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
-from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, now_iso, pr_identity
+from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, is_full_commit_sha, now_iso, pr_identity
 from .forge_http import run_readonly_bounded
 from .pr_ownership import provenance_line, resolve_unit_target_repo, verify_pr_ownership
 from .schema import (
@@ -1857,6 +1857,11 @@ class MergePendingStore:
                 c_cid = raw.get("confirm_cid")
                 if isinstance(c_cid, bool) or not isinstance(c_cid, int) or c_cid <= 0:
                     raise ValidationError(f"主干已执行待决记录 {target} 缺少合法 confirm_cid")
+        else:
+            preserve = raw.setdefault("preserve_dual_parent", False)
+            ancestor = raw.setdefault("required_ancestor_sha", "")
+            if not isinstance(preserve, bool) or (not is_full_commit_sha(ancestor) if preserve else ancestor != ""):
+                raise ValidationError(f"待决合并记录 {target} 双亲祖先字段不匹配")
         return raw
 
     def save_mainline(
@@ -1932,6 +1937,8 @@ class MergePendingStore:
         expected_base_branch: str,
         status: str,
         detail: str = "",
+        preserve_dual_parent: bool = False,
+        required_ancestor_sha: str = "",
     ) -> dict[str, Any]:
         target = self.path_for(issue_ref, ua_key)
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1944,6 +1951,8 @@ class MergePendingStore:
             "pr_id": pr_id,
             "expected_head": expected_head,
             "expected_base_branch": expected_base_branch,
+            "preserve_dual_parent": preserve_dual_parent,
+            "required_ancestor_sha": required_ancestor_sha,
             "status": status,
             "detail": detail,
             "recorded_at": now_iso(),

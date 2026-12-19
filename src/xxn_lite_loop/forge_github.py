@@ -1642,9 +1642,12 @@ class GitHubForge:
 
         raise classify_http_error("github", resp, secrets=secrets)
 
-    def _resolve_merge_method(self, repo: str, *, requested_merge_method: str | None = None) -> str:
+    def _resolve_merge_method(
+        self, repo: str, *, requested_merge_method: str | None = None, preserve_dual_parent: bool = False,
+    ) -> str:
         policy = resolve_merge_method_policy(
-            "github", repo, self._repos_config, cli_merge_method=requested_merge_method
+            "github", repo, self._repos_config, cli_merge_method=requested_merge_method,
+            preserve_dual_parent=preserve_dual_parent,
         )
         if policy is not None:
             return policy
@@ -1679,10 +1682,17 @@ class GitHubForge:
             return parse_server_date_second(headers), False
         return parse_server_date_second(headers), True
 
+    def inspect_unmerged_default_branch_ancestor(
+        self, repo: str, *, head_sha: str, base_branch: str,
+    ) -> dict[str, Any]:
+        from .baseline_probe import inspect_remote_default_ancestor
+        return inspect_remote_default_ancestor(self._client, repo, head_sha, base_branch, gitlab=False)
+
     def merge_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
         expected_head: str, expected_base_branch: str, allow_auto_merge: bool = False, allow_merge_queue: bool = False,
         merge_method: str | None = None,
+        preserve_dual_parent: bool = False,
     ) -> MergeResult:
         pr_num, local_err = validate_merge_local_invariants(
             "github", repo=repo, pr_id=pr_id, expected_head=expected_head,
@@ -1693,7 +1703,7 @@ class GitHubForge:
             return local_err
         assert pr_num is not None
         # Validate local repo lock vs CLI override before any remote request.
-        resolve_merge_method_policy("github", repo, self._repos_config, cli_merge_method=merge_method)
+        resolve_merge_method_policy("github", repo, self._repos_config, cli_merge_method=merge_method, preserve_dual_parent=preserve_dual_parent)
 
         def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
             return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
@@ -1704,7 +1714,7 @@ class GitHubForge:
         active_token: list[str | None] = [verified_token]
         recheck_merge_owner = self._make_merge_owner_recheck(owner, active_token)
         resolved_merge_method = run_stage1_read(
-            lambda: self._resolve_merge_method(repo, requested_merge_method=merge_method)
+            lambda: self._resolve_merge_method(repo, requested_merge_method=merge_method, preserve_dual_parent=preserve_dual_parent)
         )
         max_critical_sec, exists = prepare_merge_server_date_window(
             issue_ref=issue_ref,
@@ -1807,7 +1817,7 @@ class GitHubForge:
             return classify_merge_rejection(
                 "github", http_status=resp.status, err_msg=err_msg, repo=repo, pr_id=pr_id,
                 expected_head=expected_head, expected_base_branch=expected_base_branch,
-                reread_pr=reread_pr, reread_raw=reread_raw,
+                reread_pr=reread_pr, reread_raw=reread_raw, preserve_dual_parent=preserve_dual_parent,
             )
 
         raise classify_http_error("github", resp, secrets=secrets)

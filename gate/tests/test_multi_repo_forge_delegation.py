@@ -247,6 +247,12 @@ class _RecordingForgeAdapter:
         )
         return MergeResult(merged=True, status="merged", pr_id=pr_id, repo=repo, head=expected_head, base_branch=expected_base_branch, detail=self.name)
 
+    def inspect_unmerged_default_branch_ancestor(
+        self, repo: str, *, head_sha: str, base_branch: str,
+    ) -> dict[str, Any]:
+        self._record("inspect_unmerged_default_branch_ancestor", (repo,), {"head_sha": head_sha, "base_branch": base_branch})
+        return {"adapter": self.name}
+
     def merge_pr(
         self,
         issue_ref: str,
@@ -259,6 +265,7 @@ class _RecordingForgeAdapter:
         allow_auto_merge: bool = False,
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
+        preserve_dual_parent: bool = False,
     ) -> MergeResult:
         self._record(
             "merge_pr",
@@ -271,6 +278,7 @@ class _RecordingForgeAdapter:
                 "allow_auto_merge": allow_auto_merge,
                 "allow_merge_queue": allow_merge_queue,
                 "merge_method": merge_method,
+                "preserve_dual_parent": preserve_dual_parent,
             },
         )
         return MergeResult(merged=True, status="merged", pr_id=pr_id, repo=repo, head=expected_head, base_branch=expected_base_branch, detail=self.name)
@@ -578,6 +586,10 @@ class TestMultiRepoForgeDelegation(unittest.TestCase):
             "gl-sub",
         )
         exercised.add("merge_pr")
+        self.assertEqual(router.inspect_unmerged_default_branch_ancestor(
+            sub_repo, head_sha="4" * 40, base_branch="loop/Team+Main-1-main",
+        )["adapter"], "gl-sub")
+        exercised.add("inspect_unmerged_default_branch_ancestor")
 
         self.assertTrue(router.is_pr_merged(f"{main_repo}#1", "3.1#1", repo=sub_repo, branch="h", pr_id=f"{sub_repo}!1"))
         exercised.add("is_pr_merged")

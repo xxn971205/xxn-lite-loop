@@ -1441,8 +1441,6 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
 
 
 class TestForgeProtocolSignatureInventory(unittest.TestCase):
-    """Inventory 4: `Forge` (15 methods + attr) & `HostSessionStore` (5 methods) signature parity."""
-
     EXPECTED_FORGE_IMPLEMENTATIONS: tuple[type[Any], ...] = (
         store.FakeForge,
         forge_github.GitHubForge,
@@ -1524,6 +1522,7 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
         self.assertIn("create_pr", proto_methods)
         self.assertIn("ensure_baseline_branch", proto_methods)
         self.assertIn("inspect_mainline_landing", proto_methods)
+        self.assertIn("inspect_unmerged_default_branch_ancestor", proto_methods)
         self.assertIn("create_mainline_pr", proto_methods)
         self.assertIn("update_mainline_pr_branch", proto_methods)
         self.assertIn("merge_mainline_pr", proto_methods)
