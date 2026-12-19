@@ -232,7 +232,7 @@ class FakeForge:
 
     def save(self) -> None:
         if self.read_only:
-            raise RuntimeError("FakeForge opened in read_only mode cannot write to disk")
+            raise RuntimeError("只读模拟账本不能写入磁盘")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
         tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -690,7 +690,7 @@ class FakeForge:
         default_branch = str(repo_obj.get("default_branch") or "main")
         if base_branch != default_branch:
             raise ForgeConflictError(
-                f"FakeForge create_mainline_pr 目标分支 {base_branch!r} 必须等于默认分支 {default_branch!r}"
+                f"模拟账本 create_mainline_pr 目标分支 {base_branch!r} 必须等于默认分支 {default_branch!r}"
             )
         existing_open = self.find_prs(repo, head_branch=head_branch, base_branch=base_branch, state="open")
         if existing_open:
@@ -757,7 +757,7 @@ class FakeForge:
         default_branch = str(repo_obj.get("default_branch") or "main")
         if clean_base != default_branch:
             raise ForgeConflictError(
-                f"FakeForge update_mainline_pr_branch 目标分支 {clean_base!r} != 默认分支 {default_branch!r}"
+                f"模拟账本 update_mainline_pr_branch 目标分支 {clean_base!r} != 默认分支 {default_branch!r}"
             )
         if repo_obj.get("platform") == "gitlab":
             raise ForgeError(
@@ -908,7 +908,7 @@ class FakeForge:
             "previous_head": clean_head,
             "new_head": h_sync,
             "base_branch": clean_base,
-            "message": "FakeForge branch updated via forward-sync merge",
+            "message": "模拟账本已通过正向合并更新分支",
         }
 
     def merge_mainline_pr(

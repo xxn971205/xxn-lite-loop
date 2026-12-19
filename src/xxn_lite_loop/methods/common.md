@@ -30,4 +30,4 @@
 - **追根因、做减法**：先复现找到第一出错点，优先删冗余复杂度；同一思路连败两次先质疑共同前提。
 - 宿主已装辅助 skill 直调，未装时运行 `loop help --skill <技能名>` 定位随包复刻件（优先个人覆盖，零 Git 写入）；搭档沟通可按需选用 `bro`、`ketchup`，不确定下一步可先用 `xxn-lite-loop-help`。
 - 用 `technical-writing` 组织文档和交付说明，再用 `unslop` 删除空话，保留证据、限制和下一步。
-- 命令行自发现入口：各写命令字段与示例以各子命令 `--help`（如 `loop record --help`、`loop merge --help`、`loop close --help`、`loop guard --help` 及回执/裁决帮助）与 `loop template <design|brief|receipt|ruling|bell|plan|confirm|retro>` 为准；传入外部会话快照时，全局选项 `--host-sessions` 须置于子命令之前（如 `loop --host-sessions <快照.json> help --json`）。
+- 命令行自发现入口：各写命令字段与示例以各子命令 `--help`（如 `loop record --help`、`loop merge --help`、`loop close --help`、`loop guard --help` 及回执/裁决帮助）与 `loop template <design|brief|receipt|ruling|bell|plan|confirm|retro|follow>` 为准；传入外部会话快照时，全局选项 `--host-sessions` 须置于子命令之前（如 `loop --host-sessions <快照.json> help --json`）。

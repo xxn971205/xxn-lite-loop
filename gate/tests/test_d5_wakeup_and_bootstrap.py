@@ -755,6 +755,9 @@ class TestPartnerCommandsWakeupAndHelpReuse(unittest.TestCase):
                     self.assertEqual(set(sig.keys()), expected_keys)
                     self.assertEqual(sig["run_dir"], local_cwd)
                     msg = sig["first_message"]
+                    if role == "scheduler":
+                        for clause in ("全仓", "idle=true", "复查", "0 条状态变更", "待用户确认项无变化", "静默退场", "单次结构化业务汇总"):
+                            self.assertIn(clause, msg)
                     self.assertIn(f"`loop help --method {role} --bundle`", msg)
                     self.assertIn(f"`loop help --method {role}`", msg)
                     self.assertIn("规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。", msg)

@@ -458,6 +458,37 @@ raise SystemExit(main(sys.argv[3:]))
                 self.assertIn("生效游标已推进为 'chatter-2'", err)
                 self.assertTrue(contended.exists(), "stale CLI did not contend for the real cache lock")
 
+    def test_follow_template_and_live_reply_agree(self) -> None:
+        def template(*args: str) -> subprocess.CompletedProcess[str]:
+            return self.worker.run(["template", "follow", *args], cwd=self.root, env=self.env, timeout=10)
+
+        sample = template()
+        self.assertEqual(sample.returncode, 0, sample.stderr)
+        self.assertTrue(sample.stdout.startswith("【"))
+        self.assertEqual(template("--validate").returncode, 0)
+        override = self.root / ".xxn-loop" / "templates" / "follow.md"
+        override.parent.mkdir(parents=True)
+        override.write_text("缺少需求名称和日期", encoding="utf-8")
+        self.assertEqual(template("--validate", "--repo-dir", str(self.root)).returncode, 1)
+
+        draft = self.root / "reply.md"
+        draft.write_text(sample.stdout, encoding="utf-8")
+        validate = ["--validate", "--file", str(draft)]
+        self.assertEqual(template(*validate).returncode, 0)
+        self.assertEqual(template(*validate, "--title", "另一需求").returncode, 1)
+        draft.write_text("技术同步 ![图](images/a.png)", encoding="utf-8")
+        self.assertEqual(template(*validate, "--scenario", "tech-sync", "--markdown").returncode, 1)
+        for scenario, phrase in follow_mod.SCENARIO_FALLBACK_PHRASES.items():
+            for suffix, expected in (("", 0), ("今天一定修好。", 1)):
+                with self.subTest(scenario=scenario, suffix=suffix):
+                    draft.write_text(f'【门店盘点导出】12月7日下午 <at user_id="ou_abc">王工</at> {phrase}{suffix}', encoding="utf-8")
+                    options = ["--file", str(draft), "--scenario", scenario]
+                    offline = template("--validate", "--title", "门店盘点导出", *options)
+                    live = self._run_follow("check-reply", "--issue", "o/r#1", *options, "--json")
+                    self.assertEqual(offline.returncode, expected, offline.stdout or offline.stderr)
+                    self.assertEqual(live.returncode, expected, live.stdout or live.stderr)
+                    self.assertEqual(json.loads(offline.stdout)["errors"], json.loads(live.stdout)["errors"])
+
     def test_check_reply_detects_multiline_definition_bodies(self) -> None:
         prefix = "【门店盘点导出】12月7日下午核对结果：\n"
         reply_path = self.root / "reply.txt"

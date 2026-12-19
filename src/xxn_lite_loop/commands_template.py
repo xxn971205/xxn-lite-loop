@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -24,6 +25,7 @@ from .design_validate import (
     compute_design_hashes,
     validate_design_doc,
 )
+from .follow_reply import check_follow_reply
 from .messages import (
     infer_receipt_unit_from_context,
     load_template,
@@ -220,6 +222,16 @@ def cmd_design_split(args: argparse.Namespace) -> int:
     return 0 if split.validation.ok else 1
 
 
+def _follow_errors(text: str, args: argparse.Namespace) -> list[str]:
+    title = args.title
+    if title is None:
+        prefix = re.match(r"【([^】\r\n]+)】", text.lstrip("\ufeff").strip())
+        title = prefix[1] if prefix else ""
+    return check_follow_reply(
+        text, issue_title=title, scenario=args.scenario, markdown=args.markdown,
+    )["errors"]
+
+
 def cmd_template(args: argparse.Namespace) -> int:
     """Offline zero-config template resolver & validator (`loop template <name>`)."""
     name = args.name
@@ -238,6 +250,8 @@ def cmd_template(args: argparse.Namespace) -> int:
                 report = validate_design_doc(text, allow_template_placeholders=True, tier="定型")
                 errors.extend(report.errors)
                 errors.extend(check_no_host_call_table(text))
+            elif name == "follow":
+                errors.extend(_follow_errors(text, args))
             elif name == "brief":
                 errors.extend(
                     validate_brief_text(
@@ -317,6 +331,8 @@ def cmd_template(args: argparse.Namespace) -> int:
                         report = validate_design_doc(tpl["content"], allow_template_placeholders=True, tier="定型")
                         errors.extend(report.errors)
                         errors.extend(check_no_host_call_table(tpl["content"]))
+                    elif name == "follow":
+                        errors.extend(_follow_errors(tpl["content"], args))
                     elif name == "bell":
                         errors.extend(validate_bell_message(tpl["content"].strip()))
                     elif name == "plan":

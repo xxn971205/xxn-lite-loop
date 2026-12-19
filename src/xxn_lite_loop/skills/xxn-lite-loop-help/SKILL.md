@@ -47,7 +47,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 运行 `loop help --topic config --json`。先说明不写个人偏好也能使用，再根据 `config_summary` 解释用户关心的字段。
 
-真实平台默认读 Loop 主目录的 `.loop-config.json`。FakeForge 离线测试默认读当前目录同名文件。指定 `--config` 或 `LOOP_CONFIG` 时以指定文件为准。
+真实平台默认读 Loop 主目录的 `.loop-config.json`。离线测试默认读当前目录同名文件。指定 `--config` 或 `LOOP_CONFIG` 时以指定文件为准。
 
 | 基础设施字段 | 告诉用户什么 |
 | --- | --- |

@@ -71,7 +71,7 @@ __all__ = [
 ]
 
 CONFIG_LOCATION_HINT = (
-    "真实平台默认读 Loop 主目录的 .loop-config.json，FakeForge 离线测试默认读当前目录同名文件。"
+    "真实平台默认读 Loop 主目录的 .loop-config.json，离线测试默认读当前目录同名文件。"
     "指定 --config 或 LOOP_CONFIG 时以指定文件为准。"
 )
 

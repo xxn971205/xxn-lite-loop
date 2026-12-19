@@ -206,7 +206,7 @@ def _render_methods_block(session: str, unit_id: str) -> str:
     stage_name = stage_fname.removesuffix(".md")
     lines = [
         PRIORITY_DECLARATION,
-        "随包上半段或全篇标注的 Loop 硬协议不可覆盖。已装本地完整工程方法论或辅助技能时，下半段默认内环实践自动让位，无需重复执行。未配置时按默认步骤执行，例如用 `loop help --skill tdd` 查询技能。",
+        "开工必读仓根 `AGENTS.md`（如有）。随包上半段或全篇标注的 Loop 硬协议不可覆盖。已装本地完整工程方法论或辅助技能时，下半段默认内环实践自动让位，无需重复执行。未配置时按默认步骤执行，例如用 `loop help --skill tdd` 查询技能。",
         f"冲突声明：{GLOBAL_YIELD_DECLARATION}。交付与修复不盯远端 CI、不私合、子代理不写 Git、内部升级不代裁决。保留结构标题，工作树不留临时清单。",
         "开工必读方法论与提示词（只读随包方法论，正文不内联进共享简报）："
         f"先运行 `loop help --method {stage_name} --bundle` 一次加载 `common.md`、`{stage_fname}` 及本机存在的 `hints.md`（单查某份可用 `loop help --method common` 或 `loop help --method {stage_name}`）。",
@@ -246,6 +246,7 @@ def _format_unit_protocol_clauses(
     issue_ref: str,
     fq_brief_key: str,
     plan: Mapping[str, Any] | None,
+    tier: str,
     push_branch: str | None = None,
 ) -> str:
     if session == "裁决":
@@ -288,10 +289,11 @@ def _format_unit_protocol_clauses(
 
     base = "回执硬契约：严禁手写公共字段 `by`；本单元为非代码轻量会话，严禁修改业务代码或推送提交。"
     if unit_id == "1":
-        return base + "设计正文须随回执 `design` 字段或 `--design-file` 一并原子交回，禁止直接调用 `loop design`。"
+        return base + "回执正文写明可行性、已确认事实、涉及仓库、范围边界与风险。完整设计与测试期望由阶段 2 定稿。"
     if unit_id == "2":
         return (
             base
+            + f"交回前先运行 `loop design-check --tier {tier} --file 设计.md` 校验设计。"
             + "设计正文须随回执 `design` 字段或 `--design-file` 一并原子交回，禁止直接调用 `loop design`。"
             + _format_review_limit_clause(plan, require_reviews=False)
             + _OUTER_RULING_BOUNDARY_CLAUSE
@@ -299,9 +301,14 @@ def _format_unit_protocol_clauses(
     if unit_id == "4":
         return base + "发现的问题与复测更新须随回执 `problems` 列表一并原子交回（禁止直接调用 `loop problem`）；有效问题台账仍有待修/有争议/改设计项时严禁交 `result: 通过`。"
     if unit_id == "5":
-        return base + "本单元仅整理主干合并五要素材料与上线/回滚清单并经回执交回，严禁私自合入默认分支或执行生产发布。"
+        return base + "本阶段只读，禁止手工解冲突、私自合入默认分支或执行生产发布。回执附上线与回滚清单及主干合并五要素（目标分支、候选版本、改动范围、检查结果、合并方式）。"
     if unit_id == "6":
-        return base + "本单元仅采集指标与归因建议并经回执交回，严禁私改业务代码、历史台账或执行 `loop retro apply`。"
+        return (
+            base
+            + "仅采集指标与归因建议，交回前运行 `loop retro validate --file 复盘.md`。"
+            + f"拟出仓草案须运行 `loop retro redact --check --file 草案.md --issue {issue_ref} --repo-dir '<本地仓路径>'`"
+            "（列全来源需求与仓库）。严禁执行 `loop retro apply` 或修改历史台账。"
+        )
     return base
 
 
@@ -358,7 +365,7 @@ def render_brief_body(
         opts_str = " / ".join(policy["ask_options"])
         design_part = f"；设计版本 {design_info}" if folded.design else ""
         ruling_protocol = _format_unit_protocol_clauses(
-            session, unit_id, issue_ref=issue_ref, fq_brief_key=fq_brief_key, plan=folded.plan
+            session, unit_id, issue_ref=issue_ref, fq_brief_key=fq_brief_key, plan=folded.plan, tier=tier
         )
         body = "\n".join(
             [
@@ -389,7 +396,7 @@ def render_brief_body(
         cursor_part = f" | 当前游标：{f_cursor}" if f_cursor else " | 当前游标：无（首次拉取）"
         interval_part = f" | 拉取间隔：{f_interval}分钟"
         follow_protocol = _format_unit_protocol_clauses(
-            session, unit_id, issue_ref=issue_ref, fq_brief_key=fq_brief_key, plan=folded.plan
+            session, unit_id, issue_ref=issue_ref, fq_brief_key=fq_brief_key, plan=folded.plan, tier=tier
         )
         body = "\n".join(
             [
@@ -534,10 +541,11 @@ def render_brief_body(
         issue_ref=issue_ref,
         fq_brief_key=fq_brief_key,
         plan=folded.plan,
+        tier=tier,
         push_branch=push_branch,
     )
     bundle_hint_suffix = ""
-    if unit_id in {"1", "2"}:
+    if unit_id == "2":
         bundle_hint_suffix = "；设计正文通过回执 `design` 字段或 `--design-file` 一并交上，禁止直接调用 `loop design`"
     elif is_merge_unit(unit_id):
         bundle_hint_suffix = "；逐轮评审/实证结论通过回执 `reviews` 列表一并交上，禁止单独调用 `loop record review`"

@@ -483,6 +483,33 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         self.assertEqual(rc_r31, 0, f"{out_r31}\n{err_r31}")
         self.assertEqual(json.loads(out_r31)["status"], "新记")
 
+    def test_stage_briefs_explain_handoff_and_validate_offline(self) -> None:
+        ref = self._seed_issue(title="阶段交回")
+        folded = fold_issue(FakeForge(self.store_path).get_issue(ref), OWNER)
+        brief = self.root / "brief.md"
+        for unit, clauses in {
+            "1": ("可行性", "风险"),
+            "2": ("loop design-check --tier 定型 --file", "--design-file"),
+            "3.1": ("loop pr create",),
+            "5": ("只读", "解冲突", "目标分支", "候选版本", "改动范围", "检查结果", "合并方式"),
+            "6": ("loop retro validate", "loop retro redact --check", "严禁执行 `loop retro apply`"),
+        }.items():
+            with self.subTest(unit=unit):
+                session = "复盘" if unit == "6" else "阶段"
+                _, body, _ = render_brief_body(folded, session, unit, 1, [], branch="loopwork/demo" if unit == "3.1" else None)
+                self.assertIn("必读仓根 `AGENTS.md`", body)
+                for clause in clauses:
+                    self.assertIn(clause, body)
+                if unit == "1":
+                    self.assertNotIn("--design-file", body)
+                    self.assertNotIn("设计正文须", body)
+                brief.write_text(body, encoding="utf-8")
+                rc, out, err = self._run_cli(
+                    ["template", "brief", "--validate", "--session", session, "--unit", unit, "--file", str(brief)],
+                    cwd=self.repo_dir,
+                )
+                self.assertEqual(rc, 0, out + err)
+
     def test_brief_priority_cli_and_explorer(self) -> None:
         from gate.exhaustive.explore import World
 

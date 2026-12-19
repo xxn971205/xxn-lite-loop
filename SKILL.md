@@ -55,7 +55,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 获取内置方法论正文与辅助技能路径 | `loop help --method <名称> --bundle` / `loop help --method <名称>` / `loop help --skills` / `loop help --skill <名称>` |
 | 获取本机守门 Hook 脚本路径与协议说明 | `loop guard --print-hook-paths` / `loop guard --help` |
 | 交付/修复会话受控开 PR 或幂等复用 | `loop pr create --brief <简报key> --title <标题>` |
-| 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell\|plan\|confirm\|retro>` / `loop design-check --file <路径>` |
+| 模板查看与设计/简报校验 | `loop template <design\|brief\|receipt\|ruling\|bell\|plan\|confirm\|retro\|follow>` / `loop design-check --file <路径>` |
 | 需求复盘指标、笔记清理、校验与出仓脱敏 | `loop retro metrics` / `loop retro notes` / `loop retro notes --apply` / `loop retro validate --file <路径>` / `loop retro redact --file <路径>` |
 
 ## 主链路高频写命令与必填字段速查
@@ -64,7 +64,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 1. **建单（搭档）**：`loop new --repo <owner/repo> --title <标题> --file <设计或说明.md> --json`（6 节设计模板见 `loop template design`）。
 2. **记推进路线（搭档）**：`loop record plan --issue <仓#号> --file <plan.md> --json`（`--file` 同时支持 YAML frontmatter 与纯 JSON；必填 `version`、`stages` 每项含 `id`/`name`/`task`/`done_when`，有 `tier` 且零个人偏好时自动套用档位预设，无 `tier` 时必填 `gates`；离线校验 `loop template plan --validate --file <plan.md>`）。
-3. **更新需求设计（搭档）**：`loop design --issue <仓#号> --file <design.md> --json`（离线校验 `loop design-check --file <design.md>`；阶段 1/2 单元会话通过 `loop receipt --brief <简报key> --file <回执.md> --design-file <design.md>` 随回执提交）。
+3. **更新需求设计（搭档）**：`loop design --issue <仓#号> --file <design.md> --json`（离线校验 `loop design-check --file <design.md>`；阶段 1 在回执正文交回可行性、范围与风险，阶段 2 单元会话通过 `loop receipt --brief <简报key> --file <回执.md> --design-file <design.md>` 随回执提交）。
 4. **需求开工与暂停（搭档）**：`loop record run --issue <仓#号> --file <run.json> --json`（可选追加 `--body <说明>` 覆盖正文，但必填字段 `state` 须通过 `--file` 传入，仅支持 `on` / `off`）：
    - 开工纯 JSON：`{"state": "on", "body": "确认路线，开始推进"}`（或 YAML frontmatter `---` 块内写 `state: on`）；
    - 暂停纯 JSON：`{"state": "off", "body": "暂停推进"}`（或 YAML frontmatter `---` 块内写 `state: off`）。
