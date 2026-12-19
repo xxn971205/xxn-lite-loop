@@ -297,7 +297,7 @@ def resolve_design_hashes(
 
 
 def _is_placeholder(text: str, *, allow_template_placeholders: bool = False) -> bool:
-    cleaned = re.sub(r"^[>\s*-+•·]+", "", text or "").strip()
+    cleaned = re.sub(r"^[>\s*+•·-]+", "", text or "").strip()
     if not cleaned:
         return True
     plain = re.sub(r"[*_`~]+", "", cleaned).strip()
