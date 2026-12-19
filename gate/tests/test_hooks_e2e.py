@@ -36,6 +36,7 @@ from hooks_e2e_helpers import (  # noqa: E402
     setup_workspace_dirs,
     setup_worktree_fixtures,
 )
+from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from xxn_lite_loop.design_validate import check_no_host_call_table  # noqa: E402
 from xxn_lite_loop.guard import hook_script_paths  # noqa: E402
 

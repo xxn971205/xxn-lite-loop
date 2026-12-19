@@ -71,7 +71,7 @@ loop doctor --format text
 loop guard --print-hook-paths
 ```
 
-预期结果：`loop doctor --format text` 输出本机环境检查项、命令行工具与守门脚本状态以及末尾的 `下一步：` 提示；`loop guard --print-hook-paths` 输出与当前系统对应的 `loop-guard.sh` 或 `loop-guard.ps1` 路径以及支持的协议清单（`protocols`），供你按当前工具的命令前拦截协议挂载。
+预期结果：`loop doctor --format text` 输出本机环境检查项、命令行工具与守门脚本状态以及末尾的 `下一步：` 提示；`loop guard --print-hook-paths` 输出与当前系统对应的 `loop-guard.sh` 或 `loop-guard.ps1` 路径以及支持的协议清单（`protocols`），供你按当前工具的命令前拦截协议挂载。安装或确认初始化后，优先选用 `<loop_home>/hooks/` 中与随包内容一致的稳定副本。脚本已同步不代表宿主已挂载。
 
 **守门协议选择与挂载建议**：
 
@@ -87,7 +87,7 @@ loop guard --print-hook-paths
 ### 3. 个人偏好：零配置启用或按模板选配
 
 - **零配置启用（推荐）**：无需创建个人偏好文件，直接进入 Day-1。
-- **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板（`models` 包含 `stage`、`intake`、`planning`、`delivery`、`verification`、`release`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler` 共 12 个扁平槽位：`stage` 为 5 个子阶段兜底、非阶段 6 角色严格零回退；每槽留 `null` 沿用默认，也可填单字符串或非空有序候选池，候选项兼容纯字符串与 `{model, use}` 对象），备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`，写完运行 `loop config check --json` 校验通过即可。调度与唤醒会向消费端透传首选 `model` 及候选池 `model_candidates`，内置默认规则为：带 `use` 用途说明且与当前卡点/阶段/任务明显匹配时优先选用，否则按列表顺位首选，不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档/用户。
+- **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板（`models` 包含 `stage`、`intake`、`planning`、`delivery`、`verification`、`release`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler` 共 12 个外环槽位，另有 1 个可选内环槽位 `subagent`：`stage` 为 5 个子阶段兜底、非阶段 6 角色严格零回退；每槽留 `null` 沿用默认，也可填单字符串或非空有序候选池，候选项兼容纯字符串与 `{model, use}` 对象），备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`，写完运行 `loop config check --json` 校验通过即可。`subagent` 的具体候选仅在本机配置和承接、规划、交付、修复的 `--bundle` 中可见。外环调度与唤醒会向消费端透传首选 `model` 及候选池 `model_candidates`，内置默认规则为：带 `use` 用途说明且与当前卡点/阶段/任务明显匹配时优先选用，否则按列表顺位首选，不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档/用户。
 
 ## Day-1：仓库首次接入、重入幂等与多仓绑定
 
@@ -103,14 +103,16 @@ loop init --dry-run --json
 
 - `registration`：当前登记状态（`unregistered` / `unbound` / `registered`）、仓库清单变化与 `noop` 标志。
 - `known`：已从本机配置或仓库提示中读取到的验证命令与设置。
-- `needs_answers`：尚缺的必填项清单（按固定顺序最多 3 问：单仓/多仓、无 CI 仓是否开启 `allow_no_ci`、本地验证命令）。
+- `needs_answers`：尚缺的必填项清单（按固定顺序最多 4 问：单仓/多仓、无 CI 仓是否开启 `allow_no_ci`、是否允许代合主干 `allow_mainline_merge`、本地验证命令）。
 - `confirm_argv`：`needs_answers` 为空时给出的可直接执行的确认命令参数列表。
 
 只回答 `needs_answers` 里列出的问题，带答案再预览一次确认无误后执行 `confirm_argv`（或在终端直接交互运行 `loop init`）。
 
+首次非交互确认时，省略 `--allow-mainline-merge=yes|no` 默认关闭。交互时还可选合并方式，回车保留原值。执行预览返回的参数时请保留等号，包括空命令 `--verify-cmd=`。
+
 ### 2. 重入幂等与队友仓库自动沿用
 
-- **重复执行安全**：对已登记仓库再次运行 `loop init --dry-run --json`，未传入的选项不会覆盖既有的 `allow_no_ci` 或验证命令；没有任何变更时 `registration.noop` 为 `true`。
+- **重复执行安全**：对已登记仓库再次运行 `loop init --dry-run --json`，未传入的选项不会覆盖既有的 `allow_no_ci`、`allow_mainline_merge`、`merge_method` 或验证命令；没有任何变更时 `registration.noop` 为 `true`。
 - **队友已接入的仓库**：如果仓库里已有团队提交的 `.xxn-loop/hints.md` 验证命令块，本机首次接入会自动识别为待补登记并沿用该验证命令，无需重复输入。
 
 ### 3. 多仓绑定
@@ -172,7 +174,7 @@ loop pr create --brief <简报key> --title <标题> --json
 在已就绪仓库中提出需求时，按复杂度选择三档之一：
 
 - **直行**：范围清楚、风险可控的改动。
-- **定型**：需要方案设计与阶段 2 单一「需求设计」确认（同时锁定设计正文与测试期望）、多阶段拆解或跨仓协作。
+- **定型**：适合多阶段设计或跨仓协作。默认在需求设计（含测试期望）、进入环境验证、合并主分支时确认，关闭复盘，评审上限 2 轮。
 - **实证**：关键架构改动或高不确定性任务，强调实跑验证证据与独立审查。
 
 ### 4. 版本检查、发布说明与原地升级

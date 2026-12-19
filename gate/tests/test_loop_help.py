@@ -84,6 +84,27 @@ def _assert_no_internal_leaks_or_host_bindings(tc: unittest.TestCase, payload: d
 
 
 class TestLoopHelpWizard(unittest.TestCase):
+    def test_private_subagent_routing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            env = {"XXN_LOOP_HOME": str(home)}
+            for value in ("null", "private-light", "[{model: private-light, use: 取证}, {model: private-heavy, use: 深审}]"):
+                (home / "preferences.yaml").write_text(f"models:\n  subagent: {value}\n", encoding="utf-8")
+                for method in ("intake", "planning", "delivery", "fix", "scheduler", "patrol", "verification"):
+                    rc, out, err = _run_loop_cli(["help", "--method", method, "--bundle"], cwd=root, env_overrides=env)
+                    self.assertEqual(rc, 0, err)
+                    shown = value != "null" and method in ("intake", "planning", "delivery", "fix")
+                    self.assertEqual("private-light" in out, shown)
+                    if shown:
+                        self.assertIn("不同厂商", out)
+                        self.assertEqual("private-heavy" in out, "private-heavy" in value)
+                for action in ("show", "check"):
+                    rc, out, err = _run_loop_cli(["config", action], cwd=root, env_overrides=env)
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual("private-light" in out, value != "null")
+
     def test_config_topic_reports_effective_slots_without_model_names_or_writes(self) -> None:
         from xxn_lite_loop.config_schema import MODEL_ROLE_KEYS
 
@@ -118,7 +139,7 @@ class TestLoopHelpWizard(unittest.TestCase):
                 self.assertEqual(bool(summary["deprecation_notices"]), configured)
                 self.assertTrue(summary["optional_suggestions"])
                 overview = summary["models_overview"]
-                self.assertEqual(overview["total_slots"], 12)
+                self.assertEqual(overview["total_slots"], 13)
                 self.assertEqual(overview["configured_count"], 3 if configured else 0)
                 self.assertIs(overview["stage_fallback_active"], configured)
                 slots = {s["role"]: s for s in overview["slots"]}

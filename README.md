@@ -17,7 +17,7 @@
 4. 运行 `loop guard --print-hook-paths`，按你所在工具的命令前拦截协议选择 `--protocol exit-code`（退出码 0 放行、2 拦截）或 `--protocol decision-json`（退出码 0 输出决策 JSON），把与当前系统匹配的守门脚本挂为“命令执行前拦截”（Windows PowerShell 请使用 `-File` 传参，不要用 `-Command` 拼接）；建议先确认非交互环境可直接运行 `loop --version`（找不到 `loop` 时，Loop 根目录内或显式会话根仍按协议 fail-closed 拒绝，Loop 根目录外仓按协议放行），或按需改挂工作区级配置。告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
 5. 问我二选一：
    A. 直接零配置启用（推荐）：什么都不用配，跳到第 6 步。
-   B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下全部 12 个槽位（stage、intake、planning、delivery、verification、release、fix、ruling、follow、retro、patrol、scheduler）想用什么（stage 为 5 个子阶段兜底、后 6 个非阶段角色零回退；每槽支持单字符串或有序候选池，候选项可写字符串或带可选 use 用途说明的 `{model, use}`，动作与唤醒会透传候选池并按内置规则选优降级），我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。
+   B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下 12 个外环槽位和 1 个可选内环槽位（stage、intake、planning、delivery、verification、release、fix、ruling、follow、retro、patrol、scheduler、subagent）想用什么（stage 为 5 个子阶段兜底，fix 到 scheduler 不回退，subagent 仅在本机供内环子代理使用；每槽支持单字符串或有序候选池，候选项可写字符串或带可选 use 用途说明的 `{model, use}`，外环动作与唤醒会透传对应的候选池并按内置规则选优降级），我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。
 6. 运行 `loop help`，用大白话告诉我现在的状态和下一步。
 ```
 <!-- xxn-lite-loop:bootstrap-prompt:end -->
@@ -99,7 +99,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 # 1. 纯只读环境体检（检查系统、命令行工具、配置与守门脚本）
 loop doctor --format text
 
-# 2. 引导式初始化与新仓库 3 问确认接入（单仓/多仓、无 CI 仓 allow_no_ci、本地验证命令）
+# 2. 引导式初始化与新仓库接入（单仓/多仓、无 CI 时是否放行、是否允许代合主干、本地验证命令）
 loop init --dry-run
 loop init
 
@@ -114,7 +114,14 @@ loop status --json
 loop next --json
 ```
 
+首次非交互执行 `loop init --confirm` 时，省略 `--allow-mainline-merge` 默认关闭主干代合。重跑时省略该选项和 `--merge-method` 会保留原值。可选 `merge`、`squash` 或 `rebase`，具体取决于平台支持。
+
+安装或确认初始化会把守门脚本同步到 `<loop_home>/hooks/`。用 `loop guard --print-hook-paths` 获取推荐路径，副本与随包脚本一致时优先使用稳定路径。宿主是否挂载需单独核对。
+
 ## 核心特性
+
+- **定型默认等你确认三次**。确认需求设计、进入环境验证和合并主分支。默认关闭复盘，每次尝试最多评审两轮。实证保留从严设置和复盘。
+- **内环子代理**。个人 `models.subagent` 仅在本机配置和承接、规划、交付、修复的 `--bundle` 中展示具体候选。未配时在独立上下文沿用当前会话默认模型，已有工程或个人路由时可沿用。
 
 - **双平台原生适配**：支持 GitHub（`gh`）与 GitLab（`glab`，含自建 GitLab 14.x+），零个人配置冷启动时自动从 `git remote get-url origin` 与当前登录账号解析上下文。详见 [docs/forge-adapters.md](docs/forge-adapters.md)。
 - **三档流程控制**：支持**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。

@@ -110,6 +110,10 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
         f"Windows 长路径：{wlp_cn}（扩展路径 helper={'正常' if wlp.get('helper_ok') else '异常'}）",
         f"命令行工具：{tools_str}",
         f"守门 Hook 脚本：{'已就绪' if hooks.get('scripts_ready') else '缺失'}（POSIX: {hooks.get('posix_script')} | PowerShell: {hooks.get('powershell_script')}）",
+        f"随包脚本：{'就绪' if hooks.get('bundled_scripts_ready') else '缺失'} | "
+        f"稳定副本：{'已同步' if hooks.get('stable_hooks_synced') else '未同步，可运行 loop-install'} | "
+        "宿主命令前拦截：挂载状态未知，需在宿主核对",
+        f"守门协议自检（仅检查 stdin JSON）：{hooks.get('self_check')}",
         f"全局规则隔离：{report.get('rule_isolation') or GENERIC_RULE_ISOLATION_GUIDANCE}",
     ]
     lines.extend(_format_methods_and_hints_lines(report))
@@ -284,8 +288,12 @@ def run_doctor(
     )
 
     windows_long_path = {"applicable": os.name == "nt", "enabled": probe_windows_long_paths_enabled(), "helper_ok": helper_ok}
-    raw_hooks = hook_script_paths()
+    raw_hooks = hook_script_paths(env=env_map)
     hooks = {
+        "bundled_scripts_ready": raw_hooks["bundled_scripts_ready"],
+        "stable_hooks_synced": raw_hooks["stable_hooks_synced"],
+        "host_mount_status": "unknown",
+        "self_check": """echo '{"tool_name":"shell","tool_input":{"command":"git status"}}' | loop guard --stdin-json --protocol decision-json""",
         "posix_script": raw_hooks["posix"],
         "powershell_script": raw_hooks["powershell"],
         "scripts_ready": bool(raw_hooks["posix_exists"] and raw_hooks["powershell_exists"]),

@@ -134,6 +134,7 @@ jobs:
           cp install.sh SKILL.md README.md "$STAGE/"
           cp gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md "$STAGE/"
           cp -R src/xxn_lite_loop/skills "$STAGE/src/xxn_lite_loop/skills"
+          cp -R src/xxn_lite_loop/hooks "$STAGE/src/xxn_lite_loop/hooks"
 
       - name: Cold-install and verify outside source tree without system python3 (POSIX)
         shell: bash
@@ -374,6 +375,7 @@ jobs:
           cp install.sh SKILL.md README.md "$STAGE/"
           cp gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL.md "$STAGE/"
           cp -R src/xxn_lite_loop/skills "$STAGE/src/xxn_lite_loop/skills"
+          cp -R src/xxn_lite_loop/hooks "$STAGE/src/xxn_lite_loop/hooks"
 
       - name: Cold-install and verify outside source tree without system python3 (POSIX)
         shell: bash
@@ -555,6 +557,7 @@ jobs:
           Copy-Item install.ps1, SKILL.md, README.md $stage
           Copy-Item "gate\tests\fixtures\legacy_loop_help_v3_0_0_SKILL.md" $stage
           Copy-Item -Recurse "src\xxn_lite_loop\skills" (Join-Path $stage "src\xxn_lite_loop\skills")
+          Copy-Item -Recurse "src\xxn_lite_loop\hooks" (Join-Path $stage "src\xxn_lite_loop\hooks")
 
       - name: Cold-install and verify outside source tree without system python3 (Windows)
         shell: pwsh
