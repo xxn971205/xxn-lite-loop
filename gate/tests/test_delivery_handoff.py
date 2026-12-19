@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import tempfile
 import unittest
@@ -293,6 +294,28 @@ class TestDeliveryHandoff(unittest.TestCase):
                 self.assertEqual(prs["3.1#1"]["head"], "e" * 40)
                 self.assertEqual(prs["3.1#2"]["state"], "merged")
                 self.assertEqual(data["merged_prs"]["3.1#2"]["head"], current["head"])
+
+    def test_stage4_problem_receipt_rejects_bad_evidence_before_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Harness(Path(tmp), "stage4-evidence")
+            issue, brief = _open_stage4(h, "验证失败证据")
+            before = h.issue_data(issue)["comments"]
+            problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "扫码超时"}
+            for status in (
+                {"status": "完成"},
+                {"status": "待确认", "after_confirm": "完成", "question": "确认修复？", "options": ["确认", "再查"]},
+            ):
+                for evidence in ("<请填入真实命令输出或产物链接>", "TODO", " ", None):
+                    checks = [{"id": "C1", "ok": False, "evidence": evidence}]
+                    fields = {**status, "result": "有问题", "problems": [problem], "checks": checks}
+                    report = "---\n" + json.dumps(fields, ensure_ascii=False) + "\n---\n扫码失败"
+                    result = h.submit_receipt(brief["fq_key"], report, workdir=brief["workdir"], expect_ok=False)
+                    self.assertEqual(result.returncode, 1, result.stdout)
+                    self.assertIn("evidence", result.stderr)
+                    self.assertEqual(h.issue_data(issue)["comments"], before)
+            valid = _receipt_done_md("有问题", problems=[problem], failed_evidence="扫码 30 秒后超时")
+            h.submit_receipt(brief["fq_key"], valid, workdir=brief["workdir"])
+            self.assertEqual(h.next(issue)["actions"][0]["unit"], "3.修-B1")
 
     def test_stage4_failed_check_pauses_release_until_retest(self) -> None:
         for with_release in (True, False):

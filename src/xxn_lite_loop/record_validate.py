@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .design_validate import ValidationError
+from .design_validate import ValidationError, _is_placeholder
 from .follow import validate_follow_record
 from .follow_state import validate_interval_minutes
 from .paths import (
@@ -200,6 +200,7 @@ def validate_record(
     body: str = "",
     *,
     carry_over_rework: bool = False,
+    require_receipt_evidence: bool = False,
 ) -> dict[str, Any]:
     """Validate a record payload strictly against 5.1 / 5.3 rules."""
     kind = record.get("kind")
@@ -459,8 +460,17 @@ def validate_record(
             mode = "status=完成" if status == "完成" else "status=待确认 且 after_confirm=完成"
             if not checks:
                 raise ValidationError(f"{mode} 时必须提供 checks")
+            reports_problems = stage == "4" and record.get("result") == "有问题"
+            if reports_problems or require_receipt_evidence:
+                for idx, check in enumerate(checks):
+                    cid = check["id"]
+                    if reports_problems and (not isinstance(cid, str) or not cid.strip()):
+                        raise ValidationError(f"receipt.checks[{idx}].id 必须为非空字符串")
+                    evidence = check["evidence"]
+                    if not isinstance(evidence, str) or _is_placeholder(evidence):
+                        raise ValidationError(f"回执 {cid} 的 evidence 不能为空或占位符：{evidence!r}")
             failed = [c["id"] for c in checks if not c["ok"]]
-            if failed and not (stage == "4" and record.get("result") == "有问题"):
+            if failed and not reports_problems:
                 raise ValidationError(f"{mode} 时存在 ok=false 的检查项 {failed}，不能自放行，请改成 status=卡住")
 
         if status == "完成":

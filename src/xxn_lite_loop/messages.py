@@ -14,7 +14,6 @@ from .design_convert import load_design_template
 from .design_validate import (
     TEMPLATES_REPO_DIR,
     ValidationError,
-    _is_placeholder,
     check_no_host_call_table,
 )
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
@@ -484,19 +483,6 @@ def validate_receipt_markdown(
         if st != "关闭" and ((tr == "修" and st == "待修") or tr in {"有争议", "改设计"})
     ]
 
-    is_completing = core.get("status") == "完成" or (
-        core.get("status") == "待确认" and core.get("after_confirm") == "完成"
-    )
-    if is_completing:
-        checks_val = core.get("checks")
-        if isinstance(checks_val, list):
-            for idx_c, chk in enumerate(checks_val):
-                if isinstance(chk, dict):
-                    cid = chk.get("id") or f"checks[{idx_c}]"
-                    ev = chk.get("evidence")
-                    if not isinstance(ev, str) or not ev.strip() or _is_placeholder(ev):
-                        errors.append(f"回执 {cid} 的 evidence 不能为空或占位符：{ev!r}")
-
     rcpt_rec: dict[str, Any] = {
         **core,
         "v": 1,
@@ -509,7 +495,7 @@ def validate_receipt_markdown(
         "at": "2026-01-01T00:00:00+00:00",
     }
     try:
-        validate_record(rcpt_rec, body)
+        validate_record(rcpt_rec, body, require_receipt_evidence=True)
         validate_receipt_against_context(
             rcpt_rec,
             brief_rec,
