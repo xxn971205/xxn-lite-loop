@@ -18,7 +18,11 @@ from .http_etag_cache import readonly_etag_cache_scope
 from .action_recheck import collect_eval_inputs_with_faults
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
 from .config_schema import (
+    MODEL_ROLE_GUIDANCE,
+    MODEL_ROLE_KEYS,
+    STAGE_SUBSTAGE_MODEL_KEYS,
     LegacyJsonPreferenceError,
+    ModelSlotValue,
     _discover_repo_dir_from_cwd,
     _norm_path,
     reject_legacy_json_preferences,
@@ -228,12 +232,47 @@ def _derive_work_state(status_available: bool, buckets: Mapping[str, list[dict[s
     return next((k for k in WORK_STATE_PRIORITY if buckets[k]), "idle") if status_available else "unknown"
 
 
+def _models_overview(models: Mapping[str, ModelSlotValue]) -> dict[str, Any]:
+    slots = []
+    for role in MODEL_ROLE_KEYS:
+        value = models[role]
+        configured = value is not None
+        source = "explicit" if configured else "host_default"
+        if not configured and role in STAGE_SUBSTAGE_MODEL_KEYS and models["stage"] is not None:
+            value = models["stage"]
+            source = "stage_fallback"
+        slots.append({
+            "role": role, "configured": configured, "effective_source": source,
+            "candidate_count": len(value) if isinstance(value, tuple) else int(value is not None),
+            "has_use_hints": isinstance(value, tuple) and any(c.use for c in value),
+            **MODEL_ROLE_GUIDANCE[role],
+        })
+    return {
+        "total_slots": len(slots), "configured_count": sum(slot["configured"] for slot in slots),
+        "stage_fallback_active": models["stage"] is not None, "slots": slots,
+    }
+
+
+def _optional_suggestions(has_personal: bool) -> list[dict[str, Any]]:
+    suggestions = []
+    if not has_personal:
+        suggestions.append(("loop config template --scope personal",
+                            "默认即可使用。需要定制时，可将模板保存到 <loop_home>/preferences.yaml。"))
+    suggestions.extend([
+        ("loop config show", "核对 12 个角色的具体模型。可让编码和验收使用不同厂商，按用途设置有序候选池。"),
+        ("loop config check --json", "用 confirm 选择哪些节点要你确认，用 gates 调整阶段进入条件。"),
+        ("loop doctor --format text", "按需挂载会话快照和 0-token 巡检预筛，无变化时静默跳过。"),
+    ])
+    return [{"cmd": cmd, "why": why, "writes": False} for cmd, why in suggestions]
+
+
 def _config_err_summary(exc: BaseException, resolved_home: str | None, resolved_repo_dir: Path | None) -> dict[str, Any]:
     return {
         "ok": False, "error": str(exc), "loop_home": resolved_home,
         "repo_dir": str(resolved_repo_dir) if resolved_repo_dir is not None else None,
         "has_personal_preferences": False, "has_repo_preferences": False,
         "conflicts": [], "hints_count": 0, "hints_errors": [],
+        "deprecation_notices": [], "models_overview": {}, "optional_suggestions": [],
     }
 
 
@@ -262,6 +301,9 @@ def _collect_config_summary(
             "ok": not layered.hints_errors, "loop_home": layered.loop_home, "repo_dir": layered.repo_dir,
             "has_personal_preferences": layered.has_personal_preferences,
             "has_repo_preferences": layered.has_repo_preferences,
+            "deprecation_notices": list(layered.deprecation_notices),
+            "models_overview": _models_overview(layered.effective.models),
+            "optional_suggestions": _optional_suggestions(layered.has_personal_preferences),
             "conflicts": [c.to_dict() for c in layered.conflicts],
             "hints_count": len(layered.hints), "hints_errors": list(layered.hints_errors),
             "hints_notice": layered.hints_notice, "rule_isolation": layered.rule_isolation,
@@ -648,6 +690,12 @@ def _build_recommendations_and_summary(
             summary = "已读取当前生效的分层习惯配置（个人与工程偏好状态正常），未对本地配置做任何修改。"
         else:
             summary = "当前尚未自定义个人或工程偏好文件，正在沿用内置默认规则，你可以按需让搭档帮你整理配置草案。"
+        if config_summary.get("deprecation_notices"):
+            summary += "有旧配置项已合并，可按兼容提示清理。"
+            recs.append(HelpRecommendation(
+                "medium", "旧配置项已合并", "核对兼容提示，将仍需保留的设置迁到对应的新键",
+                "请列出旧键与现行设置的对应关系，等我确认后再调整。", "loop config check --json",
+            ))
         recs.append(HelpRecommendation(
             "high" if (not config_summary.get("ok", True) or conflicts) else "medium",
             "需要查看或调整个人/工程习惯配置与卡点规则",
@@ -871,6 +919,21 @@ def format_help_text(payload: Mapping[str, Any]) -> str:
         lines.append(f"巡检能力：{patrol_cap['summary']}")
     if cfg.get("error"):
         lines.append(f"配置异常：{cfg['error']}")
+    if topic == "config":
+        if cfg.get("deprecation_notices"):
+            lines.append("配置兼容提示：")
+            lines.extend(f"  - {notice}" for notice in cfg["deprecation_notices"])
+        overview = cfg.get("models_overview")
+        if overview:
+            lines.append(f"模型槽位概览：共 {overview['total_slots']} 个，已单独配置 {overview['configured_count']} 个")
+            sources = {"explicit": "单独配置", "stage_fallback": "沿用 stage", "host_default": "宿主默认"}
+            for slot in overview["slots"]:
+                source = sources[slot["effective_source"]]
+                lines.append(f"  - {slot['role']}（{slot['duty']}）{source}，候选 {slot['candidate_count']} 个")
+                lines.append(f"    {slot['trigger']}。{slot['pairing_hint']}。")
+        if cfg.get("optional_suggestions"):
+            lines.append("可选配置建议：")
+            lines.extend(f"  - {item['cmd']}  {item['why']}" for item in cfg["optional_suggestions"])
     recs = list(payload.get("recommendations") or [])
     if recs:
         lines.append("建议动作与搭档话术：")

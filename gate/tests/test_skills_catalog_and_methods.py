@@ -49,6 +49,20 @@ from xxn_lite_loop.skills_catalog import (  # noqa: E402
 
 
 class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
+    def test_config_location_and_notification_boundaries(self) -> None:
+        base = SRC_DIR / "xxn_lite_loop"
+        for path in ("methods/partner.md", "methods/release.md", "templates/confirm.md"):
+            text = (base / path).read_text(encoding="utf-8")
+            for token in ("Loop 主目录的 `.loop-config.json`", "--config", "LOOP_CONFIG"):
+                self.assertIn(token, text, path)
+        for name, tokens in (
+            ("scheduler", ("待您确认", "待裁决", "合并汇报", "静默退场", "过程")),
+            ("patrol", ("真实异常", "预筛持续故障", "单次汇总", "静默")),
+        ):
+            text = (base / "methods" / f"{name}.md").read_text(encoding="utf-8")
+            for token in tokens:
+                self.assertIn(token, text, name)
+
     def test_validate_bundled_skills_and_methods_passes_cleanly(self) -> None:
         report = validate_bundled_skills_and_methods(require_native=True)
         self.assertTrue(report.ok, f"Unexpected validation errors: {report.errors}")

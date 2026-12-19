@@ -142,6 +142,18 @@ def extract_fenced_bash_cli_commands(md_text: str) -> list[str]:
 
 
 class TestOnboardingDocsContract(unittest.TestCase):
+    def test_native_retro_and_config_guidance(self) -> None:
+        features = README_PATH.read_text(encoding="utf-8").split("## 核心特性")[1].split("\n## ")[0]
+        self.assertIn("xxn-lite-loop-retro", features)
+        section = TRY_IT_PATH.read_text(encoding="utf-8").split("## Day-N")[1].split("### 2.")[1].split("### ")[0]
+        heading, body = section.split("\n", 1)
+        self.assertIn("xxn-lite-loop-retro", heading)
+        self.assertRegex(body, r"xxn-lite-loop-retro.+复盘")
+        help_skill = HELP_SKILL_PATH.read_text(encoding="utf-8")
+        for token in ("models_overview", "deprecation_notices", "optional_suggestions", "allow_mainline_merge",
+                      "preferences.yaml", "repos_config", "LOOP_CONFIG"):
+            self.assertIn(token, help_skill)
+
     def test_te_c1_readme_bootstrap_prompt_contract(self) -> None:
         readme_text = README_PATH.read_text(encoding="utf-8")
         self.assertLess(

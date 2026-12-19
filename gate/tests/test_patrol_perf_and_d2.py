@@ -1,7 +1,7 @@
 """Focused unit tests for Phase 4A:
 - PatrolPreferences.interval_minutes (5..120, positional compat, template)
 - Forge.list_loop_issues(..., include_comments=False) across FakeForge / GitHubForge / GitLabForge / MultiRepoForge
-- patrol.py 2x comment elimination, ended_anchor (reconcile + view_tamper + log sha256 + 24h TTL + live host_sessions + --issue + --dry-run)
+- patrol.py 2x comment elimination, ended_anchor (reconcile + view_tamper + log sha256 + staggered 7–10 day TTL + live host_sessions + --issue + --dry-run)
 - patrol.py takeover_pending first-read comment verification + corrupted/body anomalies + takeover_fingerprint 24h TTL + skip PR/baseline 404
 - patrol.py skip PR hydration & baseline probe when no delivery/merge unit exists
 - patrol.py no-H6 fallback `unverified_session_stale` reminder with cooldown (zero unverified 失联) + `interval_minutes` output
@@ -426,6 +426,34 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
             self.wl.append(ref, c, r)
         return ref
 
+    def test_ended_anchors_expire_per_issue_after_seven_to_ten_days(self) -> None:
+        from xxn_lite_loop import patrol_runtime
+
+        refs = [self._seed_ended_issue(f"Closed {n}") for n in range(12)]
+        self._run_patrol([])
+        store = PatrolRuntimeStore(path=self.home / "state" / "patrol-runtime.json")
+        anchors = {ref: store.get_issue(ref)["ended_anchor"] for ref in refs}
+        now = datetime.now(timezone.utc)
+
+        def check_ages(ages, expected_reads):
+            store.update(issue_updates={
+                ref: {"ended_anchor": {**anchors[ref], "verified_at": (now - timedelta(seconds=age)).isoformat()}}
+                for ref, age in ages.items()
+            })
+            before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+            self.forge.reset_counts()
+            self._run_patrol(["--dry-run"])
+            self.assertEqual(self.forge.counts["get_issue"], expected_reads)
+            self.assertEqual({p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}, before)
+
+        check_ages(dict.fromkeys(refs, 25 * 3600), 0)
+        ttls = {ref: patrol_runtime.ended_anchor_ttl_seconds(ref) for ref in refs}
+        self.assertTrue(all(604800 <= ttl < 864000 for ttl in ttls.values()))
+        self.assertGreater(len({ttl // 3600 for ttl in ttls.values()}), 1)
+        self.assertEqual(patrol_runtime.ended_anchor_ttl_seconds("org/app#01"), ttls["org/app#1"])
+        check_ages({ref: ttl - 60 for ref, ttl in ttls.items()}, 0)
+        check_ages({ref: ttl + 60 for ref, ttl in ttls.items()}, len(refs))
+
     def test_ended_anchor_cache_hit_invalidations_dry_run_and_view_tamper_guard(self) -> None:
         ref = self._seed_ended_issue("EndedAnchorTest", sync_view=True)
 
@@ -491,29 +519,7 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
         self.assertGreaterEqual(self.forge.counts["get_issue"], 2)
         self.assertIsNone(rt_store.get_issue(ref2).get("ended_anchor"))
 
-        # 6) Expire verified_at (>24h) on a fresh clean ended issue -> invalidates cache!
-        ref_ttl = self._seed_ended_issue("EndedAnchorTTLOnly", sync_view=True)
-        self._run_patrol(["--issue", ref_ttl])
-        self.assertIsInstance(rt_store.get_issue(ref_ttl).get("ended_anchor"), dict)
-        # Warm hit first: verify ref_ttl is NOT fetched on warm run
-        self.forge.reset_counts()
-        self._run_patrol([])
-        warm_calls = self.forge.counts["get_issue"]
-        rt_store.update(
-            issue_updates={
-                ref_ttl: {
-                    "ended_anchor": {
-                        **rt_store.get_issue(ref_ttl)["ended_anchor"],
-                        "verified_at": (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat(),
-                    }
-                }
-            }
-        )
-        self.forge.reset_counts()
-        self._run_patrol([])
-        self.assertEqual(self.forge.counts["get_issue"], warm_calls + 1, "Expired >24h TTL must force deep audit")
-
-        # 7) View tamper on hot ended issue -> flagged as 对账不符, NEVER writes ended_anchor!
+        # 6) View tamper on hot ended issue -> flagged as 对账不符, NEVER writes ended_anchor!
         ref3 = self._seed_ended_issue("EndedViewTamper", sync_view=True)
         iss3 = self.inner.get_issue(ref3)
         ledger_c = next(c for c in iss3["comments"] if '"kind":"ledger"' in c["body"])

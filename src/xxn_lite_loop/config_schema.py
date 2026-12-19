@@ -7,6 +7,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from .paths import (
@@ -28,6 +29,7 @@ from .schema import (
 __all__ = [
     "ASSET_SUBDIRS",
     "CONCURRENCY_FIELDS",
+    "CONFIG_LOCATION_HINT",
     "DEFAULT_CONFIRM",
     "DEFAULT_GATES",
     "DEPRECATED_CONFIRM_NODES",
@@ -38,6 +40,7 @@ __all__ = [
     "LEGACY_JSON_PREFERENCE_KEYS",
     "LegacyJsonPreferenceError",
     "MODEL_CANDIDATE_KEYS",
+    "MODEL_ROLE_GUIDANCE",
     "MODEL_ROLE_KEYS",
     "ModelCandidate",
     "ModelSlotValue",
@@ -67,6 +70,11 @@ __all__ = [
     "validate_work_hours",
 ]
 
+CONFIG_LOCATION_HINT = (
+    "真实平台默认读 Loop 主目录的 .loop-config.json，FakeForge 离线测试默认读当前目录同名文件。"
+    "指定 --config 或 LOOP_CONFIG 时以指定文件为准。"
+)
+
 STAGE_SUBSTAGE_MODEL_KEYS: tuple[str, ...] = (
     "intake",
     "planning",
@@ -74,16 +82,27 @@ STAGE_SUBSTAGE_MODEL_KEYS: tuple[str, ...] = (
     "verification",
     "release",
 )
-MODEL_ROLE_KEYS: tuple[str, ...] = (
-    "stage",
-    *STAGE_SUBSTAGE_MODEL_KEYS,
-    "fix",
-    "ruling",
-    "follow",
-    "retro",
-    "patrol",
-    "scheduler",
-)
+
+
+def _role_guidance(duty: str, trigger: str, pairing_hint: str) -> dict[str, str]:
+    return {"duty": duty, "trigger": trigger, "pairing_hint": pairing_hint}
+
+
+MODEL_ROLE_GUIDANCE: Mapping[str, dict[str, str]] = MappingProxyType({
+    "stage": _role_guidance("阶段 1 至 5 的通用模型", "子阶段未配时用 stage，仍未配则用宿主默认", "选通用模型，按用途排列候选"),
+    "intake": _role_guidance("核对需求可行性和影响范围", "阶段 1 启动时整槽覆盖 stage，未配则回退", "选擅长读代码和梳理需求的模型"),
+    "planning": _role_guidance("确定架构和测试期望", "阶段 2 启动时整槽覆盖 stage，未配则回退", "选推理能力强的模型"),
+    "delivery": _role_guidance("实施代码并自测", "阶段 3 启动时整槽覆盖 stage，未配则回退", "主力编码模型与验收模型选不同厂商"),
+    "verification": _role_guidance("独立执行黑盒验收", "阶段 4 启动时整槽覆盖 stage，未配则回退", "选与实施方不同厂商的模型交叉验证"),
+    "release": _role_guidance("只读核对上线准备和审稿要求", "阶段 5 启动时整槽覆盖 stage，未配则回退", "选与实施方不同厂商的审稿模型"),
+    "fix": _role_guidance("按批次修复缺陷", "启动修复会话时生效，不回退 stage", "选擅长定位故障的编码模型"),
+    "ruling": _role_guidance("独立裁决争议和阻塞", "启动裁决会话时生效，不回退 stage", "选与作者不同厂商的强推理模型"),
+    "follow": _role_guidance("轮询群消息并只读核对答复", "启动跟进会话时生效，不回退 stage", "选适合高频阅读的轻量模型"),
+    "retro": _role_guidance("汇总指标并分析根因", "阶段 6 复盘时生效，不回退 stage", "选擅长分析长记录的模型"),
+    "patrol": _role_guidance("定期分层巡检和对账", "唤醒巡检时生效，不回退 stage", "选适合高频检查的低成本模型"),
+    "scheduler": _role_guidance("编排会话并执行全部待办动作", "唤醒调度时生效，不回退 stage", "选能稳定执行多步指令的轻量模型"),
+})
+MODEL_ROLE_KEYS: tuple[str, ...] = tuple(MODEL_ROLE_GUIDANCE)
 VALID_MODEL_ROLES: frozenset[str] = frozenset(MODEL_ROLE_KEYS)
 DEPRECATED_MODEL_ROLES: frozenset[str] = frozenset({"partner"})
 MODEL_CANDIDATE_KEYS: frozenset[str] = frozenset({"model", "use"})
@@ -392,9 +411,9 @@ def reject_legacy_json_preferences(
     if bad_keys:
         joined = ", ".join(bad_keys)
         raise LegacyJsonPreferenceError(
-            f"{source_label} 包含已移除的旧 JSON 偏好键：{joined}；"
+            f"{CONFIG_LOCATION_HINT}包含已移除的旧 JSON 偏好键：{joined}。"
             ".loop-config.json 仅保留基础设施字段，请将偏好配置迁往 "
-            "~/.xxn-loop/preferences.yaml（个人）或 <repo>/.xxn-loop/preferences.yaml（工程）"
+            "<loop_home>/preferences.yaml（个人）或 <repo>/.xxn-loop/preferences.yaml（工程）"
         )
 
 
@@ -496,7 +515,7 @@ def _validate_concurrency_map(raw: Any, *, source_label: str) -> dict[str, int |
 def resolve_repo_bool_flag(entry: Mapping[str, Any], flag: str, *, repo: str) -> bool:
     value = entry.get(flag, False)
     if not isinstance(value, bool):
-        raise ValidationError(f"repos_config.{repo}.{flag} 必须是布尔值 true/false")
+        raise ValidationError(f"repos_config.{repo}.{flag} 必须是布尔值 true/false。{CONFIG_LOCATION_HINT}")
     return value
 
 

@@ -6,6 +6,7 @@ import hashlib
 from typing import Any
 
 from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit, is_valid_mainline_targets, pr_token
+from ..config_schema import CONFIG_LOCATION_HINT
 from ..forge import format_fq_key
 
 from .state import (
@@ -885,7 +886,7 @@ def _evaluate_unit(
                     ml_ask_key = next_mainline_ask_key(folded, route=f"5#{att.attempt}", plan_version=plan_ver)
                     ml_summary = (
                         f"请确认单元 5 的「合并主分支」节点：可选 ① 同意（默认人工合入主分支）或 ② 同意并授权 Loop 按当前快照受控代合"
-                        "（确认需 delegate_merge: true，目标仓需 allow_mainline_merge: true）"
+                        f"（确认需 delegate_merge: true，目标仓需 allow_mainline_merge: true）。{CONFIG_LOCATION_HINT}"
                         if live_targets is not None
                         else f"请确认单元 {unit_id} 的「{node}」节点"
                     )

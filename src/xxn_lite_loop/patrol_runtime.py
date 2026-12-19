@@ -42,6 +42,8 @@ from .commit_errors import CommitStageError
 
 __all__ = [
     "ENDED_ANCHOR_TTL_SECONDS",
+    "ENDED_ANCHOR_JITTER_SECONDS",
+    "ended_anchor_ttl_seconds",
     "PATROL_RUNTIME_FILENAME",
     "PatrolRuntimeStore",
     "TAKEOVER_FINGERPRINT_TTL_SECONDS",
@@ -61,7 +63,8 @@ __all__ = [
 ]
 
 _MANAGEMENT_ROLE_TOKENS = frozenset({"搭档", "调度", "巡检", "partner", "scheduler", "patrol"})
-ENDED_ANCHOR_TTL_SECONDS = 24 * 3600
+ENDED_ANCHOR_TTL_SECONDS = 7 * 24 * 3600
+ENDED_ANCHOR_JITTER_SECONDS = 3 * 24 * 3600
 TAKEOVER_FINGERPRINT_TTL_SECONDS = 24 * 3600
 _CLOCK_SKEW_TOLERANCE_SECONDS = 60.0
 _CACHE_FINGERPRINT_FIELDS: tuple[str, ...] = (
@@ -195,6 +198,14 @@ def _is_ttl_fresh(verified_at: Any, *, ttl_seconds: int, now_dt: datetime) -> bo
     return -_CLOCK_SKEW_TOLERANCE_SECONDS <= age < float(ttl_seconds)
 
 
+def ended_anchor_ttl_seconds(issue_ref: str) -> int:
+    """Stagger deep scans of issues verified in the same patrol run."""
+    if ENDED_ANCHOR_JITTER_SECONDS <= 0:
+        return ENDED_ANCHOR_TTL_SECONDS
+    digest = hashlib.sha256(canonicalize_issue_ref(issue_ref).encode("utf-8")).digest()
+    return ENDED_ANCHOR_TTL_SECONDS + int.from_bytes(digest[:8], "big") % ENDED_ANCHOR_JITTER_SECONDS
+
+
 def _ended_anchor_matches(
     anchor: Any,
     fp: Mapping[str, Any],
@@ -203,7 +214,7 @@ def _ended_anchor_matches(
     host_sessions: Mapping[str, Any] | None,
     now_dt: datetime,
 ) -> bool:
-    """Return True iff `ended_anchor` matches all observable fields, is <24h fresh, and has no live running session."""
+    """Return True iff `ended_anchor` matches all observable fields, is within its per-issue TTL, and has no live running session."""
     if not isinstance(anchor, Mapping):
         return False
     if fp.get("state") != "closed" or "loop:已结束" not in (fp.get("labels") or ()):
@@ -214,7 +225,7 @@ def _ended_anchor_matches(
     for key in _CACHE_FINGERPRINT_FIELDS:
         if anchor.get(key) != fp.get(key):
             return False
-    if not _is_ttl_fresh(anchor.get("verified_at"), ttl_seconds=ENDED_ANCHOR_TTL_SECONDS, now_dt=now_dt):
+    if not _is_ttl_fresh(anchor.get("verified_at"), ttl_seconds=ended_anchor_ttl_seconds(issue_ref), now_dt=now_dt):
         return False
     if isinstance(host_sessions, Mapping):
         return not _has_host_running_session_for_issue(issue_ref, host_sessions)

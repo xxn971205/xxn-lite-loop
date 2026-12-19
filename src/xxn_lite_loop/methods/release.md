@@ -4,5 +4,5 @@
 - 用 `make-pr-easy-to-review` 与 `blast-radius` 整理面向默认分支的审稿指引、核心改动与真实波及面、发布步骤、观测点及可执行的回滚预案。
 - 逐项核对全部前置阶段、测试期望、门禁结果与问题台账均已闭环，不存在未消化的高危变更或过时文档；发现未闭环或阻塞项如实报告，不带病放行。
 - 汇总面向主干合并的清晰五要素材料（目标分支、候选版本、改动范围、检查结果、合并方式）与上线清单，便于人工审阅与确认。
-- 受控代合须在本次确认中写明 `delegate_merge: true`，并在 `.loop-config.json` 的 `repos_config.<目标仓>` 下显式设置 `allow_mainline_merge: true`（默认关闭）。仅在无保护、无必需检查且确实没有 CI 结果时，才可用仓库配置 `allow_no_ci: true` 放行。
+- 受控代合须在本次确认中写明 `delegate_merge: true`，并在生效配置的 `repos_config.<目标仓>` 下显式设置 `allow_mainline_merge: true`（默认关闭）。仅在无保护、无必需检查且确实没有 CI 结果时，才可用仓库配置 `allow_no_ci: true` 放行。真实平台默认读 Loop 主目录的 `.loop-config.json`，FakeForge 离线测试默认读当前目录同名文件。指定 `--config` 或 `LOOP_CONFIG` 时以指定文件为准。
 - 主干合并遇 `behind`（仅落后无冲突）时由搭档/调度执行 `loop merge --mainline --update-branch` 触发正向同步与 CI 重跑，再经 `loop reask` 刷新精确新 head 确认；遇真 `conflict` 严禁盲合，由搭档记问题（`triage: 修`）转入 `3.修` 独立工作树解冲突并保留双亲合回基线，复测后再回阶段 5 重审五要素与重确认。

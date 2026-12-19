@@ -10,6 +10,7 @@ from .config_schema import (
     DEFAULT_CONFIRM,
     DEFAULT_GATES,
     FOLLOW_FIELDS,
+    MODEL_ROLE_GUIDANCE,
     MODEL_ROLE_KEYS,
     PATROL_FIELDS,
     PERSONAL_TOP_LEVEL_KEYS,
@@ -114,12 +115,14 @@ def render_config_template(scope: str = "personal") -> str:
         lines.append("")
 
     if "models" in expected_keys:
-        lines.append("# 按角色与子阶段可选模型（仅个人配置可声明；null 表示沿用宿主当前默认）")
+        lines.append("# 按角色与子阶段可选模型（仅个人配置可声明；未配时按下方规则回退，最终沿用宿主默认）")
         lines.append("# - stage 为阶段会话兜底；intake/planning/delivery/verification/release 按子阶段整槽覆盖 stage")
         lines.append("# - fix/ruling/follow/retro/patrol/scheduler 为独立非阶段角色，绝不回退 stage 或子阶段槽位")
         lines.append("# - 每槽支持 null、单字符串模型名，或非空有序候选池（元素可为字符串或 {model: <模型名>, use: <用途说明>}）")
         lines.append("models:")
         for role_key in MODEL_ROLE_KEYS:
+            guide = MODEL_ROLE_GUIDANCE[role_key]
+            lines.append(f"  # {guide['duty']}｜触发：{guide['trigger']}｜搭配：{guide['pairing_hint']}")
             lines.append(f"  {role_key}: null")
         lines.append("")
 
