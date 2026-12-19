@@ -267,6 +267,7 @@ def cmd_template(args: argparse.Namespace) -> int:
                         text,
                         unit_id=raw_unit_arg,
                         brief_key=raw_brief_arg,
+                        cwd=os.getcwd(), file_path=file_arg,
                     )
                 )
             elif name == "ruling":

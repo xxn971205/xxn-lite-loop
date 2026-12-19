@@ -177,6 +177,67 @@ def _chdir(target: str | Path) -> Iterator[None]:
         os.chdir(prev)
 
 
+class TestOfflineReceiptAndRuling(unittest.TestCase):
+    def test_rendered_payloads_only(self) -> None:
+        from xxn_lite_loop.messages import validate_receipt_markdown, validate_ruling_markdown
+
+        done = {"status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "验证成功"}]}
+        review = {"round": 1, "pass": True, "blocking": 0, "summary": r"C:\Users\demo\private"}
+        problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "repro": "/tmp/trace"}
+        for unit, fields, body in [
+            ("1", {}, "/Users/demo/body"),
+            ("1", {"checks": [{"id": "C1", "ok": True, "evidence": "/home/demo/check"}]}, ""),
+            ("2", {"design": {"body": "更新设计", "origin": "/tmp/draft.md"}}, ""),
+            ("2", {"design": {"body": "/tmp/body"}}, ""),
+            ("3.1", {"reviews": [review]}, ""),
+            ("4", {"problems": [problem], "result": "有问题"}, ""),
+        ]:
+            with self.subTest(unit=unit, fields=fields):
+                md = "---\n" + json.dumps({**done, **fields}, ensure_ascii=False) + "\n---\n" + body
+                self.assertIn("远端零写入", str(validate_receipt_markdown(md, unit_id=unit)))
+        ruling = "---\noutcome: 返工\ninstructions: /tmp/trace\n---\n退回修复"
+        self.assertIn("远端零写入", str(validate_ruling_markdown(ruling)))
+        self.assertEqual(validate_ruling_markdown(ruling.replace("/tmp/trace", "修复\n# /tmp/trace")), [])
+
+    def test_design_file_relative_to_command_cwd(self) -> None:
+        from xxn_lite_loop.messages import validate_receipt_markdown
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            (root / "sub/design.md").write_text("错误位置", encoding="utf-8")
+            md = "---\nstatus: 完成\nchecks: [{id: C1, ok: true, evidence: 已核验}]\ndesign_file: design.md\n---\n说明"
+
+            def validate(text: str) -> list[str]:
+                return validate_receipt_markdown(text, unit_id="2", cwd=tmp, file_path="sub/receipt.md")
+
+            self.assertIn("design.md", str(validate(md)))
+            design = root / "design.md"
+            design.write_text("/tmp/private", encoding="utf-8")
+            self.assertIn("远端零写入", str(validate(md)))
+            design.write_text("洁净的正文", encoding="utf-8")
+            self.assertEqual(validate(md), [])
+            self.assertEqual(validate(md.replace("design.md", design.as_posix())), [])
+
+    def test_failed_check_requires_stage4_problem_and_real_evidence(self) -> None:
+        from xxn_lite_loop.messages import validate_receipt_markdown
+
+        check = {"id": "C1", "ok": False, "evidence": "扫码超时"}
+        problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "超时"}
+        for status in ({"status": "完成"}, {"status": "待确认", "question": "确认修复？",
+                                       "options": ["确认", "再查"], "after_confirm": "完成"}):
+            fields = {**status, "checks": [check], "result": "有问题", "problems": [problem]}
+            def validate(**changes: Any) -> list[str]:
+                md = "---\n" + json.dumps({**fields, **changes}, ensure_ascii=False) + "\n---\n核验"
+                return validate_receipt_markdown(md, unit_id="4")
+
+            self.assertEqual(validate(), [])
+            self.assertIn("待处理", str(validate(problems=[])))
+            self.assertIn("ok=false", str(validate(result="通过", problems=[])))
+            for ev in (" ", "TODO"):
+                self.assertIn("evidence", str(validate(checks=[{**check, "evidence": ev}])))
+
+
 class TestPatternDetectionAndSanitization(unittest.TestCase):
     def test_detects_all_10_required_local_path_patterns(self) -> None:
         samples = [

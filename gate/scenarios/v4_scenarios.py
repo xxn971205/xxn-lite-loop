@@ -805,7 +805,7 @@ def scenario_v4_fast_lane_1(h: Harness) -> None:
     h.forge.set_pr(
         iss, "3.1#1", pr_id=f"{REPO}#31", repo=REPO, head=stage_src_sha,
         head_branch=b31["branch"], base_branch=baseline, state="open",
-        required_ci={"build": "pass", "test": "pass"},
+        required_ci={"build": "pass", "test": "pending"},
         squash=True, squash_commit_sha=stage_landed_sha,
         landed_sha=stage_landed_sha, baseline_tip_sha=stage_landed_sha,
     )

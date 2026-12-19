@@ -97,6 +97,10 @@ def _git(cwd: Path, *args: str) -> str:
 
 def _assert_brief_commands_shell_and_checker_safe(tc: unittest.TestCase, brief_body: str) -> None:
     human = brief_body.split("<!--", 1)[0]
+    for line in human.splitlines():
+        if line.startswith(("5. 交回：", "7. 交回：")) and "--validate" in line:
+            for term in ("Stage A", "rc=1", "零写入", "重交", "rc=3", "rc=4"):
+                tc.assertIn(term, line)
     for cmd in _LOOP_CMD_RE.findall(human):
         tokens = shlex.split(cmd)
         _check_command_keys(tokens, "test_brief_cmd")
@@ -363,6 +367,22 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
             encoding="utf-8",
         )
         resolved_rcpt_cmd = rcpt_cmd_match.group(1).replace("'<认领ID>'", claim_id_2)
+        clean = rcpt_file.read_text(encoding="utf-8")
+        (light_dir / "sub").mkdir()
+        sub_file = light_dir / "sub/回执.md"
+        sub_file.write_text(clean.replace("checks:", "design_file: design.md\nchecks:"), encoding="utf-8")
+        (light_dir / "sub/design.md").write_text("子目录文件不应被使用", encoding="utf-8")
+        before = FakeForge(self.store_path).get_issue(ref_live)
+        for content in (None, "/tmp/trace"):
+            if content:
+                (light_dir / "design.md").write_text(content, encoding="utf-8")
+            for command in (["template", "receipt", "--validate"], ["receipt", "--claim", claim_id_2]):
+                rc, out, err = self._run_cli(
+                    [*command, "--brief", b2["fq_key"], "--file", "sub/回执.md"], cwd=light_dir,
+                )
+                self.assertEqual(rc, 1, (out, err))
+                self.assertIn("远端零写入" if content else "design.md", out + err)
+                self.assertEqual(FakeForge(self.store_path).get_issue(ref_live), before)
         rc_r2, out_r2, err_r2 = self._run_cli([*shlex.split(resolved_rcpt_cmd)[1:], "--json"], cwd=light_dir)
         self.assertEqual(rc_r2, 0, f"{out_r2}\n{err_r2}")
         self.assertEqual(json.loads(out_r2)["status"], "新记")
@@ -391,6 +411,17 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
             encoding="utf-8",
         )
         resolved_rul_cmd = rul_cmd_match.group(1).replace("'<认领ID>'", claim_id_r)
+        clean = rul_file.read_text(encoding="utf-8")
+        rul_file.write_text(clean.replace("请用户拍板", "/home/demo/trace"), encoding="utf-8")
+        before = FakeForge(self.store_path).get_issue(ref_live)
+        for command in (["template", "ruling", "--validate"], ["ruling", "--claim", claim_id_r]):
+            rc, out, err = self._run_cli(
+                [*command, "--brief", br["fq_key"], "--file", "裁决.md"], cwd=ruling_dir,
+            )
+            self.assertEqual(rc, 1, (out, err))
+            self.assertIn("远端零写入", out + err)
+            self.assertEqual(FakeForge(self.store_path).get_issue(ref_live), before)
+        rul_file.write_text(clean, encoding="utf-8")
         rc_rul, out_rul, err_rul = self._run_cli([*shlex.split(resolved_rul_cmd)[1:], "--json"], cwd=ruling_dir)
         self.assertEqual(rc_rul, 0, f"{out_rul}\n{err_rul}")
         self.assertEqual(json.loads(out_rul)["status"], "新记")

@@ -79,13 +79,16 @@ def _prevalidate_pass2_record(
         is_comp = r_status == "完成" or (r_status == "待确认" and parsed.get("after_confirm") == "完成")
         if is_comp:
             r_checks = parsed.get("checks")
+            r_stage = parsed.get("stage") or ""
+            reports_problems = r_stage == "4" and parsed.get("result") == "有问题"
             bad_receipt_err: str | None = None
             if not isinstance(r_checks, list) or not r_checks:
                 bad_receipt_err = "完成/待确认(完成)回执缺少 checks"
-            elif any(not isinstance(c, dict) or c.get("ok") is not True for c in r_checks):
+            elif any(not isinstance(c, dict) or not isinstance(c.get("ok"), bool) for c in r_checks):
+                bad_receipt_err = "回执检查项 ok 必须为布尔值"
+            elif not reports_problems and any(not c["ok"] for c in r_checks):
                 bad_receipt_err = "完成/待确认(完成)回执包含 ok=false 的检查项"
             else:
-                r_stage = parsed.get("stage") or ""
                 r_att = parsed.get("attempt")
                 if r_stage == "4" and parsed.get("result") not in {"通过", "有问题"}:
                     bad_receipt_err = "阶段 4 完成/待确认(完成)回执缺少合法 result"

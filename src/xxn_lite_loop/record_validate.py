@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from .design_validate import ValidationError
+from .design_validate import ValidationError, _is_placeholder
 from .follow import validate_follow_record
 from .follow_state import validate_interval_minutes
 from .paths import (
@@ -200,6 +200,7 @@ def validate_record(
     body: str = "",
     *,
     carry_over_rework: bool = False,
+    require_receipt_evidence: bool = False,
 ) -> dict[str, Any]:
     """Validate a record payload strictly against 5.1 / 5.3 rules."""
     kind = record.get("kind")
@@ -455,14 +456,24 @@ def validate_record(
             if fixes is not None:
                 raise ValidationError("fixes 字段只能在修复批次（3.修-B<k>）回执中填写")
 
-        if status == "完成":
+        if status == "完成" or (status == "待确认" and record.get("after_confirm") == "完成"):
+            mode = "status=完成" if status == "完成" else "status=待确认 且 after_confirm=完成"
             if not checks:
-                raise ValidationError("status=完成 时必须提供 checks 且全部 ok=true")
-            failed = [c["id"] for c in checks if c["ok"] is not True]
-            if failed:
-                raise ValidationError(
-                    f"status=完成 时存在 ok=false 的检查项 {failed}，不能自放行，请改成 status=卡住"
-                )
+                raise ValidationError(f"{mode} 时必须提供 checks")
+            reports_problems = stage == "4" and record.get("result") == "有问题"
+            if reports_problems or require_receipt_evidence:
+                for idx, check in enumerate(checks):
+                    cid = check["id"]
+                    if reports_problems and (not isinstance(cid, str) or not cid.strip()):
+                        raise ValidationError(f"receipt.checks[{idx}].id 必须为非空字符串")
+                    evidence = check["evidence"]
+                    if not isinstance(evidence, str) or _is_placeholder(evidence):
+                        raise ValidationError(f"回执 {cid} 的 evidence 不能为空或占位符：{evidence!r}")
+            failed = [c["id"] for c in checks if not c["ok"]]
+            if failed and not reports_problems:
+                raise ValidationError(f"{mode} 时存在 ok=false 的检查项 {failed}，不能自放行，请改成 status=卡住")
+
+        if status == "完成":
             for forbidden in ("reason", "question", "options", "after_confirm"):
                 if record.get(forbidden):
                     raise ValidationError(f"status=完成 时不能填写 {forbidden}")
@@ -493,13 +504,6 @@ def validate_record(
             if record.get("reason"):
                 raise ValidationError("status=待确认 时不能填写 reason")
             if record.get("after_confirm") == "完成":
-                if not checks:
-                    raise ValidationError("status=待确认 且 after_confirm=完成 时必须提供 checks 且全部 ok=true")
-                failed = [c["id"] for c in checks if c["ok"] is not True]
-                if failed:
-                    raise ValidationError(
-                        f"status=待确认 且 after_confirm=完成 时存在 ok=false 的检查项 {failed}，不能自放行，请改成 status=卡住"
-                    )
                 if stage == "4":
                     if record.get("result") not in {"通过", "有问题"}:
                         raise ValidationError("环境验证（阶段 4）交待确认且 after_confirm=完成 时必须填写 result（通过/有问题）")

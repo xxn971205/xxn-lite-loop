@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import sys
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -2479,6 +2480,9 @@ def _apply_post_stop_claim_release(
     }
 
 
+_STOP_RECHECK_SECONDS = 0.2
+
+
 def cmd_stop(
     args: argparse.Namespace,
     forge: Any,
@@ -2580,11 +2584,17 @@ def cmd_stop(
         if local_brief_key not in refs:
             refs = [local_brief_key] + refs
 
-        hstore.terminate_session(fq_brief)
-        hstore.refresh()
-        host_snap = hstore.query_sessions()
-        session = host_snap.sessions.get(fq_brief) if host_snap.trusted else None
-        if session is not None and session.get("state") == "running":
+        for retry in (False, True):
+            if retry:
+                time.sleep(_STOP_RECHECK_SECONDS)
+            if not retry or getattr(hstore, "supports_termination", True):
+                hstore.terminate_session(fq_brief)
+            hstore.refresh()
+            host_snap = hstore.query_sessions()
+            session = host_snap.sessions.get(fq_brief) if host_snap.trusted else None
+            if session is None or session.get("state") != "running":
+                break
+        else:
             for_tag = f"stop-fail:{issue_ref}:{unit_id}#{attempt}"
             bell_fields = {
                 "key": f"bell:{for_tag}",

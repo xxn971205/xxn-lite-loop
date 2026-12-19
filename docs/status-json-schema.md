@@ -107,6 +107,13 @@ loop status --json --include-ended
 - **`cost_breakdown`（三分账成本）**：与 `loop retro metrics` 共用 `telemetry_metrics.py` 纯核算逻辑。`有效交付` 覆盖阶段 1/2/4/5 首通及交付单元首通有效会话；`审稿返工` 覆盖 `attempt >= 2` 重开会话、`3.修-B*` 修复批次、`裁决:*` 会话及 `round >= 2` 返工归属；`控制面` 汇总 `issue_scope` 归属该需求的 `partner | scheduler | patrol` 管理会话（含 `by_role` 明细）。任一快照字段缺失或非法被剥离时返回 `"未提供"`，绝不阻断状态查询。
 - **`duration_breakdown`（四段耗时拆账）**：`有效施工` 与 `审稿返工` 优先使用去重后的 `active_spans`（`active_seconds`）并保留台账窗口（`ledger_seconds`）；`控制面调度` 对管理会话 `active_spans` 求并集去重得到 `active_seconds`，并与台账调度窗口 `window_seconds` 差集拆出 `silent_idle_seconds` 静默空窗；`外部 CI 与人工等待` 合并人工确认等待与外部 CI 等待区间。
 
+### H6 会话快照的词元口径
+
+每个会话优先采用顶层非负整数 `tokens`。缺少有效总数时，按 `total_tokens = input_tokens + output_tokens` 计算。
+`input_tokens` 已包含缓存读取和写入（`cache_read_tokens`、`cache_write_tokens`），`output_tokens` 已包含推理（`reasoning_tokens`）。这些明细单独展示，不重复相加。
+若生产方分拆统计缓存或推理，或另有总数口径，必须在会话顶层提供非负整数 `tokens`。
+部分会话缺少有效总数时，成本桶的 `total_tokens` 显示“未提供”。复盘的 `cost_efficiency.tokens` 列出已覆盖会话的合计和覆盖率。
+
 ## 输出示例
 
 ```json
