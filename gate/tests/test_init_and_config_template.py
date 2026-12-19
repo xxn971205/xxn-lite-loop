@@ -38,6 +38,7 @@ from xxn_lite_loop.file_locks import file_lock
 from xxn_lite_loop.forge_factory import build_cli_runtime
 from xxn_lite_loop.forge_github import GitHubForge
 from xxn_lite_loop.init_wizard import (
+    _format_init_text,
     parse_git_remote_url,
     run_init,
     sanitize_remote_url,
@@ -185,6 +186,7 @@ class TestLoopInitWizard(unittest.TestCase):
                         items = payload["optional_guidance"]
                         self.assertEqual(bool(items), ready)
                         if ready:
+                            self.assertEqual(payload["needs_answers"], [])
                             self.assertEqual([i["id"] for i in items],
                                              ["personal_preferences", "zero_token_patrol", "guard_hook"])
                             for item in items:
@@ -211,6 +213,11 @@ class TestLoopInitWizard(unittest.TestCase):
             noop = check("--dry-run", ready=True)
             self.assertTrue(noop["registration"]["noop"])
             self.assertTrue(noop["confirm_argv"])
+            repo = Path(tmp) / "repo-ci"
+            self._init_git_repo(repo, remote_url="https://github.com/org/ci.git", with_ci=True)
+            self.assertEqual(check("--dry-run")["needs_answers"], ["mode", "verify_cmd"])
+            confirmed = check("--confirm", ready=True)
+            self.assertIsNone(confirmed["confirm_argv"])
             prefs = home / "preferences.yaml"
             self.assertFalse(prefs.exists())
             prefs.write_text("bad_field: 1\n", encoding="utf-8")
@@ -652,6 +659,9 @@ class TestLoopInitWizard(unittest.TestCase):
                 )
                 self.assertEqual(rc_ok, 0, payload_ok)
                 self.assertTrue(payload_ok["confirmed"])
+                self.assertEqual(payload_ok["needs_answers"], [])
+                self.assertEqual(len(payload_ok["optional_guidance"]), 3)
+                self.assertIn("下一步：直接用一句话说需求；不确定时运行 loop help", _format_init_text(payload_ok))
                 cfg = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
                 self.assertEqual(cfg["repos"], ["team/interactive", "team/web"])
                 self.assertTrue(cfg["repos_config"]["team/interactive"]["allow_no_ci"])

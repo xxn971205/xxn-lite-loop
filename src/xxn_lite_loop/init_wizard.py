@@ -738,6 +738,7 @@ def run_init(
         "planned_config": planned_config,
         "hints_target": str(hints_target) if hints_target else None,
         **final_meta,
+        "needs_answers": [],
         "doctor_ok": True,
         "doctor": doc_report,
         "wrote_files": wrote_files,
