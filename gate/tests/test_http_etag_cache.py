@@ -11,7 +11,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Sequence
@@ -25,7 +27,7 @@ if str(SRC_DIR) not in sys.path:
 from xxn_lite_loop.commands_query import cmd_next, cmd_status  # noqa: E402
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
-from xxn_lite_loop.forge_http import CliHttpClient  # noqa: E402
+from xxn_lite_loop.forge_http import CliHttpClient, run_readonly_bounded  # noqa: E402
 from xxn_lite_loop.http_etag_cache import (  # noqa: E402
     build_etag_cache_key,
     canonicalize_full_url,
@@ -321,7 +323,161 @@ class _MockGitHubEtagServer:
 
 
 class TestHttpEtagCache(unittest.TestCase):
-    def test_te1_three_readonly_entries_byte_identical_and_dry_run_zero_disk_writes(self) -> None:
+    def test_reader_during_queued_refresh_handoff(self):
+        key = ("github", "github.com", "user", "url")
+        for result in (mock.sentinel.fresh, None):
+            with self.subTest(result=result), readonly_etag_cache_scope(persist_writes=False) as scope:
+                _, first = scope.acquire_get(key, False, 5)
+                queued = threading.Event()
+                resume = threading.Event()
+                wait = threading.Event.wait
+
+                def pause_refresh(timeout):
+                    queued.set()
+                    return wait(first, timeout) and wait(resume, timeout)
+
+                def refresh():
+                    _, owner = scope.acquire_get(key, True, 5)
+                    scope.finish_get(key, owner, result)
+
+                def reader_wait(event, timeout):
+                    resume.set()
+                    return wait(event, timeout)
+
+                with ThreadPoolExecutor(1) as pool, mock.patch.object(first, "wait", pause_refresh):
+                    worker = pool.submit(refresh)
+                    try:
+                        self.assertTrue(queued.wait(5))
+                        scope.finish_get(key, first, mock.sentinel.pending)
+                        with mock.patch.object(threading.Event, "wait", reader_wait):
+                            hit, retry = scope.acquire_get(key, False, 5)
+                    finally:
+                        resume.set()
+                    worker.result()
+
+                self.assertIs(hit, result)
+                if result is None:
+                    self.assertIsNotNone(retry)
+                    self.assertEqual(scope.acquire_get(key, False, 0), (None, None))
+                    scope.finish_get(key, retry, mock.sentinel.fresh)
+                self.assertEqual(scope.acquire_get(key, False, 0), (mock.sentinel.fresh, None))
+
+    def test_timed_out_refresh_leaves_original_owner_in_charge(self):
+        key = ("github", "github.com", "user", "url")
+        with readonly_etag_cache_scope(persist_writes=False) as scope:
+            _, owner = scope.acquire_get(key, False, 1)
+            self.assertEqual(scope.acquire_get(key, True, 0), (None, None))
+            scope.finish_get(key, owner, mock.sentinel.original)
+            self.assertEqual(scope.acquire_get(key, False, 0), (mock.sentinel.original, None))
+
+    def test_failed_leader_waiter_rechecks_retry_and_timeout_preserves_owner(self):
+        key = ("github", "github.com", "user", "url")
+        with readonly_etag_cache_scope(persist_writes=False) as scope:
+            _, first = scope.acquire_get(key, False, 1)
+            success = mock.sentinel.success
+
+            def another_waiter_retries(timeout):
+                scope.finish_get(key, first, None)
+                _, retry = scope.acquire_get(key, False, 1)
+                self.assertEqual(scope.acquire_get(key, False, 0), (None, None))
+                retry.wait = mock.Mock(side_effect=lambda remaining: finish_retry(retry))
+                return True
+
+            def finish_retry(retry):
+                scope.finish_get(key, retry, success)
+                return True
+
+            with mock.patch.object(first, "wait", side_effect=another_waiter_retries):
+                self.assertEqual(scope.acquire_get(key, False, 1), (success, None))
+            self.assertEqual(scope.acquire_get(key, False, 1), (success, None))
+
+    def test_timeout_fetches_independently_without_replacing_leader(self):
+        calls = []
+
+        def runner(cmd, **kwargs):
+            index = len(calls)
+            calls.append(cmd)
+            if index == 0:
+                other = client.request("GET", "user", timeout=0.001)
+                self.assertEqual(other.body_json, {"index": 1})
+            return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/1.1 200 OK", {"index": index}), b"")
+
+        client = CliHttpClient("github", "github.com", pinned_token="demo", runner=runner)
+        with readonly_etag_cache_scope(persist_writes=False):
+            self.assertEqual(client.get_json("user"), {"index": 0})
+            self.assertEqual(client.get_json("user"), {"index": 0})
+            self.assertEqual(len(calls), 2)
+
+    def test_queued_refresh_hides_prior_value_even_if_refresh_fails(self):
+        key = ("github", "github.com", "user", "url")
+        with readonly_etag_cache_scope(persist_writes=False) as scope:
+            _, first = scope.acquire_get(key, False, 1)
+
+            def complete_initial_read(timeout):
+                scope.finish_get(key, first, mock.sentinel.pending)
+                return True
+
+            with mock.patch.object(first, "wait", side_effect=complete_initial_read):
+                _, refresh = scope.acquire_get(key, True, 1)
+            self.assertEqual(scope.acquire_get(key, False, 0), (None, None))
+            scope.finish_get(key, refresh, None)
+            self.assertIsNone(scope.acquire_get(key, False, 1)[0])
+
+    def test_single_flight_isolated_objects_without_repo_or_etag(self):
+        calls = []
+
+        def runner(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/1.1 200 OK", {"a": [1]}), b"")
+
+        client = CliHttpClient("github", "github.com", pinned_token="demo", runner=runner)
+        with readonly_etag_cache_scope(persist_writes=False) as scope:
+            results = run_readonly_bounded(range(8), lambda _: client.get_json("user"))
+            results[0]["a"].append(2)
+            self.assertEqual(results[1:], [{"a": [1]}] * 7)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(scope.dedup_hits, 7)
+            client.request("POST", "graphql", readonly_request=True)
+            self.assertEqual(client.get_json("user"), {"a": [1]})
+            self.assertEqual(len(calls), 2)
+            client.request("POST", "issues")
+            client.get_json("user")
+            self.assertEqual(len(calls), 4)
+
+    def test_transport_path_isolation_and_refresh(self):
+        calls = []
+
+        def runner(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/1.1 200 OK", {"id": 1},
+                                                                  headers={"ETag": '"one"'}), b"")
+
+        forge = GitHubForge(owner="alice", pinned_token="demo", runner=runner)
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            target = base / "target"
+            target.mkdir()
+            for part in ("missing", "", "cache", "cache/http-etag"):
+                home = base / str(len(calls))
+                if part != "missing":
+                    link = home / part
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        link.symlink_to(target, target_is_directory=True)
+                    except OSError:
+                        self.skipTest("directory symlink unavailable")
+                with readonly_etag_cache_scope(loop_home=home, reject_linked_home=True):
+                    before = len(calls)
+                    forge._client.get_json("repos/team/api/issues/1")
+                    forge._client.get_json("repos/team/api/issues/1")
+                    forge.refresh()
+                    forge._client.get_json("repos/team/api/issues/1")
+                    self.assertEqual(len(calls), before + 2)
+                self.assertFalse(list(target.iterdir()))
+                if part == "missing":
+                    self.assertFalse(home.exists())
+
+    def test_te1_three_readonly_entries_byte_identical_and_dry_run_only_transport_writes(self) -> None:
         repo = "acme/demo"
         owner = "alice"
         token = "ghp_secret_etag_token_te1_value"
@@ -424,21 +580,17 @@ class TestHttpEtagCache(unittest.TestCase):
                 self.assertEqual(next_warm, next_fresh)
                 self.assertEqual(status_warm, status_fresh)
 
-                # 3) `loop patrol --dry-run` MUST reuse on-disk cache via 304 AND perform ZERO disk writes/deletes!
-                # Also plant a corrupted cache file + change comments ETag mid-way to verify zero disk unlink/write.
-                corrupt_file = home / "cache" / "http-etag" / "corrupt-sentinel.json"
-                corrupt_file.write_text("{not-valid-json", encoding="utf-8")
-                before_snap = _dir_snapshot(home)
-                hits_before_patrol = server.http_304_count
-                patrol_warm = _run_patrol_dry_run()
-                self.assertGreater(server.http_304_count, hits_before_patrol)
-                after_snap = _dir_snapshot(home)
-                self.assertEqual(after_snap, before_snap, "loop patrol --dry-run must perform ZERO disk writes/deletes")
+                def business_files():
+                    return {k: v for k, v in _dir_snapshot(home).items() if ":cache/" not in k and k != "DIR:cache"}
 
-                # Even when remote ETag rotates during patrol --dry-run, disk MUST stay untouched!
+                before = business_files()
                 server.comments_etag = '"etag-comments-v2"'
                 patrol_after_rotate = _run_patrol_dry_run()
-                self.assertEqual(_dir_snapshot(home), before_snap, "patrol --dry-run must keep ETag updates in memory only")
+                self.assertTrue(any(b"etag-comments-v2" in f.read_bytes() for f in (home / "cache/http-etag").glob("*.json")))
+                hits = server.http_304_count
+                patrol_warm = _run_patrol_dry_run()
+                self.assertGreater(server.http_304_count, hits)
+                self.assertEqual(business_files(), before)
                 self.assertEqual(json.loads(patrol_warm)["dry_run"], True)
                 self.assertEqual(json.loads(patrol_after_rotate)["dry_run"], True)
 
@@ -485,6 +637,7 @@ class TestHttpEtagCache(unittest.TestCase):
             home.mkdir()
             with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
                 first = client.paginate_list(f"projects/{repo.replace('/', '%2F')}/issues/1/notes?per_page=2")
+            with readonly_etag_cache_scope(loop_home=home):
                 second = client.paginate_list(f"projects/{repo.replace('/', '%2F')}/issues/1/notes?per_page=2")
             self.assertEqual(first, [{"id": 1}, {"id": 2}, {"id": 3}])
             self.assertEqual(second, first)
@@ -538,11 +691,13 @@ class TestHttpEtagCache(unittest.TestCase):
                 r1 = client.paginate_list(ep1)
                 self.assertEqual([x["id"] for x in r1], [1, 2, 3])
                 page2_added["flag"] = True
+            with readonly_etag_cache_scope(loop_home=home):
                 r2 = client.paginate_list(ep1)
                 self.assertEqual([x["id"] for x in r2], [1, 2, 3, 4])
                 # On r2, page 1 was a full terminal page (3 >= 3, no Link) -> MUST have skipped If-None-Match!
                 self.assertIsNone(seen_inm[1][1])
                 # On r3, page 1 now has Link rel="next" and page 2 has 1 < 3 -> BOTH may send If-None-Match!
+            with readonly_etag_cache_scope(loop_home=home):
                 r3 = client.paginate_list(ep1)
                 self.assertEqual([x["id"] for x in r3], [1, 2, 3, 4])
                 self.assertEqual(seen_inm[3][1], '"p1-v1"')
@@ -585,6 +740,7 @@ class TestHttpEtagCache(unittest.TestCase):
 
             with readonly_etag_cache_scope(loop_home=home, persist_writes=True):
                 self.assertEqual(client_a.get_json(ep), {"v": 1})
+            with readonly_etag_cache_scope(loop_home=home):
                 self.assertEqual(client_a.get_json(ep), {"v": 1})
                 self.assertEqual(calls[-1]["inm"], '"v1"')
 
@@ -603,13 +759,17 @@ class TestHttpEtagCache(unittest.TestCase):
                     self.assertNotIn(tok_b, txt)
 
                 # Rotate ETag to v2 -> updates cache; then drop ETag -> evicts cache!
+            with readonly_etag_cache_scope(loop_home=home):
                 mode["etag"], mode["val"] = '"v2"', 2
                 self.assertEqual(client_a.get_json(ep), {"v": 2})
+            with readonly_etag_cache_scope(loop_home=home):
                 self.assertEqual(client_a.get_json(ep), {"v": 2})
                 self.assertEqual(calls[-1]["inm"], '"v2"')
 
+            with readonly_etag_cache_scope(loop_home=home):
                 mode["etag"], mode["val"] = "", 3
                 self.assertEqual(client_a.get_json(ep), {"v": 3})
+            with readonly_etag_cache_scope(loop_home=home):
                 self.assertEqual(client_a.get_json(ep), {"v": 3})
                 self.assertIsNone(calls[-1]["inm"], "200 without ETag must evict old cached ETag")
 
@@ -694,6 +854,7 @@ class TestHttpEtagCache(unittest.TestCase):
                 self.assertEqual([x["id"] for x in first], [1, 2, 3])
                 shrunk["flag"] = True
                 calls.clear()
+            with readonly_etag_cache_scope(loop_home=home):
                 second = client.paginate_list(ep1)
                 self.assertEqual([x["id"] for x in second], [1])
                 # Attempt 1: cached p1 (304) -> p2 empty -> mismatch -> evicted -> 1 fresh uncached GET p1
@@ -896,7 +1057,7 @@ class TestHttpEtagCache(unittest.TestCase):
                 for cf in cache_files:
                     cf.write_bytes(b"\xff\xfe\x00invalid-utf8")
 
-                # 1) patrol --dry-run must recover cleanly AND keep disk bytes untouched (zero write/delete)
+                # 1) patrol --dry-run must recover cleanly and repair transport entries
                 server.calls.clear()
                 prev_cwd = os.getcwd()
                 os.chdir(home / "roles" / "巡检")
@@ -911,7 +1072,8 @@ class TestHttpEtagCache(unittest.TestCase):
                 self.assertEqual(rc_p, 0)
                 self.assertGreaterEqual(len(server.calls), 2)
                 for cf in cache_files:
-                    self.assertEqual(cf.read_bytes(), b"\xff\xfe\x00invalid-utf8")
+                    self.assertIsInstance(json.loads(cf.read_bytes()), dict)
+                    cf.write_bytes(b"\xff\xfe")
 
                 # 2) status and next must evict/heal corrupt UTF-8 cache and succeed
                 server.calls.clear()

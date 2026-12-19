@@ -199,6 +199,7 @@ class TestOnboardingDocsContract(unittest.TestCase):
             ("SKILL.md", SKILL_PATH),
             ("docs/try-it.md", TRY_IT_PATH),
             ("src/xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", HELP_SKILL_PATH),
+            ("xxn-lite-loop-retro/SKILL.md", HELP_SKILL_PATH.parents[1] / "xxn-lite-loop-retro/SKILL.md"),
         )
         for label, path in targets:
             with self.subTest(doc=label):

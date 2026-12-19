@@ -483,6 +483,7 @@ class TestReceiptResumeD4A(unittest.TestCase):
 
         # Mid-interruption stop trigger (patrol 上下文过长) -> aborts rc=4, 0 terminal receipt
         self.forge.reload()
+        (self.home / "preferences.yaml").write_text("patrol:\n  unit_context_pct: 70\n", encoding="utf-8")
         self.forge.set_session(binfo["fq_key"], state="running", context_pct=90, turns=25)
         rc_pat, out_pat, err_pat = self._run_cli(["patrol", "--issue", ref], cwd=self.home / "roles" / "巡检")
         self.assertEqual(rc_pat, 0, err_pat)

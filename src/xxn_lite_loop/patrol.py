@@ -401,7 +401,7 @@ def cmd_patrol(
             args, forge, config, cwd=cwd, wl_store=wl_store, hstore=hstore, dry_run=dry_run
         )
 
-    with (readonly_etag_cache_scope(persist_writes=False) if dry_run else contextlib.nullcontext()):
+    with (readonly_etag_cache_scope(persist_writes=True, reject_linked_home=True) if dry_run else contextlib.nullcontext()):
         return _cmd_patrol_scan(args, forge, config, cwd=cwd, owner=owner, dry_run=dry_run, hstore=hstore, wl_store=wl_store)
 
 
@@ -844,7 +844,7 @@ def _cmd_patrol_scan(
                     folded = fold_issue(iss, owner, exclude_comment_ids=exclude_cids or None)
 
         grace_sec = grace_by_issue.get(folded.ref, grace_by_issue.get(issue_ref, 120))
-        ctx_threshold = thresholds["context_pct"]
+        ctx_threshold = thresholds["unit_context_pct"]
         max_turns = thresholds["max_turns"]
         stale_sec = thresholds["stale_minutes"] * 60
 
@@ -972,7 +972,7 @@ def _cmd_patrol_scan(
                 else:
                     ctx_pct = int(sess.get("context_pct") or 0)
                     turns = int(sess.get("turns") or 0)
-                    if ctx_pct >= ctx_threshold and "上下文过长" not in existing_findings:
+                    if ctx_threshold is not None and ctx_pct >= ctx_threshold and "上下文过长" not in existing_findings:
                         _emit_session_finding(
                             unit_id, att.attempt, "上下文过长", bkey,
                             {"context_pct": ctx_pct, "turns": turns},

@@ -169,6 +169,7 @@ def _seed_unit_brief(
     )
     if mark_late_patrol:
         fq_b = f"{ref}:{bkey}"
+        (home / "preferences.yaml").write_text("patrol:\n  unit_context_pct: 70\n", encoding="utf-8")
         forge.set_session(fq_b, state="running", context_pct=92, turns=30)
         rc_p, out_p, err_p = _run_cli(
             home / "roles" / "巡检",
@@ -183,6 +184,27 @@ def _seed_unit_brief(
 
 
 class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
+    def test_placeholder_evidence_rejected_before_write(self):
+        for unit, late in (("3.1", False), ("3.1", True), ("4", False)):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                forge, _, store, cfg, ref, brief, wd = _seed_unit_brief(root, unit_id=unit, mark_late_patrol=late)
+                before = forge.get_issue(ref)["comments"]
+                md = _receipt_md(unit_id=unit, reviews=None if unit == "4" else [
+                    {"round": 1, "pass": True, "blocking": 0, "summary": "ok"}])
+                if unit == "4":
+                    md = md.replace("checks:", "result: 通过\nchecks:")
+                for value in ("- TODO", "TBD", "待补充", ""):
+                    file = wd / "bad.md"
+                    file.write_text(md.replace("pytest 12 passed", value), encoding="utf-8")
+                    for prefix in (["template", "receipt", "--validate"], ["receipt"]):
+                        rc, out, err = _run_cli(wd, store, cfg, [*prefix, "--brief", brief, "--file", str(file)],
+                                                env_home=str(root / "home"))
+                        self.assertEqual(rc, 1, (unit, late, value, out, err))
+                        self.assertIn("evidence", out + err)
+                forge.reload()
+                self.assertEqual(forge.get_issue(ref)["comments"], before)
+
     def test_te4_cases_1_2_4_5_6_offline_and_online_parity(self) -> None:
         pass_rev = {"round": 1, "pass": True, "blocking": 0, "summary": "非作者独立实证验收通过"}
         fail_rev = {

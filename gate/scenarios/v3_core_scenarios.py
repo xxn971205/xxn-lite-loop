@@ -1315,6 +1315,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
             h.forge.update_issue(iss_bs, state="closed")
         else:
             h.forge.reload()
+            h.set_preferences(patrol={"unit_context_pct": 70})
             h.forge.set_session(b_bs["fq_key"], state="running", context_pct=88, turns=22)
             assert any(f.get("finding") == "上下文过长" for f in h.patrol(iss_bs)["findings"])
 
@@ -1373,6 +1374,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
 
         if trigger_kind == "patrol":
             h.forge.reload()
+            h.set_preferences(patrol={"unit_context_pct": 70})
             h.forge.set_session(b_s["fq_key"], state="running", context_pct=88, turns=25)
             pat_s = h.patrol(iss_s)
             assert any(f.get("finding") == "上下文过长" for f in pat_s["findings"]), pat_s
@@ -1405,6 +1407,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
     # R5-H4 late delivery regression (0 partials -> late=True, rc=0)
     iss_h4, b_h4 = _open_b3_stage31(h, "V3-B3-2-R5H4迟到回执回归", with_stage4=False)
     h.forge.reload()
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.forge.set_session(b_h4["fq_key"], state="running", context_pct=90, turns=30)
     assert any(f.get("finding") == "上下文过长" for f in h.patrol(iss_h4)["findings"])
     rcpt_h4 = h.write_md("b3_2_h4_rcpt", _receipt_with_reviews_md(reviews=2))

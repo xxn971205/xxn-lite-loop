@@ -54,7 +54,7 @@ loop-install --upgrade
 
 - `--dry-run`：仅预览安装或升级动作，不写入任何文件。
 - `--target <目录>`：指定技能安装根目录（可重复传入；默认 `~/.agents/skills`，也可通过环境变量 `XXN_LOOP_SKILL_ROOTS` 指定多个目录）。
-- `--with-helper-skills`：除默认注册 `xxn-lite-loop` 与 `xxn-lite-loop-help` 外，额外注册 22 个随包辅助技能（目标目录已有同名技能时自动跳过，绝不覆盖）。
+- `--with-helper-skills`：除默认注册主技能 `xxn-lite-loop` 及两个原生技能 `xxn-lite-loop-help`、`xxn-lite-loop-retro` 外，额外注册 22 个随包辅助技能（目标目录已有同名技能时自动跳过，绝不覆盖）。
 - `XXN_LOOP_NO_UPDATE_CHECK=1`：禁用 `loop-install --check` 与 `loop-install --changelog` 的联网检查（`--changelog` 自动回退读取随包 `CHANGELOG.md`）。
 
 ### 离线安装兜底（本地 wheel 或完整源码目录）
@@ -119,7 +119,7 @@ loop next --json
 - **双平台原生适配**：支持 GitHub（`gh`）与 GitLab（`glab`，含自建 GitLab 14.x+），零个人配置冷启动时自动从 `git remote get-url origin` 与当前登录账号解析上下文。详见 [docs/forge-adapters.md](docs/forge-adapters.md)。
 - **三档流程控制**：支持**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。
 - **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
-- **可覆盖的默认方法论与只读向导**：随包提供 10 份纯英文文件名的默认方法论（`common.md`、`intake.md`、`planning.md`、`delivery.md`、`fix.md`、`verification.md`、`release.md`、`retro.md`、`ruling.md`、`follow.md`，正文中文）及只读求助技能 `xxn-lite-loop-help`。
+- **可覆盖的默认方法论与只读向导**：随包提供 13 份纯英文文件名的默认方法论（`common.md`、`intake.md`、`planning.md`、`delivery.md`、`fix.md`、`verification.md`、`release.md`、`retro.md`、`ruling.md`、`follow.md`、`partner.md`、`scheduler.md`、`patrol.md`，正文中文）及只读求助技能 `xxn-lite-loop-help`。
 
 ## 文档导航
 

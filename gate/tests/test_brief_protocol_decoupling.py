@@ -483,13 +483,13 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         self.assertEqual(rc_r31, 0, f"{out_r31}\n{err_r31}")
         self.assertEqual(json.loads(out_r31)["status"], "新记")
 
-    def test_te2_bundled_methods_static_gates_line_limits_and_23_skill_closure(self) -> None:
+    def test_te2_bundled_methods_static_gates_line_limits_and_24_skill_closure(self) -> None:
         report = validate_bundled_skills_and_methods(require_native=True)
         self.assertTrue(report.ok, f"Unexpected errors: {report.errors}")
         self.assertEqual(report.errors, ())
         self.assertEqual(report.checked_methods, EXPECTED_METHOD_FILES)
         self.assertEqual(report.checked_skills, ALL_BUNDLED_SKILLS)
-        self.assertEqual(len(ALL_BUNDLED_SKILLS), 23)
+        self.assertEqual(len(ALL_BUNDLED_SKILLS), 24)
 
         referenced: set[str] = set()
         for fname in EXPECTED_METHOD_FILES:

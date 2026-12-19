@@ -1288,6 +1288,7 @@ def scenario_r4_task1_patrol_host_crash(h: Harness) -> None:
     # 2) Opens 3.1#2 -> context_pct=78 -> loop patrol records 上下文过长 -> loop stop -> opens 3.1#3 (resets consecutive lost streak!)
     b2 = h.execute_action(h.next(iss)["actions"][0])
     assert b2["key"] == "brief:3.1#2", b2
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.set_host_session(b2["fq_key"], context_pct=78)
     p2 = h.patrol(iss)
     assert any(r["finding"] == "上下文过长" and r["target"] == "brief:3.1#2" for r in p2["findings"]), p2
@@ -1318,6 +1319,7 @@ def scenario_r4_task1_stop_fail_escalation(h: Harness) -> None:
     """R4-Task1-stop-fail-escalation: H9 结束失败→不记 stopped、记 bell:stop-fail 敲搭档→I8/A4 拦住续跑与结单→搭档处理宿主并 void 后恢复"""
     # Part A: Handover + I8 blocking on stop_fail
     iss, b32 = _open_stage32(h, "R4-Task1-结束失败升级与恢复", retro=False)
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.set_host_session(b32["fq_key"], stop_fail=True, context_pct=86)
     h.patrol(iss)
 
@@ -1414,6 +1416,7 @@ def scenario_r4_task1_no_self_stop_or_late_write(h: Harness) -> None:
     h.cli("stop", "--action", f"stop:{iss}:2#1", cwd_role=ROLE_PATROL, expect_ok=False)
 
     # 2) Stop 2#1 -> post-stopped `loop design` / `loop record design` / `loop receipt` all rejected!
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.set_host_session(b2["fq_key"], context_pct=85)
     h.patrol(iss)
     assert h.execute_action(h.next(iss)["actions"][0])["stopped"] is True
@@ -1430,6 +1433,7 @@ def scenario_r4_task1_no_self_stop_or_late_write(h: Harness) -> None:
     b31_fq = f"{iss}:brief:3.1#1"
 
     # 3) Stop 3.1#1 -> post-stopped `loop record review` / `loop receipt` rejected!
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.set_host_session(b31_fq, context_pct=85)
     h.patrol(iss)
     assert h.execute_action(h.next(iss)["actions"][0])["stopped"] is True
@@ -1447,6 +1451,7 @@ def scenario_r4_task1_no_self_stop_or_late_write(h: Harness) -> None:
     assert bf1["key"] == "brief:跟进#1", bf1
 
     # 4) Stop 4#1 -> post-stopped `loop problem` / `loop receipt` rejected!
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.set_host_session(b4["fq_key"], context_pct=85)
     h.patrol(iss)
     assert h.execute_action(h.next(iss)["actions"][0])["stopped"] is True
@@ -1463,6 +1468,7 @@ def scenario_r4_task1_no_self_stop_or_late_write(h: Harness) -> None:
     iss2, b4_s = _open_stage4(h, "R4-Task1-裁决停后拒写", retro=False)
     h.submit_receipt(b4_s["fq_key"], _receipt_stuck_md("卡住"), workdir=b4_s["workdir"])
     rb = h.execute_action(h.next(iss2)["actions"][0])
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.set_host_session(rb["fq_key"], context_pct=85)
     h.patrol(iss2)
     assert h.execute_action(h.next(iss2)["actions"][0])["stopped"] is True

@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SKILL_NAME="xxn-lite-loop"
 HELP_SKILL_NAME="xxn-lite-loop-help"
+RETRO_SKILL_NAME="xxn-lite-loop-retro"
 LEGACY_LOOP_HELP_SHA256="187e417108e7c7f2bb02c683216b448947dae8c615d35d413db5a91965299989"
 DRY_RUN=0
 WITH_HELPER_SKILLS=0
@@ -130,19 +131,20 @@ expand_tilde() {
   esac
 }
 
-install_xxn_lite_loop_help_skill() {
+install_native_skill() {
   local root_dir="$1"
-  local src="$BUNDLED_SKILLS_DIR/$HELP_SKILL_NAME"
-  local dest="$root_dir/$HELP_SKILL_NAME"
+  local name="$2"
+  local src="$BUNDLED_SKILLS_DIR/$name"
+  local dest="$root_dir/$name"
   if [ ! -f "$src/SKILL.md" ]; then
     return 1
   fi
   if [ -L "$dest" ]; then
-    echo "WARNING: 目标向导技能目录是符号链接，未覆盖: $dest" >&2
+    echo "WARNING: 目标原生技能目录是符号链接，未覆盖: $dest" >&2
     return 1
   fi
   if [ -e "$dest" ] && [ ! -d "$dest" ]; then
-    echo "WARNING: 目标向导技能路径不是目录，未覆盖: $dest" >&2
+    echo "WARNING: 目标原生技能路径不是目录，未覆盖: $dest" >&2
     return 1
   fi
   if ([ -e "$dest" ] && [ "$src" -ef "$dest" ]) || [ -e "$dest/.git" ] || [ -L "$dest/.git" ]; then
@@ -150,28 +152,28 @@ install_xxn_lite_loop_help_skill() {
     return 1
   fi
   if [ -L "$dest/SKILL.md" ] || ([ -e "$dest/SKILL.md" ] && [ ! -f "$dest/SKILL.md" ]); then
-    echo "WARNING: 目标向导技能文件是符号链接或非常规文件，未覆盖: $dest/SKILL.md" >&2
+    echo "WARNING: 目标原生技能文件是符号链接或非常规文件，未覆盖: $dest/SKILL.md" >&2
     return 1
   fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    echo "[dry-run] 将注册默认向导技能 $HELP_SKILL_NAME -> $dest"
+    echo "[dry-run] 将注册默认原生技能 $name -> $dest"
     return 0
   fi
   if ! mkdir -p "$dest" 2>/dev/null; then
-    echo "WARNING: 无法创建默认向导技能目录，已跳过该根目录: $dest" >&2
+    echo "WARNING: 无法创建默认原生技能目录，已跳过该根目录: $dest" >&2
     return 1
   fi
   local tmp_skill
   if ! tmp_skill="$(mktemp "$dest/.SKILL.md.tmp.XXXXXX" 2>/dev/null)"; then
-    echo "WARNING: 写入默认向导技能失败，已跳过该根目录: $dest" >&2
+    echo "WARNING: 写入默认原生技能失败，已跳过该根目录: $dest" >&2
     return 1
   fi
   if cp "$src/SKILL.md" "$tmp_skill" && chmod 0644 "$tmp_skill" && mv -f "$tmp_skill" "$dest/SKILL.md"; then
-    echo "✅ 已注册 $HELP_SKILL_NAME -> $dest"
+    echo "✅ 已注册 $name -> $dest"
     return 0
   fi
   rm -f "$tmp_skill" 2>/dev/null || true
-  echo "WARNING: 写入默认向导技能失败，已跳过该根目录: $dest" >&2
+  echo "WARNING: 写入默认原生技能失败，已跳过该根目录: $dest" >&2
   return 1
 }
 
@@ -271,7 +273,7 @@ install_helper_skills() {
     [ -f "$src/SKILL.md" ] || continue
     local name
     name="$(basename "$src")"
-    if [ "$name" = "$HELP_SKILL_NAME" ]; then
+    if [ "$name" = "$HELP_SKILL_NAME" ] || [ "$name" = "$RETRO_SKILL_NAME" ]; then
       continue
     fi
     local dest="$root_dir/$name"
@@ -329,7 +331,8 @@ check_legacy_guard_hook_conflicts() (
 
 for root_dir in "${SKILL_ROOTS[@]}"; do
   install_main_skill "$root_dir"
-  if install_xxn_lite_loop_help_skill "$root_dir"; then
+  install_native_skill "$root_dir" "$RETRO_SKILL_NAME" || true
+  if install_native_skill "$root_dir" "$HELP_SKILL_NAME"; then
     cleanup_legacy_loop_help_skill "$root_dir"
   fi
   if [ "$WITH_HELPER_SKILLS" -eq 1 ]; then

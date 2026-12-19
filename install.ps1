@@ -50,6 +50,7 @@ $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $ResolvedScriptDir = (Resolve-Path -LiteralPath $ScriptDir).Path
 $SkillName = "xxn-lite-loop"
 $HelpSkillName = "xxn-lite-loop-help"
+$RetroSkillName = "xxn-lite-loop-retro"
 $LegacyLoopHelpSha256 = "187e417108e7c7f2bb02c683216b448947dae8c615d35d413db5a91965299989"
 $BundledSkillsDir = Join-Path $ResolvedScriptDir "src\xxn_lite_loop\skills"
 
@@ -219,22 +220,22 @@ function Get-LfNormalizedSha256([string]$FilePath) {
 
 $Script:LastHelpSkillRegistered = $false
 
-function Install-XxnLiteLoopHelpSkill([string]$RootDir) {
+function Install-NativeSkill([string]$RootDir, [string]$Name) {
     $Script:LastHelpSkillRegistered = $false
-    $Src = Join-Path $BundledSkillsDir $HelpSkillName
+    $Src = Join-Path $BundledSkillsDir $Name
     $SrcSkill = Join-Path $Src "SKILL.md"
     if (-not (Test-Path -LiteralPath $SrcSkill -PathType Leaf)) {
         return
     }
-    $Dest = Join-Path $RootDir $HelpSkillName
+    $Dest = Join-Path $RootDir $Name
     $DestItem = Get-Item -LiteralPath $Dest -Force -ErrorAction SilentlyContinue
     if ($null -ne $DestItem) {
         if (Test-IsReparsePoint $DestItem) {
-            [Console]::Error.WriteLine("WARNING: 目标向导技能目录是符号链接，未覆盖: $Dest")
+            [Console]::Error.WriteLine("WARNING: 目标原生技能目录是符号链接，未覆盖: $Dest")
             return
         }
         if (-not $DestItem.PSIsContainer) {
-            [Console]::Error.WriteLine("WARNING: 目标向导技能路径不是目录，未覆盖: $Dest")
+            [Console]::Error.WriteLine("WARNING: 目标原生技能路径不是目录，未覆盖: $Dest")
             return
         }
     }
@@ -247,13 +248,13 @@ function Install-XxnLiteLoopHelpSkill([string]$RootDir) {
     $DestSkillItem = Get-Item -LiteralPath $DestSkill -Force -ErrorAction SilentlyContinue
     if ($null -ne $DestSkillItem) {
         if ((Test-IsReparsePoint $DestSkillItem) -or $DestSkillItem.PSIsContainer) {
-            [Console]::Error.WriteLine("WARNING: 目标向导技能文件是符号链接或非常规文件，未覆盖: $DestSkill")
+            [Console]::Error.WriteLine("WARNING: 目标原生技能文件是符号链接或非常规文件，未覆盖: $DestSkill")
             return
         }
     }
     if ($DryRun) {
         $Script:LastHelpSkillRegistered = $true
-        Write-Output "[dry-run] 将注册默认向导技能 $HelpSkillName -> $Dest"
+        Write-Output "[dry-run] 将注册默认原生技能 $Name -> $Dest"
         return
     }
     $TmpSkill = $null
@@ -272,11 +273,11 @@ function Install-XxnLiteLoopHelpSkill([string]$RootDir) {
         if ($TmpSkill -and (Test-Path -LiteralPath $TmpSkill)) {
             Remove-Item -LiteralPath $TmpSkill -Force -ErrorAction SilentlyContinue
         }
-        [Console]::Error.WriteLine("WARNING: 写入默认向导技能失败，已跳过该根目录: $Dest")
+        [Console]::Error.WriteLine("WARNING: 写入默认原生技能失败，已跳过该根目录: $Dest")
         return
     }
     $Script:LastHelpSkillRegistered = $true
-    Write-Output "已注册 $HelpSkillName -> $Dest"
+    Write-Output "已注册 $Name -> $Dest"
 }
 
 function Remove-LegacyLoopHelpSkill([string]$RootDir) {
@@ -351,7 +352,7 @@ function Install-HelperSkills([string]$RootDir) {
         return
     }
     foreach ($Child in Get-ChildItem -LiteralPath $BundledSkillsDir -Directory) {
-        if ($Child.Name -eq $HelpSkillName) {
+        if ($Child.Name -in @($HelpSkillName, $RetroSkillName)) {
             continue
         }
         if (-not (Test-Path -LiteralPath (Join-Path $Child.FullName "SKILL.md") -PathType Leaf)) {
@@ -422,7 +423,8 @@ function Test-LegacyGuardHookConflicts {
 
 foreach ($RootDir in $SkillRoots) {
     Install-MainSkill $RootDir
-    Install-XxnLiteLoopHelpSkill $RootDir
+    Install-NativeSkill $RootDir $RetroSkillName
+    Install-NativeSkill $RootDir $HelpSkillName
     if ($Script:LastHelpSkillRegistered) {
         Remove-LegacyLoopHelpSkill $RootDir
     }

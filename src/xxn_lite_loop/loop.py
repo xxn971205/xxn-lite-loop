@@ -224,7 +224,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
         sub,
         "patrol",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="巡检当前活跃需求与会话状态（--dry-run 仅只读预演不写缓存与台账；传入外部会话快照时须把全局选项 --host-sessions 写在 patrol 之前）",
+        description="巡检当前活跃需求与会话状态（--dry-run 仅可写 HTTP 传输缓存，不写业务状态与台账；传入外部会话快照时须把全局选项 --host-sessions 写在 patrol 之前）",
         epilog=(
             "传入宿主中立会话快照（--host-sessions 为全局选项，也可通过 XXN_LOOP_HOST_SESSIONS 指定）：\n"
             "  loop --host-sessions /path/to/host-sessions.json patrol [--dry-run] [--issue <仓#号>]\n\n"
@@ -529,7 +529,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_hlp.add_argument("--include-ended", action="store_true")
     p_hlp.add_argument(
         "--topic",
-        choices=["auto", "next", "stuck", "config", "partner", "skills"],
+        choices=["auto", "next", "stuck", "config", "partner", "skills", "retro"],
         default="auto",
     )
     p_hlp.add_argument("--question")
@@ -552,6 +552,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
 
     p_rmet = _add_sub(ret_sub, "metrics")
     p_rmet.add_argument("--issue", action="append", default=[])
+    p_rmet.add_argument("--since-issue", action="append", default=[], help="仅盘点指定仓中高于此号的已结束需求")
+    p_rmet.add_argument("--since-watermark", action="store_true", help="按仓盘点水位后和低号补结需求")
     p_rmet.add_argument("--all-ended", dest="all_ended", action="store_true")
     p_rmet.add_argument("--repo-dir", dest="repo_dirs", action="append", default=[])
     p_rmet.add_argument("--json", action="store_true")
@@ -584,8 +586,11 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_rnot = _add_sub(
         ret_sub,
         "notes",
-        description="盘点、追加、闭环清理并去重重整本机复盘笔记（默认只读预览；--add 与 --apply 仅允许搭档会话或主检出/Loop 外终端落盘）",
+        description="盘点、追加、闭环清理并去重重整本机复盘笔记（默认只读预览；--add、--apply 与水位写入仅允许搭档会话或主检出/Loop 外终端落盘）",
     )
+    p_rnot.add_argument("--dimension", action="append", default=[], help="添加便签时标记维度，查询时可重复过滤")
+    p_rnot.add_argument("--set-watermark", action="append", default=[], help="经确认后按仓写入复盘水位 <仓#号>")
+    p_rnot.add_argument("--pending-issue", action="append", default=[], help="保留仍在途的低号需求 <仓#号>")
     p_rnot.add_argument("--file", default=None, help="显式指定复盘笔记路径（默认 <loop_home>/state/retro-notes.md）")
     p_rnot.add_argument("--add", default=None, help="加锁原子追加一条标准复盘笔记（可选搭配单个 --issue，与 --apply/--resolve-id/--track-id/--wontfix-id 互斥）")
     p_rnot.add_argument("--issue", action="append", default=[], help="按需求号只读过滤或搭配 --add 标定单号（与 --apply 互斥）")

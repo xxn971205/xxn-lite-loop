@@ -139,7 +139,7 @@ loop help --json
 
 ### 2. 随包只读向导技能 `xxn-lite-loop-help`
 
-`loop-install`（以及离线安装脚本）会默认注册主技能 `xxn-lite-loop` 与只读向导技能 `xxn-lite-loop-help`（如需同时注册全部 22 个随包辅助技能，可在安装时加 `--with-helper-skills` / `-WithHelperSkills`）。
+`loop-install`（以及离线安装脚本）会默认注册主技能 `xxn-lite-loop` 及两个原生技能 `xxn-lite-loop-help`、`xxn-lite-loop-retro`（如需同时注册全部 22 个随包辅助技能，可在安装时加 `--with-helper-skills` / `-WithHelperSkills`）。
 
 - `xxn-lite-loop-help` 全程只读、零写入，用来把 `loop help --json` 的结果翻译成业务大白话，并给出可直接复制发给搭档的话术。
 - 用 `loop help --skills` 列出全部随包或个人覆盖技能，用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。

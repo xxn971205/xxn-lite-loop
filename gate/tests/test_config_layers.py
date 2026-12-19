@@ -237,6 +237,11 @@ class TestConfigSchemaValidation(unittest.TestCase):
         self.assertEqual(ok_patrol["follow"]["work_hours"], "00:00-23:59")
         self.assertEqual(ok_patrol["follow"]["readonly_probe_hints"], ("kubectl get pods",))
 
+        for pct in (None, 1, 70, 100):
+            doc = f"patrol:\n  unit_context_pct: {json.dumps(pct)}\n"
+            for scope in ("personal", "repo"):
+                self.assertEqual(parse_preferences_yaml(doc, scope=scope)["patrol"]["unit_context_pct"], pct)
+
         bad_patrol_docs = (
             "patrol:\n  grace_seconds: -1\n",
             "patrol:\n  grace_seconds: true\n",
@@ -245,6 +250,9 @@ class TestConfigSchemaValidation(unittest.TestCase):
             "patrol:\n  ci_pending_grace_seconds: 3601\n",
             "patrol:\n  ci_pending_grace_seconds: true\n",
             "patrol:\n  ci_pending_grace_seconds: false\n",
+            "patrol:\n  unit_context_pct: true\n",
+            "patrol:\n  unit_context_pct: 0\n",
+            "patrol:\n  unit_context_pct: 101\n",
             "patrol:\n  context_pct: 0\n",
             "patrol:\n  context_pct: 101\n",
             "patrol:\n  max_turns: 0\n",

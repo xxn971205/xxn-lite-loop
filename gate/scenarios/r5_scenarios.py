@@ -306,6 +306,7 @@ def scenario_r5_h2_h5_explicit_stop_after_delivery(h: Harness) -> None:
     # 3) R5-H5 race: patrol triggers stop action, then session races to submit receipt BEFORE loop stop executes ->
     #    `loop stop --action` MUST STILL execute as 新记 (NOT 已失效!)
     b32 = h.execute_action(h.next(iss)["actions"][0])
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.set_host_session(b32["fq_key"], context_pct=85)
     h.patrol(iss)
     stop_act = h.next(iss)["actions"][0]
@@ -1146,6 +1147,7 @@ def scenario_r5_exhaustive_1_stop_fail_blocks_follow_open(h: Harness) -> None:
     iss, b1 = _open_stage31(h, "R5-Exhaustive-1-stop-fail拦开跟进", retro=False)
 
     # Trigger stop condition (上下文过长) and inject stop_fail=True -> bell:stop-fail:<iss>:3.1#1
+    h.set_preferences(patrol={"unit_context_pct": 70})
     h.set_host_session(b1["fq_key"], stop_fail=True, context_pct=86)
     h.patrol(iss)
     stop_act = h.next(iss)["actions"][0]

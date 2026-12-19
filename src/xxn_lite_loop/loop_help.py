@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from .http_etag_cache import readonly_etag_cache_scope
 from .action_recheck import collect_eval_inputs_with_faults
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
 from .config_schema import (
@@ -92,7 +93,7 @@ _QUESTION_INTENT_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
 _TOPIC_SKILLS: dict[str, tuple[str, ...]] = {
     "setup": ("xxn-lite-loop-help", "how"), "waiting_user": ("ketchup", "bro"),
     "blocked": ("how", "why", "blast-radius"), "running": ("ketchup", "how"),
-    "retro": ("recall", "reflect"), "idle": ("xxn-lite-loop-help", "reframe"),
+    "retro": ("xxn-lite-loop-retro", "recall", "reflect"), "idle": ("xxn-lite-loop-help", "reframe"),
     "config": ("xxn-lite-loop-help", "bro"), "skills": ("xxn-lite-loop-help", "how", "ketchup"),
 }
 
@@ -535,6 +536,8 @@ def _select_topic(
     status_available: bool, buckets: Mapping[str, list[dict[str, Any]]],
     entry_mode: EntryMode | None = None, explicit_target: bool = False,
 ) -> str:
+    if requested_topic == "retro":
+        return "retro"
     if skill_only_mode or requested_topic == "skills":
         return "skills"
     if requested_topic == "config":
@@ -591,7 +594,14 @@ def _build_recommendations_and_summary(
         ts = m.get("last_observed_at") if isinstance(m, Mapping) else None
         src = m.get("observed_source") if isinstance(m, Mapping) else None
         return _format_observed_clause(ts, src, is_session_context=is_session_context)
-    if topic == "skills":
+    if topic == "retro" and not buckets["retro"]:
+        summary = "独立复盘先只读盘点已结束需求和便签，逐项确认后再执行改动。"
+        recs.append(HelpRecommendation(
+            "medium", "需要跨需求复盘", "按仓检查上次水位和低号补结需求",
+            "请先只读汇报复盘指标与改进建议，等我逐项确认。",
+            "loop retro metrics --all-ended --since-watermark --json",
+        ))
+    elif topic == "skills":
         if explicit_skill is not None:
             summary = f"已为你定位辅助技能「{explicit_skill.name}」（来源：{explicit_skill.source}），用途：{explicit_skill.spec.summary}。你可以按返回路径直接读取，未改动任何文件。"
             recs.append(HelpRecommendation(
@@ -928,7 +938,8 @@ def run_help(
         or cfg_flag_explicit
         or getattr(args, "forge", None) is not None
     )
-    skill_only_mode = bool((skill_arg is not None or list_all_skills) and not cli_explicit_status_target)
+    retro_guide = getattr(args, "topic", None) == "retro"
+    skill_only_mode = bool((skill_arg is not None or list_all_skills or retro_guide) and not cli_explicit_status_target)
 
     if not skill_only_mode:
         if config_explicit and not cfg_path.is_file():
@@ -1085,6 +1096,10 @@ def run_help(
             next_steps = next_steps_for(decision, repo_facts, machine_ready=machine_facts.ready, primary_issue=primary_issue)
         onboarding_payload = {"machine": machine_facts.to_dict(), "repo": repo_facts.to_dict()}
 
+    if retro_guide:
+        next_steps = [{"cmd": "loop help --skill xxn-lite-loop-retro --json", "writes": False,
+                       "why": "查看独立复盘的只读步骤与确认边界"}]
+
     update_summary = read_update_summary(loop_home=resolved_home, env=eff_env)
     sched_needed = False
     patrol_needed = False
@@ -1200,6 +1215,7 @@ def read_method_bundle_markdown(
     return "\n\n---\n\n".join(sections) + "\n"
 
 
+@readonly_etag_cache_scope()
 def cmd_help(args: argparse.Namespace) -> int:
     """Read-only `loop help` CLI handler."""
     method_arg = getattr(args, "method", None)
