@@ -31,14 +31,22 @@ class PatrolRuntimeStore:
         p = self.path
         return p.parent / f".{p.name}.lock"
 
-    def load_all(self) -> dict[str, Any]:
+    def load_all(self, *, strict: bool = False) -> dict[str, Any]:
         p = self.path
-        if not p.is_file():
+        if not strict and not p.is_file():
             return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
         try:
             raw = json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raw = {}
         except (OSError, json.JSONDecodeError):
+            if strict:
+                raise
             return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
+        if strict and (not isinstance(raw, dict) or any(
+            not isinstance(raw.get(field, {}), dict) for field in ("issues", "reminded_bells", "reminded_user_waits")
+        )):
+            raise ValueError("巡检运行状态损坏")
         if not isinstance(raw, dict):
             return {"v": 1, "issues": {}, "reminded_bells": {}, "reminded_user_waits": {}}
         return {

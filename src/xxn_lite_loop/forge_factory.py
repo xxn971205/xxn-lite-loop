@@ -945,7 +945,7 @@ def build_cli_runtime(
     trusted_config_path: Path | None = None
     if config_explicit:
         trusted_config_path = config_path
-    elif not fake_selected:
+    elif not fake_selected or getattr(args, "prescreen", False):
         home_dir = (
             resolve_loop_storage_dir()
             if (env is None or env is os.environ)

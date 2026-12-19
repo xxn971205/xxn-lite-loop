@@ -82,6 +82,8 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 ## 宿主中立外部协议示例
 
+- 外部定时器可运行 `loop patrol --dry-run --prescreen --json`。无 Webhook 时，巡检会话每轮先运行同一命令。返回 `10` 静默待命，`0` 唤醒执行正式 `loop patrol`，`1` 降级执行常规巡检。仅预筛更新 `<loop_home>/state/patrol-prescreen-state.json`，冷却期为巡检间隔且至少 15 分钟，`--force` 强制唤醒。 可在巡检目录、已登记主检出或 Loop 根目录外非工作树目录执行。
+- 宿主桥接命令可用字符串或配置文件参数列表。`loop doctor --json` 仅静态检查可执行文件。停机时，`--host-terminate-cmd` 优先于 `XXN_LOOP_HOST_TERMINATE_CMD` 和 `.loop-config.json` 的 `host_terminate_cmd`。快照过旧或不完整（含 `scan_scope` 为 `first_line_only` 或 `partial`）时，按 `XXN_LOOP_HOST_REFRESH_CMD` 优先于 `host_refresh_cmd` 选取刷新命令，执行一次并重读同一快照文件。仍不可采信则保留认领。
 - **`--host-sessions` 中性会话快照（全局选项，须写在子命令之前）**：`loop --host-sessions <快照.json> help --json` 或 `loop --host-sessions <快照.json> patrol --dry-run`（也可经环境变量 `XXN_LOOP_HOST_SESSIONS` 指定）。`updated_at` 须带时区且未超 `max_age_seconds`，`sessions` 键为全限定简报 key，`state` 仅取 `running` 或 `exited`：
 
 ```json

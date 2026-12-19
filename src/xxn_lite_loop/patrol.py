@@ -26,6 +26,7 @@ from .engine import (
     is_merge_unit,
     running_session_stop_reason,
 )
+from .file_locks import atomic_write_json
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
 from .http_etag_cache import readonly_etag_cache_scope
 from .patrol_probe import probe_zero_token_patrol_capability, summarize_patrol_capability
@@ -48,6 +49,7 @@ from .pr_hydration import hydrate_issue_prs
 from .reconcile import commit_pending_duplicates, reconcile_issue_with_state
 from .remote_path_guard import sanitize_local_machine_paths, sanitize_local_paths_in_value
 from .schema import ValidationError, parse_comment_record
+from .session_context import resolve_session_context
 from .forge import issue_assignees, issue_visible_to_owner
 from .write_log import (
     WriteLogCorruptedError,
@@ -377,6 +379,74 @@ def _run_step2_record_finding(
     return 0
 
 
+def _prescreen_keys(report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    keys: dict[str, dict[str, Any]] = {}
+
+    def add(group: str, **fields: Any) -> None:
+        key = {"group": group, **fields}
+        keys[json.dumps(key, sort_keys=True)] = key
+
+    def unknown(bucket: str, item: dict[str, Any]) -> None:
+        stable = {k: v for k, v in item.items() if k not in {
+            "elapsed_minutes", "elapsed_hours", "elapsed_seconds", "observed_at", "next_remind_at",
+        }}
+        raw = json.dumps([bucket, stable], sort_keys=True).encode()
+        add("unknown_item", digest=hashlib.sha256(raw).hexdigest()[:24])
+
+    for bucket in ("findings", "would_record", "suspects", "reminders"):
+        for item in report.get(bucket, []):
+            issue = item.get("issue")
+            if item.get("unit") and item.get("attempt") is not None:
+                add("unit_pending", issue=issue, unit=item["unit"], attempt=item["attempt"])
+            elif bucket in {"findings", "would_record"} and item.get("finding"):
+                add("issue_finding", issue=issue, finding=item["finding"], target=item.get("target"))
+            elif item.get("session_key"):
+                add("mgmt_reminder", session_key=item["session_key"], type=item.get("type"))
+            elif action := item.get("action_key") or item.get("action_type"):
+                add("action_reminder", issue=issue, type=item.get("type"), to=item.get("to"), action=action)
+            elif ref := item.get("fq_key") or item.get("ref"):
+                add("wait_reminder", issue=issue, type=item.get("type"), to=item.get("to"), ref=ref)
+            else:
+                unknown(bucket, item)
+    for item in report.get("partner_handoff_user_waits", []):
+        add("partner_handoff", fq_key=item["fq_key"])
+    if report.get("patrol_should_stop") is True:
+        add("lifecycle", kind="patrol_should_stop")
+    for item in report.get("takeover_pending", []):
+        add("takeover_pending", issue=item["issue"])
+    for item in report.get("view_sync", []):
+        if item["status"] not in {"in_sync", "skipped_due_to_anomaly"}:
+            add("view_sync", issue=item["issue"], status=item["status"])
+    for item in report.get("session_diagnostics", []):
+        unknown("session_diagnostics", item)
+    return [keys[k] for k in sorted(keys)]
+
+
+def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool, now: datetime) -> int:
+    path = store.path.with_name("patrol-prescreen-state.json")
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValidationError("预筛状态文件或 state 目录不可为符号链接")
+    keys = _prescreen_keys(report)
+    cooldown = max(900, report["interval_minutes"] * 60)
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        wake = bool(keys)
+    else:
+        last = _parse_iso_dt(state.get("last_wake_at")) if isinstance(state, dict) else None
+        if (last is None or last > now or state.get("v") != 1 or not isinstance(state.get("keys"), list)
+                or any(not isinstance(k, dict) or not k.get("group") for k in state["keys"])):
+            raise ValidationError("巡检预筛冷却状态损坏，请检查 patrol-prescreen-state.json")
+        previous = {json.dumps(k, sort_keys=True) for k in state["keys"]}
+        wake = bool(keys) and ((now - last).total_seconds() >= cooldown or
+                               any(json.dumps(k, sort_keys=True) not in previous for k in keys))
+    wake = force or wake
+    if wake:
+        atomic_write_json(path, {"v": 1, "last_wake_at": now.isoformat(), "keys": keys})
+    report["prescreen"] = {"wake": wake, "keys": keys, "cooldown_seconds": cooldown}
+    return 0 if wake else 10
+
+
 def cmd_patrol(
     args: argparse.Namespace,
     forge: Any,
@@ -388,11 +458,22 @@ def cmd_patrol(
     """5.4 H6, 5.5, D1=A, B4: loop patrol [--issue <仓#号>] [--ignore-grace] [--dry-run] [--record-finding ...] (只有巡检能跑)."""
     owner = config["owner"]
     cwd = os.getcwd()
-    ctx, _ = _require_management_ctx(cwd, config=config, command="patrol", action_label="loop patrol")
-    if ctx.role != "巡检":
-        raise ValidationError(f"loop patrol 只能由巡检执行，当前目录角色为 {ctx.role!r}（I5）")
-
     dry_run = bool(getattr(args, "dry_run", False))
+    if getattr(args, "prescreen", False):
+        if not dry_run or getattr(args, "record_finding", None):
+            raise ValidationError("--prescreen 须与 --dry-run 配合使用，不能记发现")
+        context = resolve_session_context(cwd=cwd, config=config, require_cwd_in_session_root=True)
+        if context.kind not in {"registered_main_checkout", "unclaimed_outside"} and not (
+            context.kind == "legacy_role" and context.role == "巡检"
+        ):
+            raise ValidationError("预筛仅允许巡检目录、已登记主检出或 Loop 外非工作树目录（I5）")
+    else:
+        if getattr(args, "force", False):
+            raise ValidationError("--force 须与 --dry-run --prescreen 配合使用")
+        ctx, _ = _require_management_ctx(cwd, config=config, command="patrol", action_label="loop patrol")
+        if ctx.role != "巡检":
+            raise ValidationError(f"loop patrol 只能由巡检执行，当前目录角色为 {ctx.role!r}（I5）")
+
     hstore = host_store if host_store is not None else forge
     wl_store = _resolve_write_log(write_log, forge=forge)
 
@@ -418,7 +499,8 @@ def _cmd_patrol_scan(
 ) -> int:
     fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
     runtime_store = PatrolRuntimeStore(fallback_dir=fb_dir)
-    rt_all = runtime_store.load_all()
+    prescreen = bool(getattr(args, "prescreen", False))
+    rt_all = runtime_store.load_all(strict=prescreen)
     thresholds = _patrol_thresholds(config)
     now_dt = datetime.now(timezone.utc)
 
@@ -442,6 +524,8 @@ def _cmd_patrol_scan(
         repos_source = str(config.get("_repos_source") or ("explicit" if config.get("repos") else "empty"))
         scope = "global" if (repos_source == "explicit" and bool(config.get("repos"))) else "partial_repo_inferred"
 
+    if prescreen and not target_refs:
+        wl_store.load_all_entries()
     grace_by_issue = resolve_patrol_grace_seconds_map(
         config, target_refs, ignore_grace=bool(getattr(args, "ignore_grace", False))
     )
@@ -1179,5 +1263,12 @@ def _cmd_patrol_scan(
     if sync_warnings:
         out_patrol["sync_warning"] = "；".join(sync_warnings)
         out_patrol["sync_warnings"] = sync_warnings
+    rc = 0
+    if prescreen:
+        if any(folded.corrupted for folded in folded_by_ref.values()) or getattr(wl_store, "last_warnings", None):
+            raise ValidationError("巡检台账损坏，请降级常规巡检")
+        if not eff_captured.trusted:
+            raise ValidationError(eff_captured.error or "会话快照不可用，请降级常规巡检")
+        rc = _prescreen(out_patrol, runtime_store, force=args.force, now=now_dt)
     print(json.dumps(out_patrol, ensure_ascii=False))
-    return 0
+    return rc
