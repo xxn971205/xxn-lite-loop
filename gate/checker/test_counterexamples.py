@@ -8209,22 +8209,29 @@ class SingleSwitchAndFirstReworkContract(unittest.TestCase):
                         self._write_ruling(f, second)
 
     def test_i3_repeated_ruling_history(self):
-        for case in ("review", "review_only", "late", "other_unit", "older", "future_plan"):
+        for case in ("review", "review_key", "review_only", "late", "void", "other_unit", "older", "future_plan"):
             with self.subTest(case=case):
                 f = self.fixture()
                 f.plan(["3.1", "3.2"])
-                if case == "review_only":
+                if case == "review_key":
+                    ru = "裁决:review:3.1#1-r2"
+                    brief = f.brief(ru)
+                    f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[brief["key"]], outcome="返工")
+                    f.stopped(ru)
+                elif case == "review_only":
                     f.brief("3.1")
                     f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=1, **{"pass": False})
                     f.receipt("3.1", status="卡住", stop=True)
                 else:
                     first = self._add_ruling(f, 1, "review" if case == "review" else "receipt",
                                              unit="3.2" if case == "other_unit" else "3.1", late=case == "late")
+                    if case == "void":
+                        f.add("void", f"void:{f.i}", comment=f.i, reason="已作废")
                     f.stopped(first["stage"])
                 rec = self._add_ruling(f, 3 if case == "older" else 2)
                 if case == "future_plan":
                     f.plan(["3.1", "3.2"], n=2, limit=5)
-                if case in ("review", "older", "future_plan"):
+                if case in ("review", "review_key", "older", "future_plan"):
                     self.bad("I3", lambda: self._write_ruling(f, rec))
                 else:
                     self._write_ruling(f, rec)

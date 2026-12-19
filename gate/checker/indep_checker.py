@@ -641,22 +641,82 @@ def _locked_ruling_outcomes(state,unit,attempt,until=None,*,raw_attempt=None):
         return {"返工","超出授权"} if strict_first else {"超出授权"}
     return None
 
+def _policy_trigger(state, ruling_unit):
+    kind, target = _trigger(state, ruling_unit)
+    if kind in ("unknown", "problem", "follow") or not str(ruling_unit).startswith("裁决:"):
+        return kind, target, "", 0
+    trigger = ruling_unit.removeprefix("裁决:")
+    for pattern, category in ((r"receipt:(.+)#(\d+)", "unit"), (r"review:(.+)#(\d+)-r\d+", "unit"),
+                              (r"merge:(.+)#(\d+):失败", "merge")):
+        match = re.fullmatch(pattern, trigger)
+        if match:
+            return category, target, match[1], int(match[2])
+    if target and target.get("kind") == "patrol":
+        match = re.fullmatch(r"brief:(.+)#(\d+)", str(target.get("target") or ""))
+        if match:
+            return "follow" if match[1] == "跟进" else kind, target, match[1], int(match[2])
+        return kind, target, *_unit_attempt(target)
+    return kind, target, *_target_attempt(state, target)
+
+def _ruling_plan_signature(state, until):
+    plan, tier = state.effective_plan_tier(until)
+    plan = plan or {}
+    return (tier, plan.get("stages") or [], plan.get("gates") or {}, plan.get("confirm") or {},
+            plan.get("review_limit"), plan.get("prod_verify", False), plan.get("mainline_merge", False))
+
+def _ruling_design(state, unit, until):
+    designs, confirmed = _design_state(state, until)
+    if confirmed:
+        return confirmed.get("需求设计"), confirmed.get("测试期望")
+    if unit == "2" and designs:
+        latest = designs[-1]
+        return latest.get("design_hash") or latest.get("hash"), latest.get("te_hash") or latest.get("hash")
+    return None
+
+def _repeated_ruling(state, unit, attempt, until):
+    if attempt < 2:
+        return False
+    previous = 0
+    for session in state.sessions:
+        if session.role != "裁决" or not session.delivery:
+            continue
+        cid = session.delivery["_id"]
+        if cid <= previous or (until is not None and cid > until):
+            continue
+        kind, _, parent, number = _policy_trigger(state, session.unit)
+        if kind not in ("unit", "merge"):
+            continue
+        if parent == unit and number < attempt and not session.late_delivery:
+            previous = cid
+    if not previous or _ruling_plan_signature(state, previous) != _ruling_plan_signature(state, until):
+        return False
+    stage = "4" if _FIX_BATCH_RE.fullmatch(unit) else unit
+    prior_plan = state.effective_plan(previous)
+    for rec in state.records:
+        if rec["_id"] <= previous or (until is not None and rec["_id"] > until):
+            continue
+        if rec["kind"] in ("plan", "confirm"):
+            plan = state.effective_plan(rec["_id"])
+            if plan and plan is not prior_plan and stage in (plan.get("redo") or []):
+                return False
+    current = _ruling_design(state, unit, until)
+    return current is None or current == _ruling_design(state, unit, previous)
+
 def _policy(state,ruling_unit,until=None):
-    typ,target=_trigger(state,ruling_unit)
+    typ,target,unit,attempt=_policy_trigger(state,ruling_unit)
     normal=["返工","放行","改计划","收尾（暂停）","收尾（放弃）"]
     if typ=="unknown": return {"超出授权"},["交搭档处理","收尾（暂停）","收尾（放弃）"],None
     if typ=="problem": return {"问题分诊","超出授权"},["修","不修","回需求规划","收尾（暂停）","收尾（放弃）"],target
-    if typ=="merge":
-        unit,attempt=_target_attempt(state,target)
-        locked=_locked_ruling_outcomes(state,unit,attempt,until,raw_attempt=_raw_target_attempt(state,target))
-        allowed=locked if locked is not None else {"返工","改计划","超出授权"}
-        return allowed,["返工","改计划","收尾（暂停）","收尾（放弃）"],None
     if typ=="follow": return {"重开跟进","超出授权"},["重开跟进","停跟"],None
-    if typ=="unit":
-        unit,attempt=_target_attempt(state,target)
+    if typ in ("unit","merge"):
         locked=_locked_ruling_outcomes(state,unit,attempt,until,raw_attempt=_raw_target_attempt(state,target))
-        allowed=locked if locked is not None else {"返工","放行","改计划","超出授权"}
-        return allowed,normal,None
+        options=normal if typ=="unit" else ["返工","改计划","收尾（暂停）","收尾（放弃）"]
+        if locked is not None:
+            return locked,options,None
+        allowed={"返工","改计划","超出授权"}
+        if typ=="unit": allowed.add("放行")
+        if _repeated_ruling(state,unit,attempt,until): allowed.remove("返工")
+        return allowed,options,None
     return None,None,None
 
 def _ruling_waive_evidence(state,session,until=None):
