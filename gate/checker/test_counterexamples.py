@@ -525,6 +525,91 @@ class Counterexamples(unittest.TestCase):
         f=self.fixture(); f.plan(["4"]); f.brief("4"); rec=f.receipt("4",result="有问题")
         self.violation("RECEIPT",lambda:f.write(rec,["loop","receipt","--brief",f"{REF}:brief:4#1"],f.directory("4")))
 
+    def test_R3A_failed_check_with_pending_problem(self):
+        checks = [{"id": "C1", "ok": True, "evidence": "启动成功"},
+                  {"id": "C2", "ok": False, "evidence": "保存返回 500"}]
+        for triage, status in (("修", "待修"), ("有争议", "待修"), ("改设计", "待处理")):
+            with self.subTest(triage=triage):
+                f = self.fixture()
+                f.plan(["4", "5"])
+                f.brief("4", done=["启动", "保存"])
+                problem = f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage=triage,
+                                state=status, baseline="sha1")
+                receipt = f.receipt("4", result="有问题", checks=checks)
+                check_after_write(f.data, f.home, OWNER, ["loop", "receipt", "--brief", f"{REF}:brief:4#1"],
+                                  f.directory("4"), {"rc": 0, "written_records": [problem, receipt]}, "test")
+                f.stopped("4")
+                self.assertFalse(_Issue(REF, f.issue, OWNER).corrupt)
+                if triage == "修":
+                    f.next(f.out([f.action("3.修-B1", extra={"problems": ["P1"]})]))
+                    f.brief("4", 2, done=["启动", "保存"])
+                    retest = f.receipt("4", 2, result="有问题", status="待确认", after_confirm="完成",
+                                       question="确认复测结果？", options=["确认", "重测"], checks=checks)
+                    f.write(retest, ["loop", "receipt", "--brief", f"{REF}:brief:4#2"], f.directory("4", 2))
+                    self.assertFalse(_Issue(REF, f.issue, OWNER).corrupt)
+
+    def test_R3A_invalid_failed_check(self):
+        failed = {"id": "C1", "ok": False, "evidence": "保存返回 500"}
+        for unit, result, problem, checks in (
+            ("2", "有问题", None, [failed]),
+            ("4", "通过", None, [failed]),
+            ("4", "有问题", None, [failed]),
+            ("4", "有问题", "关闭", [failed]),
+            ("4", "有问题", "待修", []),
+            ("4", "有问题", "待修", [dict(failed, id="C2")]),
+            ("4", "有问题", "待修", [dict(failed, ok=0)]),
+            ("4", "有问题", "待修", [dict(failed, evidence=" ")]),
+            ("4", "有问题", "待修", [dict(failed, evidence="<待补充>")]),
+            ("4", "有问题", "待修", [failed, {"id": "C2", "ok": True, "evidence": "TODO"}]),
+        ):
+            with self.subTest(unit=unit, result=result, problem=problem, checks=checks):
+                f = self.fixture()
+                f.plan([unit])
+                f.brief(unit)
+                if problem:
+                    f.add("problem", "problem:P1:1", unit, 1, pid="P1", triage="修", state=problem)
+                rec = f.receipt(unit, result=result, checks=checks)
+                cmd = ["loop", "receipt", "--brief", f"{REF}:brief:{unit}#1"]
+                self.violation("RECEIPT", lambda: f.write(rec, cmd, f.directory(unit)))
+                self.assertIn(f.i, _Issue(REF, f.issue, OWNER).corrupt)
+
+    def test_R3A_later_problem_cannot_validate_an_earlier_failure(self):
+        f = self.fixture()
+        f.plan(["4"])
+        f.brief("4")
+        f.receipt("4", result="有问题", checks=[{"id": "C1", "ok": False, "evidence": "保存返回 500"}])
+        receipt_id = f.i
+        f.add("problem", "problem:P1:1", by="搭档", pid="P1", triage="修", state="待修", baseline="sha1")
+        self.assertIn(receipt_id, _Issue(REF, f.issue, OWNER).corrupt)
+
+    def test_R3A_late_batch_cannot_supply_its_own_pending_problem(self):
+        f = self.fixture()
+        f.plan(["4"])
+        f.brief("4")
+        f.patrol("4", finding="上下文过长")
+        f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修")
+        f.receipt("4", result="有问题", checks=[{"id": "C1", "ok": False, "evidence": "保存返回 500"}])
+        state = _Issue(REF, f.issue, OWNER)
+        self.assertIn(f.i, state.corrupt)
+        self.assertEqual(_problem_snapshot(state)[0], {})
+
+    def test_R3A_interleaved_reviews_preserve_lateness_in_both_read_orders(self):
+        f = self.fixture()
+        units = ["3.1", "3.2"]
+        f.plan(units)
+        for unit in units:
+            f.brief(unit)
+        for unit in units:
+            f.add("review", f"review:{unit}#1-r1", unit, 1, round=1, blocking=0, **{"pass": True})
+        for unit in units:
+            f.receipt(unit)
+
+        for order in (units, units[::-1]):
+            with self.subTest(order=order):
+                state = _Issue(REF, f.issue, OWNER)
+                late = {unit: state.session_for(unit, 1).late_delivery for unit in order}
+                self.assertEqual(late, {"3.1": True, "3.2": False})
+
     def test_R1_B3a1_phase5_finished_without_user(self):
         f=self.fixture(); f.plan(["5"]); f.brief("5"); f.receipt("5",stop=True)
         a=f.action("5","记收尾",{"key":f"close:{REF}:完成","result":"完成"})
@@ -750,6 +835,79 @@ class Counterexamples(unittest.TestCase):
         f.issue["prs"]["3.1#1"]["required_ci"]={"unit":None}
         cmd=["loop","merge","--action",f"merge:{REF}:3.1#1"]
         self.violation("B10",lambda:check_after_write(f.data,f.home,OWNER,cmd,f.directory(role="调度"),{"rc":0,"merged":True},"test"))
+
+    def _single_hop(self, *, tier="直行", stages=("3.1",), mainline=True, waived=False, later=None):
+        f = self.fixture()
+
+        def plan(version, ids):
+            f.add("plan", f"plan:v{version}", version=version, tier=tier, mainline_merge=mainline,
+                  stages=[{"id": unit} for unit in ids], confirm={"合并进基线": "关"})
+
+        plan(1, stages)
+        f.brief("3.1")
+        f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=0, **{"pass": True})
+        f.receipt("3.1", status="卡住" if waived else "完成", stop=True)
+        if waived:
+            unit = "裁决:receipt:3.1#1"
+            f.brief(unit)
+            f.add("ruling", f"ruling:{unit}#1", unit, 1, outcome="放行")
+            f.stopped(unit)
+        if later:
+            plan(2, later)
+        f.confirm("合并进基线", "3.1", by="偏好", head="sha1")
+        f.merged("3.1")
+        f.issue["prs"]["3.1#1"].update(base_branch="loop/o+repo-1-main", ci="pending")
+        return f
+
+    def _audit_single_hop(self, f, config=None):
+        cmd = ["loop", "merge", "--action", f"merge:{REF}:3.1#1"]
+        check_after_write(f.data, f.home, OWNER, cmd, f.directory(role="调度"),
+                          {"rc": 0, "merged": True}, "test", config=config)
+
+    def test_R3A_single_hop_pending_or_missing_ci(self):
+        for ci in ({"ci": "pending"}, {}, {"required_ci": {}}, {"required_ci": {"unit": None}},
+                   {"required_ci": {"unit": "pass", "win": "pending"}}, {"required_ci": {"unit": "skipped"}}):
+            with self.subTest(ci=ci):
+                f = self._single_hop()
+                pr = f.issue["prs"]["3.1#1"]
+                del pr["ci"]
+                pr.update(ci)
+                self._audit_single_hop(f, {"repos_config": {"O/REPO": {"allow_no_ci": False}}})
+
+    def test_R3A_single_hop_requires_both_plans_and_normal_delivery(self):
+        for options in ({"tier": "定型"}, {"tier": "实证"}, {"waived": True}, {"mainline": False},
+                        {"stages": ["3.1", "3.2"]}, {"stages": ["3.1", "4"]}, {"stages": ["3.1", "5"]},
+                        {"stages": ["3.1", "4"], "later": ["3.1"]}, {"later": ["3.1", "3.2"]}):
+            with self.subTest(options=options):
+                f = self._single_hop(**options)
+                self.violation("B10", lambda: self._audit_single_hop(f))
+                f.issue["prs"]["3.1#1"]["ci"] = "pass"
+                self._audit_single_hop(f)
+
+    def test_R3A_single_hop_rejects_failures_and_ineligible_history(self):
+        for change in ({"ci": "fail"}, {"required_ci": {"unit": "fail", "win": "pending"}},
+                       {"ci": "fail", "required_ci": {}}, {"base_branch": "main"}, {"base_branch": None}):
+            with self.subTest(change=change):
+                f = self._single_hop()
+                f.issue["prs"]["3.1#1"].update(change)
+                self.violation("B10", lambda: self._audit_single_hop(f))
+        for flag in (True, "false"):
+            with self.subTest(allow_no_ci=flag):
+                f = self._single_hop()
+                config = {"repos_config": {"O/REPO": {"allow_no_ci": flag}}}
+                self.violation("B10", lambda: self._audit_single_hop(f, config))
+        for case in ("多仓", "前序合入", "修复批次", "待修问题"):
+            with self.subTest(case=case):
+                f = self._single_hop()
+                if case == "多仓":
+                    f.issue["repos"] = [f.repo, "o/other"]
+                elif case == "前序合入":
+                    f.issue["merged_prs"]["3.2#1"] = {"pr": "PR 2", "after_comment_id": 1}
+                elif case == "修复批次":
+                    f.brief("3.修-B1", problems=["P1"])
+                else:
+                    f.add("problem", "problem:P1:1", by="搭档", pid="P1", triage="修", state="待修")
+                self.violation("B10", lambda: self._audit_single_hop(f))
 
     def test_R1_A9_B2c_empty_retest_without_problem_or_change(self):
         f=self.fixture(); f.plan(["4"]); f.brief("4"); f.receipt("4",result="有问题",stop=True)
@@ -3511,7 +3669,7 @@ class R5PatchContract(unittest.TestCase):
         f.receipt("3.1")
         with mock.patch.object(checker,"_exit_reason",return_value="新增加的停机原因") as exit_reason:
             state=_Issue(f.ref,f.issue,OWNER)
-        self.assertTrue(state.session_for("3.1",1).late_delivery)
+            self.assertTrue(state.session_for("3.1",1).late_delivery)
         pre_state,pre_session=exit_reason.call_args.args
         self.assertFalse(pre_state.records_of("review"))
         self.assertIsNone(pre_session.delivery)
