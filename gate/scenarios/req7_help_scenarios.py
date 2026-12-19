@@ -415,11 +415,11 @@ def scenario_onboarding_entry_modes(h: Harness) -> None:
     assert p_dry0.returncode == 0, _diagnostic("dry-run", p_dry0)
     d0 = json.loads(p_dry0.stdout)
     assert d0["registration"]["status"] == "unregistered", _diagnostic("dry-run", p_dry0)
-    assert d0["needs_answers"] == ["mode", "allow_no_ci", "verify_cmd"], _diagnostic("dry-run", p_dry0)
+    assert d0["needs_answers"] == ["mode", "allow_no_ci", "allow_mainline_merge", "verify_cmd"], _diagnostic("dry-run", p_dry0)
     assert d0["confirm_argv"] is None, _diagnostic("dry-run", p_dry0)
 
     p_dry1 = _run(
-        ["init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes", "--verify-cmd", "uv run pytest", "--dry-run", "--json"],
+        ["init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes", "--allow-mainline-merge=no", "--verify-cmd", "uv run pytest", "--dry-run", "--json"],
         cwd=repo_a,
     )
     assert p_dry1.returncode == 0, _diagnostic("preview", p_dry1)

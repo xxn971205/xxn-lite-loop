@@ -592,6 +592,8 @@ class TestLoopInstallCLI(unittest.TestCase):
             self.assertFalse((t1 / "xxn-lite-loop" / "SKILL.md").exists())
             self.assertFalse(t2.exists())
 
+            hooks = fake_home / ".xxn-loop" / "hooks"
+            self.assertFalse(hooks.exists())
             # Real install across two targets + helper skills, then repeat for idempotency
             for _ in range(2):
                 rc_go, out_go, err_go = _run_installer(
@@ -603,6 +605,8 @@ class TestLoopInstallCLI(unittest.TestCase):
                 self.assertTrue(payload["ok"])
                 self.assertEqual(check_no_host_or_model_binding(out_go, label="install json"), [])
 
+            for name in ("loop-guard.sh", "loop-guard.ps1"):
+                self.assertEqual((hooks / name).read_bytes(), (REPO_ROOT / "src/xxn_lite_loop/hooks" / name).read_bytes())
             for target in (t1, t2):
                 self.assertTrue((target / "xxn-lite-loop" / "SKILL.md").is_file())
                 self.assertTrue((target / "xxn-lite-loop" / "README.md").is_file())

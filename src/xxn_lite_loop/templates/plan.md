@@ -3,7 +3,7 @@
 # 也支持传入纯 JSON 对象文件（以 `{` 开头）。
 # 注意：`stages` 每项必须是包含 id / name / task / done_when 的完整对象。
 # 说明：
-# - 零 preferences.yaml 时，填好 `tier` 后引擎按档位预设自动补齐未声明的 gates/confirm/retro/prod_verify/mainline_merge；
+# - 零 preferences.yaml 时，填好 `tier` 后引擎按档位预设自动补齐未声明的 gates/confirm/retro/prod_verify/mainline_merge/review_limit；
 # - 叠加优先级：档位预设 < 个人 YAML 显式键 < 工程 YAML 显式键 < plan 显式键；
 # - `mainline_merge: true` 用于不含阶段 "5" 的直行路线，阶段全部完成后由调度自动发起主干合并确认并校验真实落盘；
 # - 当路线不含阶段 "4" 时，交付简报会自动附带测试期望（TE）全文，`done_when` 必须逐条对应 TE 防止漏验。
@@ -34,7 +34,7 @@ retro: false
 prod_verify: false
 review_limit: 3
 
-# 示例 2（定型/实证完整多阶段路线，可按需替换上方 stages/gates/confirm）：
+# 示例 2（定型完整路线，整体替换上方示例，默认在需求设计、进入环境验证、合并主分支时等确认）：
 # version: 1
 # tier: 定型
 # stages:
@@ -70,19 +70,20 @@ review_limit: 3
 #     done_when:
 #       - "主干差异核对完成且发布检查清单全部满足"
 # gates:
-#   进入需求规划: 停
-#   进入阶段交付: 停
+#   进入需求规划: 自动
+#   进入阶段交付: 自动
 #   进入环境验证: 停
-#   进入上线准备: 停
+#   进入上线准备: 自动
 # confirm:
-#   承接: 开
+#   承接: 关
 #   需求设计: 开
-#   确认开工: 开
-#   合并进基线: 开
+#   确认开工: 关
+#   合并进基线: 关
 #   合并主分支: 开
-# retro: true
+# retro: false
 # prod_verify: false
-# review_limit: 3
+# review_limit: 2
+# 实证路线改填 tier: 实证，省略上述策略字段即可使用从严预设，默认开启复盘。
 ---
 
 说明本次推进路线的分档理由、阶段划分依据与确认节点安排。

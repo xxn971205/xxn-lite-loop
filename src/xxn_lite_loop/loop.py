@@ -374,7 +374,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
         description="命令执行前守门检查与打包 Hook 入口协议说明（支持 CLI 直接校验或 --stdin-json 宿主中立协议）",
         epilog=(
             "打包守门 Hook 脚本（hooks/loop-guard.sh 与 hooks/loop-guard.ps1）获取与挂载：\n"
-            "  loop guard --print-hook-paths\n\n"
+            "  loop guard --print-hook-paths（stable 为稳定路径，bundled 为随包路径，同步时优先使用稳定副本）\n\n"
             "宿主中立 stdin JSON 协议示例（直接通过管道喂给 loop-guard.sh / loop-guard.ps1 或 loop guard --stdin-json）：\n"
             "  1) exit-code 协议（--protocol exit-code；退出码 0 放行且 stdout 洁净，退出码 2 拦截）：\n"
             '     受管目录拦截示例：{"hook_event_name": "PreToolUse", "tool_name": "shell", "cwd": "/path/to/managed/dir", "tool_input": {"command": "git push --force origin main"}}\n'
@@ -422,6 +422,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_init.add_argument("--mode", choices=["single", "multi"])
     p_init.add_argument("--extra-repo", dest="extra_repo", action="append", default=[])
     p_init.add_argument("--allow-no-ci", dest="allow_no_ci", choices=["yes", "no"])
+    p_init.add_argument("--allow-mainline-merge", choices=["yes", "no"],
+                        help="是否允许经确认后代合主干（首次省略默认 no，重跑省略保留原值）")
     p_init.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None)
     p_init.add_argument("--verify-cmd", dest="verify_cmd")
     p_init.add_argument("--confirm", "--yes", dest="confirm", action="store_true")
@@ -548,7 +550,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_hlp.add_argument(
         "--bundle",
         action="store_true",
-        help="配合 --method 一次打包输出生效的 common.md、<名称>.md 及若存在的仓库/个人 hints.md（纯 Markdown，缺文件静默跳过）",
+        help="配合 --method 一次打包输出生效的 common.md、<名称>.md 及若存在的仓库/个人 hints.md（纯 Markdown，缺文件静默跳过）。"
+             "intake、planning、delivery、fix 还会在配置非空时附上本机 models.subagent。",
     )
     p_hlp.add_argument("--repo-dir", dest="repo_dir")
     p_hlp.add_argument("--json", action="store_true")

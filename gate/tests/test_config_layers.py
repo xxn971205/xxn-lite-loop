@@ -118,6 +118,7 @@ class TestConfigSchemaValidation(unittest.TestCase):
                 "retro",
                 "patrol",
                 "scheduler",
+                "subagent",
             ),
         )
         self.assertEqual(MODEL_CANDIDATE_KEYS, frozenset({"model", "use"}))
@@ -162,6 +163,8 @@ class TestConfigSchemaValidation(unittest.TestCase):
         with self.assertRaises(ValidationError) as ctx_m:
             parse_preferences_yaml("models:\n  stage: model-a\n", scope="repo")
         self.assertIn("models", str(ctx_m.exception))
+        with self.assertRaisesRegex(ValidationError, "models"):
+            parse_preferences_yaml("models:\n  subagent: m1\n", scope="repo")
 
         # Personal scope accepts both and normalizes blank model strings to None.
         parsed = parse_preferences_yaml(

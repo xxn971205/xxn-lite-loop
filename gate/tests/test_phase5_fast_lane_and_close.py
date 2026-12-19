@@ -20,6 +20,7 @@ for _p in (str(REPO_ROOT), str(SRC_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+from gate.checker.indep_checker import check_after_next
 from xxn_lite_loop import commands_session as commands_session_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.config_layers import apply_plan_defaults, maybe_apply_plan_preferences  # noqa: E402
@@ -35,6 +36,7 @@ from xxn_lite_loop.engine import (  # noqa: E402
 )
 from xxn_lite_loop.forge import ForgeError, ForgeNetworkError  # noqa: E402
 from xxn_lite_loop.schema import parse_comment_record, pr_token, render_record_comment, validate_record, validate_record_core_schema  # noqa: E402
+from xxn_lite_loop.record_validate import evaluate_reviews_against_limit
 from xxn_lite_loop.store import FakeForge, now_iso  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
 
@@ -128,13 +130,27 @@ class TestD41TierPlanPresetsAndLayering(unittest.TestCase):
         self.assertIs(zhixing["prod_verify"], False)
         self.assertIs(zhixing["mainline_merge"], True)
 
-        for strict_tier in ("定型", "实证"):
-            preset = TIER_PLAN_PRESETS[strict_tier]
-            self.assertEqual(preset["gates"], DEFAULT_GATES)
-            self.assertEqual(preset["confirm"], DEFAULT_CONFIRM)
-            self.assertIs(preset["retro"], True)
-            self.assertIs(preset["prod_verify"], False)
-            self.assertNotIn("mainline_merge", preset)
+        preset = TIER_PLAN_PRESETS["实证"]
+        self.assertEqual(preset["gates"], DEFAULT_GATES)
+        self.assertEqual(preset["confirm"], DEFAULT_CONFIRM)
+        self.assertIs(preset["retro"], True)
+        self.assertIs(preset["prod_verify"], False)
+        self.assertNotIn("mainline_merge", preset)
+        self.assertNotIn("review_limit", preset)
+
+        normal = apply_plan_defaults({}, tier="定型")
+        self.assertEqual(normal["gates"], {**zhixing["gates"], "进入环境验证": "停"})
+        self.assertEqual(normal["confirm"], {**zhixing["confirm"], "需求设计": "开"})
+        self.assertIs(normal["retro"], False)
+        self.assertEqual(normal["review_limit"], 2)
+        for personal, repo, plan, expected in ((4, None, None, 4), (4, 5, None, 5), (4, 5, 6, 6)):
+            merged = apply_plan_defaults(
+                {"review_limit": plan} if plan else {}, tier="定型",
+                personal_patch={"review_limit": personal, "gates": {"进入环境验证": "自动"}},
+                repo_patch={"review_limit": repo} if repo else {},
+            )
+            self.assertEqual(merged["review_limit"], expected)
+            self.assertEqual(merged["gates"]["进入环境验证"], "自动")
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -145,13 +161,66 @@ class TestD41TierPlanPresetsAndLayering(unittest.TestCase):
                 data = json.loads(out_j)
                 self.assertIn("tier_presets", data)
                 self.assertEqual(data["tier_presets"]["直行"]["mainline_merge"], True)
-                self.assertEqual(data["tier_presets"]["定型"]["retro"], True)
+                self.assertEqual(data["tier_presets"]["定型"], normal)
                 self.assertFalse(home.exists())
 
                 rc_t, out_t, err_t = _run_cli(["config", action], cwd=root, home=home)
                 self.assertEqual(rc_t, 0, err_t)
                 self.assertEqual(check_no_host_call_table(out_t), [])
                 self.assertEqual(check_no_host_or_model_binding(out_t), [])
+
+    def test_preference_null_restores_tier_limit_but_plan_null_is_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            repo = home / "repo"
+            (repo / ".xxn-loop").mkdir(parents=True)
+            personal = home / "preferences.yaml"
+            personal.write_text("review_limit: null\n", encoding="utf-8")
+            self.assertEqual(apply_plan_defaults({}, tier="定型", loop_home=home)["review_limit"], 2)
+            personal.write_text("review_limit: 4\n", encoding="utf-8")
+            (repo / ".xxn-loop" / "preferences.yaml").write_text("review_limit: null\n", encoding="utf-8")
+            self.assertEqual(apply_plan_defaults({}, tier="定型", loop_home=home, repo_dir=repo)["review_limit"], 2)
+            self.assertNotIn("review_limit", apply_plan_defaults({}, tier="实证", loop_home=home, repo_dir=repo))
+            plan = apply_plan_defaults({"review_limit": None}, tier="定型", loop_home=home)
+            self.assertIsNone(plan["review_limit"])
+
+    def test_plan_persistence_and_next_checker(self) -> None:
+        for tier in ("定型", "实证", None):
+            with self.subTest(tier=tier), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                home = root / "home"
+                partner = home / "roles" / "搭档"
+                partner.mkdir(parents=True)
+                store = root / "store.json"
+                cfg = root / "config.json"
+                config = {"owner": OWNER, "repos": [REPO]}
+                cfg.write_text(json.dumps(config), encoding="utf-8")
+                ff = FakeForge(store)
+                ref = ff.create_issue(REPO, "plan", _design_doc_with_te(), OWNER, labels=["loop"])["ref"]
+                _seed_comment(ff, JsonlWriteLogStore(path=home / "write-log.jsonl"), ref, {
+                    "kind": "intake", "key": "intake", "by": "搭档", "owner": OWNER, "source": "用户",
+                    "repos": [REPO], "brought": {"需求说明": "正文", "设计": "正文", "测试期望": "正文", "阶段拆分": "无"},
+                })
+                args = ["--store", str(store), "--config", str(cfg)]
+                plan = {"version": 1, "stages": [{"id": "1", "name": "承接", "task": "核对", "done_when": ["C1"]}]}
+                plan.update({"tier": tier} if tier else {"gates": DEFAULT_GATES})
+                path = root / "plan.json"
+                path.write_text(json.dumps(plan), encoding="utf-8")
+                rc, _, err = _run_cli([*args, "record", "plan", "--issue", ref, "--file", str(path)], cwd=partner, home=home)
+                self.assertEqual(rc, 0, err)
+                ff.refresh()
+                records = (parse_comment_record(c) for c in ff.get_issue(ref)["comments"])
+                saved = next(r for r in records if r and r.get("key") == "plan:v1")
+                self.assertEqual(saved.get("review_limit"), 2 if tier == "定型" else None)
+                if tier == "定型":
+                    for rnd, passed, locked in ((2, True, False), (2, False, True), (3, True, True)):
+                        reviews = [{"round": rnd, "pass": passed, "blocking": int(not passed)}]
+                        self.assertEqual(evaluate_reviews_against_limit(reviews, saved["review_limit"])[0], locked)
+                for key, value in TIER_PLAN_PRESETS.get(tier, {"gates": DEFAULT_GATES}).items():
+                    self.assertEqual(saved[key], value)
+                rc, out, err = _run_cli([*args, "next", "--json"], cwd=partner, home=home)
+                self.assertEqual(rc, 0, err)
+                check_after_next(ff, home, OWNER, None, json.loads(out), config=config)
 
     def test_four_layer_precedence_and_tier_inheritance_and_no_apply(self) -> None:
         with tempfile.TemporaryDirectory() as td:

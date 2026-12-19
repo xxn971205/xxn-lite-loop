@@ -115,13 +115,22 @@ def render_config_template(scope: str = "personal") -> str:
         lines.append("")
 
     if "models" in expected_keys:
-        lines.append("# 按角色与子阶段可选模型（仅个人配置可声明；未配时按下方规则回退，最终沿用宿主默认）")
+        lines.append("# 12 个外环模型槽位 + 1 个可选内环子代理槽位（仅个人配置可声明；未配时按下方规则回退，最终沿用宿主默认）")
         lines.append("# - stage 为阶段会话兜底；intake/planning/delivery/verification/release 按子阶段整槽覆盖 stage")
         lines.append("# - fix/ruling/follow/retro/patrol/scheduler 为独立非阶段角色，绝不回退 stage 或子阶段槽位")
         lines.append("# - 每槽支持 null、单字符串模型名，或非空有序候选池（元素可为字符串或 {model: <模型名>, use: <用途说明>}）")
         lines.append("models:")
         for role_key in MODEL_ROLE_KEYS:
             guide = MODEL_ROLE_GUIDANCE[role_key]
+            if role_key == "subagent":
+                lines.extend([
+                    "  # 可将 subagent: null 替换为以下候选池（去掉注释，填入本机模型名）",
+                    "  # subagent:",
+                    "  #   - model: <轻量模型>",
+                    "  #     use: 大范围只读取证、deslop、清注释扫描和常规黑盒验收",
+                    "  #   - model: <强推理模型>",
+                    "  #     use: 高危安全和架构深审、阶段 2 设计对抗",
+                ])
             lines.append(f"  # {guide['duty']}｜触发：{guide['trigger']}｜搭配：{guide['pairing_hint']}")
             lines.append(f"  {role_key}: null")
         lines.append("")

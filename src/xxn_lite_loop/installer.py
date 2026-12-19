@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from . import __version__
+from .hook_assets import sync_guard_hooks
 from .paths import active_loop_home, is_windows_style_path
 from .skills_catalog import BUNDLED_MIT_SKILLS, NATIVE_SKILLS, RETIRED_SKILL_NAMES, SKILLS_REPO_DIR
 from .update_check import (
@@ -315,6 +316,14 @@ def sync_skills(
 
     actions: list[InstallAction] = []
     warnings: list[str] = []
+    home = Path(active_loop_home(env=eff_env))
+    if not home.is_absolute():
+        raise ValueError(f"当前平台不支持写入此 Loop 目录: {home}")
+    if dry_run:
+        actions.append(InstallAction("guard_hooks", str(home / "hooks"), "planned", f"将同步守门脚本到 {home / 'hooks'}"))
+    else:
+        for path in sync_guard_hooks(home):
+            actions.append(InstallAction("guard_hooks", path, "installed", f"已同步守门脚本到 {path}"))
     for root in targets:
         _install_main_skill(root, skill_src=skill_src, readme_src=readme_src, dry_run=dry_run, actions=actions, warnings=warnings)
         for name in NATIVE_SKILLS:
