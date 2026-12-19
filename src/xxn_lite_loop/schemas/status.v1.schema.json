@@ -105,21 +105,27 @@
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "input_tokens": {
+          "description": "输入词元，已包含 cache_read_tokens 与 cache_write_tokens。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "cache_read_tokens": {
+          "description": "缓存读取明细，不再计入总数。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "cache_write_tokens": {
+          "description": "缓存写入明细，不再计入总数。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "output_tokens": {
+          "description": "输出词元，已包含 reasoning_tokens。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "reasoning_tokens": {
+          "description": "推理词元明细，不再计入总数。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "total_tokens": {
+          "description": "优先使用会话顶层非负整数 tokens，否则取 input_tokens + output_tokens。输入含缓存读写，输出含推理。采用分拆或独立口径的生产方必须提供 tokens。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "cost_usd": {
@@ -144,6 +150,7 @@
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "total_tokens": {
+          "description": "优先使用会话顶层非负整数 tokens，否则取 input_tokens + output_tokens。输入含缓存读写，输出含推理。采用分拆或独立口径的生产方必须提供 tokens。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "cost_usd": {
@@ -182,21 +189,27 @@
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "input_tokens": {
+          "description": "输入词元，已包含 cache_read_tokens 与 cache_write_tokens。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "cache_read_tokens": {
+          "description": "缓存读取明细，不再计入总数。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "cache_write_tokens": {
+          "description": "缓存写入明细，不再计入总数。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "output_tokens": {
+          "description": "输出词元，已包含 reasoning_tokens。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "reasoning_tokens": {
+          "description": "推理词元明细，不再计入总数。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "total_tokens": {
+          "description": "优先使用会话顶层非负整数 tokens，否则取 input_tokens + output_tokens。输入含缓存读写，输出含推理。采用分拆或独立口径的生产方必须提供 tokens。",
           "$ref": "#/$defs/OptionalNonNegativeInt"
         },
         "cost_usd": {

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .paths import is_windows_style_path, parse_loop_workdir, workdir_matches_attempt
-from .schema import ValidationError
+from .schema import ValidationError, render_record_comment
 
 REDACTED_LOCAL_PATH = "<redacted-local-path>"
 
@@ -213,6 +213,19 @@ def assert_no_remote_local_path_leaks(
         raise ValidationError(
             f"{prefix}：{'；'.join(hits)}。请改用仓库相对路径、逻辑来源或脱敏摘要后重试（已拦截，远端零写入）"
         )
+
+
+def assert_rendered_records_no_local_path_leaks(
+    comments: Sequence[tuple[dict[str, Any], str]], *,
+    render_title: str = "", design_content: str | None = None, context: str = "",
+) -> None:
+    payloads = [
+        (str(record["key"]), render_record_comment(render_title, record, body))
+        for record, body in comments
+    ]
+    if design_content is not None:
+        payloads.append(("design_content", design_content))
+    assert_no_remote_local_path_leaks(payloads, context=context)
 
 
 def _find_git_root(start_dir: Path) -> Path | None:

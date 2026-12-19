@@ -344,6 +344,12 @@ def _format_unit_protocol_clauses(
     return base
 
 
+_SUBMISSION_RETRY = (
+    "「一次」指远端成功落账一次。Stage A 前置拒绝（`rc=1`，远端零写入）时，修正文件并重新通过离线 `--validate` 后可直接重交。"
+    "已落账（`rc=0`）或写入异常（`rc=3` / `rc=4`）禁止盲目重交，异常时按退出码指引恢复。"
+)
+
+
 def render_brief_body(
     folded: FoldedIssue,
     session: str,
@@ -407,7 +413,7 @@ def render_brief_body(
                     f"5. 交回：可先运行 `loop template ruling --validate --brief {fq_brief_key} --file 裁决.md` 离线校验，"
                     f"整个会话只允许运行一次 `loop ruling --brief {fq_brief_key} --claim '<认领ID>' --file 裁决.md`"
                     "（将 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`）；"
-                    f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '裁决已记')}`。"
+                    f"{_SUBMISSION_RETRY}成功后敲门铃：`{_format_bell_text(issue_title, unit_id, '裁决已记')}`。"
                     f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"
                     f"{COMPACTION_REREAD_CLAUSE}"
                 ),
@@ -610,7 +616,7 @@ def render_brief_body(
                 f"7. 交回：写回执文件后先运行 `loop template receipt --validate --brief {fq_brief_key} --file 回执.md` 离线校验，"
                 f"再只运行一次 `{receipt_cmd}`"
                 f"（{claim_note}{bundle_hint_suffix}）；"
-                f"随后敲门铃：`{_format_bell_text(issue_title, unit_id, '回执已记')}`。"
+                f"{_SUBMISSION_RETRY}成功后敲门铃：`{_format_bell_text(issue_title, unit_id, '回执已记')}`。"
                 f"交回后立即冻结写权限并等待调度结束会话，简报已交回或已记 stopped 后不再接收任何记录。"
                 f"{COMPACTION_REREAD_CLAUSE}"
             ),

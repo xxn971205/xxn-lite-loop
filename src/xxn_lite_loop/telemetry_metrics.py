@@ -1,4 +1,7 @@
 """Acyclic shared telemetry accounting (3-bucket cost & 4-segment duration breakdowns).
+H6 input_tokens includes cache_read_tokens and cache_write_tokens. output_tokens includes
+reasoning_tokens. Producers using separate counts must supply nonnegative integer tokens.
+
 
 Shared by both `engine/status.py` and `retro_metrics.py` without circular imports.
 Zero host, model, or pricing-table bindings (Decision #18).
@@ -16,6 +19,7 @@ from .forge import HostSessionSnapshot
 from .paths import is_fix_batch_unit
 
 __all__ = [
+    "extract_session_total_tokens",
     "COST_BUCKETS",
     "DURATION_SEGMENTS",
     "MANAGEMENT_ROLES",
@@ -319,16 +323,15 @@ def _extract_session_cost_usd(entry: Mapping[str, Any]) -> float | None:
     return None
 
 
-def _extract_session_total_tokens(entry: Mapping[str, Any]) -> int | None:
+def extract_session_total_tokens(entry: Mapping[str, Any]) -> int | None:
     if _is_nonneg_strict_int(entry.get("tokens")):
         return int(entry["tokens"])
     if _is_nonneg_strict_int(entry.get("input_tokens")) and _is_nonneg_strict_int(entry.get("output_tokens")):
-        total = int(entry["input_tokens"]) + int(entry["output_tokens"])
-        for extra in ("cache_read_tokens", "cache_write_tokens", "reasoning_tokens"):
-            if _is_nonneg_strict_int(entry.get(extra)):
-                total += int(entry[extra])
-        return total
+        return int(entry["input_tokens"]) + int(entry["output_tokens"])
     return None
+
+
+_extract_session_total_tokens = extract_session_total_tokens
 
 
 def _scope_matches_any_issue(scope: Any, target_issues_low: set[str]) -> bool:
@@ -421,7 +424,7 @@ def _split_intervals_at(
 
 
 def _has_cost_or_token_telemetry(entry: Mapping[str, Any]) -> bool:
-    return _extract_session_cost_usd(entry) is not None or _extract_session_total_tokens(entry) is not None
+    return _extract_session_cost_usd(entry) is not None or extract_session_total_tokens(entry) is not None
 
 
 def _summarize_cost_bucket(
@@ -443,7 +446,7 @@ def _summarize_cost_bucket(
         cost_usd: float | str = NOT_PROVIDED
     else:
         tot_tokens_vals = [
-            tok for e in entries if (tok := _extract_session_total_tokens(e)) is not None
+            tok for e in entries if (tok := extract_session_total_tokens(e)) is not None
         ]
         cost_vals = [c for e in entries if (c := _extract_session_cost_usd(e)) is not None]
         total_tokens = sum(tot_tokens_vals) if len(tot_tokens_vals) == session_count else NOT_PROVIDED
@@ -478,7 +481,7 @@ def _summarize_role_cost(
             "cost_usd": NOT_PROVIDED,
         }
     turns_vals = [int(e["turns"]) for e in entries if _is_nonneg_strict_int(e.get("turns"))]
-    tok_vals = [tok for e in entries if (tok := _extract_session_total_tokens(e)) is not None]
+    tok_vals = [tok for e in entries if (tok := extract_session_total_tokens(e)) is not None]
     cost_vals = [c for e in entries if (c := _extract_session_cost_usd(e)) is not None]
     return {
         "sessions": n,

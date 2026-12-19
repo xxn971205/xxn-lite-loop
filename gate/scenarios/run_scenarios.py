@@ -1542,8 +1542,11 @@ def _receipt_done_md(
     problems: list[dict[str, Any]] | None = None,
     design: str | None = None,
     design_file: str | None = None,
+    failed_evidence: str | None = None,
 ) -> str:
     chk_lines = [f'  - {{id: C{i}, ok: true, evidence: "检查项 C{i} 通过"}}' for i in range(1, num_checks + 1)]
+    if failed_evidence:
+        chk_lines[0] = f'  - {{id: C1, ok: false, evidence: {json.dumps(failed_evidence, ensure_ascii=False)}}}'
     lines = ["---", "status: 完成", "checks:", *chk_lines, 'outputs: ["PR #10"]']
     if result:
         lines.append(f"result: {result}")
@@ -1856,6 +1859,7 @@ def scenario_s4(h: Harness) -> None:
                 {"pid": "P1", "triage": "修", "state": "待修", "baseline": "sha111", "repro": "扫码超时", "body": "超时未重试"},
                 {"pid": "P2", "triage": "有争议", "state": "待修", "baseline": "sha111", "repro": "文案争议", "body": "旧机型提示文案争议"},
             ],
+            failed_evidence="扫码超时，见 P1",
         ),
         workdir=b4["workdir"],
     )
@@ -1897,6 +1901,7 @@ def scenario_s4(h: Harness) -> None:
 
     out5 = h.next(iss)
     assert out5["actions"][0]["type"] == "记待您确认并敲搭档" and out5["actions"][0]["topic"] == "进入上线准备"
+    assert out5["actions"][0]["local_ask_key"] == "ask:入口:5:p0:r1", out5
 
 
 def scenario_s5(h: Harness) -> None:
@@ -2472,7 +2477,7 @@ after_confirm: 完成
     )
     assert "待处理的问题" in proc3.stderr, proc3.stderr
 
-    # (4) 5.2 做完条件第 3 条: 阶段 4 status=待确认, after_confirm=完成, checks 全 ok, result=有问题（有待修 P1）
+    # (4) 5.2 做完条件第 3 条: 阶段 4 status=待确认, after_confirm=完成, checks 含失败项, result=有问题（有待修 P1）
     # 答复后仍不算做完（不进阶段 5），转 D6 开 3.修-B1#1
     h.submit_receipt(
         b4["fq_key"],
@@ -2480,7 +2485,7 @@ after_confirm: 完成
 status: 待确认
 checks:
   - {id: C1, ok: true, evidence: "ok"}
-  - {id: C2, ok: true, evidence: "ok"}
+  - {id: C2, ok: false, evidence: "复现 P1 环境缺陷"}
 result: 有问题
 problems: [{"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "环境缺陷"}]
 question: "确认问题范围后进入修复？"

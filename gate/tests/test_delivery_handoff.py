@@ -217,7 +217,7 @@ class TestDeliveryHandoff(unittest.TestCase):
                 h = Harness(Path(tmp), "late-push")
                 h.forge.data["host_unavailable"] = True
                 h.forge.save()
-                issue, first = _open_stage31(h, "无宿主交回后推送", retro=False)
+                issue, first = _open_stage31(h, "无宿主交回后推送", retro=False, tier="直行")
                 original = h.ensure_pr(issue, "3.1#1", head="a" * 40)
                 h.set_pr_state(
                     issue, "3.1#1", head_branch=first["branch"], base_branch=default_baseline_branch(h.issue_data(issue)),
@@ -263,7 +263,7 @@ class TestDeliveryHandoff(unittest.TestCase):
                 self.assertNotIn("3.1#2", h.issue_data(issue)["prs"])
                 h.cli("sync", "--issue", issue, "--cleanup-obsolete-prs", cwd_role=ROLE_SCHED)
                 self.assertEqual(h.issue_data(issue)["prs"]["3.1#1"]["state"], "closed")
-                current = h.ensure_pr(issue, "3.1#2", head="c" * 40)
+                current = h.ensure_pr(issue, "3.1#2", head="c" * 40, required_ci={"test": "pending"})
                 h.set_pr_state(issue, "3.1#2", head_branch=next_brief["branch"])
                 h.forge.reload()
                 h.forge.update_pr_head(issue, "3.1#1", "d" * 40)
@@ -279,13 +279,49 @@ class TestDeliveryHandoff(unittest.TestCase):
                 h.forge.update_pr_head(issue, "3.1#1", "e" * 40)
                 if status == "卡住":
                     self._allow_stuck_delivery(h, issue)
-                h.drain_merge_auto_confirm(issue, "3.1", attempt=2, ensure_pr=False)
+                    h.drain_merge_auto_confirm(issue, "3.1", attempt=2, ensure_pr=False, do_merge=False)
+                    merge, = h.next(issue)["actions"]
+                    waiting = h.cli("merge", "--action", merge["key"], cwd_role=ROLE_SCHED, expect_ok=False)
+                    self.assertEqual(waiting.returncode, 3, waiting.stdout)
+                    h.set_pr_state(issue, "3.1#2", required_ci={"test": "pass"})
+                    self.assertTrue(h.execute_action(merge)["merged"])
+                else:
+                    h.drain_merge_auto_confirm(issue, "3.1", attempt=2, ensure_pr=False)
                 data = h.issue_data(issue)
                 prs = data["prs"]
                 self.assertEqual(prs["3.1#1"]["state"], "closed")
                 self.assertEqual(prs["3.1#1"]["head"], "e" * 40)
                 self.assertEqual(prs["3.1#2"]["state"], "merged")
                 self.assertEqual(data["merged_prs"]["3.1#2"]["head"], current["head"])
+
+    def test_stage4_failed_check_pauses_release_until_retest(self) -> None:
+        for with_release in (True, False):
+            with self.subTest(with_release=with_release), tempfile.TemporaryDirectory() as tmp:
+                h = Harness(Path(tmp), "stage4-retest")
+                stages = [("3.1", "交付"), ("4", "环境验证")]
+                if with_release:
+                    stages.append(("5", "上线准备"))
+                issue, delivery = _open_stage31(h, "复测后再确认", tier="直行", stages=stages,
+                                                 gates={"进入上线准备": "停"}, retro=False)
+                h.submit_receipt(delivery["fq_key"], _receipt_done_md(), workdir=delivery["workdir"])
+                h.drain_merge_auto_confirm(issue, "3.1")
+                first = h.drain_auto_open(issue)
+                problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "超时"}
+                report = _receipt_done_md("有问题", problems=[problem], failed_evidence="扫码超时")
+                h.submit_receipt(first["fq_key"], report, workdir=first["workdir"], auto_stop=False)
+                self.assertTrue(h.stop_delivered(first["fq_key"])["stopped"])
+                self.assertFalse(fold_issue(h.issue_data(issue), OWNER).corrupted)
+                fix = h.drain_auto_open(issue)
+                self.assertEqual(fix["key"], "brief:3.修-B1#1")
+                h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fix["workdir"])
+                h.drain_merge_auto_confirm(issue, "3.修-B1")
+                retest = h.drain_auto_open(issue)
+                self.assertEqual(retest["key"], "brief:4#2")
+                passed = _receipt_done_md("通过", problems=[{**problem, "state": "已复测", "body": "扫码成功"}])
+                h.submit_receipt(retest["fq_key"], passed, workdir=retest["workdir"])
+                ask, = h.next(issue)["actions"]
+                expected = "ask:入口:5:p0:r1" if with_release else "ask:合并主分支:mainline:p1:r1"
+                self.assertEqual(ask["local_ask_key"], expected)
 
     def test_host_confirmed_stop_keeps_branch_and_pr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

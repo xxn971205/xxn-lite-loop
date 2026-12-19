@@ -1,4 +1,7 @@
 """Neutral local host session store (5.4 H6 snapshot + optional H9 terminate bridge).
+H6 input_tokens includes cache_read_tokens and cache_write_tokens. output_tokens includes
+reasoning_tokens. Producers using separate counts must supply nonnegative integer tokens.
+
 
 Strictly separates:
   - Read-only H6 snapshot mode (`terminate_cmd=None` and `terminate_callback=None`):

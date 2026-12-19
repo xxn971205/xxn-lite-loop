@@ -170,6 +170,71 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
             return issue_ref, json.loads(out_b)
         raise AssertionError("failed to open brief:3.1#1")
 
+    def test_stop_rechecks_running_session_once(self) -> None:
+        from xxn_lite_loop import commands_session
+        from xxn_lite_loop.forge import now_iso
+        from xxn_lite_loop.host_sessions import FileHostSessionStore
+
+        for state in ("exited", "running", "untrusted", "background", "absent"):
+            with self.subTest(state=state):
+                ref, brief = self._seed_stage31_issue("Stop-" + state)
+                fq = brief["fq_key"]
+                base = brief["baseline_branch"]
+                root = self.root / state
+                repo, _ = init_offline_repo(root, "app", remote_url=f"https://github.com/{REPO}.git", baseline_branch=base)
+                wt = root / "wt"
+                _git(repo, "worktree", "add", "--detach", str(wt), base)
+                rc, result, err = self._run_cli(["claim", "--brief", fq, "--json"], cwd=wt)
+                self.assertEqual(rc, 0, err)
+                marker = Path(json.loads(result)["marker_path"])
+                self._run_cli(["close", "--issue", ref, "--result", "放弃", "--reason", "停止"], cwd=self.home / "roles/搭档")
+                sched = self.home / "roles/调度"
+                _, out, _ = self._run_cli(["next", "--issue", ref, "--json"], cwd=sched)
+                key = json.loads(out)["actions"][0]["key"]
+                path = root / "sessions.json"
+                snap = {"v": 1, "trusted": True, "updated_at": now_iso(), "sessions": {fq: {"state": "running"}}}
+                path.write_text(json.dumps(snap), encoding="utf-8")
+                calls = []
+
+                def terminate(brief_key: str) -> bool:
+                    calls.append(brief_key)
+                    if len(calls) == 2:
+                        if state == "untrusted":
+                            snap["updated_at"] = "2000-01-01T00:00:00Z"
+                        elif state == "absent":
+                            snap["sessions"] = {}
+                        elif state == "background":
+                            snap["sessions"][fq] = {"state": "exited", "background_active": True}
+                        else:
+                            snap["sessions"][fq]["state"] = state
+                        path.write_text(json.dumps(snap), encoding="utf-8")
+                    return True
+
+                store = FileHostSessionStore(path, terminate_callback=terminate)
+                original = commands_session.cmd_stop
+                def stop(*args: Any, **kwargs: Any) -> int:
+                    kwargs["host_store"] = store
+                    return original(*args, **kwargs)
+
+                with (
+                    mock.patch.object(commands_session, "cmd_stop", stop),
+                    mock.patch.object(commands_session, "_STOP_RECHECK_SECONDS", 0.0),
+                    mock.patch("subprocess.run") as external,
+                ):
+                    rc, out, err = self._run_cli(["stop", "--action", key], cwd=sched,
+                                                extra_env={"XXN_LOOP_PATROL_PRESCREEN_CMD": "unused-prescreen"})
+                external.assert_not_called()
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(calls, [fq, fq])
+                result = json.loads(out)
+                self.assertEqual(result["host_verified"], state != "untrusted")
+                self.assertEqual(result["claim_release_required"], state == "untrusted")
+                self.assertEqual(marker.exists(), state not in {"exited", "absent"})
+                if state in {"running", "background"}:
+                    self.assertTrue(result["bell_key"].startswith("bell:stop-fail"))
+                else:
+                    self.assertTrue(result["stopped"])
+
     def test_d4_1_and_d4_2_untrusted_host_stop_retains_marker_and_guard_and_does_not_block_close(self) -> None:
         issue_ref, b31 = self._seed_stage31_issue("UntrustedStop")
         fq_brief = b31["fq_key"]

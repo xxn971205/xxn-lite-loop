@@ -455,14 +455,15 @@ def validate_record(
             if fixes is not None:
                 raise ValidationError("fixes 字段只能在修复批次（3.修-B<k>）回执中填写")
 
-        if status == "完成":
+        if status == "完成" or (status == "待确认" and record.get("after_confirm") == "完成"):
+            mode = "status=完成" if status == "完成" else "status=待确认 且 after_confirm=完成"
             if not checks:
-                raise ValidationError("status=完成 时必须提供 checks 且全部 ok=true")
-            failed = [c["id"] for c in checks if c["ok"] is not True]
-            if failed:
-                raise ValidationError(
-                    f"status=完成 时存在 ok=false 的检查项 {failed}，不能自放行，请改成 status=卡住"
-                )
+                raise ValidationError(f"{mode} 时必须提供 checks")
+            failed = [c["id"] for c in checks if not c["ok"]]
+            if failed and not (stage == "4" and record.get("result") == "有问题"):
+                raise ValidationError(f"{mode} 时存在 ok=false 的检查项 {failed}，不能自放行，请改成 status=卡住")
+
+        if status == "完成":
             for forbidden in ("reason", "question", "options", "after_confirm"):
                 if record.get(forbidden):
                     raise ValidationError(f"status=完成 时不能填写 {forbidden}")
@@ -493,13 +494,6 @@ def validate_record(
             if record.get("reason"):
                 raise ValidationError("status=待确认 时不能填写 reason")
             if record.get("after_confirm") == "完成":
-                if not checks:
-                    raise ValidationError("status=待确认 且 after_confirm=完成 时必须提供 checks 且全部 ok=true")
-                failed = [c["id"] for c in checks if c["ok"] is not True]
-                if failed:
-                    raise ValidationError(
-                        f"status=待确认 且 after_confirm=完成 时存在 ok=false 的检查项 {failed}，不能自放行，请改成 status=卡住"
-                    )
                 if stage == "4":
                     if record.get("result") not in {"通过", "有问题"}:
                         raise ValidationError("环境验证（阶段 4）交待确认且 after_confirm=完成 时必须填写 result（通过/有问题）")

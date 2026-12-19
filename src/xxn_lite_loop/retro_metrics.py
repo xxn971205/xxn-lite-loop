@@ -33,6 +33,7 @@ from .telemetry_metrics import (
     aggregate_cost_breakdowns,
     aggregate_duration_breakdowns,
     compute_issue_telemetry,
+    extract_session_total_tokens,
 )
 from .write_log import (
     WriteLogStore, find_verified_duplicate_cids, load_write_log_entries, resolve_write_log_store,
@@ -613,22 +614,7 @@ def _extract_host_metric_value(sess: Mapping[str, Any], field_name: str) -> floa
         v = sess.get("turns")
         return float(v) if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
     if field_name == "tokens":
-        v_tok = sess.get("tokens")
-        if isinstance(v_tok, int) and not isinstance(v_tok, bool) and v_tok >= 0:
-            return float(v_tok)
-        v_in = sess.get("input_tokens")
-        v_out = sess.get("output_tokens")
-        if (
-            isinstance(v_in, int) and not isinstance(v_in, bool) and v_in >= 0
-            and isinstance(v_out, int) and not isinstance(v_out, bool) and v_out >= 0
-        ):
-            total = v_in + v_out
-            for extra in ("cache_read_tokens", "cache_write_tokens", "reasoning_tokens"):
-                ve = sess.get(extra)
-                if isinstance(ve, int) and not isinstance(ve, bool) and ve >= 0:
-                    total += ve
-            return float(total)
-        return None
+        return extract_session_total_tokens(sess)
     if field_name == "cost":
         for k in ("cost_usd", "cost"):
             if _is_nonneg_number(sess.get(k)):
