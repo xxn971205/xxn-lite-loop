@@ -19,6 +19,7 @@ import ctypes
 import hashlib
 import inspect
 import json
+import math
 import os
 import re
 import shlex
@@ -131,19 +132,23 @@ LEGACY_CLI_CALL_CEILINGS: dict[str, int] = {
 DEFAULT_SOFT_WARN_MS = 1500.0
 DEFAULT_HARD_FUSE_MS = 8000.0
 LEGACY_HARD_FUSE_MS = 12000.0
+POSIX_SHARD_BUDGET_SCALE = 2.5
 COLD_SPAWN_BUDGET_MULTIPLIER = 3.0
 
 ScenarioBudgetError = CliBudgetExceededError
 
 
-def resolve_budget_scale(*, cold_spawn: bool = False) -> float:
+def resolve_budget_scale(*, cold_spawn: bool = False, shard_count: int = 1) -> float:
     raw = os.environ.get("LOOP_SCENARIO_BUDGET_SCALE")
     if raw is not None and raw.strip():
         scale = float(raw)
-        if scale <= 0:
-            raise ValueError(f"LOOP_SCENARIO_BUDGET_SCALE must be > 0, got {raw!r}")
+        if not math.isfinite(scale) or scale <= 0:
+            raise ValueError(f"LOOP_SCENARIO_BUDGET_SCALE must be finite and > 0, got {raw!r}")
         return scale
-    base = 4.0 if os.name == "nt" else 1.0
+    if os.name == "nt":
+        base = 4.0
+    else:
+        base = POSIX_SHARD_BUDGET_SCALE if shard_count > 1 else 1.0
     return base * COLD_SPAWN_BUDGET_MULTIPLIER if cold_spawn else base
 
 
@@ -3819,8 +3824,9 @@ def _run_selected(args: argparse.Namespace, cold_spawn: bool, max_calls: int | N
     )
     ids = [sid for sid, _, _ in all_scenarios]
     if args.jobs > 1 and len(ids) > 1 and args.shard_result is None:
+        budget_scale = resolve_budget_scale(cold_spawn=cold_spawn, shard_count=min(args.jobs, len(ids)))
         try:
-            results = run_shards(ids, args.jobs, cold_spawn)
+            results = run_shards(ids, args.jobs, cold_spawn, budget_scale=budget_scale)
         except (OSError, RuntimeError) as exc:
             print(f"[FAIL] scenario shards: {exc}", file=sys.stderr)
             return 1

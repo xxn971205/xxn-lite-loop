@@ -17,6 +17,7 @@ if str(SRC_DIR) not in sys.path:
 
 from xxn_lite_loop.design_validate import check_no_host_call_table
 from xxn_lite_loop.schema import render_record_comment
+from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
 from xxn_lite_loop.store import FakeForge
 
 EXPECTED_V2_RETIREMENT_FILES: tuple[str, ...] = (
@@ -68,6 +69,17 @@ def _resolve_loop_exe() -> str:
 
 
 class TestRepoBootstrapAndRetirement(unittest.TestCase):
+    def test_checker_review_is_required_in_high_risk_section(self) -> None:
+        agents = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        section = agents.split("\n## 4. ", 1)[1].split("\n## ", 1)[0]
+        self.assertEqual(re.findall(r"^(\d+)\. ", section, re.MULTILINE), list("12345"))
+        for term in (
+            "gate/checker/indep_checker.py", "状态机重放", "写入转移", "不变量", "I1..I8",
+            "gate/checker/test_counterexamples.py", "可复现正反例", "非作者独立深度复核",
+        ):
+            self.assertIn(term, section)
+        self.assertEqual(check_no_host_or_model_binding(agents), [])
+
     def test_agents_and_hints_have_zero_host_call_table_and_forbidden_tokens(self) -> None:
         agents_path = REPO_ROOT / "AGENTS.md"
         hints_path = REPO_ROOT / ".xxn-loop" / "hints.md"
