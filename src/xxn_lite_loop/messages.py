@@ -14,11 +14,11 @@ from .design_convert import load_design_template
 from .design_validate import (
     TEMPLATES_REPO_DIR,
     ValidationError,
-    _is_placeholder,
     check_no_host_call_table,
 )
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
 from .record_validate import evaluate_reviews_against_limit
+from .remote_path_guard import assert_rendered_records_no_local_path_leaks, normalize_design_origin
 from .retro_report import parse_retro_report_text, validate_retro_report
 from .schema import (
     is_valid_pid,
@@ -330,6 +330,8 @@ def validate_receipt_markdown(
     unit_id: str | None = None,
     brief_key: str | None = None,
     carry_over_rework: bool = False,
+    cwd: str | None = None,
+    file_path: str | None = None,
 ) -> list[str]:
     """Validate a receipt markdown file offline reusing schema.py single-source validation."""
     errors = check_no_host_call_table(md_text)
@@ -359,12 +361,27 @@ def validate_receipt_markdown(
     reviews_raw = core.pop("reviews", None)
     problems_raw = core.pop("problems", None)
 
+    comments: list[tuple[dict[str, Any], str]] = []
+    design_content = None
+    cwd = cwd or os.getcwd()
     has_design = design_obj is not None or design_file_fm is not None
     if has_design and eff_unit not in {"1", "2"}:
         errors.append(f"只有阶段 1/2 的回执允许携带 design / design_file，当前单元为 {eff_unit!r}")
-    elif design_obj is not None:
-        if not isinstance(design_obj, dict) or not isinstance(design_obj.get("body"), str) or not design_obj["body"].strip():
+    elif has_design:
+        if design_file_fm:
+            raw = str(design_file_fm)
+            try:
+                design_content = (Path(cwd) / raw).read_text(encoding="utf-8")
+            except (OSError, UnicodeError, ValueError) as exc:
+                errors.append(f"无法读取 design_file {raw!r}：{exc}")
+            origin = normalize_design_origin(None, file_path=raw, cwd=cwd)
+        elif isinstance(design_obj, dict) and isinstance(design_obj.get("body"), str) and design_obj["body"].strip():
+            design_content = design_obj["body"]
+            origin = normalize_design_origin(design_obj.get("origin"), file_path=file_path, cwd=cwd)
+        else:
             errors.append("回执 design 字段必须为含非空 body 字符串的对象")
+        if design_content is not None:
+            comments.append(({"kind": "design", "key": "design:v1", "stage": eff_unit, "origin": origin}, ""))
 
     eff_latest_review = latest_review
     parsed_reviews: list[dict[str, Any]] = []
@@ -395,12 +412,10 @@ def validate_receipt_markdown(
                 }
                 if "blocking_items" in item:
                     r_rec["blocking_items"] = item["blocking_items"]
+                summary = str(item.get("summary") or f"第 {idx_r} 轮代码评审")
+                comments.append((r_rec, summary))
                 try:
-                    validate_record(
-                        r_rec,
-                        str(item.get("summary") or "review"),
-                        carry_over_rework=carry_over_rework,
-                    )
+                    validate_record(r_rec, summary, carry_over_rework=carry_over_rework)
                 except ValidationError as exc:
                     errors.append(str(exc))
                 parsed_reviews.append(item)
@@ -455,8 +470,10 @@ def validate_receipt_markdown(
                 }
                 if item.get("repro") is not None:
                     p_rec["repro"] = str(item["repro"])
+                problem_body = str(item.get("body") or item.get("repro") or f"阶段 4 登记/更新问题 {pid}")
+                comments.append((p_rec, problem_body))
                 try:
-                    validate_record(p_rec, str(item.get("body") or item.get("repro") or pid))
+                    validate_record(p_rec, problem_body)
                 except ValidationError as exc:
                     errors.append(str(exc))
                 eff_probs[str(pid)] = (item.get("triage"), item.get("state"))
@@ -465,19 +482,6 @@ def validate_receipt_markdown(
         for pid, (tr, st) in sorted(eff_probs.items())
         if st != "关闭" and ((tr == "修" and st == "待修") or tr in {"有争议", "改设计"})
     ]
-
-    is_completing = core.get("status") == "完成" or (
-        core.get("status") == "待确认" and core.get("after_confirm") == "完成"
-    )
-    if is_completing:
-        checks_val = core.get("checks")
-        if isinstance(checks_val, list):
-            for idx_c, chk in enumerate(checks_val):
-                if isinstance(chk, dict):
-                    cid = chk.get("id") or f"checks[{idx_c}]"
-                    ev = chk.get("evidence")
-                    if not isinstance(ev, str) or not ev.strip() or _is_placeholder(ev):
-                        errors.append(f"回执 {cid} 的 evidence 不能为空或占位符：{ev!r}")
 
     rcpt_rec: dict[str, Any] = {
         **core,
@@ -491,7 +495,7 @@ def validate_receipt_markdown(
         "at": "2026-01-01T00:00:00+00:00",
     }
     try:
-        validate_record(rcpt_rec, body)
+        validate_record(rcpt_rec, body, require_receipt_evidence=True)
         validate_receipt_against_context(
             rcpt_rec,
             brief_rec,
@@ -499,6 +503,9 @@ def validate_receipt_markdown(
             latest_review=eff_latest_review,
             review_limit_hit=eff_review_limit_hit,
         )
+        if not errors:
+            comments.append((rcpt_rec, body))
+            assert_rendered_records_no_local_path_leaks(comments, design_content=design_content, context="回执")
     except ValidationError as exc:
         errors.append(str(exc))
 
@@ -538,6 +545,7 @@ def validate_ruling_markdown(
     }
     try:
         validate_record(rul_rec, body)
+        assert_rendered_records_no_local_path_leaks([(rul_rec, body)], context="裁决")
     except ValidationError as exc:
         errors.append(str(exc))
         return errors

@@ -24,7 +24,7 @@ from .forge import (
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir
 from .pr_hydration import hydrate_issue_prs
 from .receipt_bundle import _PlannedBundle, _build_planned_bundle, _collect_unit_attempt_comments
-from .remote_path_guard import assert_no_remote_local_path_leaks
+from .remote_path_guard import assert_rendered_records_no_local_path_leaks
 from .schema import (
     ValidationError,
     parse_comment_record,
@@ -725,13 +725,11 @@ def cmd_receipt(
         render_title = str(issue.get("title") or "")
 
         def _assert_planned_no_leaks(bundle: _PlannedBundle) -> None:
-            payloads: dict[str, str] = {}
-            if not bundle.is_late and bundle.design_content is not None:
-                payloads["design_content"] = bundle.design_content
-            for idx, (rec_obj, rec_body) in enumerate(bundle.comments):
-                key_lbl = str(rec_obj.get("key") or f"comment#{idx}")
-                payloads[key_lbl] = render_record_comment(render_title, rec_obj, rec_body)
-            assert_no_remote_local_path_leaks(payloads, context=f"提交回执 {issue_ref}")
+            assert_rendered_records_no_local_path_leaks(
+                bundle.comments, render_title=render_title,
+                design_content=None if bundle.is_late else bundle.design_content,
+                context=f"提交回执 {issue_ref}",
+            )
 
         _assert_planned_no_leaks(planned)
 

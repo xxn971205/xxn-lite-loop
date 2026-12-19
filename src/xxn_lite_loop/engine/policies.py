@@ -924,18 +924,17 @@ def _merge_failures_since_last_ruling(folded: FoldedIssue, unit_id: str) -> list
     return failures
 
 
+def _brief_checks_covered(att: UnitAttempt) -> bool:
+    checks = (att.receipt or {}).get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    if not all(isinstance(c, dict) and isinstance(c.get("ok"), bool) for c in checks):
+        return False
+    return set(expected_done_when_ids(att.brief)).issubset({c["id"] for c in checks if "id" in c})
+
+
 def _brief_checks_all_ok(att: UnitAttempt) -> bool:
-    if att.receipt is None:
-        return False
-    checks = att.receipt.get("checks") or []
-    if not checks or not all(c.get("ok") is True for c in checks):
-        return False
-    expected = set(expected_done_when_ids(att.brief))
-    if expected:
-        present = {c["id"] for c in checks if isinstance(c, dict) and "id" in c}
-        if not expected.issubset(present):
-            return False
-    return True
+    return att.receipt is not None and _brief_checks_covered(att) and all(c["ok"] for c in att.receipt["checks"])
 
 
 def _valid_merge_confirm_for_attempt(
@@ -1239,7 +1238,7 @@ def _stage4_has_problems_ready(folded: FoldedIssue, att: UnitAttempt | None) -> 
         return False
     if att.receipt.get("result") != "有问题":
         return False
-    if not _brief_checks_all_ok(att):
+    if not _brief_checks_covered(att):
         return False
     if att.receipt["status"] == "完成":
         return True

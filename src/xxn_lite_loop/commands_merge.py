@@ -11,6 +11,7 @@ from typing import Any
 
 from .action_recheck import _recheck_action, _resolve_action_or_issue_ref
 from .config_layers import resolve_ci_pending_grace_seconds_for_issue
+from .config_schema import resolve_repo_bool_flag, validate_repos_config_flags
 from .engine import (
     _completion_basis_info,
     _latest_review_has_blocking,
@@ -18,11 +19,12 @@ from .engine import (
     compute_branch_lineage,
     default_work_branch,
     design_reconfirm_needed,
+    effective_plan_tier,
     has_release_override,
     is_attempt_invalidated_by_design,
     review_limit_exceeded,
 )
-from .engine.state import delivery_pr_problem
+from .engine.state import FoldedIssue, UnitAttempt, delivery_pr_problem, resolve_brief_repos
 from .forge import (
     CI_PENDING_REASON,
     ForgeConflictError,
@@ -36,6 +38,7 @@ from .forge import (
 from .forge_http import PlatformKind
 from .forge_merge import lookup_repo_config, resolve_merge_method_policy
 from .forge_remote import _infer_forge_from_host
+from .paths import is_fix_batch_unit
 from .pr_hydration import (
     _derive_merge_order,
     _parse_iso_with_precision,
@@ -215,6 +218,56 @@ def _resolve_receipt_timestamp_utc(issue: dict[str, Any], folded: Any, att: Any)
                 if cts is not None:
                     return cts[0]
                 break
+    return None
+
+
+def _is_single_hop_straight_merge_eligible(
+    folded: FoldedIssue, *, unit_id: str, att: UnitAttempt,
+    basis: tuple[tuple[int, int], str, bool] | None,
+    eff_plan: dict[str, Any] | None, eff_plan_tier: str | None,
+    target_repo: str, config: dict[str, Any],
+) -> bool:
+    if (
+        unit_id != "3.1" or folded.effective_plan_tier != "直行" or eff_plan_tier != "直行"
+        or basis is None or basis[2] is not False or has_release_override(folded, unit_id, att)
+        or not att.reviews or folded.merged_prs or folded.problems
+        or any(is_fix_batch_unit(unit) for unit in folded.unit_attempts)
+    ):
+        return False
+
+    repos = [folded.issue["repo"], *resolve_brief_repos(folded), *resolve_brief_repos(folded, att.brief)]
+    for plan in (folded.plan, eff_plan):
+        if not plan or plan.get("mainline_merge") is not True:
+            return False
+        stages = plan["stages"]
+        ids = [str(stage["id"]) for stage in stages]
+        deliveries = [u for u in ids if u == "3" or u.startswith("3.")]
+        if "4" in ids or "5" in ids or deliveries != [unit_id]:
+            return False
+        repos.extend(plan.get("repos") or [])
+        repos.extend(stage["repo"] for stage in stages if stage.get("repo"))
+    if any(not isinstance(repo, str) or repo.casefold() != target_repo.casefold() for repo in repos):
+        return False
+    if review_limit_exceeded(folded.plan, att) or _latest_review_has_blocking(att):
+        return False
+    try:
+        validate_repos_config_flags(config)
+        entry = lookup_repo_config(config.get("repos_config"), target_repo)
+        return not resolve_repo_bool_flag(entry, "allow_no_ci", repo=target_repo)
+    except ValidationError:
+        return False
+
+
+def _ci_wait_details(
+    reason: str | None, config: dict[str, Any], issue: dict[str, Any], folded: FoldedIssue, att: UnitAttempt,
+) -> dict[str, Any] | None:
+    if reason == CI_PENDING_REASON:
+        return {}
+    if reason == "缺必需的 CI 结果":
+        grace = resolve_ci_pending_grace_seconds_for_issue(config, issue["ref"])
+        receipt_dt = _resolve_receipt_timestamp_utc(issue, folded, att) if grace > 0 else None
+        if receipt_dt is not None and (_now_utc() - receipt_dt).total_seconds() < grace:
+            return {"ci_grace_wait": True, "grace_seconds": grace}
     return None
 
 
@@ -700,6 +753,17 @@ def cmd_merge(
                 work_branch = (att.brief or {}).get("branch") or default_work_branch(issue, unit_id, lineage_round)
                 pr_info = forge.get_pr(issue_ref, ua_key, repo=target_repo, branch=work_branch, base_branch=expected_base)
 
+        def _wait_for_ci(reason: str | None, detail: str) -> bool:
+            extra = _ci_wait_details(reason, config, issue, folded, att)
+            if extra is None:
+                return False
+            print(json.dumps({
+                "status": "等待CI", "merged": False, "ci_pending": True, "retryable": True,
+                "unit": unit_id, "attempt": attempt, "pr": pr_id, "reason": reason, "detail": detail, **extra,
+            }, ensure_ascii=False))
+            return True
+
+        single_hop_ci_bypassed = False
         fail_reason: str | None = None
         fail_detail = ""
         pr_id = str(pr_info.get("pr") if isinstance(pr_info, dict) and pr_info.get("pr") else f"PR #{ua_key}")
@@ -801,55 +865,20 @@ def cmd_merge(
                 ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
                     issue_ref, ua_key, repo=target_repo, pr_id=pr_id
                 )
-                if not ci_ok:
-                    effective_detail = str(pr_info.get("detail") or ci_detail)
-                    if ci_reason == CI_PENDING_REASON:
-                        print(
-                            json.dumps(
-                                {
-                                    "status": "等待CI",
-                                    "merged": False,
-                                    "ci_pending": True,
-                                    "retryable": True,
-                                    "unit": unit_id,
-                                    "attempt": attempt,
-                                    "pr": pr_id,
-                                    "reason": ci_reason,
-                                    "detail": effective_detail,
-                                },
-                                ensure_ascii=False,
-                            )
-                        )
+                if not ci_ok and ci_reason in {CI_PENDING_REASON, "缺必需的 CI 结果"}:
+                    basis_tier = None
+                    for idx, plan in folded.plans:
+                        if idx <= basis_idx:
+                            basis_tier = effective_plan_tier(plan, basis_tier)
+                    single_hop_ci_bypassed = _is_single_hop_straight_merge_eligible(
+                        folded, unit_id=unit_id, att=att, basis=basis, eff_plan=eff_plan,
+                        eff_plan_tier=basis_tier, target_repo=target_repo, config=config,
+                    )
+                if not ci_ok and not single_hop_ci_bypassed:
+                    fail_detail = str(pr_info.get("detail") or ci_detail)
+                    if _wait_for_ci(ci_reason, fail_detail):
                         return 3
-                    if ci_reason == "缺必需的 CI 结果":
-                        grace = resolve_ci_pending_grace_seconds_for_issue(config, issue_ref)
-                        receipt_dt = _resolve_receipt_timestamp_utc(issue, folded, att) if grace > 0 else None
-                        if (
-                            grace > 0
-                            and receipt_dt is not None
-                            and (_now_utc() - receipt_dt).total_seconds() < grace
-                        ):
-                            print(
-                                json.dumps(
-                                    {
-                                        "status": "等待CI",
-                                        "merged": False,
-                                        "ci_pending": True,
-                                        "ci_grace_wait": True,
-                                        "retryable": True,
-                                        "grace_seconds": grace,
-                                        "unit": unit_id,
-                                        "attempt": attempt,
-                                        "pr": pr_id,
-                                        "reason": ci_reason,
-                                        "detail": effective_detail,
-                                    },
-                                    ensure_ascii=False,
-                                )
-                            )
-                            return 3
                     fail_reason = ci_reason
-                    fail_detail = effective_detail
 
         if report.pending_duplicates:
             commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
@@ -960,6 +989,11 @@ def cmd_merge(
                 )
             )
             return 0
+        if m_status == "failed" and single_hop_ci_bypassed:
+            detail = merge_res.detail or ci_detail
+            if _wait_for_ci(ci_reason, detail):
+                return 3
+            return _write_merge_failure_for(issue_ref, unit_id, attempt, ua_key, pr_id, ci_reason, detail)
         if m_status in {"base_mismatch", "rejected_auto_merge_or_queue", "failed"}:
             return _write_merge_failure_for(
                 issue_ref, unit_id, attempt, ua_key, pr_id, "PR 状态被改", merge_res.detail or f"{pr_id} 合并被拒绝（{m_status}）"

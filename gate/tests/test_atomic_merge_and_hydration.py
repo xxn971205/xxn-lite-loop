@@ -94,6 +94,7 @@ def _seed_merge_ready_issue(
     pr_kwargs: dict[str, Any] | None = None,
     with_confirm_at: str = "2026-01-01T00:05:00Z",
     bound_delivery: bool = True,
+    plan_fields: dict[str, Any] | None = None,
 ) -> tuple[str, str, str, str]:
     """Create a merge-ready 3.1#1 issue with valid write-log entries and merge confirmation."""
     wl = JsonlWriteLogStore(home / "write-log.jsonl")
@@ -120,6 +121,7 @@ def _seed_merge_ready_issue(
             "version": 1, "tier": "直行",
             "stages": [{"id": "3.1", "name": "交付1", "kind": "交付"}],
             "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "开"}, "review_limit": 3, "retro": False,
+            **(plan_fields or {}),
         },
         "路线",
         created_at="2026-01-01T00:01:00Z",
@@ -1221,6 +1223,100 @@ class TestPhase3SameSecondWitnessAndCiWait(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertFalse(out2["merged"])
         self.assertEqual(out2["reason"], "评审仍有阻塞")
+
+    def test_single_hop_ci_and_route_boundaries(self) -> None:
+        for i, (signal, tier, stages, mainline, allow_no_ci, merged) in enumerate([
+            ("pending", "直行", ["3.1"], True, False, True),
+            (None, "直行", ["3.1"], True, False, True),
+            ("skipped", "直行", ["3.1"], True, False, True),
+            ("fail", "直行", ["3.1"], True, False, False),
+            ("pending", "直行", ["3.1", "3.2"], True, False, False),
+            ("pending", "直行", ["3.1", "4"], True, False, False),
+            ("pending", "直行", ["3.1", "5"], True, False, False),
+            ("pending", "定型", ["3.1"], True, False, False),
+            ("pending", "实证", ["3.1"], True, False, False),
+            ("pending", "直行", ["3.1"], False, False, False),
+            ("pending", "直行", ["3.1"], True, True, False),
+            ("pending", "直行", ["3.1"], True, "false", False),
+        ]):
+            with self.subTest(case=i):
+                ref, _, _, action = _seed_merge_ready_issue(
+                    self.forge, self.home, pr_id=f"o/r#{31+i}",
+                    plan_fields={"mainline_merge": mainline, "tier": tier,
+                                 "stages": [{"id": u, "name": u} for u in stages]},
+                    pr_kwargs={"required_ci": {"test": signal}},
+                )
+                cfg = {"owner": "alice", "repos": ["o/r"], "repos_config": {"O/R": {"allow_no_ci": allow_no_ci}}}
+                rc, out, _ = self._run_merge(action, forge=self.forge, config_override=cfg)
+                self.assertEqual(out.get("merged"), merged, out)
+                if signal == "fail":
+                    self.assertEqual(out["reason"], "CI 不过")
+                elif not merged:
+                    self.assertEqual((rc, out["status"]), (3, "等待CI"))
+
+    def test_single_hop_stale_and_legacy_ci_signals(self) -> None:
+        for i, (fields, expected) in enumerate([
+            ({"required_ci": None, "ci": "fail"}, False),
+            ({"required_ci": {}, "ci_head": "b" * 40}, True),
+            ({"required_ci": {}}, True),
+        ]):
+            with self.subTest(fields=fields):
+                _, _, _, action = _seed_merge_ready_issue(
+                    self.forge, self.home, pr_id=f"o/r#{70+i}", plan_fields={"mainline_merge": True},
+                    pr_kwargs=fields,
+                )
+                rc, out, _ = self._run_merge(action, forge=self.forge)
+                self.assertEqual((rc, out["merged"]), (0, expected), out)
+                if not expected:
+                    self.assertEqual(out["reason"], "CI 不过")
+
+    def test_single_hop_protected_baseline_retry(self) -> None:
+        from datetime import datetime, timezone
+
+        receipt_time = datetime(2026, 1, 1, 0, 4, tzinfo=timezone.utc)
+        for i, (signal, minute, grace, receipt_dt, retry) in enumerate([
+            ("pending", 10, 0, receipt_time, "pass"),
+            (None, 6, 300, receipt_time, "fail"),
+            (None, 9, 300, receipt_time, None),
+            (None, 6, 0, receipt_time, None),
+            (None, 6, 300, None, None),
+        ]):
+            with self.subTest(signal=signal, minute=minute, grace=grace):
+                ref, _, _, action = _seed_merge_ready_issue(
+                    self.forge, self.home, pr_id=f"o/r#{51+i}", plan_fields={"mainline_merge": True},
+                    pr_kwargs={"required_ci": {"test": signal}},
+                )
+                rejected = MergeResult(False, "failed", f"o/r#{51+i}", detail="ci_must_pass")
+                now = datetime(2026, 1, 1, 0, minute, tzinfo=timezone.utc)
+                with (
+                    mock.patch("xxn_lite_loop.commands_merge.resolve_ci_pending_grace_seconds_for_issue", return_value=grace),
+                    mock.patch("xxn_lite_loop.commands_merge._resolve_receipt_timestamp_utc", return_value=receipt_dt),
+                    mock.patch.object(self.forge, "merge_pr", return_value=rejected) as merge,
+                    mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=now),
+                    mock.patch.object(MergePendingStore, "save") as pending,
+                    mock.patch.object(MergeWitnessStore, "save") as witness,
+                ):
+                    rc, out, _ = self._run_merge(action, forge=self.forge)
+                merge.assert_called_once()
+                pending.assert_not_called()
+                witness.assert_not_called()
+                self.assertEqual(out["reason"], CI_PENDING_REASON if signal else "缺必需的 CI 结果")
+                records = fold_issue(self.forge.get_issue(ref), "alice").by_key
+                if retry is None:
+                    self.assertEqual(rc, 0)
+                    self.assertIn("merge:3.1#1:失败", records)
+                    continue
+                self.assertEqual((rc, out["status"], out["detail"]), (3, "等待CI", "ci_must_pass"))
+                self.assertNotIn("merge:3.1#1:失败", records)
+                if not signal:
+                    self.assertEqual((out["ci_grace_wait"], out["grace_seconds"]), (True, 300))
+                self.forge.get_issue(ref)["prs"]["3.1#1"]["required_ci"]["test"] = retry
+                self.forge.save()
+                rc, out, _ = self._run_merge(action, forge=self.forge)
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(out["merged"], retry == "pass", out)
+                if retry == "fail":
+                    self.assertEqual(out["reason"], "CI 不过")
 
     def test_cmd_merge_ci_pending_and_missing_grace_period_zero_write_wait(self) -> None:
         from datetime import datetime, timezone

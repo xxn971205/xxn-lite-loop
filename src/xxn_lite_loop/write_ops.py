@@ -62,6 +62,7 @@ from .paths import (
 )
 from .remote_path_guard import (
     assert_no_remote_local_path_leaks,
+    assert_rendered_records_no_local_path_leaks,
     prepare_record_for_leak_check,
     sanitize_local_machine_paths,
 )
@@ -925,9 +926,8 @@ def record_entry(
     preview_check_rec = prepare_record_for_leak_check(
         canonical_issue_ref, rec, allowed_repos=preview_allowed_repos
     )
-    preview_rendered = render_record_comment(issue["title"], preview_check_rec, body)
-    assert_no_remote_local_path_leaks(
-        {f"record:{rec['key']}": preview_rendered},
+    assert_rendered_records_no_local_path_leaks(
+        [(preview_check_rec, body)], render_title=issue["title"],
         context=f"写入记录 {canonical_issue_ref}:{rec['key']}",
     )
 
@@ -1014,9 +1014,8 @@ def record_entry(
         fresh_check_rec = prepare_record_for_leak_check(
             fresh_ref, rec, allowed_repos=fresh_allowed_repos
         )
-        fresh_check_rendered = render_record_comment(fresh_issue["title"], fresh_check_rec, body)
-        assert_no_remote_local_path_leaks(
-            {f"record:{rec['key']}": fresh_check_rendered},
+        assert_rendered_records_no_local_path_leaks(
+            [(fresh_check_rec, body)], render_title=fresh_issue["title"],
             context=f"写入记录 {fresh_ref}:{rec['key']}",
         )
         rendered = render_record_comment(fresh_issue["title"], rec, body)

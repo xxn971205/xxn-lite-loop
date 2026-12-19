@@ -378,6 +378,7 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                 f"{ref}:brief:3.1#2": {
                     "state": "exited",
                     "turns": 6,
+                    "tokens": 2800,
                     "input_tokens": 2000,
                     "output_tokens": 400,
                     "cost_usd": 0.25,
@@ -511,9 +512,11 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.assertEqual(cb_m["有效交付"]["cache_write_tokens"], 300)
         self.assertEqual(cb_m["有效交付"]["output_tokens"], 1100)
         self.assertEqual(cb_m["有效交付"]["reasoning_tokens"], 150)
-        self.assertEqual(cb_m["有效交付"]["total_tokens"], 7750)
+        self.assertEqual(cb_m["有效交付"]["total_tokens"], 6100)
         self.assertEqual(cb_m["有效交付"]["cost_usd"], 0.6)
 
+        self.assertEqual(cb_m["审稿返工"]["total_tokens"], 5200)
+        self.assertEqual(m_data["cost_efficiency"]["tokens"]["total"], 11300)
         self.assertEqual(cb_m["审稿返工"]["sessions"], 3)
         self.assertEqual(cb_m["审稿返工"]["child_sessions_count"], 1)
         self.assertEqual(cb_m["审稿返工"]["turns"], 13)
@@ -615,6 +618,7 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                     f"{ref}:brief:2#1": {
                         "state": "exited",
                         "turns": True,                  # invalid bool -> stripped
+                        "tokens": True,
                         "input_tokens": -100,           # negative -> stripped
                         "output_tokens": 250,           # valid -> preserved!
                         "cost_usd": -0.5,               # negative -> stripped
@@ -626,6 +630,7 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                     f"{ref}:brief:3.1#1": {
                         "state": "exited",
                         "turns": 6,                     # valid -> preserved!
+                        "tokens": 720,
                         "cost_usd": 0.42,               # valid -> preserved!
                         "active_spans": [
                             {"start": "2026-12-01T00:50:00Z", "end": "2026-12-01T00:40:00Z"},  # reversed -> stripped
@@ -666,6 +671,10 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         # Partial coverage across 2 effective sessions must never present partial sums as complete totals
         self.assertEqual(cb2["有效交付"]["sessions"], 2)
         self.assertEqual(cb2["有效交付"]["covered_sessions"], 1)
+        self.assertEqual(cb2["有效交付"]["total_tokens"], NOT_PROVIDED)
+        self.assertEqual(m2["cost_efficiency"]["tokens"], {
+            "total": 720, "covered_sessions": 1, "total_sessions": 5, "coverage_ratio": 0.2,
+        })
         self.assertEqual(cb2["有效交付"]["turns"], NOT_PROVIDED)
         self.assertEqual(cb2["有效交付"]["input_tokens"], NOT_PROVIDED)
         self.assertEqual(cb2["有效交付"]["output_tokens"], NOT_PROVIDED)
