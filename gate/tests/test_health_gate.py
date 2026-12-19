@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from gate import health_gate
+from gate.tests.claim_git_helpers import GIT_COMMAND, IGNORE_GIT_MAINTENANCE, disable_auto_maintenance
 from xxn_lite_loop.design_validate import check_no_host_call_table
 from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
 
@@ -42,7 +43,7 @@ def _git(cwd: Path, *args: str) -> str:
     env["GIT_COMMITTER_NAME"] = "Test Bot"
     env["GIT_COMMITTER_EMAIL"] = "test@example.com"
     proc = subprocess.run(
-        ["git", *args],
+        [*GIT_COMMAND, *args],
         cwd=str(cwd),
         env=env,
         capture_output=True,
@@ -245,6 +246,8 @@ def _init_repo_with_origin(tmp: Path) -> tuple[Path, Path]:
     work = tmp / "work"
     _git(tmp, "init", "--bare", str(bare))
     _git(tmp, "init", "-b", "main", str(work))
+    disable_auto_maintenance(work)
+    disable_auto_maintenance(bare)
     _git(work, "remote", "add", "origin", str(bare))
     return work, bare
 
@@ -865,8 +868,8 @@ class TestCheckHardGateAndWaiverLifecycle(unittest.TestCase):
             self.synced[key] = self._seed_repo(root, extra_commits=extra_commits, max_prs=max_prs)
         template, base, head, commits, tree = self.synced[key]
         work, bare = tmp / "work", tmp / "origin.git"
-        shutil.copytree(template.parent / "origin.git", bare)
-        shutil.copytree(template, work)
+        shutil.copytree(template.parent / "origin.git", bare, ignore=IGNORE_GIT_MAINTENANCE)
+        shutil.copytree(template, work, ignore=IGNORE_GIT_MAINTENANCE)
         _git(work, "remote", "set-url", "origin", str(bare))
         return work, base, head, commits.copy(), tree
 

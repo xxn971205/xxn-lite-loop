@@ -17,6 +17,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from gate.cli_worker import RotatingCliWorker
+from gate.tests.claim_git_helpers import IGNORE_GIT_MAINTENANCE, disable_auto_maintenance, run_git
 from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from xxn_lite_loop.config_schema import (
     CONCURRENCY_FIELDS,
@@ -134,7 +135,8 @@ class TestLoopInitWizard(unittest.TestCase):
     def setUpClass(cls) -> None:
         super().setUpClass()
         stub_dir = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="loop-init-gh-stub-")))
-        subprocess.run(["git", "init", "-b", "main"], cwd=stub_dir, capture_output=True, check=True)
+        run_git(stub_dir, "init", "-b", "main")
+        disable_auto_maintenance(stub_dir)
         cls.git_template = stub_dir / ".git"
         if os.name == "nt":
             (stub_dir / "gh.cmd").write_text("@echo off\r\necho gh version 2.0.0\r\nexit /b 0\r\n", encoding="utf-8")
@@ -147,7 +149,7 @@ class TestLoopInitWizard(unittest.TestCase):
 
     def _init_git_repo(self, repo_dir: Path, *, remote_url: str, with_ci: bool = False) -> None:
         git_dir = repo_dir / ".git"
-        shutil.copytree(self.git_template, git_dir)
+        shutil.copytree(self.git_template, git_dir, ignore=IGNORE_GIT_MAINTENANCE)
         with (git_dir / "config").open("a", encoding="utf-8") as config:
             config.write('[remote "origin"]\n')
             config.write(f'\turl = {json.dumps(remote_url, ensure_ascii=False)}\n')
@@ -666,11 +668,7 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertEqual(cfg2["repos_config"]["grp/gl-app"]["host"], "gitlab.corp.local:8443")
             self.assertEqual(cfg2["repos_config"]["grp/gl-app"]["scheme"], "http")
 
-            subprocess.run(
-                ["git", "remote", "set-url", "origin", "https://gitlab.corp.local:8443/grp/gl-app.git"],
-                cwd=str(repo_gl),
-                check=True,
-            )
+            run_git(repo_gl, "remote", "set-url", "origin", "https://gitlab.corp.local:8443/grp/gl-app.git")
             r2_bob = self.worker.run(
                 ["init", "--repo-dir", str(repo_gl), "--owner", "bob", "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
                 cwd=str(repo_gl), env=env,
@@ -1111,11 +1109,7 @@ class TestLoopInitWizard(unittest.TestCase):
             )
             self.assertEqual(r_init.returncode, 0, r_init.stderr)
 
-            subprocess.run(
-                ["git", "remote", "set-url", "origin", "https://github.com/Acme/Demo.git"],
-                cwd=str(repo_a),
-                check=True,
-            )
+            run_git(repo_a, "remote", "set-url", "origin", "https://github.com/Acme/Demo.git")
 
             r_dry = _cli("init", "--repo-dir", str(repo_a), "--dry-run", "--json")
             self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
@@ -1157,11 +1151,7 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertEqual(list(cfg_extras["repos_config"].keys()), ["acme/demo", "acme/sub"])
             self.assertIs(cfg_extras["repos_config"]["acme/demo"]["allow_no_ci"], True)
 
-            subprocess.run(
-                ["git", "remote", "set-url", "origin", "https://gitlab.example.local/ACME/DEMO.git"],
-                cwd=str(repo_a),
-                check=True,
-            )
+            run_git(repo_a, "remote", "set-url", "origin", "https://gitlab.example.local/ACME/DEMO.git")
             r_cross = _cli("init", "--repo-dir", str(repo_a), "--confirm", "--json")
             self.assertEqual(r_cross.returncode, 1, r_cross.stdout)
             self.assertIn("拒绝跨平台/跨主机覆盖", r_cross.stderr)

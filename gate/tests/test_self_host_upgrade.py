@@ -23,6 +23,7 @@ for entry in (str(REPO_ROOT), str(SRC_DIR)):
         sys.path.insert(0, entry)
 
 from gate import self_host_upgrade as shu  # noqa: E402
+from gate.tests.claim_git_helpers import GIT_COMMAND, IGNORE_GIT_MAINTENANCE, disable_auto_maintenance
 from xxn_lite_loop import __version__ as LOOP_VERSION  # noqa: E402
 from xxn_lite_loop.design_validate import check_no_host_call_table  # noqa: E402
 from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding  # noqa: E402
@@ -52,7 +53,7 @@ packages = ["src/xxn_lite_loop"]
 
 def _git(repo: Path, *args: str) -> str:
     proc = subprocess.run(
-        ["git", "-C", str(repo), *args],
+        [*GIT_COMMAND, "-C", str(repo), *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -74,6 +75,7 @@ def _init_fixture_repo(root: Path) -> tuple[Path, str, str]:
     repo = root / "repo"
     repo.mkdir()
     _git(repo, "init")
+    disable_auto_maintenance(repo)
     _git(repo, "checkout", "-B", "main")
     _git(repo, "config", "user.name", "Test Author")
     _git(repo, "config", "user.email", "test@example.com")
@@ -273,7 +275,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
         cls.template, cls.sha1, cls.sha2 = _init_fixture_repo(root)
 
     def _copy_fixture_repo(self, root: Path) -> tuple[Path, str, str]:
-        repo = shutil.copytree(self.template, root / "repo")
+        repo = shutil.copytree(self.template, root / "repo", ignore=IGNORE_GIT_MAINTENANCE)
         return repo, self.sha1, self.sha2
 
     def _assert_recovery_command_in_host_shells(
