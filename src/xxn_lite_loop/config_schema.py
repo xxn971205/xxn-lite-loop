@@ -175,6 +175,7 @@ PATROL_FIELDS: frozenset[str] = frozenset(
         "grace_seconds",
         "ci_pending_grace_seconds",
         "context_pct",
+        "unit_context_pct",
         "max_turns",
         "stale_minutes",
         "bell_reminder_minutes",
@@ -256,12 +257,14 @@ class PatrolPreferences:
     user_wait_reminder_hours: int = 24
     ci_pending_grace_seconds: int = 300
     interval_minutes: int = 15
+    unit_context_pct: int | None = None
 
-    def to_dict(self) -> dict[str, int]:
+    def to_dict(self) -> dict[str, int | None]:
         return {
             "grace_seconds": self.grace_seconds,
             "ci_pending_grace_seconds": self.ci_pending_grace_seconds,
             "context_pct": self.context_pct,
+            "unit_context_pct": self.unit_context_pct,
             "max_turns": self.max_turns,
             "stale_minutes": self.stale_minutes,
             "bell_reminder_minutes": self.bell_reminder_minutes,
@@ -646,12 +649,12 @@ def _validate_models_map(raw: Any, *, source_label: str) -> dict[str, ModelSlotV
     return out
 
 
-def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int]:
+def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int | None]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 patrol")
     unknown = set(mapping.keys()) - PATROL_FIELDS
     if unknown:
         raise ValidationError(f"{source_label} 中的 patrol 包含未知字段：{sorted(unknown)}")
-    out: dict[str, int] = {}
+    out: dict[str, int | None] = {}
     for k, v in mapping.items():
         fpath = f"{source_label}:patrol.{k}"
         if k == "grace_seconds":
@@ -660,7 +663,9 @@ def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int]:
             out[k] = _require_int(v, fpath, min_value=0, max_value=3600)
         elif k == "interval_minutes":
             out[k] = _require_int(v, fpath, min_value=5, max_value=120)
-        elif k == "context_pct":
+        elif k == "unit_context_pct" and v is None:
+            out[k] = None
+        elif k in {"context_pct", "unit_context_pct"}:
             out[k] = _require_int(v, fpath, min_value=1, max_value=100)
         else:
             out[k] = _require_int(v, fpath, min_value=1)

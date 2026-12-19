@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
 from ..forge import HostSessionSnapshot, format_fq_key
@@ -18,7 +19,7 @@ from ..schema import (
 )
 
 from .state import (
-    delivery_pr_problem,
+    delivery_pr_problem, effective_plan_tier,
     BRIEF_KEY_RE, FoldedIssue, MAINLINE_ASK_RE, MERGE_FAIL_KEY_RE,
     RULING_FOLLOW_OPTIONS, RULING_MERGE_FAIL_OPTIONS, RULING_PROBLEM_OPTIONS,
     RULING_UNIT_OPTIONS, RULING_UNRECOGNIZED_OPTIONS, UnitAttempt,
@@ -693,6 +694,61 @@ def _raw_ruling_target_attempt(folded: FoldedIssue, trig_rec: Mapping[str, Any] 
     return trig_rec.get("attempt")
 
 
+def _plan_premise_signature(folded: FoldedIssue, end: int) -> tuple[Any, ...]:
+    plan = folded.plan_effective_up_to(end) or {}
+    tier = "定型"
+    for idx, rec in folded.plans:
+        if idx <= end:
+            tier = effective_plan_tier(rec, tier)
+    return (tier, plan.get("stages") or [], plan.get("gates") or {}, plan.get("confirm") or {},
+            plan.get("review_limit"), plan.get("prod_verify", False), plan.get("mainline_merge", False))
+
+
+def _prefix_cutoff(folded: FoldedIssue, unit: str, end: int) -> int:
+    stage = "4" if is_fix_batch_unit(unit) else unit
+    return max((idx for idx, plan in folded.plans if idx <= end and stage in (plan.get("redo") or [])),
+               default=-1)
+
+
+def _design_premise(folded: FoldedIssue, end: int, unit: str) -> tuple[str | None, str | None] | None:
+    prefix = replace(folded, records=folded.records[:end + 1], plan=folded.plan_effective_up_to(end),
+                     redo_cutoff={"2": _prefix_cutoff(folded, "2", end)})
+    _recompute_design_baseline_state(prefix)
+    if prefix.design_baseline_established:
+        return prefix.confirmed_design_hash, prefix.confirmed_te_hash
+    if unit == "2":
+        for rec in reversed(prefix.records):
+            if rec["kind"] != "design":
+                continue
+            stage, attempt = _record_unit_attempt(rec)
+            session = folded.unit_attempts.get(stage, {}).get(attempt)
+            if rec.get("by") == "阶段" and session and session.late_delivery:
+                continue
+            return _design_hash_of(rec), _te_hash_of(rec)
+    return None
+
+
+def _has_prior_ruling_in_active_premise(
+    folded: FoldedIssue, p_unit: str, p_att_n: int, *, at_idx: int | None,
+) -> bool:
+    end = len(folded.records) - 1 if at_idx is None else at_idx
+    cutoff = _prefix_cutoff(folded, p_unit, end)
+    previous = cutoff
+    for unit, attempts in folded.unit_attempts.items():
+        parent = _ruling_unit_parent(folded, unit)
+        if parent is None or parent[0] != p_unit or parent[1] >= p_att_n:
+            continue
+        for session in attempts.values():
+            if session.ruling and not session.late_delivery:
+                idx = folded.record_index.get(session.ruling["key"], -1)
+                if previous < idx <= end:
+                    previous = idx
+    if previous == cutoff or _plan_premise_signature(folded, previous) != _plan_premise_signature(folded, end):
+        return False
+    current = _design_premise(folded, end, p_unit)
+    return current is None or current == _design_premise(folded, previous, p_unit)
+
+
 def _locked_ruling_outcomes(
     folded: FoldedIssue,
     p_unit: str,
@@ -759,40 +815,21 @@ def ruling_policy_for_unit(
             "target_pid": None,
         }
     raw_attempt = _raw_ruling_target_attempt(folded, trig_rec)
-    if MERGE_FAIL_KEY_RE.match(trigger) or (trig_rec and trig_rec["kind"] == "merge"):
-        locked = (
-            _locked_ruling_outcomes(
-                folded, parent[0], parent[1], at_idx=at_idx, raw_attempt=raw_attempt
-            )
-            if parent is not None
-            else None
-        )
-        return {
-            "category": "merge_fail",
-            "allowed_outcomes": locked if locked is not None else {"返工", "改计划", "超出授权"},
-            "ask_options": list(RULING_MERGE_FAIL_OPTIONS),
-            "parent": parent,
-            "target_pid": None,
-        }
-    locked = (
-        _locked_ruling_outcomes(
-            folded, parent[0], parent[1], at_idx=at_idx, raw_attempt=raw_attempt
-        )
-        if parent is not None
-        else None
-    )
+    merge = bool(MERGE_FAIL_KEY_RE.match(trigger) or (trig_rec and trig_rec["kind"] == "merge"))
+    locked = None
+    if parent is not None:
+        locked = _locked_ruling_outcomes(folded, *parent, at_idx=at_idx, raw_attempt=raw_attempt)
+    allowed = {"返工", "改计划", "超出授权"}
+    if not merge:
+        allowed.add("放行")
     if locked is not None:
-        return {
-            "category": "unit_restricted",
-            "allowed_outcomes": locked,
-            "ask_options": list(RULING_UNIT_OPTIONS),
-            "parent": parent,
-            "target_pid": None,
-        }
+        allowed = locked
+    elif parent and _has_prior_ruling_in_active_premise(folded, *parent, at_idx=at_idx):
+        allowed.remove("返工")
     return {
-        "category": "unit_normal",
-        "allowed_outcomes": {"返工", "放行", "改计划", "超出授权"},
-        "ask_options": list(RULING_UNIT_OPTIONS),
+        "category": "merge_fail" if merge else ("unit_restricted" if locked else "unit_normal"),
+        "allowed_outcomes": allowed,
+        "ask_options": list(RULING_MERGE_FAIL_OPTIONS if merge else RULING_UNIT_OPTIONS),
         "parent": parent,
         "target_pid": None,
     }

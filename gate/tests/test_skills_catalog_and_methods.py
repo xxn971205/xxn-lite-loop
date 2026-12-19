@@ -54,10 +54,10 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
         self.assertTrue(report.ok, f"Unexpected validation errors: {report.errors}")
         self.assertEqual(report.errors, ())
         self.assertEqual(report.checked_methods, EXPECTED_METHOD_FILES)
-        self.assertEqual(len(report.checked_skills), 23)
+        self.assertEqual(len(report.checked_skills), 24)
         self.assertEqual(report.checked_skills, ALL_BUNDLED_SKILLS)
-        self.assertEqual(len(ALL_BUNDLED_SKILLS), 23)
-        self.assertEqual(NATIVE_SKILLS, ("xxn-lite-loop-help",))
+        self.assertEqual(len(ALL_BUNDLED_SKILLS), 24)
+        self.assertEqual(NATIVE_SKILLS, ("xxn-lite-loop-help", "xxn-lite-loop-retro"))
         self.assertEqual(set(SKILL_REGISTRY.keys()), set(ALL_BUNDLED_SKILLS))
 
     def test_require_native_flags_missing_xxn_lite_loop_help(self) -> None:
@@ -213,7 +213,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             },
             "verification.md": {"create-verification-skill", "fix-merge-conflicts", "why", "blast-radius"},
             "release.md": {"make-pr-easy-to-review", "blast-radius"},
-            "retro.md": {"recall", "reflect"},
+            "retro.md": {"recall", "reflect", "xxn-lite-loop-retro"},
             "ruling.md": {"why", "blast-radius"},
         }
         all_referenced_skills: set[str] = set()
@@ -270,9 +270,9 @@ class TestResolveSkillPathAndLayout(unittest.TestCase):
             self.assertEqual(via_env.source, "个人")
             self.assertEqual(via_env.path, override_file.resolve())
 
-            # list_available_skills returns all 23 bundled skills and marks override source accurately.
+            # list_available_skills returns all 24 bundled skills and marks override source accurately.
             available = list_available_skills(loop_home=missing_home)
-            self.assertEqual(len(available), 23)
+            self.assertEqual(len(available), 24)
             by_name = {item.name: item for item in available}
             self.assertEqual(by_name["how"].source, "个人")
             self.assertEqual(by_name["why"].source, "默认")

@@ -313,7 +313,7 @@ def _build_planned_bundle(
 
     receipt_rec = {**meta, "v": 1, "kind": "receipt", "by": ctx.role}
     receipt_rec.setdefault("at", now_iso())
-    validate_record(receipt_rec, body)
+    validate_record(receipt_rec, body, require_receipt_evidence=validate_live)
 
     att_obj = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
     if not is_late:

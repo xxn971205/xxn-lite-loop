@@ -17,7 +17,7 @@ from typing import Any, Literal
 
 from . import __version__
 from .paths import active_loop_home, is_windows_style_path
-from .skills_catalog import BUNDLED_MIT_SKILLS, RETIRED_SKILL_NAMES, SKILLS_REPO_DIR
+from .skills_catalog import BUNDLED_MIT_SKILLS, NATIVE_SKILLS, RETIRED_SKILL_NAMES, SKILLS_REPO_DIR
 from .update_check import (
     DEFAULT_RELEASE_REPO, LEGACY_V2_SUBDIRS as _LEGACY_V2_SUBDIRS, ReleaseEntry,
     bundled_asset_path, default_skill_roots, expand_user_path, fetch_github_releases,
@@ -185,42 +185,43 @@ def _install_main_skill(
     actions.append(InstallAction("main_skill", str(dest), "installed", f"已注册 {MAIN_SKILL_NAME} -> {dest}"))
 
 
-def _install_help_skill(root: Path, *, dry_run: bool, actions: list[InstallAction], warnings: list[str]) -> bool:
-    src_dir = SKILLS_REPO_DIR / HELP_SKILL_NAME
+def _install_native_skill(root: Path, name: str, *, dry_run: bool, actions: list[InstallAction], warnings: list[str]) -> bool:
+    kind = "help_skill" if name == HELP_SKILL_NAME else "retro_skill"
+    src_dir = SKILLS_REPO_DIR / name
     src_file = src_dir / "SKILL.md"
     if not src_file.is_file():
-        _record_warning("help_skill", src_file, f"随包缺少向导技能文件: {src_file}", actions, warnings)
+        _record_warning(kind, src_file, f"随包缺少原生技能文件: {src_file}", actions, warnings)
         return False
 
-    dest = root / HELP_SKILL_NAME
+    dest = root / name
     if dest.is_symlink():
-        _record_warning("help_skill", dest, f"目标向导技能目录是符号链接，未覆盖: {dest}", actions, warnings)
+        _record_warning(kind, dest, f"目标原生技能目录是符号链接，未覆盖: {dest}", actions, warnings)
         return False
     if os.path.lexists(dest) and not dest.is_dir():
-        _record_warning("help_skill", dest, f"目标向导技能路径不是目录，未覆盖: {dest}", actions, warnings)
+        _record_warning(kind, dest, f"目标原生技能路径不是目录，未覆盖: {dest}", actions, warnings)
         return False
     if _is_same_path(src_dir, dest) or os.path.lexists(dest / ".git"):
-        msg = f"目标向导技能目录与源码目录相同或为 Git 检出，跳过未覆盖: {dest}"
+        msg = f"目标原生技能目录与源码目录相同或为 Git 检出，跳过未覆盖: {dest}"
         warnings.append(msg)
-        actions.append(InstallAction("help_skill", str(dest), "skipped", msg))
+        actions.append(InstallAction(kind, str(dest), "skipped", msg))
         return False
 
     dest_file = dest / "SKILL.md"
     if dest_file.is_symlink() or (os.path.lexists(dest_file) and not dest_file.is_file()):
-        _record_warning("help_skill", dest_file, f"目标向导技能文件是符号链接或非常规文件，未覆盖: {dest_file}", actions, warnings)
+        _record_warning(kind, dest_file, f"目标原生技能文件是符号链接或非常规文件，未覆盖: {dest_file}", actions, warnings)
         return False
 
     if dry_run:
-        actions.append(InstallAction("help_skill", str(dest), "planned", f"将注册默认向导技能 {HELP_SKILL_NAME} -> {dest}"))
+        actions.append(InstallAction(kind, str(dest), "planned", f"将注册默认原生技能 {name} -> {dest}"))
         return True
 
     try:
         dest.mkdir(parents=True, exist_ok=True)
         _atomic_copy_file(src_file, dest_file)
     except OSError as exc:
-        _record_warning("help_skill", dest, f"写入默认向导技能失败，已跳过该根目录: {dest} ({exc})", actions, warnings)
+        _record_warning(kind, dest, f"写入默认原生技能失败，已跳过该根目录: {dest} ({exc})", actions, warnings)
         return False
-    actions.append(InstallAction("help_skill", str(dest), "installed", f"已注册 {HELP_SKILL_NAME} -> {dest}"))
+    actions.append(InstallAction(kind, str(dest), "installed", f"已注册 {name} -> {dest}"))
     return True
 
 
@@ -316,8 +317,10 @@ def sync_skills(
     warnings: list[str] = []
     for root in targets:
         _install_main_skill(root, skill_src=skill_src, readme_src=readme_src, dry_run=dry_run, actions=actions, warnings=warnings)
-        if _install_help_skill(root, dry_run=dry_run, actions=actions, warnings=warnings):
-            _cleanup_legacy_help_skill(root, dry_run=dry_run, env_map=eff_env, actions=actions, warnings=warnings)
+        for name in NATIVE_SKILLS:
+            installed = _install_native_skill(root, name, dry_run=dry_run, actions=actions, warnings=warnings)
+            if installed and name == HELP_SKILL_NAME:
+                _cleanup_legacy_help_skill(root, dry_run=dry_run, env_map=eff_env, actions=actions, warnings=warnings)
         if with_helper_skills:
             _install_helper_skills(root, dry_run=dry_run, actions=actions, warnings=warnings)
 

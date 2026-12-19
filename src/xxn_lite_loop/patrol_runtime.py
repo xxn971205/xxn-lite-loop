@@ -112,7 +112,7 @@ def _duration(value: float | None, unit: str) -> str:
     return f"{value} {unit}" if value is not None else "（耗时未知）"
 
 
-def _patrol_thresholds(config: Mapping[str, Any]) -> dict[str, int]:
+def _patrol_thresholds(config: Mapping[str, Any]) -> dict[str, int | None]:
     pat = config.get("patrol") if isinstance(config.get("patrol"), Mapping) else {}
 
     def _int_or(key: str, default: int, *, min_val: int = 1, max_val: int | None = None) -> int:
@@ -123,6 +123,7 @@ def _patrol_thresholds(config: Mapping[str, Any]) -> dict[str, int]:
         return default
 
     return {
+        "unit_context_pct": _int_or("unit_context_pct", 0, max_val=100) or None,
         "context_pct": _int_or("context_pct", 70, min_val=1, max_val=100),
         "max_turns": _int_or("max_turns", 60, min_val=1),
         "stale_minutes": _int_or("stale_minutes", 60, min_val=1),

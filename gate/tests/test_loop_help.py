@@ -306,12 +306,11 @@ class TestLoopHelpWizard(unittest.TestCase):
                 (SKILLS_REPO_DIR / "fix-merge-conflicts" / "SKILL.md").resolve(),
             )
 
-            # --skills returns all 23 skills.
             rc_all, out_all, err_all = _run_loop_cli(["help", "--skills", "--json"], cwd=work, env_overrides=env)
             self.assertEqual(rc_all, 0, err_all)
             all_skills = json.loads(out_all)["skills"]
             self.assertEqual(len(all_skills), len(ALL_BUNDLED_SKILLS))
-            self.assertEqual(len(all_skills), 23)
+            self.assertEqual(len(all_skills), 24)
 
             # Invalid/unknown skill returns rc=1.
             for bad in ("../how", "unknown-skill-xyz"):
@@ -531,8 +530,14 @@ class TestLoopHelpWizard(unittest.TestCase):
                 )
                 self.assertEqual(rc_sk2, 0, err_sk2)
                 p_sk2 = json.loads(out_sk2)
-                self.assertEqual(len(p_sk2["skills"]), 23)
-                self.assertIn("全部 23 个", p_sk2["plain_summary"])
+                self.assertEqual(len(p_sk2["skills"]), 24)
+                self.assertIn("全部 24 个", p_sk2["plain_summary"])
+
+            rc, out, err = _run_loop_cli(["help", "--topic", "retro", "--json"], cwd=work_empty, env_overrides=env_base)
+            self.assertEqual(rc, 0, err)
+            retro = json.loads(out)
+            self.assertEqual(retro["topic"], "retro")
+            self.assertIn("xxn-lite-loop-retro", {s["name"] for s in retro["skills"]})
 
             # N2: --topic skills (without --skills) reports recommended count, not total catalog size.
             rc_ts, out_ts, err_ts = _run_loop_cli(

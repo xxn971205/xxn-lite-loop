@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import quote
 
+from .http_etag_cache import current_etag_cache_scope
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
@@ -503,6 +504,9 @@ class GitHubForge:
         return login
 
     def refresh(self) -> None:
+        scope = current_etag_cache_scope()
+        if scope is not None:
+            scope.clear_dedup()
         with self._auth_lock:
             prev_token = self._client.pinned_token
             self._refresh_gen += 1
@@ -765,15 +769,11 @@ class GitHubForge:
                 self._retry_sleep(0.25 * idx)
                 if before_retry is not None:
                     before_retry()
-            if token_provider is not None:
-                resp = self._client.request(
-                    "GET", endpoint, before_retry=before_retry,
-                    pinned_token_override=token_provider, expected_json_type=Mapping,
-                )
-            else:
-                resp = self._client.request(
-                    "GET", endpoint, before_retry=before_retry, expected_json_type=Mapping,
-                )
+            token_args = {"pinned_token_override": token_provider} if token_provider is not None else {}
+            resp = self._client.request(
+                "GET", endpoint, before_retry=before_retry, expected_json_type=Mapping,
+                refresh_dedup=idx > 0, skip_if_none_match=idx > 0, **token_args,
+            )
             if resp.status == 404:
                 return None, resp.headers
             raw, last_headers = decode_get_json_response(
@@ -834,14 +834,14 @@ class GitHubForge:
             if pinned_token_override is not None:
                 resp = self._client.request(
                     "POST",
-                    "graphql",
+                    "graphql", readonly_request=True,
                     json_body={"query": query, "variables": {"owner": owner_name, "name": repo_name}},
                     pinned_token_override=pinned_token_override,
                 )
             else:
                 resp = self._client.request(
                     "POST",
-                    "graphql",
+                    "graphql", readonly_request=True,
                     json_body={"query": query, "variables": {"owner": owner_name, "name": repo_name}},
                 )
             if resp.status is None or not (200 <= resp.status < 300):

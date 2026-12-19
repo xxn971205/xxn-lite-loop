@@ -120,6 +120,72 @@ class TestTE2TailPatrolHelpContract(unittest.TestCase):
 
 
 class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
+    def test_pipe_dimension_with_dispositions_and_free_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.md"
+            free = "- 维度：需要确认分类口径是否清晰\n"
+            path.write_text(free + "".join(
+                f"- [2026-12-19] `org/app#1` | 问题{i} | 维度：工程 {tag}\n"
+                for i, tag in enumerate(("[已处理]", "[不处理]", "[已转单: team/api#7]"))
+            ), encoding="utf-8")
+            result = process_retro_notes(file_path=path, apply=True)
+            self.assertEqual([n["dimension"] for n in result["removed_notes"]], ["工程/引擎"] * 3)
+            self.assertEqual(path.read_text(encoding="utf-8"), free)
+
+    def test_add_leading_dimension_with_and_without_issue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _base_env(root / "home")
+            for i, issue in enumerate(((), ("--issue", "team/api#1"))):
+                path = root / f"notes-{i}.md"
+                args = ["retro", "notes", "--json", "--file", str(path), *issue, "--add"]
+                for body in ("维度：流程 | 缓存问题", "[维度: 非法] 正文",
+                             "正文 | 维度：流程 [维度: 工程]"):
+                    self.assertEqual(_run_loop_inproc(
+                        [*args, body, "--dimension", "工程"], cwd=root, env=env
+                    )[0], 1)
+                    self.assertFalse(path.exists())
+                for opts in ([], ["--dimension", "engine"]):
+                    rc, out, err = _run_loop_inproc(
+                        [*args, "维度：工程 | 缓存问题", *opts], cwd=root, env=env
+                    )
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(json.loads(out)["added_note"]["dimension"], "工程/引擎")
+                    note = parse_retro_notes_text(path.read_text(encoding="utf-8"))[-1]
+                    self.assertEqual((note.dimension, note.clean_body), ("工程/引擎", "缓存问题"))
+
+    def test_dimensions_and_legacy_fence_id(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            env = _base_env(home)
+            path = default_retro_notes_path(home)
+            path.parent.mkdir(parents=True)
+            old = parse_retro_notes_text("- 旧笔记")[0].note_id
+            path.write_text("- 旧笔记\n\n  ~~~\n  team/api#999\n  ~~~\n  team/api#42\n", encoding="utf-8")
+            self.assertEqual(process_retro_notes(loop_home=home)["open_notes"][0]["issue_refs"], ["team/api#42"])
+            process_retro_notes(loop_home=home, resolve_ids=[old], apply=True)
+            self.assertEqual(path.read_text(encoding="utf-8"), "")
+
+            def notes(*args):
+                return _run_loop_inproc(["retro", "notes", "--json", *args], cwd=root, env=env)
+
+            for args in (("--add", "相同"), ("--add", "相同", "--dimension", "engine"),
+                         ("--add", "相同 | 维度：流程"), ("--add", "[维度: personal] 相同")):
+                self.assertEqual(notes(*args)[0], 0, args)
+            preview = json.loads(notes()[1])
+            self.assertEqual(preview["open_count"], 3)
+            self.assertEqual(preview["by_dimension"]["工程/引擎"], 1)
+            self.assertEqual(len({n["id"] for n in preview["open_notes"]}), 3)
+            self.assertEqual(json.loads(notes("--dimension", "配置", "--dimension", "流程")[1])["open_count"], 2)
+            before = path.read_bytes()
+            for args in (("--add", "[维度: 个人] a", "--dimension", "工程"),
+                         ("--dimension", "bad"), ("--dimension", "流程", "--apply")):
+                self.assertEqual(notes(*args)[0], 1)
+                self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(notes("--apply")[0], 0)
+            self.assertFalse(json.loads(notes()[1])["changed"])
+
     def test_missing_state_dir_missing_file_and_empty_file_are_idempotent_without_mkdir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -643,6 +709,12 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
                 rc_g_ro, _, _ = _run_loop_inproc(["guard", "--", "loop", "retro", "notes", "--json"], cwd=rdir, env=env)
                 self.assertEqual(rc_g_ro, 0, f"Guard should allow read-only retro notes for {role_name}")
 
+                for flag in ("--set-watermark", "--pending-issue"):
+                    argv = ["retro", "notes", flag, "team/api#244"]
+                    guard_rc = _run_loop_inproc(["guard", "--", "loop", *argv], cwd=rdir, env=env)[0]
+                    self.assertEqual(guard_rc, 0 if role_name == "搭档" else 2)
+                    rc = _run_loop_inproc(argv, cwd=rdir, env=env)[0]
+                    self.assertEqual(rc, 0 if role_name == "搭档" and flag == "--set-watermark" else 1)
                 rc_g_app, _, _ = _run_loop_inproc(["guard", "--", "loop", "retro", "notes", "--apply"], cwd=rdir, env=env)
                 self.assertEqual(
                     rc_g_app,
@@ -735,6 +807,55 @@ class TestTE6RetroNotesI5PermissionsAndSymlinks(unittest.TestCase):
             )
             self.assertEqual(rc_out, 0, err_out)
             self.assertTrue(json.loads(out_out)["written"])
+
+    def test_out_of_order_watermark(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            home.mkdir()
+            env = _base_env(home)
+            cfg = root / "config.json"
+            cfg.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
+            from xxn_lite_loop.store import FakeForge
+            store = root / "store.json"
+            store.write_text(json.dumps({"repos": {"team/api": {"next_issue_number": 243, "issues": {}}}}), encoding="utf-8")
+            forge = FakeForge(store)
+            for _ in range(2):
+                forge.create_issue("team/api", "demo", "", "alice", labels=["loop"])
+            forge.update_issue("team/api#244", labels=["loop", "loop:已结束"])
+
+            def metrics(*flags):
+                return _run_loop_inproc(["--store", str(store), "--config", str(cfg), "retro", "metrics",
+                                         "--all-ended", "--json", *flags], cwd=root, env=env)
+
+            def advance():
+                return _run_loop_inproc(["retro", "notes", "--set-watermark", "team/api#244",
+                                         "--pending-issue", "team/api#243"], cwd=root, env=env)
+
+            rc, out, err = metrics("--since-watermark")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["suggested_watermark"]["team/api"]["pending_issues"], [243])
+            self.assertEqual([i["issue"] for i in json.loads(out)["issues"]], ["team/api#244"])
+            self.assertFalse((home / "state").exists())
+            self.assertEqual(advance()[0], 0)
+            forge.update_issue("team/api#243", labels=["loop", "loop:已结束"])
+            out = json.loads(metrics("--since-watermark")[1])
+            self.assertEqual([i["issue"] for i in out["issues"]], ["team/api#243"])
+            self.assertEqual(out["suggested_watermark"]["team/api"], {"high_water_issue": 244, "pending_issues": []})
+            self.assertEqual(len(json.loads(metrics("--since-issue", "team/api#243")[1])["issues"]), 1)
+            path = home / "state/retro-watermark.json"
+            path.unlink()
+            try:
+                path.symlink_to(cfg)
+            except OSError:
+                return
+            self.assertEqual(metrics("--since-watermark")[0], 1)
+            self.assertEqual(advance()[0], 1)
+            path.unlink()
+            path.with_name(path.name + ".lock").unlink(missing_ok=True)
+            path.with_name(path.name + ".lock").symlink_to(cfg)
+            self.assertEqual(advance()[0], 1)
+            self.assertFalse(path.exists())
 
     def test_symlink_target_and_symlink_lock_are_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

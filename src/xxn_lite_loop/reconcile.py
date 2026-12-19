@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .http_etag_cache import readonly_etag_cache_scope
 from .action_recheck import _untrusted_void_cids_if_logged, query_host_sessions_for_eval
 from .baseline_integrity import (
     BaselineAnchorStore,
@@ -965,6 +966,7 @@ def commit_pending_duplicates(
     return committed
 
 
+@readonly_etag_cache_scope()
 def cmd_reconcile(
     args: argparse.Namespace,
     forge: Any,
