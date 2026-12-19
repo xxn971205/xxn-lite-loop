@@ -11,7 +11,9 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Sequence
@@ -321,6 +323,45 @@ class _MockGitHubEtagServer:
 
 
 class TestHttpEtagCache(unittest.TestCase):
+    def test_reader_during_queued_refresh_handoff(self):
+        key = ("github", "github.com", "user", "url")
+        for result in (mock.sentinel.fresh, None):
+            with self.subTest(result=result), readonly_etag_cache_scope(persist_writes=False) as scope:
+                _, first = scope.acquire_get(key, False, 5)
+                queued = threading.Event()
+                resume = threading.Event()
+                wait = threading.Event.wait
+
+                def pause_refresh(timeout):
+                    queued.set()
+                    return wait(first, timeout) and wait(resume, timeout)
+
+                def refresh():
+                    _, owner = scope.acquire_get(key, True, 5)
+                    scope.finish_get(key, owner, result)
+
+                def reader_wait(event, timeout):
+                    resume.set()
+                    return wait(event, timeout)
+
+                with ThreadPoolExecutor(1) as pool, mock.patch.object(first, "wait", pause_refresh):
+                    worker = pool.submit(refresh)
+                    try:
+                        self.assertTrue(queued.wait(5))
+                        scope.finish_get(key, first, mock.sentinel.pending)
+                        with mock.patch.object(threading.Event, "wait", reader_wait):
+                            hit, retry = scope.acquire_get(key, False, 5)
+                    finally:
+                        resume.set()
+                    worker.result()
+
+                self.assertIs(hit, result)
+                if result is None:
+                    self.assertIsNotNone(retry)
+                    self.assertEqual(scope.acquire_get(key, False, 0), (None, None))
+                    scope.finish_get(key, retry, mock.sentinel.fresh)
+                self.assertEqual(scope.acquire_get(key, False, 0), (mock.sentinel.fresh, None))
+
     def test_failed_leader_waiter_rechecks_retry_and_timeout_preserves_owner(self):
         key = ("github", "github.com", "user", "url")
         with readonly_etag_cache_scope(persist_writes=False) as scope:
