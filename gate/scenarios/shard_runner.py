@@ -21,9 +21,12 @@ from gate.unit_runner import (
 
 # Approximate core scenario costs in ms. Unmeasured scenarios share the fallback.
 _CORE_MS = {
-    "V3-STATUS-1": 2295, "S11": 1683, "S1": 1640, "REQ5-CFG-1": 1388,
-    "V4-CLAIM-1": 1300, "V3-P12": 1183, "V3-B3-1": 1017, "V3-B3-2": 987,
-    "S12": 943, "V3-M7": 937,
+    "V3-STATUS-1": 7235, "S1": 5899, "S11": 5230, "V3-P12": 4466,
+    "V3-B3-1": 4069, "REQ5-CFG-1": 3920, "V3-B3-2": 3315,
+    "R4-Task1-windows-paths-and-encoding": 3063, "R5-S1": 3007, "REQ6-S1": 2729,
+    "S12": 2694, "V3-M7": 2430, "V3-B2": 2175, "R5-S2": 2100,
+    "REQ6-S4": 2031, "REQ5-CFG-3": 1866, "S4": 1766, "V4-MAINLINE-1": 1740,
+    "REQ6-S5": 1642, "REQ5-FOLLOW-2": 1637, "V4-CLAIM-1": 1567, "S2": 1501,
 }
 
 
@@ -48,7 +51,9 @@ def read_results(path: Path, expected: tuple[str, ...]) -> list[ScenarioResult]:
     return results
 
 
-def run_shards(ids: list[str], jobs: int, cold_spawn: bool) -> list[ScenarioResult]:
+def run_shards(
+    ids: list[str], jobs: int, cold_spawn: bool, *, budget_scale: float | None = None,
+) -> list[ScenarioResult]:
     weights = {sid: _CORE_MS.get(sid, 350) for sid in ids}
     plans = plan_buckets(ids, jobs, weights=weights)
     by_id = {}
@@ -57,6 +62,8 @@ def run_shards(ids: list[str], jobs: int, cold_spawn: bool) -> list[ScenarioResu
         for plan in plans:
             folder = Path(root) / str(plan.index)
             env = build_worker_env(os.environ, folder, cold_spawn=cold_spawn)
+            if budget_scale is not None:
+                env["LOOP_SCENARIO_BUDGET_SCALE"] = repr(budget_scale)
             result = folder / "results.json"
             log = folder / "output.log"
             stream = stack.enter_context(log.open("wb"))
