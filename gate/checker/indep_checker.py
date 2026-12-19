@@ -444,7 +444,10 @@ class _Issue:
     def effective_plan(self,until=None):
         return self.effective_plan_tier(until)[0]
     def effective_plan_tier(self,until=None):
-        chosen=None; tier="定型"
+        plans=self._approved_plans(until)
+        return plans[-1][1:] if plans else (None,"定型")
+    def _approved_plans(self,until):
+        plans=[]; tier="定型"
         for p in self.records_of("plan",until):
             refs=[x for x in _refs(p) if isinstance(x,str) and _local(x,self.ref).startswith("ask:")]
             answers=[self.confirm_for(x,until) for x in refs]
@@ -455,10 +458,11 @@ class _Issue:
             ids=[str(x.get("id")) for x in p.get("stages",[]) if isinstance(x,dict)]
             if redesign and (not {"2","4"}.issubset({str(x) for x in p.get("redo",[])}) or
                              "2" not in ids or "4" not in ids or ids.index("2")>ids.index("4")): continue
-            if not _tier_plan_allowed(self,tier if chosen else None,p,until): continue
-            chosen=p
+            if not _tier_plan_allowed(self,tier if plans else None,p,until): continue
             if p.get("tier") is not None: tier=p["tier"]
-        return chosen,tier
+            activated=max([p["_id"]]+[a["_id"] for a in answers if a])
+            plans.append((activated,p,tier))
+        return plans
     def cutoff(self,unit,until=None):
         latest=0
         for p in self.records_of("plan",until):
@@ -658,20 +662,21 @@ def _policy_trigger(state, ruling_unit):
         return kind, target, *_unit_attempt(target)
     return kind, target, *_target_attempt(state, target)
 
-def _ruling_plan_signature(state, until):
-    plan, tier = state.effective_plan_tier(until)
-    plan = plan or {}
-    return (tier, plan.get("stages") or [], plan.get("gates") or {}, plan.get("confirm") or {},
-            plan.get("review_limit"), plan.get("prod_verify", False), plan.get("mainline_merge", False))
-
-def _ruling_design(state, unit, until):
-    designs, confirmed = _design_state(state, until)
+def _ruling_premise(state, unit, until):
+    plans = sorted(state._approved_plans(until), key=lambda item: item[0])
+    plan = plans[-1][1] if plans else {}
+    tier = next((p["tier"] for _, p, _ in reversed(plans) if p.get("tier") is not None), "定型")
+    stage = "4" if _FIX_BATCH_RE.fullmatch(unit) else unit
+    redo = max((cid for cid, p, _ in plans if stage in (p.get("redo") or [])), default=0)
+    signature = (redo, tier, plan.get("stages") or [], plan.get("gates") or {}, plan.get("confirm") or {},
+                 plan.get("review_limit"), plan.get("prod_verify", False), plan.get("mainline_merge", False))
+    designs, confirmed, _ = _design_state_detail(state, until, ruling_plans=plans)
     if confirmed:
-        return confirmed.get("需求设计"), confirmed.get("测试期望")
+        return signature, (confirmed.get("需求设计"), confirmed.get("测试期望"))
     if unit == "2" and designs:
         latest = designs[-1]
-        return latest.get("design_hash") or latest.get("hash"), latest.get("te_hash") or latest.get("hash")
-    return None
+        return signature, (latest.get("design_hash") or latest.get("hash"), latest.get("te_hash") or latest.get("hash"))
+    return signature, None
 
 def _repeated_ruling(state, unit, attempt, until):
     if attempt < 2:
@@ -688,19 +693,11 @@ def _repeated_ruling(state, unit, attempt, until):
             continue
         if parent == unit and number < attempt and not session.late_delivery:
             previous = cid
-    if not previous or _ruling_plan_signature(state, previous) != _ruling_plan_signature(state, until):
+    if not previous:
         return False
-    stage = "4" if _FIX_BATCH_RE.fullmatch(unit) else unit
-    prior_plan = state.effective_plan(previous)
-    for rec in state.records:
-        if rec["_id"] <= previous or (until is not None and rec["_id"] > until):
-            continue
-        if rec["kind"] in ("plan", "confirm"):
-            plan = state.effective_plan(rec["_id"])
-            if plan and plan is not prior_plan and stage in (plan.get("redo") or []):
-                return False
-    current = _ruling_design(state, unit, until)
-    return current is None or current == _ruling_design(state, unit, previous)
+    old_plan, old_design = _ruling_premise(state, unit, previous)
+    plan, design = _ruling_premise(state, unit, until)
+    return plan == old_plan and (design is None or design == old_design)
 
 def _policy(state,ruling_unit,until=None):
     typ,target,unit,attempt=_policy_trigger(state,ruling_unit)
@@ -1185,7 +1182,7 @@ def _has_legacy_te_split(state,*,cutoff,until=None,design_ver=None,attempt=None)
                 return True
     return False
 
-def _design_state_detail(state,until=None):
+def _design_state_detail(state,until=None,*,ruling_plans=None):
     designs=[]
     for d in state.records_of("design",until):
         unit,attempt=_unit_attempt(d)
@@ -1193,9 +1190,15 @@ def _design_state_detail(state,until=None):
         if session and session.late_delivery: continue
         designs.append(d)
     if not designs: return [],{},None
-    plan=state.effective_plan(until)
+    if ruling_plans is None:
+        plan=state.effective_plan(until)
+    else:
+        plan=ruling_plans[-1][1] if ruling_plans else None
     stages=[str(x.get("id")) for x in (plan or {}).get("stages",[]) if isinstance(x,dict)]
-    cutoff=state.cutoff("2",until) if "2" in stages else 0
+    cutoff=0
+    if "2" in stages:
+        cutoff=state.cutoff("2",until) if ruling_plans is None else max(
+            (cid for cid,p,_ in ruling_plans if "2" in (p.get("redo") or [])),default=0)
     baseline={}
     baseline_id={}
     last_confirm=None
@@ -1239,7 +1242,8 @@ def _design_state_detail(state,until=None):
         updated=False
         for n in targets:
             if d["_id"]>=baseline_id.get(n,0):
-                baseline[n]=d.get("design_hash" if n=="需求设计" else "te_hash",d.get("hash"))
+                value=d.get("design_hash" if n=="需求设计" else "te_hash",d.get("hash"))
+                baseline[n]=value if ruling_plans is None else value or d.get("hash")
                 baseline_id[n]=d["_id"]
                 updated=True
         if updated:

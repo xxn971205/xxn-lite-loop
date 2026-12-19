@@ -8261,6 +8261,40 @@ class SingleSwitchAndFirstReworkContract(unittest.TestCase):
                 else:
                     self.bad("I3", lambda: self._write_ruling(f, second))
 
+    def test_i3_repeated_ruling_plan_activation_order(self):
+        for case in ("redo", "changed", "restored", "still_pending"):
+            with self.subTest(case=case):
+                f = self.fixture()
+                f.plan(["3.1"])
+                first = self._add_ruling(f, 1)
+                f.stopped(first["stage"])
+                ask = "ask:改计划:3.1#1"
+                f.add("ask", ask, "3.1", 1, topic="改计划", options=["改计划", "继续"])
+                f.plan(["3.1"], n=2, refs=[ask], limit=5 if case == "changed" else 3,
+                       redo=["3.1"] if case in ("redo", "still_pending") else [])
+                f.plan(["3.1"], n=3, limit=5 if case == "restored" else 3)
+                if case != "still_pending":
+                    f.add("confirm", "confirm:" + ask, refs=[ask], choice="改计划")
+                second = self._add_ruling(f, 2)
+                if case in ("redo", "changed"):
+                    self._write_ruling(f, second)
+                else:
+                    self.bad("I3", lambda: self._write_ruling(f, second))
+
+    def test_i3_repeated_ruling_empty_split_hash_uses_full_hash(self):
+        for field in ("design_hash", "te_hash"):
+            with self.subTest(field=field):
+                f = self.fixture()
+                f.plan(["3.1"])
+                hashes = {"design_hash": "d1", "te_hash": "t1", field: ""}
+                f.add("design", "design:v1", version=1, hash="h1", **hashes)
+                f.add("confirm", "confirm:需求设计:design:v1", decision="同意")
+                first = self._add_ruling(f, 1)
+                f.stopped(first["stage"])
+                f.add("design", "design:v2", version=2, hash="h2", **hashes)
+                f.add("confirm", "confirm:需求设计:design:v2", decision="同意")
+                self._write_ruling(f, self._add_ruling(f, 2))
+
     def test_i3_repeated_ruling_stage2_and_fix_batch(self):
         for unit in ("2", "3.修-B1"):
             for reset in (False, True):
