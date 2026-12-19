@@ -233,7 +233,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
 
                 def runtime(args, **kwargs):
                     rt = build(args, **kwargs)
-                    return replace(rt, host_store=resolve_host_session_store(args, rt.config, env=env))
+                    return replace(rt, host_store=resolve_host_session_store(args, rt.config, env=env, home_dir=self.home))
 
                 def running(age):
                     at = datetime.now(timezone.utc) - timedelta(seconds=age)
@@ -259,17 +259,37 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
                         self.assertEqual((self.store_path.read_bytes(), log.read_bytes()), before)
                         check_after_write(FakeForge(self.store_path), self.home, OWNER, argv, scheduler,
                                           {"rc": rc, "stdout": out, "stderr": err}, config=self.config)
-                    if case in ("expired", "replay"):
+                    if case == "expired":
                         running(305)
                     if case == "replay":
+                        env["XXN_LOOP_HOST_SESSIONS"] = ""
                         rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
                         self.assertEqual(rc, 0, err)
                         self.assertFalse(json.loads(out)["host_verified"])
+                        env["XXN_LOOP_HOST_SESSIONS"] = str(path)
                         running(240)
                         rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
                         self.assertEqual(rc, 0, err)
                         self.assertTrue(json.loads(out)["claim_marker_retained"])
                         self.assertFalse(json.loads(out)["host_verified"])
+                    if case in ("stale", "replay"):
+                        for state in ("exited", None, "running"):
+                            for meta in ({}, {"incomplete": True}, {"verified": False},
+                                         {"scan_scope": "partial"}, {"scan_scope": "first_line_only"}):
+                                at = datetime.now(timezone.utc) - timedelta(seconds=0 if meta else 120)
+                                path.write_text(json.dumps(dict(v=1, trusted=True, updated_at=at.isoformat(),
+                                    sessions={fq: {"state": state}} if state else {}, probe_meta=meta)), encoding="utf-8")
+                                rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
+                                self.assertEqual(rc, 0 if case == "replay" else 3, (state, meta, out, err))
+                                self.assertFalse(json.loads(out)["host_verified"])
+                                self.assertTrue(marker.exists())
+                        for code in ("pass", "raise SystemExit(1)"):
+                            env["XXN_LOOP_HOST_REFRESH_CMD"] = join([sys.executable, "-c", code])
+                            running(120)
+                            rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
+                            self.assertEqual(rc, 0 if case == "replay" else 3, err)
+                            self.assertFalse(json.loads(out)["host_verified"])
+                            self.assertTrue(marker.exists())
                     self.assertTrue(marker.exists())
                     env["XXN_LOOP_HOST_REFRESH_CMD"] = join([sys.executable, str(script), str(path), str(counter)])
                     if case == "missing":
@@ -323,11 +343,15 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
                     rc, out, err = self._run_cli(["stop", "--action", key], cwd=sched,
                                                 extra_env={"XXN_LOOP_PATROL_PRESCREEN_CMD": "unused-prescreen"})
                 external.assert_not_called()
-                self.assertEqual(rc, 0, err)
+                self.assertEqual(rc, 3 if state == "untrusted" else 0, err)
                 self.assertEqual(calls, [fq, fq])
                 result = json.loads(out)
                 self.assertEqual(result["host_verified"], state != "untrusted")
-                self.assertEqual(result["claim_release_required"], state == "untrusted")
+                if state == "untrusted":
+                    self.assertTrue(result["retryable"] and marker.exists())
+                    self.assertFalse(result["stopped"] or result["authority_revoked"])
+                    continue
+                self.assertFalse(result["claim_release_required"])
                 self.assertEqual(marker.exists(), state not in {"exited", "absent"})
                 if state in {"running", "background"}:
                     self.assertTrue(result["bell_key"].startswith("bell:stop-fail"))

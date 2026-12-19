@@ -597,6 +597,14 @@ def resolve_host_sessions_path(
     return resolved_home / DEFAULT_HOST_SESSIONS_FILENAME, "default"
 
 
+def resolve_host_commands(
+    cli_term: str | None, env: Mapping[str, str], config: Mapping[str, Any],
+) -> tuple[Any, Any]:
+    refresh = env.get(ENV_HOST_REFRESH_CMD) or config.get("host_refresh_cmd")
+    terminate = (cli_term or "").strip() or (env.get(ENV_HOST_TERMINATE_CMD) or "").strip() or config.get("host_terminate_cmd")
+    return refresh, terminate
+
+
 def resolve_host_session_store(
     args: Any,
     config: Mapping[str, Any],
@@ -626,20 +634,7 @@ def resolve_host_session_store(
         home_dir=home_dir,
     )
 
-    cli_term = getattr(args, "host_terminate_cmd", None)
-    env_term = (eff_env.get(ENV_HOST_TERMINATE_CMD) or "").strip()
-    cfg_term = config.get("host_terminate_cmd")
-    term_cmd: Sequence[str] | str | None
-    if isinstance(cli_term, str) and cli_term.strip():
-        term_cmd = cli_term.strip()
-    elif env_term:
-        term_cmd = env_term
-    elif cfg_term:
-        term_cmd = cfg_term
-    else:
-        term_cmd = None
-
-    refresh_cmd = eff_env.get(ENV_HOST_REFRESH_CMD) or config.get("host_refresh_cmd")
+    refresh_cmd, term_cmd = resolve_host_commands(getattr(args, "host_terminate_cmd", None), eff_env, config)
     if snap_path is not None and (snap_source != "default" or snap_path.is_file() or term_cmd or refresh_cmd):
         return FileHostSessionStore(snap_path, terminate_cmd=term_cmd, refresh_cmd=refresh_cmd)
 

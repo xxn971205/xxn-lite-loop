@@ -6,9 +6,7 @@ import argparse
 import json
 import os
 import shutil
-import subprocess
 import sys
-import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -50,8 +48,6 @@ __all__ = [
 _CLI_TOOL_NAMES: tuple[str, ...] = ("git", "uv", "gh", "glab")
 _SAMPLE_WIN_LONG_PATH = "C:\\Users\\demo\\.xxn-loop\\work\\team+api-1\\3.1#1\\team+api"
 
-_REAL_SUBPROCESS_RUN = subprocess.run
-_TOOL_PROBE_CACHE: dict[tuple[str, str], bool] = {}
 
 
 def detect_os_name() -> str:
@@ -87,53 +83,7 @@ def probe_windows_long_paths_enabled() -> bool | None:
 
 
 def _default_tool_probe(name: str) -> bool:
-    exe = shutil.which(name)
-    if not exe:
-        return False
-    use_cache = subprocess.run is _REAL_SUBPROCESS_RUN
-    cache_key = (name, os.path.abspath(exe))
-    if use_cache and cache_key in _TOOL_PROBE_CACHE:
-        return _TOOL_PROBE_CACHE[cache_key]
-    probe_env = os.environ.copy()
-    probe_env["GH_NO_UPDATE_NOTIFIER"] = "1"
-    probe_env["GH_NO_EXTENSION_UPDATE_NOTIFIER"] = "1"
-    probe_env["GH_PROMPT_DISABLED"] = "1"
-    probe_env["GLAB_CHECK_UPDATE"] = "false"
-    probe_env["GIT_TERMINAL_PROMPT"] = "0"
-    timed_out = False
-    try:
-        with tempfile.TemporaryDirectory(prefix="xxn-loop-probe-", ignore_cleanup_errors=True) as probe_dir:
-            for env_key in (
-                "HOME",
-                "USERPROFILE",
-                "XDG_CONFIG_HOME",
-                "XDG_STATE_HOME",
-                "XDG_CACHE_HOME",
-                "GH_CONFIG_DIR",
-                "GLAB_CONFIG_DIR",
-                "APPDATA",
-                "LOCALAPPDATA",
-            ):
-                probe_env[env_key] = probe_dir
-            proc = subprocess.run(
-                [exe, "--version"],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                env=probe_env,
-                timeout=10,
-                check=False,
-            )
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        ok = False
-    except OSError:
-        ok = False
-    else:
-        ok = proc.returncode == 0
-    if use_cache and not timed_out:
-        _TOOL_PROBE_CACHE[cache_key] = ok
-    return ok
+    return shutil.which(name) is not None
 
 
 def probe_cli_tools(tool_probe: Callable[[str], str | bool | None] | None = None) -> dict[str, bool]:
@@ -179,6 +129,7 @@ def run_doctor(
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
     host_sessions: str | None = None,
+    host_terminate_cmd: str | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Run strictly read-only environment, CLI tool, config, preference, method, and hook diagnostics."""
     env_map = os.environ if env is None else env
@@ -315,6 +266,7 @@ def run_doctor(
 
     patrol_probe = probe_zero_token_patrol_capability(
         host_sessions=host_sessions,
+        host_terminate_cmd=host_terminate_cmd,
         config=loaded_cfg,
         loop_home=resolved_home,
         env=env_map,
@@ -371,6 +323,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     rc, report = run_doctor(
         config_path=cfg_arg,
         config_explicit=config_explicit,
+        host_terminate_cmd=getattr(args, "host_terminate_cmd", None),
         host_sessions=raw_hs if isinstance(raw_hs, str) else None,
     )
     fmt = "json" if getattr(args, "json_flag", False) else (getattr(args, "format", "json") or "json")
