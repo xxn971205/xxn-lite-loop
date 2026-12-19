@@ -1310,6 +1310,12 @@ class FakeForge:
         self.save()
         return dict(copied)
 
+    def inspect_unmerged_default_branch_ancestor(
+        self, repo: str, *, head_sha: str, base_branch: str,
+    ) -> dict[str, Any]:
+        from .baseline_probe import inspect_fake_default_ancestor
+        return inspect_fake_default_ancestor(self.data["repos"].get(repo, {}), head_sha, base_branch)
+
     def merge_pr(
         self,
         issue_ref: str,
@@ -1322,10 +1328,16 @@ class FakeForge:
         allow_auto_merge: bool = False,
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
+        preserve_dual_parent: bool = False,
     ) -> MergeResult:
         """Atomically merge PR iff repo, pr_id, head SHA, and `loop/*` base branch match."""
         if allow_auto_merge or allow_merge_queue:
             raise ValueError("merge_pr requires allow_auto_merge=False and allow_merge_queue=False")
+        if preserve_dual_parent:
+            from .forge_merge import resolve_merge_method_policy
+            merge_method = resolve_merge_method_policy(
+                None, repo, self.repos_config, cli_merge_method=merge_method, preserve_dual_parent=True,
+            )
         if merge_method is not None:
             m_norm = str(merge_method).strip().lower()
             if m_norm not in {"merge", "squash", "rebase"}:
@@ -1383,10 +1395,20 @@ class FakeForge:
             self.save()
             return _res("queued_or_deferred", "platform queued or deferred merge", head=actual_head, base=reported_base)
 
+        def land() -> dict[str, Any]:
+            landed = None
+            if preserve_dual_parent:
+                project = self._ensure_repo(repo)
+                parent = project["branch_heads"][reported_base]
+                landed = hashlib.sha1(f"{parent}:{expected_head}".encode()).hexdigest()
+                project.setdefault("ancestry", {})[landed] = [parent, expected_head]
+            return self.mark_pr_merged(issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head,
+                                       repo=repo, base_branch=reported_base, landed_sha=landed)
+
         unknown = pr_entry.get("merge_unknown_outcome")
         if unknown:
             if unknown == "merged":
-                self.mark_pr_merged(issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head, repo=repo, base_branch=reported_base)
+                land()
             elif unknown == "closed":
                 self._sync_pr_aliases(issue, repo, pr_id, lambda e: e.update({"state": "closed", "merged": False, "queued": False, "auto_merge": False}))
                 self.save()
@@ -1398,7 +1420,7 @@ class FakeForge:
         if pr_entry.get("merge_no_effect"):
             return _res("merged", "merge_no_effect simulated", merged=True, head=actual_head, base=reported_base)
 
-        merged_info = self.mark_pr_merged(issue_ref, unit_attempt_key, pr_id=pr_id, head=expected_head, repo=repo, base_branch=reported_base)
+        merged_info = land()
         resolved_method = ""
         if merge_method is not None:
             m_norm = str(merge_method).strip().lower()

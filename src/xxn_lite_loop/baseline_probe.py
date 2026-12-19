@@ -16,7 +16,7 @@ import threading
 from typing import Any, Callable
 from urllib.parse import quote
 
-from .forge import ForgeError, ForgeNotFoundError, extract_pr_repo, is_valid_git_branch_name
+from .forge import ForgeError, ForgeNotFoundError, extract_pr_repo, is_full_commit_sha, is_valid_git_branch_name
 from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, run_readonly_bounded, validate_repo_slug
 
 __all__ = [
@@ -2139,6 +2139,92 @@ def _fake_unique_merge_base(ancestry_map: Mapping[str, Any], p1: str, p2: str) -
     if len(lcas) != 1 or not _is_full_sha40(lcas[0]):
         return None
     return lcas[0]
+
+
+def inspect_remote_default_ancestor(
+    client: CliHttpClient, repo: str, head_sha: str, base_branch: str, *, gitlab: bool,
+) -> dict[str, Any]:
+    project = f"projects/{_encode_gitlab_project(repo)}" if gitlab else f"repos/{repo}"
+    unknown = {"status": "inconclusive", "ancestor_sha": ""}
+
+    def read(endpoint: str) -> Mapping[str, Any]:
+        value = client.get_json(endpoint)
+        if not isinstance(value, Mapping):
+            raise ValueError("invalid topology response")
+        return value
+
+    def github_compare(ref: str, sha: str) -> Mapping[str, Any]:
+        result = read(f"{project}/compare/{_encode_ref(ref)}...{sha}")
+        status = result.get("status")
+        ahead = result.get("ahead_by")
+        commits = result.get("commits")
+        if (result.get("truncated") or result.get("overflow")
+                or status not in {"ahead", "behind", "diverged", "identical"}
+                or type(ahead) is not int or ahead < 0 or result.get("total_commits") != ahead
+                or (status in {"behind", "identical"}) != (ahead == 0)
+                or not isinstance(commits, list) or len(commits) != min(ahead, GITHUB_COMPARE_MAX_COMMITS)):
+            raise ValueError("inconsistent comparison")
+        return result
+
+    def in_base(sha: str) -> bool:
+        if not gitlab:
+            return github_compare(base_branch, sha)["ahead_by"] == 0
+        result = read(f"{project}/repository/compare?from={_encode_ref(base_branch)}&to={sha}")
+        commits = result.get("commits")
+        if _gitlab_compare_is_truncated(result) or not isinstance(commits, list):
+            raise ValueError("incomplete comparison")
+        if commits:
+            if not all(isinstance(c, Mapping) and is_full_commit_sha(c.get("id")) for c in commits):
+                raise ValueError("invalid commit list")
+            return False
+        if read(f"{project}/repository/commits/{sha}").get("id") != sha:
+            raise ValueError("unknown commit")
+        return True
+
+    if not is_full_commit_sha(head_sha) or not is_valid_git_branch_name(base_branch):
+        return unknown
+    try:
+        validate_repo_slug("gitlab" if gitlab else "github", repo)
+        if in_base(head_sha):
+            return {"status": "absent", "ancestor_sha": "", "head_in_base": True}
+        default = read(project).get("default_branch")
+        if not isinstance(default, str) or not is_valid_git_branch_name(default):
+            return unknown
+        if gitlab:
+            mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(default)}&refs[]={head_sha}")
+            ancestor = mb.get("id")
+        else:
+            mb = github_compare(default, head_sha).get("merge_base_commit")
+            ancestor = mb.get("sha") if isinstance(mb, Mapping) else None
+        if not is_full_commit_sha(ancestor):
+            return unknown
+        if in_base(ancestor):
+            return {"status": "absent", "ancestor_sha": ""}
+        return {"status": "confirmed", "ancestor_sha": ancestor}
+    except (ForgeError, ValueError, TypeError, OSError):
+        return unknown
+
+
+def inspect_fake_default_ancestor(project: Mapping[str, Any], head_sha: str, base_branch: str) -> dict[str, Any]:
+    graph = project.get("ancestry") or {}
+    heads = project.get("branch_heads") or {}
+    absent = {"status": "absent", "ancestor_sha": ""}
+    if not graph:
+        return absent
+    base = heads.get(base_branch)
+    mainline = project.get("mainline") or {}
+    default_name = mainline.get("default_branch") or project.get("default_branch")
+    default = mainline.get("default_branch_head") or project.get("default_branch_head") or heads.get(default_name)
+    if base and head_sha in _fake_ancestors_set(graph, base):
+        return {**absent, "head_in_base": True}
+    if head_sha not in graph:
+        return absent
+    common = _fake_unique_merge_base(graph, head_sha, default) if default else None
+    if not common or not base:
+        return {"status": "inconclusive", "ancestor_sha": ""}
+    if common in _fake_ancestors_set(graph, base):
+        return absent
+    return {"status": "confirmed", "ancestor_sha": common}
 
 
 def _normalize_fake_tree(raw_tree: Mapping[str, Any]) -> dict[str, _TreeFileEntry] | None:

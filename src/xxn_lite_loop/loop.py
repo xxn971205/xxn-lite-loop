@@ -234,6 +234,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
             + format_patrol_prescreen_contract_text()
         ),
     )
+    p_pat.add_argument("--prescreen", action="store_true", help="与 --dry-run 同用，维护本机冷却状态，0 唤醒、10 静默、1 降级")
+    p_pat.add_argument("--force", action="store_true", help="强制唤醒并更新预筛状态")
     p_pat.add_argument("--issue")
     p_pat.add_argument("--ignore-grace", action="store_true")
     p_pat.add_argument("--dry-run", dest="dry_run", action="store_true")
@@ -717,6 +719,8 @@ def main(argv: list[str] | None = None) -> int:
 
             return cmd_retro(args)
 
+        if args.cmd == "patrol" and args.prescreen and not args.dry_run:
+            raise ValidationError("--prescreen 须与 --dry-run 配合使用")
         runtime = build_cli_runtime(args, fake_forge_cls=FakeForge, config_loader=load_config)
         config = runtime.config
         forge = runtime.forge
@@ -822,7 +826,7 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     except (ForgeNetworkError, ForgeRateLimitError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
-        return 3
+        return 1 if args.cmd == "patrol" and args.prescreen else 3
     except (
         ForgeError,
         ValidationError,

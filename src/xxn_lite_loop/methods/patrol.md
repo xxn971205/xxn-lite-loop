@@ -13,6 +13,7 @@
 
 ## 2. 周期节制与 0-token 预筛优先
 
+- 外部定时器可运行 `loop patrol --dry-run --prescreen --json`。无 Webhook 时，巡检会话每轮先运行同一命令。返回 `10` 静默待命，`0` 唤醒执行正式 `loop patrol`，`1` 降级执行常规巡检。未配置宿主快照时按台账和提醒预筛，已配置的快照不可信时返回 `1`。仅预筛更新 `<loop_home>/state/patrol-prescreen-state.json`，冷却期为巡检间隔且至少 15 分钟，`--force` 强制唤醒。
 - 若运行环境支持 0-token 定时触发或外部轻预筛（`XXN_LOOP_PATROL_PRESCREEN_CMD`：0 唤醒、10 静默跳过、其他 fail-safe 降级），优先用于唤醒前筛查，无变化不耗模型轮次。
 - 无 0-token 预筛时，严格按 `patrol.interval_minutes`（默认 15 分钟，合法范围 5–120 分钟）周期运行，严禁短间隔高频自刷；代码交付/修复会话不等远端 PR CI 即异步交回，巡检只关注失联、超期、偏离与对账。
 

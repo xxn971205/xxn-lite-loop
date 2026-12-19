@@ -30,6 +30,10 @@ PR_AUTO_CLOSE_RE = re.compile(
 _FORBIDDEN_BRANCH_SUBSTRS: tuple[str, ...] = ("..", "@{", "~", "^", ":", "?", "*", "[", "\\", "//")
 
 
+def is_full_commit_sha(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-fA-F0-9]{40}(?:[a-fA-F0-9]{24})?", value) is not None
+
+
 def is_valid_git_branch_name(branch: Any) -> bool:
     """Validate git ref branch syntax without shell or control characters."""
     if not isinstance(branch, str) or not branch or branch != branch.strip():
@@ -485,6 +489,10 @@ class Forge(Protocol):
         confirm_cid: int | None = None,
     ) -> MergeResult: ...
 
+    def inspect_unmerged_default_branch_ancestor(
+        self, repo: str, *, head_sha: str, base_branch: str,
+    ) -> dict[str, Any]: ...
+
     def merge_pr(
         self,
         issue_ref: str,
@@ -497,6 +505,7 @@ class Forge(Protocol):
         allow_auto_merge: bool = False,
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
+        preserve_dual_parent: bool = False,
     ) -> MergeResult: ...
 
     def is_pr_merged(

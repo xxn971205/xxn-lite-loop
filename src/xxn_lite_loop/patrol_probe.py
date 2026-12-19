@@ -15,7 +15,8 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .host_sessions import (
-    ENV_HOST_SESSIONS,
+    ENV_HOST_SESSIONS, ENV_HOST_REFRESH_CMD, ENV_HOST_TERMINATE_CMD,
+    _INCOMPLETE_SCAN_SCOPES, resolve_host_commands,
     FileHostSessionStore,
     _split_command_string,
     resolve_host_sessions_path,
@@ -39,14 +40,18 @@ ZERO_TOKEN_PRESCREEN_CONTRACT: dict[str, Any] = {
     "env_vars": {
         "prescreen_cmd": ENV_PATROL_PRESCREEN_CMD,
         "host_sessions": ENV_HOST_SESSIONS,
+        "host_refresh_cmd": ENV_HOST_REFRESH_CMD,
+        "host_terminate_cmd": ENV_HOST_TERMINATE_CMD,
         "loop_home": "XXN_LOOP_HOME",
     },
     "exit_codes": {
+        "1": "预筛异常，降级执行常规巡检",
         "0": "检测到待巡检的变化或待办，唤醒巡检会话执行 loop patrol",
         "10": "无变化且无待处理项，静默跳过本次唤醒（0-token）",
         "other_or_unexecutable": "fail-safe 降级为常规巡检，绝不吞错或据此记录失联",
     },
     "snapshot_v1_extensions": {
+        "rejected_scan_scopes": sorted(_INCOMPLETE_SCAN_SCOPES),
         "probe_meta": ["scan_scope", "incomplete", "verified", "prescreen_mode"],
         "session_fields": [
             "background_active",
@@ -86,36 +91,21 @@ def _is_windows_executable_file(path: Path, *, env: Mapping[str, str]) -> bool:
 
 
 def _probe_prescreen_command(
-    raw_cmd: str | None,
-    *,
-    env: Mapping[str, str],
+    raw_cmd: Any, *, env: Mapping[str, str], env_var: str = ENV_PATROL_PRESCREEN_CMD,
 ) -> dict[str, Any]:
-    """Read-only check whether `XXN_LOOP_PATROL_PRESCREEN_CMD` points to an executable file (never executes it)."""
-    text = (raw_cmd or "").strip()
-    if not text:
-        return {
-            "env_var": ENV_PATROL_PRESCREEN_CMD,
-            "configured": False,
-            "executable": False,
-            "error": None,
-        }
+    info = {"env_var": env_var, "configured": False, "executable": False, "error": None}
+    if raw_cmd is None or (isinstance(raw_cmd, str) and not raw_cmd.strip()):
+        return info
+    info["configured"] = True
     is_win = _is_windows_platform()
     try:
-        parts = _split_command_string(text, is_windows=is_win)
+        parts = _split_command_string(raw_cmd.strip(), is_windows=is_win) if isinstance(raw_cmd, str) else raw_cmd
+        if (not isinstance(parts, (list, tuple)) or not parts or not all(isinstance(p, str) for p in parts)
+                or not parts[0].strip() or any("\0" in p for p in parts)):
+            raise ValueError
     except ValueError:
-        return {
-            "env_var": ENV_PATROL_PRESCREEN_CMD,
-            "configured": True,
-            "executable": False,
-            "error": f"环境变量 {ENV_PATROL_PRESCREEN_CMD} 命令语法无效（引号未闭合或格式非法）",
-        }
-    if not parts:
-        return {
-            "env_var": ENV_PATROL_PRESCREEN_CMD,
-            "configured": False,
-            "executable": False,
-            "error": None,
-        }
+        info["error"] = f"{env_var} 命令语法无效（引号未闭合或格式非法）"
+        return info
 
     exe_token = parts[0]
     has_sep = (
@@ -146,19 +136,10 @@ def _probe_prescreen_command(
     except OSError:
         executable = False
 
-    if executable:
-        return {
-            "env_var": ENV_PATROL_PRESCREEN_CMD,
-            "configured": True,
-            "executable": True,
-            "error": None,
-        }
-    return {
-        "env_var": ENV_PATROL_PRESCREEN_CMD,
-        "configured": True,
-        "executable": False,
-        "error": f"环境变量 {ENV_PATROL_PRESCREEN_CMD} 指向的预筛命令不可执行或未找到",
-    }
+    info["executable"] = executable
+    if not executable:
+        info["error"] = f"{env_var} 指向的命令不可执行或未找到"
+    return info
 
 
 def _build_mount_guidance(mode: PatrolCapabilityMode) -> list[str]:
@@ -180,6 +161,7 @@ def _build_mount_guidance(mode: PatrolCapabilityMode) -> list[str]:
 def probe_zero_token_patrol_capability(
     *,
     host_sessions: str | None = None,
+    host_terminate_cmd: str | None = None,
     config: Mapping[str, Any] | None = None,
     loop_home: str | Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -189,6 +171,7 @@ def probe_zero_token_patrol_capability(
     """Read-only probe returning 3-state mode (`zero_token_ready` / `snapshot_only` / `standard_fallback`)."""
     eff_env = os.environ if env is None else env
 
+    refresh, terminate = resolve_host_commands(host_terminate_cmd, eff_env, config or {})
     prescreen_info = _probe_prescreen_command(eff_env.get(ENV_PATROL_PRESCREEN_CMD), env=eff_env)
     snap_path, snap_source = resolve_host_sessions_path(
         cli_path=host_sessions,
@@ -252,6 +235,8 @@ def probe_zero_token_patrol_capability(
         "readonly": True,
         "mode": mode,
         "prescreen": prescreen_info,
+        "host_refresh_cmd": _probe_prescreen_command(refresh, env=eff_env, env_var=ENV_HOST_REFRESH_CMD),
+        "host_terminate_cmd": _probe_prescreen_command(terminate, env=eff_env, env_var=ENV_HOST_TERMINATE_CMD),
         "snapshot": snapshot_info,
         "mount_guidance": _build_mount_guidance(mode),
         "degradation_policy": dict(ZERO_TOKEN_PRESCREEN_CONTRACT["degradation_policy"]),
@@ -302,6 +287,11 @@ def format_zero_token_patrol_lines(probe_result: Mapping[str, Any] | None) -> li
         snap_label = f"未提供（来源={snapshot.get('source')}，已降级）"
 
     lines = [f"0-Token 巡检探测：mode={mode} | 外部预筛={pre_label} | 会话快照={snap_label}"]
+    for field in ("host_refresh_cmd", "host_terminate_cmd"):
+        cmd = probe_result.get(field) or {}
+        status = "可执行" if cmd.get("executable") else "不可执行" if cmd.get("configured") else "未配置"
+        lines.append(f"{field}（静态检查）：{status}")
+    lines.append("快照拒收范围：scan_scope=first_line_only / partial")
     guidance = probe_result.get("mount_guidance")
     if isinstance(guidance, list) and guidance:
         lines.append(f"巡检挂载与降级：{guidance[0]}")
@@ -314,6 +304,8 @@ def format_patrol_prescreen_contract_text() -> str:
         [
             "外部 0-Token 巡检预筛接口契约（宿主中立，零强制依赖）：",
             f"  环境变量：{ENV_PATROL_PRESCREEN_CMD}（预筛命令）、{ENV_HOST_SESSIONS}（会话快照路径）、XXN_LOOP_HOME（Loop 根目录）",
+            "  停机刷新：XXN_LOOP_HOST_REFRESH_CMD > host_refresh_cmd，拒收 scan_scope=first_line_only/partial。",
+            "  停机命令：--host-terminate-cmd > XXN_LOOP_HOST_TERMINATE_CMD > host_terminate_cmd。",
             "  标准退出码：0 = 需唤醒执行 loop patrol；10 = 无变化静默跳过（0-token）；其他/不可执行 = fail-safe 降级常规巡检（绝不吞错或记失联）",
             "  快照 v1 扩展：顶层 probe_meta（scan_scope/incomplete/verified/prescreen_mode）；会话项（background_active/active_background_tasks/transient_grace_seconds/state_changed_at）",
             "  优雅降级：未配预筛按 patrol.interval_minutes 常规巡检；无有效快照直接跑 loop patrol 仅输出 unverified_session_stale 提醒，绝不记无持证失联。",

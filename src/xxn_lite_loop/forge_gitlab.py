@@ -1135,15 +1135,25 @@ class GitLabForge:
             return parse_server_date_second(headers), False
         return parse_server_date_second(headers), True
 
-    def _resolve_merge_method(self, repo: str, *, requested_merge_method: str | None = None) -> str | None:
+    def _resolve_merge_method(
+        self, repo: str, *, requested_merge_method: str | None = None, preserve_dual_parent: bool = False,
+    ) -> str | None:
         return resolve_merge_method_policy(
-            "gitlab", repo, self._repos_config, cli_merge_method=requested_merge_method
+            "gitlab", repo, self._repos_config, cli_merge_method=requested_merge_method,
+            preserve_dual_parent=preserve_dual_parent,
         )
+
+    def inspect_unmerged_default_branch_ancestor(
+        self, repo: str, *, head_sha: str, base_branch: str,
+    ) -> dict[str, Any]:
+        from .baseline_probe import inspect_remote_default_ancestor
+        return inspect_remote_default_ancestor(self._client, repo, head_sha, base_branch, gitlab=True)
 
     def merge_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
         expected_head: str, expected_base_branch: str, allow_auto_merge: bool = False, allow_merge_queue: bool = False,
         merge_method: str | None = None,
+        preserve_dual_parent: bool = False,
     ) -> MergeResult:
         iid, local_err = validate_merge_local_invariants(
             "gitlab", repo=repo, pr_id=pr_id, expected_head=expected_head,
@@ -1154,7 +1164,7 @@ class GitLabForge:
             return local_err
         assert iid is not None
         # Validate local repo lock / CLI override / GitLab rebase rejection before any remote request.
-        resolved_merge_method = self._resolve_merge_method(repo, requested_merge_method=merge_method)
+        resolved_merge_method = self._resolve_merge_method(repo, requested_merge_method=merge_method, preserve_dual_parent=preserve_dual_parent)
 
         def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
             return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
@@ -1284,7 +1294,7 @@ class GitLabForge:
             return classify_merge_rejection(
                 "gitlab", http_status=resp.status, err_msg=err_msg, repo=repo, pr_id=pr_id,
                 expected_head=expected_head, expected_base_branch=expected_base_branch,
-                reread_pr=reread_pr, reread_raw=reread_raw,
+                reread_pr=reread_pr, reread_raw=reread_raw, preserve_dual_parent=preserve_dual_parent,
             )
 
         raise classify_http_error("gitlab", resp, secrets=secrets)
