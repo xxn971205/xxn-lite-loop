@@ -144,6 +144,65 @@ class TestScenarioBudgetGuard(unittest.TestCase):
         from gate.scenarios.r5_scenarios import R5_SCENARIOS
         self.assertIn(f"R5 {len(R5_SCENARIOS)}", log)
 
+    def test_four_core_shards_balance_heavy_scenarios(self) -> None:
+        heavy = {
+            "R4-Task1-windows-paths-and-encoding", "R5-S1", "REQ6-S1", "R5-S2",
+            "REQ6-S4", "V3-B2", "REQ5-CFG-3", "S4", "V4-MAINLINE-1",
+            "REQ6-S5", "REQ5-FOLLOW-2", "S2",
+        }
+        costs = shard_runner._CORE_MS
+        self.assertEqual(heavy - costs.keys(), set())
+        self.assertEqual(len(costs), 22)
+        self.assertTrue(costs.keys() <= run_scenarios.CORE_SCENARIO_IDS)
+        for sid, cost in costs.items():
+            self.assertGreaterEqual(cost, 1500, sid)
+        ids = sorted(run_scenarios.CORE_SCENARIO_IDS)
+        weights = {sid: costs.get(sid, 350) for sid in ids}
+        plans = shard_runner.plan_buckets(ids, 4, weights=weights)
+        loads = [plan.estimated_weight for plan in plans]
+        self.assertEqual(len(loads), 4)
+        self.assertLess(max(loads) - min(loads), min(1000, min(loads) * 0.05))
+
+    def test_parallel_budget_scale_and_limits(self) -> None:
+        with mock.patch.dict(os.environ, LOOP_SCENARIO_BUDGET_SCALE=""):
+            for platform, single, parallel in (("posix", 1.0, 2.5), ("nt", 4.0, 4.0)):
+                with mock.patch.object(run_scenarios.os, "name", platform):
+                    one = run_scenarios.resolve_budget_scale(shard_count=1)
+                    many = run_scenarios.resolve_budget_scale(shard_count=4)
+                    cold = run_scenarios.resolve_budget_scale(shard_count=4, cold_spawn=True)
+                self.assertEqual((one, many, cold), (single, parallel, parallel * 3))
+        for sid, calls, hard in (("S1", 90, 20000), ("V3-STATUS-1", 124, 30000), ("V3-B3-1", 112, 30000)):
+            self.assertEqual(run_scenarios.resolve_scenario_limits(sid, budget_scale=2.5), (calls, 3750, hard, 2.5))
+
+    def test_invalid_budget_scale_fails_before_launch(self) -> None:
+        for raw in ("0", "-1", "bad", "nan", "inf", "-inf"):
+            with self.subTest(raw=raw), mock.patch.dict(os.environ, LOOP_SCENARIO_BUDGET_SCALE=raw):
+                with self.assertRaises(ValueError):
+                    run_scenarios.resolve_budget_scale()
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as err:
+                    run_scenarios.main(["--jobs", "2", "S1", "S13"])
+                self.assertEqual(err.exception.code, 2)
+
+    def test_shard_children_receive_final_scale_without_rounding(self) -> None:
+        def launch(argv, **kwargs):
+            scales.append(kwargs["env"].get("LOOP_SCENARIO_BUDGET_SCALE"))
+            path = Path(argv[argv.index("--shard-result") + 1])
+            path.write_text(json.dumps([{"sid": argv[-1], "status": "PASS"}]))
+            return mock.Mock(**{"wait.return_value": 0})
+
+        for raw, expected in (("", "12.0" if os.name == "nt" else "7.5"), ("1.234567891", "1.234567891")):
+            scales = []
+            with (
+                self.subTest(raw=raw),
+                mock.patch.dict(os.environ, LOOP_SCENARIO_BUDGET_SCALE=raw),
+                mock.patch.object(shard_runner.subprocess, "Popen", side_effect=launch),
+                mock.patch.object(shard_runner, "_create_windows_job_for_process", return_value=None),
+                mock.patch.object(shard_runner, "terminate_process_tree"),
+                redirect_stdout(io.StringIO()),
+            ):
+                self.assertEqual(run_scenarios.main(["--cold-spawn", "--jobs", "4", "S1", "S13"]), 0)
+                self.assertEqual(scales, [expected, expected])
+
     def test_shard_protocol_rejects_missing_duplicate_or_failed_results(self) -> None:
         ids = ["S1", "S13"]
         for rc, status in ((0, None), (0, "duplicate"), (1, "PASS"), (1, "FAIL")):

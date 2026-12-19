@@ -36,6 +36,8 @@
 4. 防漂移原子合并与分支保护/CI 校验（`forge_merge.py`、`forge_github.py`、`forge_gitlab.py`、`commands_merge.py`）
 5. 复盘脱敏与外发阻断（`retro_redact.py`、`retro_apply.py`、`retro_report.py`）
 
+**独立检查器高危复核**。修改 `gate/checker/indep_checker.py` 的状态机重放、写入转移校验或不变量（`I1..I8`）核心逻辑时，须遵守第 2 节的隔离原则，严禁与 `src/` 同单修改。须在 `gate/checker/test_counterexamples.py` 补齐可复现正反例，并由非作者独立深度复核。阻塞项须绑定对应的 `I1..I8`、`AC-N`、`TE-N` 或 `CN`。
+
 ## 5. 合并底线
 
 - 严禁使用 `--admin` 绕过保护规则，严禁强推共享分支。
