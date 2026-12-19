@@ -548,6 +548,25 @@ class Counterexamples(unittest.TestCase):
                     f.write(retest, ["loop", "receipt", "--brief", f"{REF}:brief:4#2"], f.directory("4", 2))
                     self.assertFalse(_Issue(REF, f.issue, OWNER).corrupt)
 
+    def test_R3A_late_failed_check_without_pending_problem(self):
+        for trigger in ("external_close", "patrol", "no_stop"):
+            with self.subTest(trigger=trigger):
+                f = self.fixture()
+                f.plan(["4"])
+                f.brief("4")
+                if trigger == "external_close":
+                    f.issue["state"] = "closed"
+                elif trigger == "patrol":
+                    f.patrol("4", finding="上下文过长")
+                rec = f.receipt("4", late=True, result="有问题",
+                                checks=[{"id": "C1", "ok": False, "evidence": "保存返回 500"}])
+                cmd = ["loop", "receipt", "--brief", f"{REF}:brief:4#1"]
+                if trigger == "no_stop":
+                    self.violation("I4", lambda: f.write(rec, cmd, f.directory("4")))
+                else:
+                    f.write(rec, cmd, f.directory("4"))
+                    self.assertEqual(_Issue(REF, f.issue, OWNER).corrupt, [])
+
     def test_R3A_invalid_failed_check(self):
         failed = {"id": "C1", "ok": False, "evidence": "保存返回 500"}
         for unit, result, problem, checks in (
