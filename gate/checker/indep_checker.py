@@ -427,6 +427,7 @@ class _Issue:
         for session in self.sessions:
             rec = session.delivery
             if (session.unit == "4" and rec and _completing(rec) and rec.get("result") == "有问题"
+                    and rec.get("late") is not True
                     and any(c["ok"] is False for c in rec["checks"])
                     and not _pending(_problem_snapshot(self, rec["_id"])[0])):
                 self.corrupt.append(rec["_id"])
