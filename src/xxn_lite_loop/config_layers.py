@@ -643,6 +643,8 @@ def apply_plan_defaults(
         else:
             _overlay_plan_patch(base, personal_patch)
             _overlay_plan_patch(base, repo_patch)
+        if base["review_limit"] is None:
+            base["review_limit"] = preset.get("review_limit")
     else:
         eff = (
             effective

@@ -169,6 +169,21 @@ class TestD41TierPlanPresetsAndLayering(unittest.TestCase):
                 self.assertEqual(check_no_host_call_table(out_t), [])
                 self.assertEqual(check_no_host_or_model_binding(out_t), [])
 
+    def test_preference_null_restores_tier_limit_but_plan_null_is_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            repo = home / "repo"
+            (repo / ".xxn-loop").mkdir(parents=True)
+            personal = home / "preferences.yaml"
+            personal.write_text("review_limit: null\n", encoding="utf-8")
+            self.assertEqual(apply_plan_defaults({}, tier="定型", loop_home=home)["review_limit"], 2)
+            personal.write_text("review_limit: 4\n", encoding="utf-8")
+            (repo / ".xxn-loop" / "preferences.yaml").write_text("review_limit: null\n", encoding="utf-8")
+            self.assertEqual(apply_plan_defaults({}, tier="定型", loop_home=home, repo_dir=repo)["review_limit"], 2)
+            self.assertNotIn("review_limit", apply_plan_defaults({}, tier="实证", loop_home=home, repo_dir=repo))
+            plan = apply_plan_defaults({"review_limit": None}, tier="定型", loop_home=home)
+            self.assertIsNone(plan["review_limit"])
+
     def test_plan_persistence_and_next_checker(self) -> None:
         for tier in ("定型", "实证", None):
             with self.subTest(tier=tier), tempfile.TemporaryDirectory() as td:

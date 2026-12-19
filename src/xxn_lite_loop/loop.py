@@ -550,7 +550,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_hlp.add_argument(
         "--bundle",
         action="store_true",
-        help="配合 --method 一次打包输出生效的 common.md、<名称>.md 及若存在的仓库/个人 hints.md（纯 Markdown，缺文件静默跳过）",
+        help="配合 --method 一次打包输出生效的 common.md、<名称>.md 及若存在的仓库/个人 hints.md（纯 Markdown，缺文件静默跳过）。"
+             "intake、planning、delivery、fix 还会在配置非空时附上本机 models.subagent。",
     )
     p_hlp.add_argument("--repo-dir", dest="repo_dir")
     p_hlp.add_argument("--json", action="store_true")
