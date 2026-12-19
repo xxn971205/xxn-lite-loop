@@ -137,11 +137,12 @@ loop help --json
 - 认证或网络失败时，命令按实返回非零退出码并在错误后给出 `下一步：` 排查提示，不伪装成冷启动。
 - **JSON 兼容性契约**：`loop help --json` 保持 `schema_version=1`，后续演进采用纯增字段契约，**所有消费方必须忽略未知字段**。
 
-### 2. 随包只读向导技能 `xxn-lite-loop-help`
+### 2. 随包只读向导 `xxn-lite-loop-help` 与复盘技能 `xxn-lite-loop-retro`
 
 `loop-install`（以及离线安装脚本）会默认注册主技能 `xxn-lite-loop` 及两个原生技能 `xxn-lite-loop-help`、`xxn-lite-loop-retro`（如需同时注册全部 22 个随包辅助技能，可在安装时加 `--with-helper-skills` / `-WithHelperSkills`）。
 
 - `xxn-lite-loop-help` 全程只读、零写入，用来把 `loop help --json` 的结果翻译成业务大白话，并给出可直接复制发给搭档的话术。
+- `xxn-lite-loop-retro` 只读汇总已结束需求的指标和便签，给出跨需求复盘建议。用 `loop help --skill xxn-lite-loop-retro --json` 查看步骤和确认边界。
 - 用 `loop help --skills` 列出全部随包或个人覆盖技能，用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。
 
 ### 3. 日常速查与流程档位

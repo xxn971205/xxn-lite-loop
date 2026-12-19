@@ -957,15 +957,23 @@ class CliHttpClient:
     ) -> HttpApiResponse:
         method = method.upper()
         scope = current_etag_cache_scope()
-        if scope and method != "GET" and not readonly_request:
-            scope.clear_dedup()
+        is_write = method != "GET" and not readonly_request
         if scope is None or method != "GET" or json_body is not None or any(
             k.lower() in {"if-none-match", "if-modified-since"} for k in headers or {}
         ):
-            resp = self._run_raw_request(
-                method, endpoint, json_body=json_body, headers=dict(headers or {}), timeout=timeout,
-                before_retry=before_retry, pinned_token_override=pinned_token_override,
-            )
+            def send() -> HttpApiResponse:
+                return self._run_raw_request(
+                    method, endpoint, json_body=json_body, headers=dict(headers or {}), timeout=timeout,
+                    before_retry=before_retry, pinned_token_override=pinned_token_override,
+                )
+
+            if scope and is_write:
+                scope.clear_dedup()
+                try:
+                    return send()
+                finally:
+                    scope.clear_dedup()
+            resp = send()
             if method == "GET":
                 self._record_verified_github_repo_id(endpoint, resp)
             return resp

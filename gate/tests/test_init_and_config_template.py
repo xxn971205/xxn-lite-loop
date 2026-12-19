@@ -96,6 +96,14 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                     self.assertIn("stage 为阶段会话兜底", yaml_text)
                     self.assertIn("绝不回退 stage", yaml_text)
                     self.assertIn("{model:", yaml_text)
+                    lines = yaml_text.splitlines()
+                    for role in MODEL_ROLE_KEYS:
+                        note = lines[lines.index(f"  {role}: null") - 1]
+                        self.assertRegex(note, r"^  # .+｜触发：.+｜搭配：.+")
+                        self.assertIn("stage", note)
+                else:
+                    self.assertNotIn("models", parsed)
+                    self.assertNotIn("concurrency", parsed)
 
     def test_json_template_and_cli_config_template(self) -> None:
         raw_json = render_config_template("json")
@@ -158,6 +166,55 @@ class TestLoopInitWizard(unittest.TestCase):
             wf = repo_dir / ".github" / "workflows" / "ci.yml"
             wf.parent.mkdir(parents=True, exist_ok=True)
             wf.write_text("name: CI\n", encoding="utf-8")
+
+    def test_optional_guidance_only_after_onboarding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, remote_url="https://github.com/org/app.git")
+            env = {**os.environ, "XXN_LOOP_HOME": str(home)}
+            env.pop("LOOP_CONFIG", None)
+            parser = build_parser()
+
+            def check(*args, ready=False, rc=0):
+                for suffix in (["--json"], []):
+                    result = self.worker.run(["init", *args, *suffix], cwd=str(repo), env=env)
+                    self.assertEqual(result.returncode, rc, result.stderr)
+                    if suffix:
+                        payload = json.loads(result.stdout)
+                        items = payload["optional_guidance"]
+                        self.assertEqual(bool(items), ready)
+                        if ready:
+                            self.assertEqual([i["id"] for i in items],
+                                             ["personal_preferences", "zero_token_patrol", "guard_hook"])
+                            for item in items:
+                                self.assertIs(item["writes"], False)
+                                self.assertTrue(item["cmd"].startswith("loop "))
+                                parser.parse_args(item["cmd"].split()[1:])
+                    else:
+                        self.assertEqual("可选进阶" in result.stdout, ready)
+                        steps = [ln for ln in result.stdout.splitlines() if ln.startswith("下一步：")]
+                        self.assertEqual(len(steps), 1, result.stdout)
+                        if ready:
+                            self.assertEqual(steps, ["下一步：直接用一句话说需求；不确定时运行 loop help"])
+                            for token in ("preferences.yaml", "0-token", "守门"):
+                                self.assertIn(token, result.stdout)
+                return payload
+
+            answers = ("--mode", "single", "--allow-no-ci", "yes", "--verify-cmd", "make test")
+            check("--dry-run")
+            check(*answers, "--dry-run")
+            check(*answers, rc=1)
+            self.assertFalse(home.exists())
+            check("--env-only", "--confirm", ready=True)
+            check(*answers, "--confirm", ready=True)
+            noop = check("--dry-run", ready=True)
+            self.assertTrue(noop["registration"]["noop"])
+            self.assertTrue(noop["confirm_argv"])
+            prefs = home / "preferences.yaml"
+            self.assertFalse(prefs.exists())
+            prefs.write_text("bad_field: 1\n", encoding="utf-8")
+            check("--confirm", rc=1)
 
     def test_parse_git_remote_urls(self) -> None:
         self.assertEqual(

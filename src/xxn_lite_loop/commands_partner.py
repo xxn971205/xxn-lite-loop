@@ -17,6 +17,7 @@ from .action_recheck import (
 )
 from .claim_auth import normalize_claim_arg, resolve_unit_caller_context
 from .claim_marker import main_checkout_hint
+from .config_schema import CONFIG_LOCATION_HINT
 from .claim_store import parse_local_claim_key
 from .commands_query import _issue_eligible_for_sync, cmd_next, cmd_status, cmd_sync
 from .design_convert import expected_repos_for_issue, prepare_design_submission, write_companion_file
@@ -744,7 +745,7 @@ def cmd_reask(
                 meta["targets"] = live_targets
             reask_body = (
                 "重新确认合并主分支：可选 ① 同意（默认人工合入主分支）或 ② 同意并授权 Loop 按当前快照受控代合"
-                "（确认需 delegate_merge: true，目标仓需 allow_mainline_merge: true）"
+                f"（确认需 delegate_merge: true，目标仓需 allow_mainline_merge: true）。{CONFIG_LOCATION_HINT}"
                 if live_targets is not None
                 else f"重新确认：{old_ask['topic']}"
             )

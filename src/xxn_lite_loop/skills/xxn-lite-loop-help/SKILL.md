@@ -43,6 +43,32 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 - `fast_lane`（对应 `onboarding_state=ready` 且 `work_state` 为 `idle`、`running`、`retro` 或 `unknown`）：用一句话说明当前需求进展或空闲状态，给出第一条建议动作与搭档话术，不冗长复述。
 - 仅查技能模式（指定 `--skill` 或 `--skills` 且未指定需求或配置目标时，`entry_mode` 与 `onboarding_state` 为 `null`，`work_state` 为 `unknown`）：直接返回解析后的辅助 skill 绝对路径与来源（优先 `<loop_home>/skills/<技能名>/SKILL.md` 个人覆盖，否则随包默认件）。
 
+### 配置问题怎么讲
+
+运行 `loop help --topic config --json`。先说明不写个人偏好也能使用，再根据 `config_summary` 解释用户关心的字段。
+
+真实平台默认读 Loop 主目录的 `.loop-config.json`。FakeForge 离线测试默认读当前目录同名文件。指定 `--config` 或 `LOOP_CONFIG` 时以指定文件为准。
+
+| 基础设施字段 | 告诉用户什么 |
+| --- | --- |
+| `forge`、`host`、`owner` | 连接哪种托管平台、哪个站点，用哪个账号识别记录。 |
+| `repos`、`repos_config` | 管哪些仓库，每个仓库的本地目录、平台和合并设置是什么。 |
+| `required_ci`、`allow_no_ci` | 合并前要通过哪些检查。只有分支无保护、无必需检查且确实没有检查结果时，后者才允许放行。 |
+| `merge_method`、`allow_mainline_merge` | 怎样合并、是否允许代合主干。默认人工合入。代合还要本次确认明确授权且候选版本一致。 |
+
+个人偏好在 `<loop_home>/preferences.yaml`，工程偏好在 `<repo>/.xxn-loop/preferences.yaml`。同一字段以工程设置为准，其次用个人设置，最后用内置默认值。
+
+- `confirm` 选哪些节点等你确认，合主干必须确认。`gates` 选进入阶段时自动继续还是停下。`review_limit` 限制每个单元的评审轮数。
+- `models` 和 `concurrency` 只能配在个人文件里，分别决定角色用什么模型、同时能开多少会话。按 `models_overview` 说明 12 个槽位的来源和候选数。阶段 1 至 5 单独配置时整槽覆盖 `stage`，未配时沿用它。修复、裁决、跟进、复盘、巡检和调度未配时直接用宿主默认。候选可写用途，编码与验收可选不同厂商。核对具体名称用 `loop config show`，答复里不复述模型名。
+- `patrol` 控制巡检间隔和提醒阈值，`follow` 控制跟进时段和频率。`prod_verify` 决定是否上线后验证，`retro` 决定是否收尾复盘。
+- 按 `deprecation_notices` 说明哪些旧键已合并，例如测试期望随需求设计一起确认。用 `loop config check --json` 核对冲突。`optional_suggestions` 只列按需建议。
+
+可直接发给搭档的话术
+
+> 请帮我核对这个仓库用的配置文件和主干合并条件。列出个人与工程设置冲突的地方，说明哪项生效，先不要改文件。
+
+> 请按编码和验收用不同厂商、巡检和调度优先节省用量的思路，给我一份个人偏好草案。标明哪些阶段沿用默认模型，等我确认后再保存。
+
 ### 2.2 统一收口项
 
 1. **环境与配置提醒**：仅当 `doctor_summary` 或 `config_summary` 发现工具缺失、配置冲突、旧 JSON 偏好残留或提示词异常时，简明说明影响与只读排查命令。

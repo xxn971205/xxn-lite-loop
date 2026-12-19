@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import urlparse
 
-from .config_schema import validate_repos_config_flags
+from .config_schema import CONFIG_LOCATION_HINT, validate_repos_config_flags
 from .forge import (
     ClosePrResult,
     ForgeAuthError,
@@ -911,7 +911,8 @@ def resolve_forge_mode(
 
     raise ValidationError(
         "无法在 --forge auto 模式下自动识别平台：未检测到 --store / .fake-forge.json，"
-        "也无法从当前目录 git origin remote 推断 GitHub/GitLab；请显式指定 --forge github|gitlab|fake 或提供 .loop-config.json"
+        "也无法从当前目录 git origin remote 推断 GitHub/GitLab；请显式指定 --forge github|gitlab|fake 或提供配置文件。"
+        + CONFIG_LOCATION_HINT
     )
 
 

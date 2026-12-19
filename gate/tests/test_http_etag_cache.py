@@ -423,6 +423,32 @@ class TestHttpEtagCache(unittest.TestCase):
             scope.finish_get(key, refresh, None)
             self.assertIsNone(scope.acquire_get(key, False, 1)[0])
 
+    def test_write_discards_reads_started_during_request_even_on_error(self):
+        for fail, readonly in ((False, False), (True, False), (False, True)):
+            with self.subTest(fail=fail, readonly=readonly), readonly_etag_cache_scope(persist_writes=False) as scope:
+                pending = []
+                version = "old"
+
+                def runner(cmd, **kwargs):
+                    nonlocal version
+                    if "POST" in cmd:
+                        self.assertEqual(client.get_json("user"), {"version": "old"})
+                        key = ("github", "github.com", "user", "pending")
+                        pending.append(scope.acquire_get(key, False, 1)[1])
+                        version = "new"
+                        if fail:
+                            raise RuntimeError("write interrupted")
+                    return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/1.1 200 OK", {"version": version}), b"")
+
+                client = CliHttpClient("github", "github.com", pinned_token="demo", runner=runner)
+                if fail:
+                    with self.assertRaisesRegex(RuntimeError, "write interrupted"):
+                        client.request("POST", "issues")
+                else:
+                    client.request("POST", "graphql" if readonly else "issues", readonly_request=readonly)
+                self.assertEqual(client.get_json("user"), {"version": "old" if readonly else "new"})
+                self.assertEqual(pending[0].is_set(), not readonly)
+
     def test_single_flight_isolated_objects_without_repo_or_etag(self):
         calls = []
 
