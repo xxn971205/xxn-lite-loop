@@ -336,6 +336,20 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
             self.assertEqual(f"repos_config.{REPO}.merge_method" in result.detail, guided)
             self.assertEqual(check_no_host_or_model_binding(result.detail), [])
 
+    def test_merge_rejection_preserves_reread_drift_and_conflict(self) -> None:
+        from xxn_lite_loop.forge_merge import classify_merge_rejection
+
+        for expected_base in ("main", "loop/org+app-1-main"):
+            for change, status in (({"base_branch": "other"}, "base_mismatch"),
+                                   ({"head": ANCHOR}, "head_mismatch"), ({"conflict": True}, "conflict")):
+                result = classify_merge_rejection(
+                    "github", http_status=405, err_msg="Linear history is required", repo=REPO,
+                    pr_id=f"{REPO}#55", expected_head=STAGE_LANDED, expected_base_branch=expected_base,
+                    reread_pr={"state": "open", "base_branch": expected_base, "head": STAGE_LANDED, **change},
+                )
+                self.assertEqual(result.status, status, result)
+                self.assertNotIn(CONFIG_LOCATION_HINT, result.detail)
+
     def test_explicit_config_controls_mainline_even_when_home_disagrees(self) -> None:
         for allow in (False, True):
             with self.subTest(allow=allow), tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
@@ -850,13 +864,13 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
             self.assertEqual(check_no_host_or_model_binding(refused.detail), [])
             repo_meta.pop("allow_squash_merge")
             reject_put = True
-            with mock.patch.object(gh, "_fetch_pr_detail", return_value=None):
-                rejected = gh.merge_mainline_pr(
-                    f"{REPO}#1", repo=REPO, pr_id=f"{REPO}#55", expected_head=STAGE_LANDED,
-                    expected_base_branch="main", merge_method="squash", confirm_cid=12,
-                )
+            rejected = gh.merge_mainline_pr(
+                f"{REPO}#1", repo=REPO, pr_id=f"{REPO}#55", expected_head=STAGE_LANDED,
+                expected_base_branch="main", merge_method="squash", confirm_cid=12,
+            )
             self.assertEqual(rejected.status, "failed", rejected)
             self.assertIn(CONFIG_LOCATION_HINT, rejected.detail)
+            self.assertIn(f"repos_config.{REPO}.merge_method", rejected.detail)
             reject_put = False
             # merge_mainline_pr returns landed_sha, merge_method, merged_at
             mres = gh.merge_mainline_pr(
@@ -906,6 +920,7 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
         }
 
         protected = []
+        reject_put = True
 
         def _fake_gl(method: str, path: str, **kwargs: Any) -> HttpApiResponse:
             if method == "GET" and path == "user":
@@ -925,6 +940,9 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
             if method == "PUT" and path == "projects/org%2Fapp/merge_requests/12/merge":
                 body = kwargs.get("json_body") or {}
                 self.assertIs(body.get("squash"), True)
+                if reject_put:
+                    return HttpApiResponse(status=405, headers={}, body_text="", returncode=0, stderr="",
+                                           body_json={"message": "Squash merges are not allowed"})
                 return HttpApiResponse(
                     status=200,
                     headers={"date": "Sat, 12 Dec 2026 10:05:00 GMT"},
@@ -962,6 +980,15 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
                 self.assertEqual(refused.merge_state, state)
                 self.assertFalse(any(call.args[0] == "PUT" for call in gl._client.request.call_args_list))
             mr_raw["detailed_merge_status"] = "mergeable"
+            rejected = gl.merge_mainline_pr(
+                f"{REPO}#1", repo=REPO, pr_id=f"{REPO}!12", expected_head=STAGE_LANDED,
+                expected_base_branch="main", merge_method="squash", confirm_cid=12,
+            )
+            self.assertEqual(rejected.status, "failed", rejected)
+            self.assertIn(CONFIG_LOCATION_HINT, rejected.detail)
+            self.assertIn(f"repos_config.{REPO}.merge_method", rejected.detail)
+            self.assertNotIn("rebase", rejected.detail)
+            reject_put = False
             mres = gl.merge_mainline_pr(
                 f"{REPO}#1", repo=REPO, pr_id=f"{REPO}!12",
                 expected_head=STAGE_LANDED, expected_base_branch="main",

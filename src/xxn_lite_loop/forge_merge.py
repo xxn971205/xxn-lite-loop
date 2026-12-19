@@ -722,7 +722,7 @@ def classify_merge_rejection(
         if platform == "gitlab" and raw_state == "locked":
             return _out("unknown_outcome", f"{detail} (reread state=locked)")
         r_base = str(reread_pr.get("base_branch") or "")
-        if r_base and (r_base != expected_base_branch or not r_base.startswith("loop/")):
+        if r_base and r_base != expected_base_branch:
             return _out("base_mismatch", f"{detail} (reread base_branch={r_base!r} != {expected_base_branch!r})")
         r_head = str(reread_pr.get("head") or "")
         if r_head and r_head != expected_head:
