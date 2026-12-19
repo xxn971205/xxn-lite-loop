@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Sequence, TypeVar
 
+from .config_schema import CONFIG_LOCATION_HINT
 from .forge import (
     ForgeNetworkError,
     ForgeRateLimitError,
@@ -129,6 +130,22 @@ def normalize_merge_method(
     return method
 
 
+def format_merge_method_config_guidance(repo: str, platform: PlatformKind | None = None) -> str:
+    choices = "merge / squash" if platform == "gitlab" else "merge / squash / rebase"
+    return (
+        f"{CONFIG_LOCATION_HINT}请在生效文件中设置 repos_config.{repo}.merge_method"
+        f"（{choices}），未锁定时也可传入 --merge-method。"
+    )
+
+
+def is_merge_method_rejection(http_status: int, err_msg: str) -> bool:
+    return http_status in (405, 406, 409, 422) and bool(re.search(
+        r"\b(?:merge method|merge_method|linear history|"
+        r"(?:merge commits?|(?:squash|rebase) merges?) (?:is|are) (?:not allowed|disabled))\b",
+        err_msg, re.IGNORECASE,
+    ))
+
+
 def resolve_merge_method_policy(
     platform: PlatformKind | None,
     repo: str,
@@ -159,7 +176,7 @@ def resolve_merge_method_policy(
     if locked is not None and requested is not None and requested != locked:
         raise ValidationError(
             f"仓库 {repo!r} 已在 repos_config 中锁定 merge_method={locked!r}，"
-            f"拒绝与锁定策略冲突的 --merge-method {requested!r}"
+            f"拒绝与锁定策略冲突的 --merge-method {requested!r}。{format_merge_method_config_guidance(repo, platform)}"
         )
     return locked if locked is not None else requested
 
@@ -738,4 +755,6 @@ def classify_merge_rejection(
         if platform == "github" and reread_pr is None and _GITHUB_NOT_MERGEABLE_RE.search(err_msg):
             return _out("conflict")
 
+    if is_merge_method_rejection(http_status, err_msg):
+        return _out("failed", f"{detail}。{format_merge_method_config_guidance(repo, platform)}")
     return _out("failed")

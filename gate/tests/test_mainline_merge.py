@@ -21,6 +21,8 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.config_schema import CONFIG_LOCATION_HINT
+from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
 from xxn_lite_loop.engine import evaluate_issue, fold_issue  # noqa: E402
 from xxn_lite_loop.forge import ForgeConflictError  # noqa: E402
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
@@ -297,6 +299,43 @@ class TestSchemaAndStage5Reask(unittest.TestCase):
 
 
 class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
+    def test_default_merge_notice_only_on_authorized_default(self) -> None:
+        for method, cli in ((None, []), ("squash", []), (None, ["--merge-method", "squash"])):
+            with self.subTest(method=method, cli=cli), tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                os.environ, {"XXN_LOOP_HOME": td}
+            ):
+                policy = {"allow_mainline_merge": True}
+                if method:
+                    policy["merge_method"] = method
+                _, store, cfg, partner, _, ref, _, _ = _seed_stage5_ready_issue(
+                    Path(td), repos_config={REPO: policy}, mainline_pr_required_ci={"build": "pass"})
+                args = ["merge", "--mainline", "--issue", ref, "--json", *cli]
+                rc, out, err = _run_cli(partner, store, cfg, args, env_home=td)
+                self.assertEqual(rc, 0, (out, err))
+                if not method and not cli:
+                    notice = json.loads(out)["merge_method_notice"]
+                    self.assertIn(notice, err)
+                    self.assertIn(CONFIG_LOCATION_HINT, notice)
+                    self.assertIn(f"repos_config.{REPO}.merge_method", notice)
+                    self.assertEqual(check_no_host_or_model_binding(notice), [])
+                    rc, out, err = _run_cli(partner, store, cfg, args, env_home=td)
+                    self.assertEqual(rc, 1, (out, err))
+                    self.assertIn("无需重复合并", err)
+                self.assertNotIn("merge_method_notice", out)
+                self.assertNotIn(CONFIG_LOCATION_HINT, err)
+
+    def test_merge_rejection_guidance_is_specific(self) -> None:
+        from xxn_lite_loop.forge_merge import classify_merge_rejection
+
+        for msg, guided in (("Merge commits are not allowed", True), ("405 Method Not Allowed", False),
+                            ("fast-forward merge is not possible", False), ("linear history required", True)):
+            result = classify_merge_rejection("github", http_status=405, err_msg=msg, repo=REPO,
+                pr_id=f"{REPO}#55", expected_head=STAGE_LANDED, expected_base_branch="main", reread_pr=None)
+            self.assertEqual(result.status, "failed")
+            self.assertEqual(CONFIG_LOCATION_HINT in result.detail, guided, msg)
+            self.assertEqual(f"repos_config.{REPO}.merge_method" in result.detail, guided)
+            self.assertEqual(check_no_host_or_model_binding(result.detail), [])
+
     def test_explicit_config_controls_mainline_even_when_home_disagrees(self) -> None:
         for allow in (False, True):
             with self.subTest(allow=allow), tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
@@ -573,12 +612,14 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
             self.assertEqual(rc_pat, 1)
 
             # Conflicting CLI --merge-method vs locked repos_config -> rc=1, zero PRs created
-            rc_pol, _, _ = _run_cli(
+            rc_pol, _, err_pol = _run_cli(
                 partner_dir, store_path, config_path,
                 ["merge", "--mainline", "--issue", ref, "--merge-method", "merge"],
                 env_home=td,
             )
             self.assertEqual(rc_pol, 1)
+            self.assertIn(CONFIG_LOCATION_HINT, err_pol)
+            self.assertIn(f"repos_config.{REPO}.merge_method", err_pol)
             forge.reload()
             self.assertEqual(forge.data["repos"][REPO].get("extra_prs") or [], [])
 
@@ -717,12 +758,14 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
         pr_merged = {**pr_raw, "state": "closed", "merged": True, "merged_at": "2026-12-12T10:05:00Z", "merge_commit_sha": MAINLINE_LANDED}
 
         runs = []
+        repo_meta = {"default_branch": "main", "allow_squash_merge": True}
+        reject_put = False
 
         def _fake_request(method: str, path: str, **kwargs: Any) -> HttpApiResponse:
             if method == "GET" and path == "user":
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"login": OWNER}, returncode=0, stderr="")
             if method == "GET" and path == f"repos/{REPO}":
-                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"default_branch": "main", "allow_squash_merge": True}, returncode=0, stderr="")
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json=repo_meta, returncode=0, stderr="")
             if method == "GET" and path.startswith(f"repos/{REPO}/git/ref/heads/main"):
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"object": {"sha": ANCHOR}}, returncode=0, stderr="")
             if method == "POST" and path == f"repos/{REPO}/pulls":
@@ -756,6 +799,9 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
                     stderr="",
                 )
             if method == "PUT" and path == f"repos/{REPO}/pulls/55/merge":
+                if reject_put:
+                    return HttpApiResponse(status=405, headers={}, body_text="", returncode=0, stderr="",
+                                           body_json={"message": "Merge commits are not allowed"})
                 merged_flag[0] = True
                 return HttpApiResponse(
                     status=200,
@@ -792,6 +838,26 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
             runs[0]["conclusion"] = "success"
             runs[1]["conclusion"] = "failure"
             self.assertEqual(check(), (True, None, ""))
+            repo_meta.update(allow_squash_merge=False, allow_merge_commit=True)
+            refused = gh.merge_mainline_pr(
+                f"{REPO}#1", repo=REPO, pr_id=f"{REPO}#55", expected_head=STAGE_LANDED,
+                expected_base_branch="main", merge_method="squash", confirm_cid=12,
+            )
+            self.assertFalse(merged_flag[0])
+            self.assertEqual(refused.status, "failed")
+            self.assertIn(CONFIG_LOCATION_HINT, refused.detail)
+            self.assertIn("允许", refused.detail)
+            self.assertEqual(check_no_host_or_model_binding(refused.detail), [])
+            repo_meta.pop("allow_squash_merge")
+            reject_put = True
+            with mock.patch.object(gh, "_fetch_pr_detail", return_value=None):
+                rejected = gh.merge_mainline_pr(
+                    f"{REPO}#1", repo=REPO, pr_id=f"{REPO}#55", expected_head=STAGE_LANDED,
+                    expected_base_branch="main", merge_method="squash", confirm_cid=12,
+                )
+            self.assertEqual(rejected.status, "failed", rejected)
+            self.assertIn(CONFIG_LOCATION_HINT, rejected.detail)
+            reject_put = False
             # merge_mainline_pr returns landed_sha, merge_method, merged_at
             mres = gh.merge_mainline_pr(
                 f"{REPO}#1", repo=REPO, pr_id=f"{REPO}#55",

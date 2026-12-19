@@ -31,6 +31,7 @@ from .forge_merge import (
     classify_merge_rejection,
     decode_get_json_response,
     extract_error_message,
+    format_merge_method_config_guidance,
     lookup_repo_config,
     make_merge_result,
     prepare_mainline_merge_server_date_window,
@@ -1495,6 +1496,14 @@ class GitHubForge:
         default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
         if not default_branch or expected_base_branch != default_branch:
             return _res("base_mismatch", f"主干目标分支 {expected_base_branch!r} != 默认分支 {default_branch!r}")
+        switches = {"merge": "allow_merge_commit", "squash": "allow_squash_merge", "rebase": "allow_rebase_merge"}
+        if repo_meta.get(switches[resolved_merge_method]) is False:
+            allowed = [name for name, flag in switches.items() if repo_meta.get(flag) is True]
+            return _res(
+                "failed",
+                f"仓库 {repo} 已禁用 {resolved_merge_method}，明确允许的方式为 {'、'.join(allowed) or '无'}。"
+                + format_merge_method_config_guidance(repo, "github"),
+            )
         max_critical_sec, exists = prepare_mainline_merge_server_date_window(
             issue_ref=issue_ref,
             confirm_cid=confirm_cid,

@@ -8,7 +8,11 @@ import contextlib
 import io
 import json
 import os
+import shlex
+import subprocess
 import sys
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
 from pathlib import Path
@@ -24,8 +28,10 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from claim_git_helpers import init_offline_repo, run_git as _git  # noqa: E402
-from xxn_lite_loop import loop as loop_cli  # noqa: E402
+from xxn_lite_loop import commands_session, forge_factory, loop as loop_cli  # noqa: E402
 from xxn_lite_loop.claim_store import find_claim_indices_for_issue  # noqa: E402
+from xxn_lite_loop.host_sessions import resolve_host_session_store
+from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
 from xxn_lite_loop.engine import fold_issue  # noqa: E402
 from xxn_lite_loop.reconcile import evaluate_issue_worktrees, evaluate_issue_worktrees_with_warnings, reconcile_issue  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
@@ -170,28 +176,121 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
             return issue_ref, json.loads(out_b)
         raise AssertionError("failed to open brief:3.1#1")
 
+    def _stop_fixture(self, state):
+        ref, brief = self._seed_stage31_issue("Stop-" + state)
+        fq = brief["fq_key"]
+        base = brief["baseline_branch"]
+        root = self.root / state
+        repo, _ = init_offline_repo(root, "app", remote_url=f"https://github.com/{REPO}.git", baseline_branch=base)
+        wt = root / "wt"
+        _git(repo, "worktree", "add", "--detach", str(wt), base)
+        rc, result, err = self._run_cli(["claim", "--brief", fq, "--json"], cwd=wt)
+        self.assertEqual(rc, 0, err)
+        marker = Path(json.loads(result)["marker_path"])
+        rc, _, err = self._run_cli(["close", "--issue", ref, "--result", "放弃", "--reason", "停止"], cwd=self.home / "roles/搭档")
+        self.assertEqual(rc, 0, err)
+        sched = self.home / "roles/调度"
+        _, out, _ = self._run_cli(["next", "--issue", ref, "--json"], cwd=sched)
+        key = json.loads(out)["actions"][0]["key"]
+        path = root / "sessions.json"
+        return fq, key, marker, path
+
+    def test_stop_uses_latest_trigger_not_brief(self):
+        records = {
+            "brief": {"at": "2026-12-18T12:00:00Z"},
+            "receipt": {"at": "2026-12-18T11:50:00Z"},
+            "close": {"at": "2026-12-18T19:45:00+08:00"},
+            "invalid": {"at": "invalid"},
+        }
+        self.assertEqual(commands_session._stop_trigger_at(list(records), "brief", records),
+                         "2026-12-18T11:50:00+00:00")
+        self.assertIsNone(commands_session._stop_trigger_at(["brief", "invalid"], "brief", records))
+
+    def test_stop_stale_retry_refresh_and_replay(self):
+        from gate.checker.indep_checker import check_after_write
+
+        build = forge_factory.build_cli_runtime
+        scheduler = self.home / "roles/调度"
+        log = self.home / "write-log.jsonl"
+        script = self.root / "refresh snapshot.py"
+        script.write_text(
+            "import sys, pathlib, json, datetime\n"
+            "path, counter = map(pathlib.Path, sys.argv[1:])\n"
+            "with counter.open('a') as f: f.write('x')\n"
+            "now = datetime.datetime.now(datetime.timezone.utc).isoformat()\n"
+            "path.write_text(json.dumps(dict(v=1, trusted=True, updated_at=now, sessions={})))\n",
+            encoding="utf-8",
+        )
+        join = subprocess.list2cmdline if os.name == "nt" else shlex.join
+        for case in ("stale", "expired", "missing", "replay"):
+            with self.subTest(case=case):
+                fq, key, marker, path = self._stop_fixture(case)
+                counter = path.with_suffix(".calls")
+                sentinel = path.with_suffix(".patrol")
+                env = {"XXN_LOOP_HOST_REFRESH_CMD": "", "XXN_LOOP_HOST_SESSIONS": str(path),
+                       "XXN_LOOP_HOST_TERMINATE_CMD": "",
+                       "XXN_LOOP_PATROL_PRESCREEN_CMD": join([sys.executable, str(script), str(path), str(sentinel)])}
+
+                def runtime(args, **kwargs):
+                    rt = build(args, **kwargs)
+                    return replace(rt, host_store=resolve_host_session_store(args, rt.config, env=env))
+
+                def running(age):
+                    at = datetime.now(timezone.utc) - timedelta(seconds=age)
+                    path.write_text(json.dumps({"v": 1, "trusted": True, "updated_at": at.isoformat(),
+                                                "sessions": {fq: {"state": "running"}}}), encoding="utf-8")
+
+                argv = ["stop", "--action", key]
+                with mock.patch.object(forge_factory, "build_cli_runtime", runtime), mock.patch.object(
+                    commands_session, "_STOP_RECHECK_SECONDS", 0
+                ):
+                    if case == "stale":
+                        running(240)
+                        before = self.store_path.read_bytes(), log.read_bytes()
+                        rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
+                        self.assertEqual(rc, 3, (out, err))
+                        data = json.loads(out)
+                        self.assertTrue(data["snapshot_stale"] and data["retryable"])
+                        self.assertFalse(data["stopped"] or data["authority_revoked"])
+                        self.assertGreater(data["retry_after_seconds"], 0)
+                        self.assertIn(key, data["recovery_cmd"])
+                        self.assertIn("XXN_LOOP_HOST_REFRESH_CMD", err)
+                        self.assertEqual(check_no_host_or_model_binding(err + out), [])
+                        self.assertEqual((self.store_path.read_bytes(), log.read_bytes()), before)
+                        check_after_write(FakeForge(self.store_path), self.home, OWNER, argv, scheduler,
+                                          {"rc": rc, "stdout": out, "stderr": err}, config=self.config)
+                    if case in ("expired", "replay"):
+                        running(305)
+                    if case == "replay":
+                        rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
+                        self.assertEqual(rc, 0, err)
+                        self.assertFalse(json.loads(out)["host_verified"])
+                        running(240)
+                        rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
+                        self.assertEqual(rc, 0, err)
+                        self.assertTrue(json.loads(out)["claim_marker_retained"])
+                        self.assertFalse(json.loads(out)["host_verified"])
+                    self.assertTrue(marker.exists())
+                    env["XXN_LOOP_HOST_REFRESH_CMD"] = join([sys.executable, str(script), str(path), str(counter)])
+                    if case == "missing":
+                        for query, role in ((["status", "--json"], "调度"), (["patrol", "--dry-run", "--json"], "巡检")):
+                            rc, out, err = self._run_cli(query, cwd=self.home / "roles" / role, extra_env=env)
+                            self.assertEqual(rc, 0, (out, err))
+                            self.assertFalse(path.exists() or counter.exists())
+                    rc, out, err = self._run_cli(argv, cwd=scheduler, extra_env=env)
+                    self.assertEqual(rc, 0, (out, err))
+                    self.assertTrue(json.loads(out)["stopped"] and json.loads(out)["host_verified"], out)
+                    self.assertFalse(marker.exists() or sentinel.exists())
+                    self.assertEqual(counter.read_text(encoding="utf-8"), "x")
+
     def test_stop_rechecks_running_session_once(self) -> None:
-        from xxn_lite_loop import commands_session
         from xxn_lite_loop.forge import now_iso
         from xxn_lite_loop.host_sessions import FileHostSessionStore
 
         for state in ("exited", "running", "untrusted", "background", "absent"):
             with self.subTest(state=state):
-                ref, brief = self._seed_stage31_issue("Stop-" + state)
-                fq = brief["fq_key"]
-                base = brief["baseline_branch"]
-                root = self.root / state
-                repo, _ = init_offline_repo(root, "app", remote_url=f"https://github.com/{REPO}.git", baseline_branch=base)
-                wt = root / "wt"
-                _git(repo, "worktree", "add", "--detach", str(wt), base)
-                rc, result, err = self._run_cli(["claim", "--brief", fq, "--json"], cwd=wt)
-                self.assertEqual(rc, 0, err)
-                marker = Path(json.loads(result)["marker_path"])
-                self._run_cli(["close", "--issue", ref, "--result", "放弃", "--reason", "停止"], cwd=self.home / "roles/搭档")
+                fq, key, marker, path = self._stop_fixture(state)
                 sched = self.home / "roles/调度"
-                _, out, _ = self._run_cli(["next", "--issue", ref, "--json"], cwd=sched)
-                key = json.loads(out)["actions"][0]["key"]
-                path = root / "sessions.json"
                 snap = {"v": 1, "trusted": True, "updated_at": now_iso(), "sessions": {fq: {"state": "running"}}}
                 path.write_text(json.dumps(snap), encoding="utf-8")
                 calls = []
