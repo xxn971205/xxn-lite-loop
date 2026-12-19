@@ -297,6 +297,28 @@ class TestSchemaAndStage5Reask(unittest.TestCase):
 
 
 class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
+    def test_explicit_config_controls_mainline_even_when_home_disagrees(self) -> None:
+        for allow in (False, True):
+            with self.subTest(allow=allow), tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
+                root = Path(td)
+                _, store, cfg, partner, _, ref, _, _ = _seed_stage5_ready_issue(
+                    root, repos_config={REPO: {"allow_mainline_merge": allow}}, mainline_pr_required_ci={"build": "pass"})
+                other = json.loads(cfg.read_text(encoding="utf-8"))
+                other["repos_config"][REPO]["allow_mainline_merge"] = not allow
+                (root / ".loop-config.json").write_text(json.dumps(other), encoding="utf-8")
+                before = store.read_bytes()
+                rc, out, err = _run_cli(partner, store, cfg, [
+                    "merge", "--mainline", "--issue", ref, "--repo", REPO,
+                ], env_home=td)
+                self.assertEqual(rc, 0 if allow else 1, (out, err))
+                if allow:
+                    self.assertNotEqual(before, store.read_bytes())
+                else:
+                    self.assertEqual(before, store.read_bytes())
+                    for token in ("Loop 主目录", ".loop-config.json", "--config", "LOOP_CONFIG"):
+                        self.assertIn(token, err)
+                    self.assertNotIn(td, err)
+
     def test_mainline_authorization_before_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
             root = Path(td)

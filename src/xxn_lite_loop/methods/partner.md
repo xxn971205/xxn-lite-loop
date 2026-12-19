@@ -21,7 +21,7 @@
 
 ## 3. 合主干前清晰差异预览
 
-- 确认「合并主分支」前，向用户列明**目标分支、候选版本（基线提交与 PR/MR 链接）、改动范围、检查结果（测试与 CI）、合并方式**。默认人工合入。受控代合须快照一致、用户明确授权 `delegate_merge: true`，且 `.loop-config.json` 的 `repos_config.<目标仓>` 已设 `allow_mainline_merge: true`。
+- 确认「合并主分支」前，向用户列明**目标分支、候选版本（基线提交与 PR/MR 链接）、改动范围、检查结果（测试与 CI）、合并方式**。默认人工合入。受控代合须快照一致、用户明确授权 `delegate_merge: true`，且生效配置的 `repos_config.<目标仓>` 已设 `allow_mainline_merge: true`。真实平台默认读 Loop 主目录的 `.loop-config.json`，FakeForge 离线测试默认读当前目录同名文件。指定 `--config` 或 `LOOP_CONFIG` 时以指定文件为准。
 
 ## 4. 对客大白话硬规范
 

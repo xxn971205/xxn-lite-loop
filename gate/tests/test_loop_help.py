@@ -84,6 +84,66 @@ def _assert_no_internal_leaks_or_host_bindings(tc: unittest.TestCase, payload: d
 
 
 class TestLoopHelpWizard(unittest.TestCase):
+    def test_config_topic_reports_effective_slots_without_model_names_or_writes(self) -> None:
+        from xxn_lite_loop.config_schema import MODEL_ROLE_KEYS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "home"
+            env = {"XXN_LOOP_HOME": str(home)}
+
+            def snapshot():
+                return {p: p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+            for configured in (False, True):
+                if configured:
+                    home.mkdir()
+                    (home / "preferences.yaml").write_text(
+                        "confirm:\n  测试期望: 开\nmodels:\n  scheduler: private-sched\n"
+                        "  stage:\n    - model: private-primary\n      use: 规划\n    - private-second\n"
+                        "  delivery: private-dev\n", encoding="utf-8")
+                    cfg = root / "cfg.json"
+                    cfg.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
+                    store = root / "store.json"
+                    FakeForge(store).create_issue("o/r", "测试", "正文", "alice", labels=[])
+                    env.update(LOOP_STORE=str(store), LOOP_CONFIG=str(cfg), LOOP_FORGE="fake")
+                before = snapshot()
+                args = ["help", "--topic", "config"]
+                rc, out, err = _run_loop_cli([*args, "--json"], cwd=root, env_overrides=env)
+                self.assertEqual(rc, 0, err)
+                data = json.loads(out)
+                self.assertEqual(data["schema_version"], 1)
+                summary = data["config_summary"]
+                self.assertTrue(summary["ok"], summary)
+                self.assertEqual(bool(summary["deprecation_notices"]), configured)
+                self.assertTrue(summary["optional_suggestions"])
+                overview = summary["models_overview"]
+                self.assertEqual(overview["total_slots"], 12)
+                self.assertEqual(overview["configured_count"], 3 if configured else 0)
+                self.assertIs(overview["stage_fallback_active"], configured)
+                slots = {s["role"]: s for s in overview["slots"]}
+                self.assertEqual(tuple(slots), MODEL_ROLE_KEYS)
+                self.assertEqual(slots["fix"]["effective_source"], "host_default")
+                self.assertEqual(slots["planning"]["effective_source"], "stage_fallback" if configured else "host_default")
+                self.assertEqual(slots["planning"]["candidate_count"], 2 if configured else 0)
+                self.assertIs(slots["planning"]["has_use_hints"], configured)
+                if configured:
+                    self.assertEqual(slots["delivery"]["effective_source"], "explicit")
+                    self.assertEqual(slots["delivery"]["candidate_count"], 1)
+                    self.assertEqual(data["wakeup"]["scheduler"]["model"], "private-sched")
+                    for key in ("plain_summary", "recommendations"):
+                        self.assertIn("旧", str(data[key]))
+                rc, text, err = _run_loop_cli(args, cwd=root, env_overrides=env)
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(snapshot(), before)
+                self.assertEqual("配置兼容提示：" in text, configured)
+                self.assertIn("模型槽位概览：", text)
+                self.assertIn("可选配置建议：", text)
+                self.assertEqual(text.count("下一步："), 1)
+                plain = text + str(summary) + str(data["plain_summary"]) + str(data["recommendations"])
+                self.assertNotIn("private-", plain)
+                self.assertEqual(check_no_host_or_model_binding(_scrub_dynamic_skill_roots(plain, default_skill_roots())), [])
+
     def test_zero_config_no_origin_cold_start_creates_zero_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

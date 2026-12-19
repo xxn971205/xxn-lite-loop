@@ -317,6 +317,39 @@ def _resolve_forge_and_host(
     return forge_kind, host_name
 
 
+def _is_init_onboarding_ready(payload: Mapping[str, Any]) -> bool:
+    reg = payload.get("registration")
+    return bool(
+        payload.get("ok") and payload.get("doctor_ok") and not payload.get("needs_answers")
+        and (not payload.get("dry_run") or not payload.get("confirm_argv")
+             or (isinstance(reg, Mapping) and reg.get("noop")))
+    )
+
+
+def _build_optional_init_guidance(*, loop_home: Path, doctor_report: Mapping[str, Any]) -> list[dict[str, Any]]:
+    has_prefs = (loop_home / "preferences.yaml").is_file()
+    ready = (doctor_report.get("zero_token_patrol") or {}).get("mode") == "zero_token_ready"
+    return [
+        {
+            "id": "personal_preferences", "writes": False,
+            "cmd": "loop config show" if has_prefs else "loop config template --scope personal",
+            "why": ("已有 preferences.yaml，可核对当前偏好。" if has_prefs else
+                    "无需个人配置即可使用。要定制 12 个角色的模型或确认节点，可将模板保存到 "
+                    "<loop_home>/preferences.yaml，再运行 loop config check --json。"),
+        },
+        {
+            "id": "zero_token_patrol", "writes": False, "cmd": "loop doctor --format text",
+            "why": ("0-token 巡检预筛已就绪，无变化时静默跳过。" if ready else
+                    "按 patrol.interval_minutes 常规巡检。可配置 XXN_LOOP_HOST_SESSIONS 和 "
+                    "XXN_LOOP_PATROL_PRESCREEN_CMD 启用 0-token 预筛，无变化时静默跳过。详见 loop patrol --help。"),
+        },
+        {
+            "id": "guard_hook", "writes": False, "cmd": "loop guard --print-hook-paths",
+            "why": "查看守门脚本路径，按需挂载到宿主的命令执行前检查。",
+        },
+    ]
+
+
 def run_init(
     *,
     repo_dir: Path | None = None,
@@ -511,11 +544,18 @@ def run_init(
         )
         return {"registration": reg, "known": known_now, "needs_answers": needs, "confirm_argv": confirm_cmd}
 
+    def _success(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        payload["optional_guidance"] = (
+            _build_optional_init_guidance(loop_home=home_path, doctor_report=payload["doctor"])
+            if _is_init_onboarding_ready(payload) else []
+        )
+        return 0, payload
+
     if dry_run:
         preview_cfg = _build_planned(existing_cfg)
         meta = _build_onboarding_meta(existing_cfg, preview_cfg)
         doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit)
-        return 0, {
+        return _success({
             "ok": True,
             "dry_run": True,
             "confirmed": bool(confirm),
@@ -534,7 +574,7 @@ def run_init(
             "doctor_ok": doc_rc == 0,
             "doctor": doc_report,
             "wrote_files": [],
-        }
+        })
 
     if not confirm:
         preview_cfg = _build_planned(existing_cfg)
@@ -542,6 +582,7 @@ def run_init(
         doc_rc, doc_report = run_doctor(config_path=target_cfg_path, config_explicit=config_explicit)
         return 1, {
             "ok": False,
+            "optional_guidance": [],
             "dry_run": False,
             "confirmed": False,
             "error": "未收到明确确认，已拒绝静默写入配置；交互终端请确认写入，非交互调用请显式传入 --confirm（或 --dry-run 预览）",
@@ -581,6 +622,7 @@ def run_init(
         detail = "；".join(failed_names) or "环境体检未通过"
         return 1, {
             "ok": False,
+            "optional_guidance": [],
             "dry_run": False,
             "confirmed": True,
             "error": f"写盘前环境体检未通过，已拒绝写入（零落盘）：{detail}",
@@ -660,6 +702,7 @@ def run_init(
             )
         return 1, {
             "ok": False,
+            "optional_guidance": [],
             "dry_run": False,
             "confirmed": True,
             "error": detail,
@@ -679,7 +722,7 @@ def run_init(
     final_allow_no_ci = (
         final_entry.get("allow_no_ci", effective_allow_no_ci) if final_entry is not None else effective_allow_no_ci
     )
-    return 0, {
+    return _success({
         "ok": True,
         "dry_run": False,
         "confirmed": True,
@@ -695,10 +738,11 @@ def run_init(
         "planned_config": planned_config,
         "hints_target": str(hints_target) if hints_target else None,
         **final_meta,
+        "needs_answers": [],
         "doctor_ok": True,
         "doctor": doc_report,
         "wrote_files": wrote_files,
-    }
+    })
 
 
 def _check_init_write_permission(
@@ -754,17 +798,12 @@ def _format_init_text(payload: Mapping[str, Any]) -> str:
     confirm_argv = payload.get("confirm_argv")
     if not payload.get("doctor_ok"):
         lines.append("下一步：loop doctor --format text")
-    elif payload.get("dry_run"):
-        if needs:
-            lines.append("下一步：补齐上方待答项后重新运行 loop init --dry-run 预览")
-        elif isinstance(reg, Mapping) and reg.get("noop"):
-            lines.append("下一步：直接用一句话说需求；不确定时运行 loop help")
-        elif isinstance(confirm_argv, list) and confirm_argv:
-            lines.append(f"下一步：确认无误后运行：{format_argv_for_platform(confirm_argv)}（会写入本机配置）")
-        else:
-            lines.append("下一步：直接用一句话说需求；不确定时运行 loop help")
-    elif payload.get("ok"):
+    elif payload.get("optional_guidance"):
+        lines.append("可选进阶（不阻塞开箱使用）：")
+        lines.extend(f"  - {item['cmd']}  {item['why']}" for item in payload["optional_guidance"])
         lines.append("下一步：直接用一句话说需求；不确定时运行 loop help")
+    elif payload.get("dry_run") and needs:
+        lines.append("下一步：补齐上方待答项后重新运行 loop init --dry-run 预览")
     elif isinstance(confirm_argv, list) and confirm_argv:
         lines.append(f"下一步：确认无误后运行：{format_argv_for_platform(confirm_argv)}（会写入本机配置）")
     else:

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from .config_layers import resolve_ci_pending_grace_seconds_for_issue
-from .config_schema import resolve_repo_bool_flag, validate_repos_config_flags
+from .config_schema import CONFIG_LOCATION_HINT, resolve_repo_bool_flag, validate_repos_config_flags
 from .engine import (
     _host_running_briefs_for_issue,
     _unresolved_reconcile_bell,
@@ -723,7 +723,7 @@ def cmd_merge_mainline(
         repo_cfg = lookup_repo_config(repos_cfg, target_repo)
         if not resolve_repo_bool_flag(repo_cfg, "allow_mainline_merge", repo=target_repo):
             raise ValidationError(
-                f"仓库 {target_repo} 未授权主干代合，请在 .loop-config.json 中将 "
+                f"仓库 {target_repo} 未授权主干代合。{CONFIG_LOCATION_HINT}请在生效文件中将 "
                 f"repos_config.{target_repo}.allow_mainline_merge 显式设为 true，或在托管平台人工合入默认分支"
             )
         allow_no_ci = resolve_repo_bool_flag(repo_cfg, "allow_no_ci", repo=target_repo) and not repo_cfg.get("required_ci")
