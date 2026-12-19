@@ -478,7 +478,9 @@ def cmd_merge(
                     if required_ancestor_sha:
                         checks = [required_ancestor_sha]
                         if _resolve_target_platform(forge, config, repo) == "gitlab":
-                            checks.append(str(reread.get("merge_commit_sha") or ""))
+                            squashed = reread.get("squash") is True or bool(reread.get("squash_commit_sha"))
+                            landed = reread.get("merge_commit_sha") or expected_head
+                            checks.append("" if squashed else landed)
                         for sha in checks:
                             try:
                                 proof = forge.inspect_unmerged_default_branch_ancestor(
@@ -489,7 +491,7 @@ def cmd_merge(
                             if proof.get("head_in_base") is not True:
                                 return _persist_pending_and_return(
                                     "ancestor_unverified",
-                                    f"{pr_id} 已合并，但未核实 {sha or 'GitLab 合并提交'} 进入 {expected_base} 祖先链",
+                                    f"{pr_id} 已合并，但未核实 {sha or 'GitLab 非压缩合并提交'} 进入 {expected_base} 祖先链",
                                     err_prefix="合并祖先核验待决记录持久化失败",
                                     recovery=f"核实平台基线后重跑 loop merge --action {args.action}，勿重复合并",
                                 )

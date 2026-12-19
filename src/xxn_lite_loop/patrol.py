@@ -26,8 +26,8 @@ from .engine import (
     is_merge_unit,
     running_session_stop_reason,
 )
-from .file_locks import atomic_write_json
-from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
+from .file_locks import atomic_write_json, file_lock
+from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot, UnavailableHostSessionStore
 from .http_etag_cache import readonly_etag_cache_scope
 from .patrol_probe import probe_zero_token_patrol_capability, summarize_patrol_capability
 from .patrol_runtime import (
@@ -418,31 +418,37 @@ def _prescreen_keys(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         if item["status"] not in {"in_sync", "skipped_due_to_anomaly"}:
             add("view_sync", issue=item["issue"], status=item["status"])
     for item in report.get("session_diagnostics", []):
+        if item.get("transient_grace_active"):
+            item = {k: v for k, v in item.items() if k not in {"remaining_seconds", "reason"}}
+        elif item.get("activity_unavailable"):
+            item = {k: v for k, v in item.items() if k != "turns"}
         unknown("session_diagnostics", item)
     return [keys[k] for k in sorted(keys)]
 
 
-def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool, now: datetime) -> int:
+def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool, now: datetime | None = None) -> int:
     path = store.path.with_name("patrol-prescreen-state.json")
     if path.parent.is_symlink() or path.is_symlink():
         raise ValidationError("预筛状态文件或 state 目录不可为符号链接")
     keys = _prescreen_keys(report)
     cooldown = max(900, report["interval_minutes"] * 60)
-    try:
-        state = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        wake = bool(keys)
-    else:
-        last = _parse_iso_dt(state.get("last_wake_at")) if isinstance(state, dict) else None
-        if (last is None or last > now or state.get("v") != 1 or not isinstance(state.get("keys"), list)
-                or any(not isinstance(k, dict) or not k.get("group") for k in state["keys"])):
-            raise ValidationError("巡检预筛冷却状态损坏，请检查 patrol-prescreen-state.json")
-        previous = {json.dumps(k, sort_keys=True) for k in state["keys"]}
-        wake = bool(keys) and ((now - last).total_seconds() >= cooldown or
-                               any(json.dumps(k, sort_keys=True) not in previous for k in keys))
-    wake = force or wake
-    if wake:
-        atomic_write_json(path, {"v": 1, "last_wake_at": now.isoformat(), "keys": keys})
+    with file_lock(path.with_name(f".{path.name}.lock")):
+        now = now or datetime.now(timezone.utc)
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            wake = bool(keys)
+        else:
+            last = _parse_iso_dt(state.get("last_wake_at")) if isinstance(state, dict) else None
+            if (last is None or last > now or state.get("v") != 1 or not isinstance(state.get("keys"), list)
+                    or any(not isinstance(k, dict) or not k.get("group") for k in state["keys"])):
+                raise ValidationError("巡检预筛冷却状态损坏，请检查 patrol-prescreen-state.json")
+            previous = {json.dumps(k, sort_keys=True) for k in state["keys"]}
+            wake = bool(keys) and ((now - last).total_seconds() >= cooldown or
+                                   any(json.dumps(k, sort_keys=True) not in previous for k in keys))
+        wake = force or wake
+        if wake:
+            atomic_write_json(path, {"v": 1, "last_wake_at": now.isoformat(), "keys": keys})
     report["prescreen"] = {"wake": wake, "keys": keys, "cooldown_seconds": cooldown}
     return 0 if wake else 10
 
@@ -1267,8 +1273,8 @@ def _cmd_patrol_scan(
     if prescreen:
         if any(folded.corrupted for folded in folded_by_ref.values()) or getattr(wl_store, "last_warnings", None):
             raise ValidationError("巡检台账损坏，请降级常规巡检")
-        if not eff_captured.trusted:
+        if not eff_captured.trusted and not isinstance(hstore, UnavailableHostSessionStore):
             raise ValidationError(eff_captured.error or "会话快照不可用，请降级常规巡检")
-        rc = _prescreen(out_patrol, runtime_store, force=args.force, now=now_dt)
+        rc = _prescreen(out_patrol, runtime_store, force=args.force)
     print(json.dumps(out_patrol, ensure_ascii=False))
     return rc

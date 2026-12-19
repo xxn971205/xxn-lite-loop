@@ -448,7 +448,9 @@ def _evaluate_loop_cli(
             "不能从角色目录认领单元简报，请在单元工作区目录执行",
         )
 
-    if subcmd == "patrol" and "--prescreen" in rest and ("--dry-run" not in rest or "--record-finding" in rest):
+    if subcmd == "patrol" and "--prescreen" in rest and (
+        "--dry-run" not in rest or _has_flag_token(rest, "--record-finding")
+    ):
         return False, "预筛只能只读扫描", "请使用 loop patrol --dry-run --prescreen"
 
     if subcmd == "pr":

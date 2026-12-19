@@ -288,13 +288,14 @@ class TestDualPlatformMergeProtocolAnd11Statuses(unittest.TestCase):
                 common = {"id": anchor} if gitlab else dict(delta, merge_base_commit={"sha": anchor})
                 probe = forge.inspect_unmerged_default_branch_ancestor
                 with mock.patch.object(forge._client, "get_json", side_effect=[
-                    delta, {"default_branch": "production"}, common,
+                    delta, {"default_branch": "production"}, common, delta,
                     dict(delta, truncated=True), ForgeNetworkError("down", sent=False),
                     dict(delta, commits=[], status="behind", ahead_by=0, total_commits=0), {"id": anchor},
                 ]) as get:
                     self.assertEqual(probe(repo, head_sha=head, base_branch=base),
                                      {"status": "confirmed", "ancestor_sha": anchor})
-                    self.assertIn("production", get.call_args.args[0])
+                    self.assertIn("production", get.call_args_list[2].args[0])
+                    self.assertIn(anchor, get.call_args.args[0])
                     for _ in range(2):
                         self.assertEqual(probe(repo, head_sha=head, base_branch=base)["status"], "inconclusive")
                     self.assertTrue(probe(repo, head_sha=anchor, base_branch=base)["head_in_base"])
@@ -310,6 +311,23 @@ class TestDualPlatformMergeProtocolAnd11Statuses(unittest.TestCase):
                     self.assertIs(puts[0]["payload"]["squash"], False)
                 else:
                     self.assertEqual(puts[0]["body"]["merge_method"], "merge")
+
+    def test_repair_topology_uses_ancestry_beyond_first_page(self):
+        head, anchor = "a" * 40, "b" * 40
+        forge = GitHubForge(owner="alice", base_env={})
+        large = dict(status="diverged", ahead_by=400, total_commits=400,
+                     commits=[{"sha": f"{i:040x}"} for i in range(250)], merge_base_commit={"sha": anchor})
+        landed = dict(status="behind", ahead_by=0, total_commits=0, commits=[])
+        for response, expected in ((large, "confirmed"), (landed, "absent"),
+                                   (dict(large, truncated=True), "inconclusive"),
+                                   (dict(large, ahead_by=0), "inconclusive"),
+                                   (dict(large, commits=[]), "inconclusive")):
+            with self.subTest(expected=expected), mock.patch.object(forge._client, "get_json", side_effect=[
+                large, {"default_branch": "trunk"}, large, response,
+            ]) as get:
+                result = forge.inspect_unmerged_default_branch_ancestor("org/app", head_sha=head, base_branch="loop/base")
+                self.assertEqual(result["status"], expected)
+                self.assertTrue(get.call_args.args[0].endswith("loop%2Fbase..." + anchor))
 
     def test_repair_platform_policy_diagnostic(self):
         from xxn_lite_loop.forge_merge import classify_merge_rejection

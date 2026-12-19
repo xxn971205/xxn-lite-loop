@@ -411,6 +411,55 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
         self.assertEqual(pending_data["expected_head"], "a" * 40)
         self.assertEqual(pending_data["expected_base_branch"], expected_base2)
 
+    def _settle_gitlab_repair(self, merge_sha):
+        from xxn_lite_loop.forge_gitlab import GitLabForge
+
+        ref, base, _, action = _seed_merge_ready_issue(self.forge, self.home, pr_kwargs={"merge_queued": True})
+        self.assertEqual(self._run_merge(action)[0], 3)
+        path = next((self.home / "merge-pending").glob("*.json"))
+        head, ancestor = "a" * 40, "b" * 40
+        pending = json.loads(path.read_text(encoding="utf-8"))
+        pending.update(preserve_dual_parent=True, required_ancestor_sha=ancestor)
+        path.write_text(json.dumps(pending), encoding="utf-8")
+        self.forge.reload()
+        self.forge.mark_pr_merged(ref, "3.1#1", pr_id="o/r#31", head=head, repo="o/r", base_branch=base)
+        pr = self.forge.get_pr(ref, "3.1#1")
+        pr.update(merge_commit_sha=merge_sha, squash_commit_sha=None, squash=False)
+        gitlab = GitLabForge(host="gitlab.example.local", owner="alice", base_env={})
+        landed = {ancestor}
+
+        def read(endpoint):
+            if "/compare?" in endpoint:
+                sha = endpoint.split("&to=")[1]
+                return {"commits": [] if sha in landed else [{"id": sha}]}
+            if "/commits/" in endpoint:
+                return {"id": endpoint.rsplit("/", 1)[1]}
+            return {}
+
+        with mock.patch.object(self.forge, "main_adapter", gitlab, create=True), \
+                mock.patch.object(self.forge, "get_pr", return_value=pr), \
+                mock.patch.object(self.forge, "merge_pr", side_effect=AssertionError("duplicate PUT")), \
+                mock.patch.object(self.forge, "inspect_unmerged_default_branch_ancestor",
+                                  gitlab.inspect_unmerged_default_branch_ancestor), \
+                mock.patch.object(gitlab._client, "get_json", side_effect=read):
+            rc, result, _ = self._run_merge(action, forge=self.forge)
+            self.assertEqual(rc, 3, result)
+            self.assertTrue(path.exists())
+            landed.add(merge_sha or head)
+            for field, value in (("squash", True), ("squash_commit_sha", "d" * 40)):
+                with mock.patch.dict(pr, {field: value}):
+                    self.assertEqual(self._run_merge(action, forge=self.forge)[0], 3)
+            rc, result, _ = self._run_merge(action, forge=self.forge)
+            self.assertEqual(rc, 0, result)
+            self.assertTrue(result["settled_from_pending"])
+            self.assertFalse(path.exists())
+
+    def test_gitlab_repair_merge_commit_landing(self):
+        self._settle_gitlab_repair("c" * 40)
+
+    def test_gitlab_repair_fast_forward_landing(self):
+        self._settle_gitlab_repair(None)
+
     def test_cmd_merge_unknown_outcome_reread_and_pending_reentry_settlement(self) -> None:
         # Subcase A: unknown_outcome where PR actually merged -> immediate reread settles to rc=0, merged=True
         ref_a, _, _, act_a = _seed_merge_ready_issue(

@@ -2153,42 +2153,40 @@ def inspect_remote_default_ancestor(
             raise ValueError("invalid topology response")
         return value
 
-    def compare(ref: str) -> Mapping[str, Any]:
-        encoded = _encode_ref(ref)
-        if gitlab:
-            result = read(f"{project}/repository/compare?from={encoded}&to={head_sha}")
-            if _gitlab_compare_is_truncated(result, max_commits=GITLAB_COMPARE_MAX_COMMITS):
-                raise ValueError("truncated comparison")
-        else:
-            result = read(f"{project}/compare/{encoded}...{head_sha}")
-            if result.get("status") not in {"ahead", "behind", "diverged", "identical"}:
-                raise ValueError("invalid comparison")
+    def github_compare(ref: str, sha: str) -> Mapping[str, Any]:
+        result = read(f"{project}/compare/{_encode_ref(ref)}...{sha}")
+        status = result.get("status")
+        ahead = result.get("ahead_by")
         commits = result.get("commits")
-        if not isinstance(commits, list) or result.get("truncated") or result.get("overflow"):
-            raise ValueError("incomplete comparison")
-        if not gitlab and (len(commits) >= GITHUB_COMPARE_MAX_COMMITS
-                           or result.get("total_commits") != len(commits)
-                           or result.get("ahead_by") != len(commits)):
-            raise ValueError("incomplete commit list")
+        if (result.get("truncated") or result.get("overflow")
+                or status not in {"ahead", "behind", "diverged", "identical"}
+                or type(ahead) is not int or ahead < 0 or result.get("total_commits") != ahead
+                or (status in {"behind", "identical"}) != (ahead == 0)
+                or not isinstance(commits, list) or len(commits) != min(ahead, GITHUB_COMPARE_MAX_COMMITS)):
+            raise ValueError("inconsistent comparison")
         return result
+
+    def in_base(sha: str) -> bool:
+        if not gitlab:
+            return github_compare(base_branch, sha)["ahead_by"] == 0
+        result = read(f"{project}/repository/compare?from={_encode_ref(base_branch)}&to={sha}")
+        commits = result.get("commits")
+        if _gitlab_compare_is_truncated(result) or not isinstance(commits, list):
+            raise ValueError("incomplete comparison")
+        if commits:
+            if not all(isinstance(c, Mapping) and is_full_commit_sha(c.get("id")) for c in commits):
+                raise ValueError("invalid commit list")
+            return False
+        if read(f"{project}/repository/commits/{sha}").get("id") != sha:
+            raise ValueError("unknown commit")
+        return True
 
     if not is_full_commit_sha(head_sha) or not is_valid_git_branch_name(base_branch):
         return unknown
     try:
         validate_repo_slug("gitlab" if gitlab else "github", repo)
-        delta = compare(base_branch)
-        commits = delta["commits"]
-        if not commits:
-            if gitlab:
-                if read(f"{project}/repository/commits/{head_sha}").get("id") != head_sha:
-                    return unknown
-            elif delta["status"] not in {"behind", "identical"}:
-                return unknown
+        if in_base(head_sha):
             return {"status": "absent", "ancestor_sha": "", "head_in_base": True}
-        field = "id" if gitlab else "sha"
-        added = {c.get(field) for c in commits if isinstance(c, Mapping)}
-        if len(added) != len(commits) or head_sha not in added or not all(is_full_commit_sha(s) for s in added):
-            return unknown
         default = read(project).get("default_branch")
         if not isinstance(default, str) or not is_valid_git_branch_name(default):
             return unknown
@@ -2196,13 +2194,13 @@ def inspect_remote_default_ancestor(
             mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(default)}&refs[]={head_sha}")
             ancestor = mb.get("id")
         else:
-            mb = compare(default).get("merge_base_commit")
+            mb = github_compare(default, head_sha).get("merge_base_commit")
             ancestor = mb.get("sha") if isinstance(mb, Mapping) else None
         if not is_full_commit_sha(ancestor):
             return unknown
-        if ancestor in added:
-            return {"status": "confirmed", "ancestor_sha": ancestor}
-        return {"status": "absent", "ancestor_sha": ""}
+        if in_base(ancestor):
+            return {"status": "absent", "ancestor_sha": ""}
+        return {"status": "confirmed", "ancestor_sha": ancestor}
     except (ForgeError, ValueError, TypeError, OSError):
         return unknown
 

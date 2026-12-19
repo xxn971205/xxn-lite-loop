@@ -289,6 +289,14 @@ class TestReadonlyDoctor(unittest.TestCase):
                         parser.parse_args(bad_argv)
                 self.assertEqual(ctx.exception.code, 2)
 
+    def test_blank_refresh_env_uses_config(self):
+        config_path = self.outside / ".loop-config.json"
+        config = {"owner": "alice", "repos": ["team/api"], "host_refresh_cmd": [sys.executable, "-V"]}
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        env = {"XXN_LOOP_HOME": str(self.loop_home), "XXN_LOOP_HOST_REFRESH_CMD": "   "}
+        _, report = run_doctor(config_path=config_path, env=env, tool_probe=_all_tools_ok)
+        self.assertTrue(report["zero_token_patrol"]["host_refresh_cmd"]["executable"])
+
     def test_doctor_static_commands(self):
         env = {"XXN_LOOP_HOME": str(self.loop_home), "XXN_LOOP_HOST_REFRESH_CMD": f'"{sys.executable}" -V',
                "XXN_LOOP_HOST_TERMINATE_CMD": "missing-executable-261"}

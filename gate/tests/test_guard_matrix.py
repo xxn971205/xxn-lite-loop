@@ -188,6 +188,8 @@ class TestFourGuardrailsAndWrappers(unittest.TestCase):
         for role in ("搭档", "调度", "巡检", "阶段", "修复"):
             self.assertEqual(evaluate_guard_command("loop patrol --dry-run --prescreen", role=role)[0], role == "巡检")
             self.assertFalse(evaluate_guard_command("loop patrol --prescreen", role=role)[0])
+        for finding in ("--record-finding 失联", "--record-finding=失联"):
+            self.assertFalse(evaluate_guard_command(f"loop patrol --dry-run --prescreen {finding}", role="巡检")[0])
 
     def test_doctor_is_readonly_for_all_roles(self) -> None:
         for role in ("搭档", "调度", "巡检", "阶段", "修复", "裁决", "跟进", "复盘", None):

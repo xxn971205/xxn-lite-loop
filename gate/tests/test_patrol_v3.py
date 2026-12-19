@@ -128,6 +128,41 @@ class TestPatrolV3AndD2A(unittest.TestCase):
             item["elapsed_minutes"] = 50
         self.assertEqual(keys, _prescreen_keys(report))
 
+    def test_prescreen_without_host_registry_and_with_damaged_registry(self):
+        from xxn_lite_loop.host_sessions import resolve_host_session_store
+        from xxn_lite_loop.schema import ValidationError
+
+        args = loop_cli.build_parser().parse_args(["patrol", "--dry-run", "--prescreen", "--json"])
+        missing = resolve_host_session_store(args, self.config, env={}, home_dir=self.home)
+        snapshot = self.home / "host-sessions.json"
+        with contextlib.chdir(self.root), mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            for force, expected in ((False, 0), (False, 10), (True, 0)):
+                args.force = force
+                with contextlib.redirect_stdout(io.StringIO()) as out:
+                    rc = cmd_patrol(args, self.forge, self.config, write_log=self.wl, host_store=missing)
+                self.assertEqual(rc, expected)
+                self.assertTrue(json.loads(out.getvalue())["patrol_should_stop"])
+            snapshot.write_text("{", encoding="utf-8")
+            damaged = resolve_host_session_store(args, self.config, env={}, home_dir=self.home)
+            with self.assertRaises(ValidationError):
+                cmd_patrol(args, self.forge, self.config, write_log=self.wl, host_store=damaged)
+
+    def test_prescreen_diagnostics_cooldown(self):
+        from xxn_lite_loop.patrol import _prescreen
+
+        now = datetime.now(timezone.utc)
+        store = PatrolRuntimeStore(path=self.home / "state/patrol-runtime.json")
+        grace = dict(issue="org/app#1", target="brief:3.1#1", transient_grace_active=True,
+                     remaining_seconds=90, reason="剩余 90s")
+        activity = dict(issue="org/app#2", target="brief:3.1#1", activity_unavailable=True, turns=3)
+        report = dict(interval_minutes=5, session_diagnostics=[grace, activity])
+        self.assertEqual(_prescreen(report, store, force=False, now=now), 0)
+        grace.update(remaining_seconds=30, reason="剩余 30s")
+        activity.update(turns=5)
+        self.assertEqual(_prescreen(report, store, force=False, now=now + timedelta(minutes=1)), 10)
+        grace.update(target="brief:3.2#1")
+        self.assertEqual(_prescreen(report, store, force=False, now=now + timedelta(minutes=2)), 0)
+
     def test_prescreen_cli_shared_state_and_checker(self):
         from gate.checker.indep_checker import check_after_write
         from gate.tests.claim_git_helpers import init_offline_repo, run_git

@@ -27,6 +27,7 @@ if str(TESTS_DIR) not in sys.path:
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from claim_git_helpers import init_offline_repo, run_git as _git  # noqa: E402
 from xxn_lite_loop import commands_session, forge_factory, loop as loop_cli  # noqa: E402
 from xxn_lite_loop.claim_store import find_claim_indices_for_issue  # noqa: E402
@@ -582,7 +583,7 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         index_path = Path(claim_data["index_path"])
 
         forge = FakeForge(self.store_path)
-        wl = JsonlWriteLogStore(fallback_dir=self.root)
+        wl = JsonlWriteLogStore(self.home / "write-log.jsonl")
         iss = forge.get_issue(issue_ref)
         folded = fold_issue(iss, OWNER)
 
@@ -652,7 +653,6 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         (legacy_wt / ".git").write_text("gitdir: /tmp/legacy-wt\n", encoding="utf-8")
 
         forge = FakeForge(self.store_path)
-        wl = JsonlWriteLogStore(fallback_dir=self.root)
         iss = forge.get_issue(issue_ref)
         folded = fold_issue(iss, OWNER)
         st_leg, mm_leg = evaluate_issue_worktrees(iss, folded, loop_home=self.home, require_all_cleaned=True)

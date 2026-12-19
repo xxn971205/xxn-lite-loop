@@ -600,7 +600,7 @@ def resolve_host_sessions_path(
 def resolve_host_commands(
     cli_term: str | None, env: Mapping[str, str], config: Mapping[str, Any],
 ) -> tuple[Any, Any]:
-    refresh = env.get(ENV_HOST_REFRESH_CMD) or config.get("host_refresh_cmd")
+    refresh = (env.get(ENV_HOST_REFRESH_CMD) or "").strip() or config.get("host_refresh_cmd")
     terminate = (cli_term or "").strip() or (env.get(ENV_HOST_TERMINATE_CMD) or "").strip() or config.get("host_terminate_cmd")
     return refresh, terminate
 
