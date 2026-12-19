@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Any, Callable
 
+from .http_etag_cache import readonly_etag_cache_scope
 from . import forge_factory
 from .action_recheck import fold_issue_for_command
 from .claim_auth import normalize_claim_arg, resolve_unit_caller_context, verify_active_claim_for_attempt
@@ -33,6 +34,7 @@ from .retro_redact import (
     verify_redacted_for_outbound,
 )
 from .retro_notes import add_retro_note, process_retro_notes
+from .retro_watermark import select_ended, set_watermarks
 from .retro_report import load_retro_report, validate_retro_report
 from .paths import active_loop_home
 from .schema import ValidationError
@@ -279,9 +281,14 @@ def _clean_issue_args(raw_values: Any) -> list[str]:
     return out
 
 
+@readonly_etag_cache_scope()
 def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[argparse.Namespace], Any]) -> int:
     raw_issues = _clean_issue_args(getattr(args, "issue", None))
     all_ended = bool(getattr(args, "all_ended", False))
+    since = _clean_issue_args(getattr(args, "since_issue", None))
+    use_watermark = bool(getattr(args, "since_watermark", False))
+    if (since or use_watermark) and (raw_issues or not all_ended or (since and use_watermark)):
+        raise ValidationError("增量盘点须单独搭配 --all-ended，--since-issue 与 --since-watermark 互斥")
     if not raw_issues and not all_ended:
         raise ValidationError("loop retro metrics 请至少指定一个 --issue <仓#号> 或传入 --all-ended")
     cwd = Path(os.getcwd())
@@ -305,12 +312,12 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
     target_refs: list[str] = list(dict.fromkeys(raw_issues))
     with _readonly_forge_guard(forge):
         if all_ended:
+            rows = []
             for iss in forge.list_loop_issues(config.get("repos", []), owner, include_ended=True):
                 folded = fold_issue_for_command(iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
-                if issue_lifecycle(folded) == "已结束":
-                    ref = str(iss.get("ref") or folded.ref)
-                    if ref not in target_refs:
-                        target_refs.append(ref)
+                rows.append((str(iss.get("ref") or folded.ref), issue_lifecycle(folded) == "已结束"))
+            selected, previous, suggested = select_ended(rows, since, use_watermark)
+            target_refs = list(dict.fromkeys([*target_refs, *selected]))
 
         resolved_snapshot = _resolve_host_snapshot(forge, host_store, None)
         collected = [
@@ -328,11 +335,15 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
             "issues": collected,
             "summary": aggregate_retro_metrics(collected, host_sessions=resolved_snapshot),
         }
+        if since or use_watermark:
+            payload.update(watermark=previous, suggested_watermark=suggested)
 
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
     else:
         print(_format_metrics_text(payload))
+        if since or use_watermark:
+            print("建议水位", json.dumps(suggested, ensure_ascii=False))
     return 0
 
 
@@ -616,6 +627,8 @@ def _resolve_retro_notes_default_repo(config: dict[str, Any] | None, *, cwd: Pat
 
 
 def _format_notes_text(payload: dict[str, Any]) -> str:
+    if payload.get("action") == "set_watermark":
+        return f"复盘水位已更新：{payload['path']}"
     if payload.get("action") == "add":
         added = payload.get("added_note") or {}
         refs = f" [{', '.join(added['issue_refs'])}]" if added.get("issue_refs") else ""
@@ -631,6 +644,7 @@ def _format_notes_text(payload: dict[str, Any]) -> str:
             f"去重合并={payload['deduplicated_count']}，保留自由块={payload['preserved_free_blocks']}"
         ),
     ]
+    lines.append("按维度统计 " + json.dumps(payload["by_dimension"], ensure_ascii=False))
     for item in payload.get("open_notes") or ():
         refs = f" [{', '.join(item['issue_refs'])}]" if item.get("issue_refs") else ""
         lines.append(f"  - {item['id']}{refs}: {item['text']}")
@@ -649,9 +663,12 @@ def cmd_retro_notes(args: argparse.Namespace) -> int:
     wontfix_ids = list(getattr(args, "wontfix_id", None) or [])
 
     pre_config: dict[str, Any] | None = None
-    if apply_mode or add_mode:
+    dimensions = list(getattr(args, "dimension", None) or [])
+    marks = list(getattr(args, "set_watermark", None) or [])
+    pending = list(getattr(args, "pending_issue", None) or [])
+    if apply_mode or add_mode or marks or pending:
         pre_config = _load_optional_explicit_config(args)
-        action_flag = "--add" if add_mode else "--apply"
+        action_flag = "--set-watermark" if marks or pending else ("--add" if add_mode else "--apply")
         try:
             require_partner_or_outside_session(
                 action_label=f"loop retro notes {action_flag}",
@@ -664,7 +681,13 @@ def cmd_retro_notes(args: argparse.Namespace) -> int:
             msg = str(exc).replace("搭档/调度角色目录", "搭档角色目录或 Loop 根目录外终端")
             raise ValidationError(msg) from exc
 
-    if add_mode:
+    if marks or pending:
+        if raw_issues or dimensions or apply_mode or add_mode or resolve_ids or track_specs or wontfix_ids or args.file:
+            raise ValidationError("水位写入不能与便签操作或过滤参数混用")
+        payload = set_watermarks(marks, pending)
+    elif add_mode:
+        if len(dimensions) > 1:
+            raise ValidationError("--add 只能指定一个维度")
         if apply_mode or resolve_ids or track_specs or wontfix_ids:
             raise ValidationError("--add 与 --apply / --resolve-id / --track-id / --wontfix-id 互斥，请分开执行")
         if len(raw_issues) > 1:
@@ -674,6 +697,7 @@ def cmd_retro_notes(args: argparse.Namespace) -> int:
         default_repo = _resolve_retro_notes_default_repo(pre_config, cwd=Path(os.getcwd()))
         payload = add_retro_note(
             str(add_raw),
+            dimension=dimensions[0] if dimensions else None,
             issue_ref=raw_issues[0] if raw_issues else None,
             file_path=getattr(args, "file", None),
             default_repo=default_repo,
@@ -689,6 +713,7 @@ def cmd_retro_notes(args: argparse.Namespace) -> int:
         payload = process_retro_notes(
             file_path=getattr(args, "file", None),
             issue_filter=raw_issues,
+            dimension_filter=dimensions,
             resolve_ids=resolve_ids,
             track_specs=track_specs,
             wontfix_ids=wontfix_ids,

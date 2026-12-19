@@ -381,6 +381,81 @@ def _run_cli(argv: list[str], *, cwd: Path, home: Path) -> tuple[int, str, str]:
 
 
 class TestI3FirstRoundReworkRelaxation(unittest.TestCase):
+    def test_second_ruling_requires_material_change(self):
+        from gate.exhaustive.explore import Position, read_records
+
+        for case in ("unchanged", "repeat", "unconfirmed", "rejected", "pending", "new-plan", "new-te", "redo", "late"):
+            with self.subTest(case=case):
+                b = _LedgerBuilder()
+                b.plan(1, ["3.1"])
+                b.run_on()
+                b.design(1, design_hash="d1", te_hash="t1")
+                b.add("confirm", "confirm:需求设计:design:v1", by="用户", decision="同意")
+                b.brief("3.1", 1)
+                b.receipt("3.1", 1, status="卡住", reason="争议")
+                first = "裁决:receipt:3.1#1"
+                b.brief(first, session="裁决", refs=["receipt:3.1#1"])
+                b.add("ruling", f"ruling:{first}#1", by="裁决", stage=first, attempt=1,
+                      refs=[f"brief:{first}#1"], outcome="返工", instructions="修复阻塞")
+                b.stop(first, 1)
+                if case in ("repeat", "new-plan", "pending", "redo"):
+                    b.plan(2, ["3.1"], review_limit=3 if case in ("new-plan", "pending") else None,
+                           refs=["ask:未确认"] if case == "pending" else [], redo=["3.1"] if case == "redo" else [])
+                if case == "late":
+                    b.brief("2", 1)
+                    b.add("patrol", "patrol:1", by="巡检", stage="2", attempt=1, target="brief:2#1",
+                          finding="上下文过长", evidence="95%")
+                    b.design(2, design_hash="late", te_hash="late", by="阶段", stage="2", attempt=1,
+                             refs=["brief:2#1"])
+                    b.add("receipt", "receipt:2#1", by="阶段", stage="2", attempt=1, late=True,
+                          refs=["brief:2#1"], status="完成", checks=[{"id": "C1", "ok": True, "evidence": "实测"}])
+                    b.add("confirm", "confirm:需求设计:design:v2", by="用户", decision="同意")
+                if case in ("repeat", "unconfirmed", "rejected", "new-te"):
+                    b.design(2, design_hash="d1", te_hash="t1" if case == "repeat" else "t2")
+                    if case != "unconfirmed":
+                        b.add("confirm", "confirm:需求设计:design:v2", by="用户",
+                              decision="打回" if case == "rejected" else "同意")
+                b.brief("3.1", 2)
+                b.receipt("3.1", 2, status="卡住", reason="争议")
+                unit = "裁决:receipt:3.1#2"
+                b.brief(unit, session="裁决", refs=["receipt:3.1#2"])
+                folded = b.fold()
+                policy = ruling_policy_for_unit(folded, unit)
+                expected = {"放行", "改计划", "超出授权"}
+                if case in ("new-plan", "new-te", "redo"):
+                    expected.add("返工")
+                self.assertEqual(policy["allowed_outcomes"], expected)
+                self.assertEqual(policy["ask_options"], RULING_UNIT_OPTIONS)
+                pos = Position.__new__(Position)
+                pos.ref, pos.issue = b.ref, b.issue
+                pos.records = {r["key"]: (cid, r) for cid, r in read_records(b.issue)}
+                pos.ruling = lambda key, outcome: outcome
+                self.assertEqual(set(pos.rulings(f"brief:{unit}#1")), expected)
+                if case == "late":
+                    self.assertTrue(folded.unit_attempts["2"][1].late_delivery, folded.corrupted)
+                if case == "unchanged":
+                    with tempfile.TemporaryDirectory() as td:
+                        home, _, _, store, cfg, _ = _init_fake_forge_env(td, b.issue)
+                        wd = home / "work/org+app-1/裁决+receipt+3.1#2#1/org+app"
+                        wd.mkdir(parents=True)
+                        file = wd / "ruling.md"
+                        file.write_text("---\noutcome: 返工\ninstructions: 再修\n---\n裁决说明\n", encoding="utf-8")
+                        before = store.read_bytes()
+                        rc, out, err = _run_cli_with_store(
+                            ["ruling", "--brief", f"{b.ref}:brief:{unit}#1", "--file", str(file)],
+                            cwd=wd, home=home, store_path=store, cfg_path=cfg)
+                        self.assertEqual(rc, 1, (out, err))
+                        self.assertIn("裁决越权", err)
+                        self.assertEqual(store.read_bytes(), before)
+                    b.add("ruling", f"ruling:{unit}#1", by="裁决", stage=unit, attempt=1,
+                          refs=[f"brief:{unit}#1"], outcome="返工", instructions="越权")
+                    b.plan(2, ["3.1"], review_limit=3)
+                    self.assertTrue(any("裁决越权" in c.error for c in b.fold().corrupted))
+                    self.assertEqual(ruling_policy_for_unit(folded, "裁决:merge:3.1#2:失败")["allowed_outcomes"],
+                                     {"改计划", "超出授权"})
+        for trigger in ("裁决:receipt:2#2", "裁决:merge:3.1#2:失败"):
+            self.assertIn("返工", ruling_policy_for_unit(_LedgerBuilder().fold(), trigger)["allowed_outcomes"])
+
     def test_attempt1_review_locked_unit_and_merge_fail_and_attempt2_hard_lock(self) -> None:
         b = _LedgerBuilder()
         b.plan(1, ["3.1"], confirm={"确认开工": "关", "合并进基线": "关"}, review_limit=2)

@@ -7,6 +7,7 @@ import json
 import os
 from typing import Any
 
+from .http_etag_cache import readonly_etag_cache_scope
 from .engine import (
     all_unstopped_briefs,
     current_stage_obj,
@@ -23,6 +24,7 @@ from .write_ops import hydrate_and_fold_issue
 __all__ = ["cmd_where"]
 
 
+@readonly_etag_cache_scope()
 def cmd_where(
     args: argparse.Namespace,
     forge: Any,

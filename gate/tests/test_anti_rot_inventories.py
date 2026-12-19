@@ -703,6 +703,9 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     ["retro", "notes"],
                     ["retro", "notes", "--help"],
                     ["retro", "notes", "--issue", "o/r#1", "--json"],
+                    ["retro", "notes", "--dimension", "流程"],
+                    ["retro", "metrics", "--all-ended", "--since-watermark"],
+                    ["retro", "metrics", "--all-ended", "--since-issue", "o/r#1"],
                 ):
                     ok, reason, _ = guard._evaluate_loop_cli([*prefix, *ro_cmd], 0, role)
                     self.assertTrue(ok, f"expected allow for role={role!r} cmd={prefix + ro_cmd}: {reason}")
@@ -732,6 +735,8 @@ class TestCliSubcommandInventory(unittest.TestCase):
                     ["retro", "notes", "--apply"],
                     ["retro", "notes", "--resolve-id", "n-1234567890", "--apply", "--json"],
                     ["retro", "notes", "--add", "摩擦记录"],
+                    ["retro", "notes", "--set-watermark", "o/r#2"],
+                    ["retro", "notes", "--pending-issue=o/r#1"],
                     ["retro", "notes", "--add=摩擦记录", "--issue", "o/r#1", "--json"],
                 ):
                     ok_na, reason_na, _ = guard._evaluate_loop_cli([*prefix, *notes_write_cmd], 0, role)

@@ -16,9 +16,10 @@ Pure stdlib module with zero forge/network dependencies:
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -30,6 +31,7 @@ from .schema import ValidationError
 from .write_log import canonicalize_issue_ref
 
 __all__ = [
+    "RETRO_NOTE_DIMENSIONS",
     "DispositionStatus",
     "ParsedNote",
     "add_retro_note",
@@ -38,6 +40,7 @@ __all__ = [
     "parse_retro_notes_text",
     "process_retro_notes",
     "retro_notes_lock_path",
+    "retro_state_dir",
 ]
 
 DispositionStatus = Literal["open", "resolved", "tracked", "wontfix"]
@@ -109,6 +112,8 @@ class ParsedNote:
     dedup_key: str
     had_open_checkbox: bool = False
     bare_issue_nums: tuple[str, ...] = ()
+    dimension: str | None = None
+    legacy_note_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -117,9 +122,16 @@ class _CliDisposition:
     tracked_ref: str | None = None
 
 
-def default_retro_notes_path(loop_home: str | Path | None = None) -> Path:
+def retro_state_dir(loop_home: str | Path | None = None) -> Path:
+    raw = loop_home or os.getenv("XXN_LOOP_HOME") or "~/.xxn-loop"
+    _reject_symlink(Path(raw).expanduser(), label="复盘主目录")
     base = Path(loop_home) if loop_home is not None else Path(active_loop_home())
-    return base / "state" / "retro-notes.md"
+    _reject_symlink(base / "state", label="复盘状态目录")
+    return base / "state"
+
+
+def default_retro_notes_path(loop_home: str | Path | None = None) -> Path:
+    return retro_state_dir(loop_home) / "retro-notes.md"
 
 
 def retro_notes_lock_path(target_path: Path) -> Path:
@@ -447,6 +459,46 @@ def _extract_raw_body(raw_remainder: str) -> str:
     ).strip()
 
 
+RETRO_NOTE_DIMENSIONS = ("工程/引擎", "流程/方法论", "个人/配置")
+_DIMENSION_ALIASES = {
+    alias: name
+    for name, aliases in zip(RETRO_NOTE_DIMENSIONS, (
+        ("工程", "引擎", "engineering", "engine"),
+        ("流程", "方法论", "loop", "workflow", "methodology"),
+        ("个人", "配置", "personal", "config"),
+    ))
+    for alias in (name, *aliases)
+}
+_DIMENSION_MARKER = re.compile(r"\[维度\s*[:：]([^\]]*)\]|(?:^|\|)\s*维度\s*[:：]([^|]*)(?=\||$)")
+
+
+def normalize_dimension(value: str) -> str:
+    name = _DIMENSION_ALIASES.get(value.strip().casefold())
+    if not name:
+        raise ValidationError(f"非法复盘维度 {value!r}，请使用 {'、'.join(RETRO_NOTE_DIMENSIONS)}")
+    return name
+
+
+def _extract_dimension(first: str, spans: Sequence[tuple[int, int]]) -> tuple[str, str | None]:
+    found = set()
+
+    def strip_marker(match):
+        if _overlaps_any_code(match.start(), match.end(), spans):
+            return match.group()
+        found.add(normalize_dimension(match[1] if match[1] is not None else match[2]))
+        return ""
+
+    body = _DIMENSION_MARKER.sub(strip_marker, first).strip()
+    if len(found) > 1:
+        raise ValidationError("同一便签不能标记多个不同维度")
+    return body, next(iter(found), None)
+
+
+def _note_id(key: str, dimension: str | None) -> str:
+    identity = f"{dimension}\0{key}" if dimension else key
+    return f"n-{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:10]}"
+
+
 def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
     m_bullet = _BULLET_LINE_RE.match(lines[0])
     assert m_bullet is not None
@@ -462,13 +514,18 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
         had_open_checkbox = True
         first_content = _CHECKBOX_OPEN_RE.sub("", first_content, count=1).strip()
 
-    non_fence_cont: list[str] = []
-    for ci, cline in enumerate(cont_lines):
-        if _find_indented_fence_close(cont_lines, ci) is not None:
-            break
-        non_fence_cont.append(cline)
-    scan_text = "\n".join((first_content, *non_fence_cont)) if non_fence_cont else first_content
-    code_spans = _find_inline_code_spans(scan_text)
+    non_fence_cont = []
+    ci = 0
+    while ci < len(cont_lines):
+        end = _find_indented_fence_close(cont_lines, ci)
+        if end is not None:
+            ci = end + 1
+            continue
+        non_fence_cont.append(cont_lines[ci])
+        ci += 1
+    scan_text = "\n".join((first_content, *non_fence_cont))
+    first_content, dimension = _extract_dimension(first_content, _find_inline_code_spans(scan_text))
+    code_spans = _find_inline_code_spans("\n".join((first_content, *non_fence_cont)))
 
     disposition: DispositionStatus = "open"
     tracked_ref, has_wontfix, has_resolved_tag, has_bare_tracked, semantic_first = _extract_inline_markers(
@@ -486,7 +543,7 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
     if has_bare_tracked and disposition == "open":
         inline_warning = f"检测到缺少追踪单号的 [已转单] 标记，已保守保留条目：{lines[0]}"
 
-    full_for_refs = "\n".join((semantic_first, *cont_lines))
+    full_for_refs = "\n".join((semantic_first, *non_fence_cont))
     issue_refs = _extract_issue_refs(full_for_refs)
     bare_issue_nums = _extract_bare_issue_numbers(semantic_first, cont_lines)
 
@@ -534,7 +591,9 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
         clean_body = re.sub(r"\s+", " ", semantic_first).strip()
     raw_body = _extract_raw_body(raw_remainder)
 
-    stage_match = _STAGE_HINT_RE.search(clean_body)
+    spans = _find_inline_code_spans(full_for_refs)
+    stage_match = next((m for m in _STAGE_HINT_RE.finditer(full_for_refs)
+                        if not _overlaps_any_code(m.start(), m.start(1), spans)), None)
     stage_hint = stage_match.group(1).strip() if stage_match else None
 
     cont_norm = " ".join(line.strip() for line in cont_lines if line.strip())
@@ -543,9 +602,9 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
     if not dedup_key:
         dedup_key = re.sub(r"\s+", " ", "\n".join(lines)).strip().casefold()
 
-    note_id = f"n-{hashlib.sha256(dedup_key.encode('utf-8')).hexdigest()[:10]}"
     return ParsedNote(
-        note_id=note_id,
+        note_id=_note_id(dedup_key, dimension),
+        dimension=dimension,
         raw_lines=lines,
         clean_body=clean_body,
         raw_body=raw_body,
@@ -613,15 +672,26 @@ def parse_retro_notes_text(text: str) -> list[_FreeBlock | ParsedNote]:
             _flush_free()
             item_lines = [line]
             i += 1
-            while i < n and lines[i].startswith(("  ", "\t")) and lines[i].strip():
-                fence_end = _find_indented_fence_close(lines, i)
+            legacy_id = None
+            while i < n:
+                start = i
+                while start < n and not lines[start].strip():
+                    start += 1
+                if start == n or not lines[start].startswith(("  ", "\t")):
+                    break
+                fence_end = _find_indented_fence_close(lines, start)
+                if start > i:
+                    if fence_end is None:
+                        break
+                    if legacy_id is None:
+                        legacy_id = _parse_single_note(tuple(item_lines)).note_id
                 if fence_end is not None:
                     item_lines.extend(lines[i : fence_end + 1])
                     i = fence_end + 1
                     continue
                 item_lines.append(lines[i])
                 i += 1
-            blocks.append(_parse_single_note(tuple(item_lines)))
+            blocks.append(replace(_parse_single_note(tuple(item_lines)), legacy_note_id=legacy_id))
             continue
 
         free_buf.append(line)
@@ -724,6 +794,8 @@ def _try_render_merged_note(
         not head_prefix and bool(_CHECKBOX_CLOSED_RE.match(payload) or _CHECKBOX_OPEN_RE.match(payload))
     )
     first_line = f"- [ ] {payload}" if needs_open_checkbox else f"- {payload}"
+    if group[0].dimension:
+        first_line += f" [维度: {group[0].dimension}]"
     candidate = (first_line, *group[0].continuation_lines)
     reparsed = _parse_single_note(candidate)
     expected_refs = {r.lower() for r in merged_refs}
@@ -790,11 +862,37 @@ def _plan_transform(
     blocks = parse_retro_notes_text(lf_text)
     all_notes = [b for b in blocks if isinstance(b, ParsedNote)]
 
-    known_ids = {note.note_id for note in all_notes}
+    dimensions: dict[str, str] = {}
+    for note in all_notes:
+        if note.dimension and note.disposition == "open":
+            dimensions.setdefault(note.dedup_key, note.dimension)
+    aliases: dict[str, set[str]] = {}
+    for idx, note in enumerate(blocks):
+        if not isinstance(note, ParsedNote):
+            continue
+        dim = note.dimension
+        if not dim and note.disposition == "open":
+            dim = dimensions.get(note.dedup_key)
+        nid = _note_id(note.dedup_key, dim)
+        for alias in (note.note_id, note.legacy_note_id):
+            if alias:
+                aliases.setdefault(alias, set()).add(nid)
+        blocks[idx] = replace(note, note_id=nid, dimension=dim)
+    for alias in cli_dispositions:
+        if len(aliases.get(alias, ())) > 1:
+            raise ValidationError(f"历史 ID {alias} 对应多条便签，请使用当前完整 ID")
+    known_ids = set(aliases)
     missing_ids = [nid for nid in cli_dispositions if nid not in known_ids]
     if missing_ids:
         raise ValidationError(f"未找到指定的复盘笔记 ID：{', '.join(missing_ids)}")
 
+    resolved = {}
+    for alias, disposition in cli_dispositions.items():
+        current = next(iter(aliases[alias]))
+        if current in resolved and resolved[current] != disposition:
+            raise ValidationError(f"同一笔记的处置冲突：{alias}")
+        resolved[current] = disposition
+    cli_dispositions = resolved
     warning_entries: list[tuple[tuple[str, ...], tuple[str, ...], str]] = []
     removed_entries: list[tuple[dict[str, Any], tuple[str, ...]]] = []
     removed_indices: set[int] = set()
@@ -811,6 +909,7 @@ def _plan_transform(
                 (
                     {
                         "id": block.note_id,
+                        "dimension": block.dimension,
                         "disposition": cli_disp.disposition,
                         "tracked_ref": cli_disp.tracked_ref,
                         "source": "cli",
@@ -827,6 +926,7 @@ def _plan_transform(
                 (
                     {
                         "id": block.note_id,
+                        "dimension": block.dimension,
                         "disposition": block.disposition,
                         "tracked_ref": block.tracked_ref,
                         "source": "inline",
@@ -839,11 +939,11 @@ def _plan_transform(
             continue
         if block.inline_warning:
             warning_entries.append((block.issue_refs, block.bare_issue_nums, block.inline_warning))
-        if block.dedup_key not in open_groups:
-            open_groups[block.dedup_key] = [block]
-            first_occurrence_idx[block.dedup_key] = idx
+        if block.note_id not in open_groups:
+            open_groups[block.note_id] = [block]
+            first_occurrence_idx[block.note_id] = idx
         else:
-            open_groups[block.dedup_key].append(block)
+            open_groups[block.note_id].append(block)
 
     merged_renders: dict[str, tuple[tuple[str, ...], str | None, list[str], tuple[str, ...]]] = {}
     for key, group in open_groups.items():
@@ -870,9 +970,9 @@ def _plan_transform(
                 continue
             if idx in removed_indices:
                 continue
-            if block.dedup_key in merged_renders:
-                if first_occurrence_idx[block.dedup_key] == idx:
-                    rendered_blocks.append((True, merged_renders[block.dedup_key][0]))
+            if block.note_id in merged_renders:
+                if first_occurrence_idx[block.note_id] == idx:
+                    rendered_blocks.append((True, merged_renders[block.note_id][0]))
             else:
                 rendered_blocks.append((True, block.raw_lines))
         cleaned_lines = _collapse_non_fenced_blank_lines(rendered_blocks)
@@ -887,12 +987,12 @@ def _plan_transform(
     for idx, block in enumerate(blocks):
         if not isinstance(block, ParsedNote) or idx in removed_indices:
             continue
-        merged = merged_renders.get(block.dedup_key)
+        merged = merged_renders.get(block.note_id)
         if merged is not None:
-            if first_occurrence_idx[block.dedup_key] != idx:
+            if first_occurrence_idx[block.note_id] != idx:
                 continue
             raw_lines, date_val, refs_val, bare_val = merged
-            merged_count = len(open_groups[block.dedup_key])
+            merged_count = len(open_groups[block.note_id])
         else:
             raw_lines, date_val, refs_val, bare_val = (
                 block.raw_lines,
@@ -908,6 +1008,7 @@ def _plan_transform(
                     "date": date_val,
                     "issue_refs": refs_val,
                     "stage": block.stage_hint,
+                    "dimension": block.dimension,
                     "text": block.clean_body,
                     "raw": "\n".join(raw_lines),
                     "merged_count": merged_count,
@@ -986,6 +1087,7 @@ def add_retro_note(
     loop_home: str | Path | None = None,
     default_repo: str | None = None,
     date_str: str | None = None,
+    dimension: str | None = None,
 ) -> dict[str, Any]:
     """Validate and atomically append a standard list note under `file_lock` with symlink rejection."""
     raw_text = (content or "").replace("\r\n", "\n").replace("\r", "\n").strip()
@@ -997,6 +1099,12 @@ def add_retro_note(
 
     eff_date = (date_str or datetime.now().strftime("%Y-%m-%d")).strip()
     item_lines = _format_add_note_lines(norm_text, eff_date=eff_date, norm_issue=norm_issue)
+    if dimension is not None:
+        dimension = normalize_dimension(dimension)
+        head, inline = _extract_dimension(item_lines[0], _find_inline_code_spans("\n".join(item_lines)))
+        if inline and inline != dimension:
+            raise ValidationError("--dimension 与行内维度标记冲突")
+        item_lines = (f"{head} [维度: {dimension}]", *item_lines[1:])
     item_text = "\n".join(item_lines)
     reparsed_blocks = parse_retro_notes_text(item_text + "\n")
     if len(reparsed_blocks) != 1 or not isinstance(reparsed_blocks[0], ParsedNote):
@@ -1059,6 +1167,7 @@ def add_retro_note(
         "added_note": {
             "id": parsed_added.note_id,
             "date": parsed_added.date,
+            "dimension": parsed_added.dimension,
             "issue_refs": list(parsed_added.issue_refs),
             "text": parsed_added.clean_body,
             "raw": item_text,
@@ -1071,6 +1180,7 @@ def process_retro_notes(
     file_path: str | Path | None = None,
     loop_home: str | Path | None = None,
     issue_filter: Sequence[str] = (),
+    dimension_filter: Sequence[str] = (),
     resolve_ids: Sequence[str] = (),
     track_specs: Sequence[str] = (),
     wontfix_ids: Sequence[str] = (),
@@ -1078,6 +1188,9 @@ def process_retro_notes(
     default_repo: str | None = None,
 ) -> dict[str, Any]:
     """Preview or atomically apply closure cleanup and deduplication on `retro-notes.md`."""
+    dims = list(dict.fromkeys(normalize_dimension(d) for d in dimension_filter))
+    if dims and apply:
+        raise ValidationError("--dimension 与 --apply 互斥")
     cleaned_issues = [str(ref).strip() for ref in issue_filter if str(ref).strip()]
     if apply and cleaned_issues:
         raise ValidationError("--issue 只读过滤参数与 --apply 互斥，请移除 --issue 后再执行 --apply")
@@ -1104,6 +1217,8 @@ def process_retro_notes(
             "changed": False,
             "written": False,
             "issue_filter": norm_issues,
+            "dimension_filter": dims,
+            "by_dimension": {},
             "total_parsed": 0,
             "open_count": 0,
             "total_open_count": 0,
@@ -1170,6 +1285,17 @@ def process_retro_notes(
                 cause=exc,
             ) from exc
 
+    summary["dimension_filter"] = dims
+    if dims:
+        for kind in ("open", "removed"):
+            key = kind + "_notes"
+            summary[key] = [n for n in summary[key] if n["dimension"] in dims]
+            summary[kind + "_count"] = len(summary[key])
+    counts: dict[str, int] = {}
+    for note in summary["open_notes"]:
+        name = note["dimension"] or "未分类"
+        counts[name] = counts.get(name, 0) + 1
+    summary["by_dimension"] = counts
     return {
         "ok": True,
         "path": str(target_path),

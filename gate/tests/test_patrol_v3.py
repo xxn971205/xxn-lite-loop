@@ -370,6 +370,11 @@ class TestPatrolV3AndD2A(unittest.TestCase):
 
     def test_management_context_high_reminder_dedup_cooldown_dry_run_and_new_session(self) -> None:
         ref, _ = self._seed_running_issue("MgmtContextDedup")
+        self.forge.set_session(f"{ref}:brief:3.1#1", state="running", context_pct=95)
+        args = ["--issue", ref, "--dry-run"]
+        self.assertFalse(any(f["finding"] == "上下文过长" for f in self._run_patrol(args)["would_record"]))
+        enabled = self._run_patrol(args, config={**self.config, "patrol": {"unit_context_pct": 70}})
+        self.assertTrue(any(f["finding"] == "上下文过长" for f in enabled["would_record"]))
         self.forge.set_session("role:搭档", state="running", role="搭档", context_pct=75, session_id="partner-s1")
 
         # 1) --dry-run emits management_context_high without writing patrol-runtime.json

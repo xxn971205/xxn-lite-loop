@@ -707,7 +707,10 @@ class TestGitLab14EmbeddedFixtures(unittest.TestCase):
         self.assertEqual(put_payload["assignee_ids"], [])
         self.assertIn("biz:keep", updated["labels"])
 
-        mr = forge.get_pr("acme/demo-repo#1", "3.1#1", pr_id="acme/demo-repo!1")
+        from xxn_lite_loop.http_etag_cache import readonly_etag_cache_scope
+        with readonly_etag_cache_scope(persist_writes=False):
+            mr = forge.get_pr("acme/demo-repo#1", "3.1#1", pr_id="acme/demo-repo!1")
+            self.assertEqual(forge.get_pr("acme/demo-repo#1", "3.1#1", pr_id="acme/demo-repo!1"), mr)
         assert mr is not None
         self.assertEqual(mr_calls, 3)
         self.assertEqual(len(sleeps), 2)

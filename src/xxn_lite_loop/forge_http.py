@@ -22,6 +22,7 @@ from .forge import (
 )
 from .http_etag_cache import (
     CachedHttpEntry,
+    _InCommandGetMemoEntry,
     ReadonlyEtagCacheScope,
     build_etag_cache_key,
     bypass_etag_cache_scope,
@@ -796,13 +797,18 @@ class CliHttpClient:
         scope = current_etag_cache_scope()
         if scope is None:
             return None
+        identity = self._resolve_cache_identity_fingerprint(pinned_token_override)
+        if not identity:
+            return None
+        url = canonicalize_full_url(self.platform, self.scheme, self.expected_api_host, endpoint)
+        return self._disk_target(scope, endpoint, identity, url)
+
+    def _disk_target(
+        self, scope: ReadonlyEtagCacheScope, endpoint: str, identity_fp: str, canon_url: str,
+    ) -> tuple[ReadonlyEtagCacheScope, str] | None:
         repo_slug = extract_repo_slug_from_endpoint(self.platform, endpoint)
         if repo_slug is None:
             return None
-        identity_fp = self._resolve_cache_identity_fingerprint(pinned_token_override)
-        if identity_fp is None:
-            return None
-        canon_url = canonicalize_full_url(self.platform, self.scheme, self.expected_api_host, endpoint)
         cache_key = build_etag_cache_key(
             platform=self.platform,
             normalized_host=self.host,
@@ -945,29 +951,72 @@ class CliHttpClient:
         headers: Mapping[str, str] | None = None, timeout: float | None = None,
         before_retry: Callable[[], Any] | None = None,
         pinned_token_override: Any = _USE_CLIENT_TOKEN,
-        skip_if_none_match: bool = False,
+        skip_if_none_match: bool = False, refresh_dedup: bool = False,
+        readonly_request: bool = False,
         expected_json_type: type[Any] | tuple[type[Any], ...] | None = None,
     ) -> HttpApiResponse:
-        method_upper = method.upper()
-        req_headers = dict(headers or {})
-        has_caller_cond = any(k.lower() in {"if-none-match", "if-modified-since"} for k in req_headers)
-        cache_target = (
-            self._resolve_etag_cache_target(endpoint, pinned_token_override=pinned_token_override)
-            if (method_upper == "GET" and json_body is None and not has_caller_cond)
-            else None
-        )
+        method = method.upper()
+        scope = current_etag_cache_scope()
+        if scope and method != "GET" and not readonly_request:
+            scope.clear_dedup()
+        if scope is None or method != "GET" or json_body is not None or any(
+            k.lower() in {"if-none-match", "if-modified-since"} for k in headers or {}
+        ):
+            resp = self._run_raw_request(
+                method, endpoint, json_body=json_body, headers=dict(headers or {}), timeout=timeout,
+                before_retry=before_retry, pinned_token_override=pinned_token_override,
+            )
+            if method == "GET":
+                self._record_verified_github_repo_id(endpoint, resp)
+            return resp
+
+        identity = self._resolve_cache_identity_fingerprint(pinned_token_override)
+        url = canonicalize_full_url(self.platform, self.scheme, self.expected_api_host, endpoint)
+        target = self._disk_target(scope, endpoint, identity, url) if identity and url else None
+
+        def fetch() -> HttpApiResponse:
+            return self._get_with_etag(
+                endpoint, target, dict(headers or {}), timeout, before_retry, pinned_token_override,
+                skip_if_none_match, expected_json_type,
+            )
+
+        if not identity or not url or (skip_if_none_match and not refresh_dedup):
+            return fetch()
+        key = (self.platform, self.host, identity, url)
+        hit, event = scope.acquire_get(key, refresh_dedup, timeout or self.timeout)
+        if hit is not None:
+            resp = HttpApiResponse(
+                200, dict(hit.headers_items), hit.raw_body_text, parse_json_safe(hit.raw_body_text),
+                0, "", raw_body_bytes=hit.raw_body_bytes, from_etag_cache=hit.from_etag_cache,
+                etag_cache_key=hit.cache_key if hit.from_etag_cache else None,
+            )
+            self._record_verified_github_repo_id(endpoint, resp)
+            return resp
+        assert event is not None
+        entry = None
+        try:
+            resp = fetch()
+            if resp.status == 200 and not resp.returncode and not resp.timed_out and not resp.cli_not_found:
+                entry = _InCommandGetMemoEntry(
+                    resp.raw_body_bytes, resp.body_text, tuple(resp.headers.items()),
+                    target[1] if target else None, resp.from_etag_cache,
+                )
+            return resp
+        finally:
+            scope.finish_get(key, event, entry)
+
+    def _get_with_etag(
+        self, endpoint: str, cache_target: tuple[ReadonlyEtagCacheScope, str] | None,
+        req_headers: dict[str, str], timeout: float | None, before_retry: Callable[[], Any] | None,
+        pinned_token_override: Any, skip_if_none_match: bool,
+        expected_json_type: type[Any] | tuple[type[Any], ...] | None,
+    ) -> HttpApiResponse:
         if cache_target is None:
             resp = self._run_raw_request(
-                method_upper,
-                endpoint,
-                json_body=json_body,
-                headers=req_headers,
-                timeout=timeout,
-                before_retry=before_retry,
-                pinned_token_override=pinned_token_override,
+                "GET", endpoint, json_body=None, headers=req_headers, timeout=timeout,
+                before_retry=before_retry, pinned_token_override=pinned_token_override,
             )
-            if method_upper == "GET":
-                self._record_verified_github_repo_id(endpoint, resp)
+            self._record_verified_github_repo_id(endpoint, resp)
             return resp
 
         scope, cache_key = cache_target
@@ -976,7 +1025,7 @@ class CliHttpClient:
         if cached is not None:
             send_headers["If-None-Match"] = cached.etag
         resp = self._run_raw_request(
-            method_upper,
+            "GET",
             endpoint,
             json_body=None,
             headers=send_headers,
@@ -1002,7 +1051,7 @@ class CliHttpClient:
             if not json_valid:
                 scope.evict(cache_key)
                 fresh = self._run_raw_request(
-                    method_upper,
+                    "GET",
                     endpoint,
                     json_body=None,
                     headers=req_headers,

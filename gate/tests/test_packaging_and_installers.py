@@ -77,6 +77,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                 ):
                     self.assertIn(f"xxn_lite_loop/templates/{tpl}", names)
                 self.assertIn("xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", names)
+                self.assertIn("xxn_lite_loop/skills/xxn-lite-loop-retro/SKILL.md", names)
                 self.assertNotIn("xxn_lite_loop/skills/loop-help/SKILL.md", names)
                 self.assertIn("xxn_lite_loop/hooks/loop-guard.sh", names)
                 self.assertIn("xxn_lite_loop/hooks/loop-guard.ps1", names)
@@ -105,6 +106,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             self.assertIn("uv tool install", text)
             self.assertIn("guard-command.mjs", text)
             self.assertIn("xxn-lite-loop-help", text)
+            self.assertIn("xxn-lite-loop-retro", text)
             self.assertNotIn("node ", text)
             self.assertNotIn("python3 ", text)
 
@@ -170,6 +172,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             for root in (fake_home / ".agents" / "skills", claude_dir / "skills"):
                 self.assertTrue((root / "xxn-lite-loop" / "SKILL.md").is_file())
                 self.assertTrue((root / "xxn-lite-loop-help" / "SKILL.md").is_file())
+                self.assertTrue((root / "xxn-lite-loop-retro" / "SKILL.md").is_file())
                 self.assertTrue((root / "architect" / "SKILL.md").is_file())
                 for sub in ("references", "scripts", "hooks"):
                     self.assertFalse((root / "xxn-lite-loop" / sub).exists(), f"Legacy {sub} not cleaned in {root}")
@@ -338,6 +341,7 @@ class TestWheelAndInstallers(unittest.TestCase):
             for root in (fake_home / ".agents" / "skills", claude_dir / "skills"):
                 self.assertTrue((root / "xxn-lite-loop" / "SKILL.md").is_file())
                 self.assertTrue((root / "xxn-lite-loop-help" / "SKILL.md").is_file())
+                self.assertTrue((root / "xxn-lite-loop-retro" / "SKILL.md").is_file())
                 self.assertTrue((root / "architect" / "SKILL.md").is_file())
                 for sub in ("references", "scripts", "hooks"):
                     self.assertFalse((root / "xxn-lite-loop" / sub).exists(), f"Legacy {sub} not cleaned in {root}")

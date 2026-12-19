@@ -51,6 +51,18 @@ class CachedHttpEntry:
     list_len: int | None = None
 
 
+_GetKey = tuple[str, str, str, str]
+
+
+@dataclass(frozen=True)
+class _InCommandGetMemoEntry:
+    raw_body_bytes: bytes | None
+    raw_body_text: str
+    headers_items: tuple[tuple[str, str], ...]
+    cache_key: str | None
+    from_etag_cache: bool
+
+
 @dataclass
 class ReadonlyEtagCacheScope:
     """Explicit read-only ETag cache scope propagated through ContextVar (including thread pools)."""
@@ -60,6 +72,45 @@ class ReadonlyEtagCacheScope:
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _memory_entries: dict[str, CachedHttpEntry] = field(default_factory=dict, repr=False)
     _memory_evicted: set[str] = field(default_factory=set, repr=False)
+    _memo: dict[_GetKey, _InCommandGetMemoEntry] = field(default_factory=dict, repr=False)
+    _inflight: dict[_GetKey, threading.Event] = field(default_factory=dict, repr=False)
+    dedup_hits: int = 0
+
+    def clear_dedup(self) -> None:
+        with self._lock:
+            self._memo.clear()
+            for event in self._inflight.values():
+                event.set()
+            self._inflight.clear()
+
+    def acquire_get(
+        self, key: _GetKey, refresh: bool, timeout: float,
+    ) -> tuple[_InCommandGetMemoEntry | None, threading.Event | None]:
+        with self._lock:
+            if refresh:
+                self._memo.pop(key, None)
+            elif key in self._memo:
+                self.dedup_hits += 1
+                return self._memo[key], None
+            event = self._inflight.get(key)
+            if event is None:
+                event = self._inflight[key] = threading.Event()
+                return None, event
+        event.wait(timeout)
+        with self._lock:
+            if not refresh and key in self._memo:
+                self.dedup_hits += 1
+                return self._memo[key], None
+            event = self._inflight[key] = threading.Event()
+            return None, event
+
+    def finish_get(self, key: _GetKey, event: threading.Event, entry: _InCommandGetMemoEntry | None) -> None:
+        with self._lock:
+            if self._inflight.get(key) is event:
+                del self._inflight[key]
+                if entry is not None:
+                    self._memo[key] = entry
+            event.set()
 
     def get(self, key: str) -> CachedHttpEntry | None:
         with self._lock:
@@ -108,6 +159,8 @@ class ReadonlyEtagCacheScope:
 
     def evict(self, key: str) -> None:
         with self._lock:
+            for url_key in [k for k, entry in self._memo.items() if entry.cache_key == key]:
+                del self._memo[url_key]
             self._memory_entries.pop(key, None)
             self._memory_evicted.add(key)
         if not self.persist_writes or self.cache_dir is None:
@@ -147,6 +200,9 @@ def _resolve_existing_loop_home(loop_home: str | Path | None = None) -> Path | N
         except ValueError:
             return None
     try:
+        cache = candidate / "cache"
+        if cache.is_symlink() or (cache / "http-etag").is_symlink():
+            return None
         return candidate if candidate.is_dir() else None
     except OSError:
         return None
@@ -157,14 +213,19 @@ def readonly_etag_cache_scope(
     *,
     loop_home: str | Path | None = None,
     persist_writes: bool | None = None,
+    reject_linked_home: bool = False,
 ) -> Iterator[ReadonlyEtagCacheScope]:
     """Enable read-only full-URL ETag/304 caching within this context (and copied worker contexts).
 
     - When `<loop_home>` does not exist, `cache_dir=None` and `persist_writes=False` (never creates `<loop_home>`).
-    - When `persist_writes=False` (e.g. `loop patrol --dry-run`), existing on-disk entries may be read
+    - When `persist_writes=False`, existing on-disk entries may be read
       to send `If-None-Match`, while all writes, updates, and evictions stay strictly in memory (zero disk writes).
     """
     home_dir = _resolve_existing_loop_home(loop_home)
+    if reject_linked_home:
+        raw_home = loop_home or os.getenv("XXN_LOOP_HOME") or "~/.xxn-loop"
+        if Path(raw_home).expanduser().is_symlink():
+            home_dir = None
     if home_dir is None:
         scope = ReadonlyEtagCacheScope(cache_dir=None, persist_writes=False)
     else:
@@ -373,7 +434,10 @@ def _chmod_best_effort(path: Path, mode: int) -> None:
 def _atomic_write_entry(cache_dir: Path, key: str, entry: CachedHttpEntry) -> None:
     tmp_path: Path | None = None
     try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
+        if cache_dir.parent.is_symlink() or cache_dir.is_symlink():
+            return
+        cache_dir.parent.mkdir(mode=0o700, exist_ok=True)
+        cache_dir.mkdir(mode=0o700, exist_ok=True)
         _chmod_best_effort(cache_dir, 0o700)
         serialized = _serialize_entry(entry).encode("utf-8")
         fd, raw_tmp = tempfile.mkstemp(prefix=f".{key[:12]}-", suffix=".tmp", dir=str(cache_dir))

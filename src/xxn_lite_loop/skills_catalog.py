@@ -121,6 +121,7 @@ _SPECS: tuple[SkillSpec, ...] = (
     SkillSpec("thermo-nuclear-code-quality-review", "严苛审稿结构简化、千行红线与反面条化可维护性", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
     SkillSpec("thermos", "并行运行安全正确性与代码质量双路深审并汇总结论", "LICENSE-thermos", _THERMOS, ("阶段交付", "修复")),
     SkillSpec("xxn-lite-loop-help", "只读向导：检查状态配置并给出大白话建议与搭档话术", "", "xxn-lite-loop (inspired by poteto-help)", ("通用", "搭档沟通"), bundled_native=True),
+    SkillSpec("xxn-lite-loop-retro", "独立复盘，先只读盘点并等待用户逐项确认", "", "xxn-lite-loop", ("复盘",), bundled_native=True),
 )
 BUNDLED_MIT_SKILLS: tuple[str, ...] = tuple(s.name for s in _SPECS if not s.bundled_native)
 NATIVE_SKILLS: tuple[str, ...] = tuple(s.name for s in _SPECS if s.bundled_native)

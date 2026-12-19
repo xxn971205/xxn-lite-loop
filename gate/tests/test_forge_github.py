@@ -907,7 +907,10 @@ class TestGitHubForgeFixturesAndPagination(unittest.TestCase):
             owner="alice", pinned_token="ghp_tok_1", runner=runner, base_env={},
             mergeable_retries=2, retry_sleep=lambda s: calls["sleeps"].append(s),
         )
-        pr = forge.get_pr("o/r#1", "3.1#1", pr_id="o/r#10")
+        from xxn_lite_loop.http_etag_cache import readonly_etag_cache_scope
+        with readonly_etag_cache_scope(persist_writes=False):
+            pr = forge.get_pr("o/r#1", "3.1#1", pr_id="o/r#10")
+            self.assertEqual(forge.get_pr("o/r#1", "3.1#1", pr_id="o/r#10"), pr)
         assert pr is not None
         self.assertTrue(pr["conflict"])
         self.assertEqual(calls["detail"], 3)

@@ -331,9 +331,6 @@ def extract_session_total_tokens(entry: Mapping[str, Any]) -> int | None:
     return None
 
 
-_extract_session_total_tokens = extract_session_total_tokens
-
-
 def _scope_matches_any_issue(scope: Any, target_issues_low: set[str]) -> bool:
     norm = _sanitize_issue_scope(scope)
     if norm is None or not target_issues_low:

@@ -9,6 +9,7 @@ import time
 from typing import Any, Callable, Literal, Mapping, Sequence
 from urllib.parse import quote
 
+from .http_etag_cache import current_etag_cache_scope
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ClosePrStatus, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
@@ -414,6 +415,9 @@ class GitLabForge:
             return bool(self._client.pinned_token)
 
     def refresh(self) -> None:
+        scope = current_etag_cache_scope()
+        if scope is not None:
+            scope.clear_dedup()
         with self._auth_lock:
             prev_token = self._client.pinned_token
             self._refresh_gen += 1
@@ -685,16 +689,11 @@ class GitLabForge:
         last_headers: Mapping[str, str] = {}
         for attempt in range(self._checking_retries + 1):
             mr_ep = f"projects/{enc}/merge_requests/{iid}?include_diverged_commits_count=true"
-            if token_provider is not None:
-                resp = self._client.request(
-                    "GET", mr_ep,
-                    before_retry=before_retry, pinned_token_override=token_provider,
-                    expected_json_type=Mapping,
-                )
-            else:
-                resp = self._client.request(
-                    "GET", mr_ep, before_retry=before_retry, expected_json_type=Mapping,
-                )
+            token_args = {"pinned_token_override": token_provider} if token_provider is not None else {}
+            resp = self._client.request(
+                "GET", mr_ep, before_retry=before_retry, expected_json_type=Mapping,
+                refresh_dedup=attempt > 0, skip_if_none_match=attempt > 0, **token_args,
+            )
             if resp.status == 404:
                 return None, resp.headers
             raw, last_headers = decode_get_json_response(

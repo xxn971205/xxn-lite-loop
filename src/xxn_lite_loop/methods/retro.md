@@ -10,3 +10,4 @@
 
 - **提交前强校验与脱敏**：每条建议写清「指标证据 → 根因归属 → 建议改什么 → 落地方式（个人 / 工程 / Loop）」，提交前必跑 `loop retro validate --file <复盘报告.json|.md> --json` 校验 4 大科学复盘段、合法枚举、四路归因与结构优先。拟出仓至 Loop 的草案须传入全部来源需求与本地仓路径，跑 `loop retro redact --file <草案.md> --issue <仓#号> [--issue ...] --repo-dir <本地仓路径> [--repo-dir ...] --check --json`（0 命中并经用户逐字过目后，方由搭档或终端执行 `loop retro apply`）。
 - **硬红线**：复盘会话绝不私改业务代码、历史台账或任何本机/仓库配置，禁止执行 `loop retro apply` 与 `loop retro notes --apply`；全部建议经单次回执 `loop receipt` 交回供用户确认后由搭档或终端落地清理。
+- 独立跨单盘点用 `xxn-lite-loop-retro`，先只读汇报，等待用户逐项确认后再执行批准项。

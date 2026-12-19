@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from gate.checker import indep_checker as checker
 from gate.checker.indep_checker import CheckerViolation, check_after_next, check_after_write
 from xxn_lite_loop.store import FakeForge
 
@@ -1162,6 +1163,50 @@ class Position:
                 choices.append(record("搭档/开工", "run", {"state": "on"}, issue=self.ref))
         return choices
 
+    def repeated_ruling(self, stage, attempt):
+        if not stage or not attempt or attempt < 2:
+            return False
+        state = checker._Issue(self.ref, self.issue, self.issue["assignee"])
+        previous = 0
+        for session in state.sessions:
+            if session.role != "裁决" or not session.delivery or session.late_delivery:
+                continue
+            kind, target = checker._trigger(state, session.unit)
+            if kind not in ("unit", "merge"):
+                continue
+            unit, number = checker._target_attempt(state, target)
+            if unit == stage and number < attempt:
+                previous = max(previous, session.delivery["_id"])
+        if not previous:
+            return False
+
+        def signature(until):
+            plan, tier = state.effective_plan_tier(until)
+            plan = plan or {}
+            return (tier, plan.get("stages") or [], plan.get("gates") or {}, plan.get("confirm") or {},
+                    plan.get("review_limit"), plan.get("prod_verify", False), plan.get("mainline_merge", False))
+
+        redo_stage = "4" if stage.startswith("3.修-B") else stage
+        for row in state.records:
+            if row["_id"] <= previous or row["kind"] not in ("plan", "confirm"):
+                continue
+            plan = state.effective_plan(row["_id"])
+            if plan and redo_stage in plan.get("redo", []) and plan is not state.effective_plan(previous):
+                return False
+        if signature(previous) != signature(None):
+            return False
+
+        def baseline(until):
+            designs, confirmed = checker._design_state(state, until)
+            if confirmed:
+                return confirmed.get("需求设计"), confirmed.get("测试期望")
+            if stage == "2" and designs:
+                return design_hashes(designs[-1])
+            return None
+
+        current = baseline(None)
+        return current is None or current == baseline(previous)
+
     def rulings(self, key):
         unit = self.get(key)["stage"]
         trigger = unit.removeprefix("裁决:")
@@ -1174,7 +1219,7 @@ class Position:
             pid = trigger.split(":")[1] if trigger.startswith("problem:") else trigger.rsplit(":", 1)[1]
             return [self.ruling(key, "问题分诊", pid, triage)
                     for triage in ("修", "不修", "改设计")] + [self.ruling(key, "超出授权")]
-        attempt = row.get("attempt")
+        attempt = target.get("attempt") or row.get("attempt")
         locked = stage and any(r["kind"] == "review" and r["stage"] == stage
                                and r["attempt"] == attempt and
                                r["round"] == 1 and r["pass"] is False
@@ -1189,6 +1234,8 @@ class Position:
             outcomes = ("返工", "改计划", "超出授权")
         else:
             outcomes = ("返工", "放行", "改计划", "超出授权")
+        if "返工" in outcomes and self.repeated_ruling(stage, attempt):
+            outcomes = tuple(value for value in outcomes if value != "返工")
         return [self.ruling(key, outcome) for outcome in outcomes]
 
     def answers(self):
