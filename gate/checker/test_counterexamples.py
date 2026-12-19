@@ -13,10 +13,11 @@ from unittest import mock
 from collections import Counter
 from pathlib import Path
 
-import indep_checker as checker
-from indep_checker import CheckerViolation, _Issue, _problem_snapshot, check_after_next, check_after_write
-
 HERE = Path(__file__).resolve().parent
+with mock.patch.object(sys, "path", [str(HERE), *sys.path]):
+    import indep_checker as checker
+    from indep_checker import CheckerViolation, _Issue, _problem_snapshot, check_after_next, check_after_write
+
 REF = "o/repo#1"
 OWNER = "owner"
 DEFAULT_BY = {"intake":"搭档", "plan":"搭档", "run":"搭档", "brief":"调度", "receipt":"阶段",
@@ -8171,6 +8172,147 @@ class SingleSwitchAndFirstReworkContract(unittest.TestCase):
 
     def _next_multi(self, data, primary, target_fixture, out, config):
         check_after_next(data, primary.home, OWNER, target_fixture.ref, out, "test", config=config)
+
+    def _add_ruling(self, f, attempt, trigger="receipt", outcome="返工", *, unit="3.1", late=False):
+        f.brief(unit, attempt)
+        if trigger == "review":
+            f.add("review", f"review:{unit}#{attempt}-r1", unit, attempt,
+                  round=1, blocking=1, **{"pass": False})
+        target = f.receipt(unit, attempt, status="卡住", reason="争议", stop=True)["key"]
+        if trigger == "review":
+            target = f"review:{unit}#{attempt}-r1"
+        elif trigger == "merge":
+            target = f.add("merge", f"merge:{unit}#{attempt}:失败", unit, attempt,
+                           unit=unit, pr=f"PR {attempt}", reason="冲突")["key"]
+        ru = "裁决:" + target
+        brief = f.brief(ru)
+        return f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[brief["key"]],
+                     outcome=outcome, instructions="修复阻塞", late=late)
+
+    def _write_ruling(self, f, rec):
+        ru = rec["stage"]
+        f.write(rec, ["loop", "ruling", "--brief", f"{f.ref}:brief:{ru}#1"], f.directory(ru))
+
+    def test_i3_repeated_ruling_outcomes(self):
+        for trigger in ("receipt", "merge"):
+            for outcome in ("返工", "放行", "改计划", "超出授权"):
+                with self.subTest(trigger=trigger, outcome=outcome):
+                    f = self.fixture()
+                    f.plan(["3.1"])
+                    first = self._add_ruling(f, 1, trigger)
+                    self._write_ruling(f, first)
+                    f.stopped(first["stage"])
+                    second = self._add_ruling(f, 2, trigger, outcome)
+                    if outcome == "返工" or (trigger == "merge" and outcome == "放行"):
+                        self.bad("I3", lambda: self._write_ruling(f, second))
+                    else:
+                        self._write_ruling(f, second)
+
+    def test_i3_repeated_ruling_history(self):
+        for case in ("review", "review_key", "review_only", "late", "void", "other_unit", "older", "future_plan"):
+            with self.subTest(case=case):
+                f = self.fixture()
+                f.plan(["3.1", "3.2"])
+                if case == "review_key":
+                    ru = "裁决:review:3.1#1-r2"
+                    brief = f.brief(ru)
+                    f.add("ruling", f"ruling:{ru}#1", ru, 1, refs=[brief["key"]], outcome="返工")
+                    f.stopped(ru)
+                elif case == "review_only":
+                    f.brief("3.1")
+                    f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=1, **{"pass": False})
+                    f.receipt("3.1", status="卡住", stop=True)
+                else:
+                    first = self._add_ruling(f, 1, "review" if case == "review" else "receipt",
+                                             unit="3.2" if case == "other_unit" else "3.1", late=case == "late")
+                    if case == "void":
+                        f.add("void", f"void:{f.i}", comment=f.i, reason="已作废")
+                    f.stopped(first["stage"])
+                rec = self._add_ruling(f, 3 if case == "older" else 2)
+                if case == "future_plan":
+                    f.plan(["3.1", "3.2"], n=2, limit=5)
+                if case in ("review", "review_key", "older", "future_plan"):
+                    self.bad("I3", lambda: self._write_ruling(f, rec))
+                else:
+                    self._write_ruling(f, rec)
+
+    def test_i3_repeated_ruling_premise(self):
+        for case in ("design", "te", "plan", "redo", "repeat", "unconfirmed", "pending", "other_redo"):
+            with self.subTest(case=case):
+                f = self.fixture()
+                f.plan(["3.1", "4"])
+                f.add("design", "design:v1", version=1, hash="h1", design_hash="d1", te_hash="t1")
+                f.add("confirm", "confirm:需求设计:design:v1", decision="同意")
+                first = self._add_ruling(f, 1)
+                f.stopped(first["stage"])
+                if case in ("design", "te", "repeat", "unconfirmed"):
+                    f.add("design", "design:v2", version=2, hash="h2",
+                          design_hash="d2" if case in ("design", "unconfirmed") else "d1",
+                          te_hash="t2" if case == "te" else "t1")
+                    if case != "unconfirmed":
+                        f.add("confirm", "confirm:需求设计:design:v2", decision="同意")
+                if case in ("plan", "pending", "redo", "other_redo", "repeat"):
+                    f.plan(["3.1", "4"], n=2, limit=5 if case in ("plan", "pending") else 3,
+                           refs=["ask:未确认"] if case == "pending" else [],
+                           redo={"redo": ["3.1"], "other_redo": ["4"]}.get(case))
+                second = self._add_ruling(f, 2)
+                if case in ("design", "te", "plan", "redo"):
+                    self._write_ruling(f, second)
+                else:
+                    self.bad("I3", lambda: self._write_ruling(f, second))
+
+    def test_i3_repeated_ruling_plan_activation_order(self):
+        for case in ("redo", "changed", "restored", "still_pending"):
+            with self.subTest(case=case):
+                f = self.fixture()
+                f.plan(["3.1"])
+                first = self._add_ruling(f, 1)
+                f.stopped(first["stage"])
+                ask = "ask:改计划:3.1#1"
+                f.add("ask", ask, "3.1", 1, topic="改计划", options=["改计划", "继续"])
+                f.plan(["3.1"], n=2, refs=[ask], limit=5 if case == "changed" else 3,
+                       redo=["3.1"] if case in ("redo", "still_pending") else [])
+                f.plan(["3.1"], n=3, limit=5 if case == "restored" else 3)
+                if case != "still_pending":
+                    f.add("confirm", "confirm:" + ask, refs=[ask], choice="改计划")
+                second = self._add_ruling(f, 2)
+                if case in ("redo", "changed"):
+                    self._write_ruling(f, second)
+                else:
+                    self.bad("I3", lambda: self._write_ruling(f, second))
+
+    def test_i3_repeated_ruling_empty_split_hash_uses_full_hash(self):
+        for field in ("design_hash", "te_hash"):
+            with self.subTest(field=field):
+                f = self.fixture()
+                f.plan(["3.1"])
+                hashes = {"design_hash": "d1", "te_hash": "t1", field: ""}
+                f.add("design", "design:v1", version=1, hash="h1", **hashes)
+                f.add("confirm", "confirm:需求设计:design:v1", decision="同意")
+                first = self._add_ruling(f, 1)
+                f.stopped(first["stage"])
+                f.add("design", "design:v2", version=2, hash="h2", **hashes)
+                f.add("confirm", "confirm:需求设计:design:v2", decision="同意")
+                self._write_ruling(f, self._add_ruling(f, 2))
+
+    def test_i3_repeated_ruling_stage2_and_fix_batch(self):
+        for unit in ("2", "3.修-B1"):
+            for reset in (False, True):
+                with self.subTest(unit=unit, reset=reset):
+                    f = self.fixture()
+                    f.plan(["2", "4"])
+                    f.add("design", "design:v1", version=1, hash="h1")
+                    first = self._add_ruling(f, 1, unit=unit)
+                    f.stopped(first["stage"])
+                    if reset and unit == "2":
+                        f.add("design", "design:v2", version=2, hash="h2")
+                    if reset and unit == "3.修-B1":
+                        f.plan(["2", "4"], n=2, redo=["4"])
+                    second = self._add_ruling(f, 2, unit=unit)
+                    if reset:
+                        self._write_ruling(f, second)
+                    else:
+                        self.bad("I3", lambda: self._write_ruling(f, second))
 
     def test_i3_first_rework_vs_second_lock_and_stage5_matrix(self):
         for unit in ("3.1", "3.修-B1"):
