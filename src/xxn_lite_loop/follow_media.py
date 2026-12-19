@@ -529,7 +529,7 @@ def _invoke_download_to_staging(
         if is_simulated:
             if not raw_cmd:
                 raise ValidationError(
-                    "模拟账本（FakeForge）模式下禁止回落真实 lark-cli 拉取媒体资源，"
+                    "模拟账本模式下禁止回落真实 lark-cli 拉取媒体资源，"
                     f"请提供离线读桩 {FOLLOW_LARK_READ_CMD_ENV} 或 Python read_transport_fn"
                 )
             argv = split_env_command(raw_cmd, FOLLOW_LARK_READ_CMD_ENV)

@@ -456,7 +456,7 @@ def _evaluate_view_sync_for_issue(
             folded,
         )
 
-    # Round 1 occasional view lag: refresh BEFORE declaring mismatch or stopping running sessions (DaBiaoshi Condition 2)
+    # Round 1 occasional view lag: refresh BEFORE declaring mismatch or stopping running sessions
     if dry_run:
         return (
             {"issue": folded.ref, "status": "would_refresh_round1", "expected": expected_digest, "actual": actual_digest},

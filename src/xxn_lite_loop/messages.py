@@ -28,7 +28,7 @@ from .schema import (
     validate_record,
 )
 
-TEMPLATE_NAMES: tuple[str, ...] = ("design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro")
+TEMPLATE_NAMES: tuple[str, ...] = ("design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro", "follow")
 _TEMPLATE_FILENAMES: dict[str, str] = {"retro": "retro.json"}
 _BRIEF_UNIT_ATTEMPT_RE = re.compile(r"^(?:[^:\s]+:)?brief:(.+)#([1-9]\d*)$")
 COMPACTION_REREAD_CLAUSE = "中途发生上下文压缩须先重读本简报和本阶段记录。"
@@ -69,7 +69,7 @@ def load_template(
     repo_dir: str | Path | None = None,
     loop_home: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Load template by name (`design`/`brief`/`receipt`/`ruling`/`bell`/`plan`/`confirm`/`retro`) with priority repo > personal > default."""
+    """Load template by name with priority repo > personal > default."""
     if name not in TEMPLATE_NAMES:
         raise ValidationError(f"未知模板名称 {name!r}，允许值：{list(TEMPLATE_NAMES)}")
     if name == "design":

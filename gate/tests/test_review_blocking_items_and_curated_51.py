@@ -885,8 +885,25 @@ CURATED_51_SAMPLES: tuple[CuratedBlockingSample, ...] = (
 class TestReviewBlockingItemsHardValidation(unittest.TestCase):
     """TE-5: 3-element blocking_items hard validation (offline CLI & online loop receipt) + lineage scope lock."""
 
+    def test_cross_repo_anchor_receipt_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            receipt = root / "receipt.md"
+            accepted = ("SEC-1", "ARCH_BOUNDARY-2", "HR-6", "高危面#6", "I9")
+            for anchor in (*accepted, "AC-0", "SEC-0", "todo", "sec-1", ""):
+                with self.subTest(anchor=anchor):
+                    review = {"round": 1, "pass": False, "blocking": 1, "summary": "阻塞",
+                              "blocking_items": [_valid_item(anchor=anchor)]}
+                    receipt.write_text(_receipt_md(status="卡住", reason="争议", reviews=[review]), encoding="utf-8")
+                    rc, out, err = _run_cli(
+                        ["template", "receipt", "--validate", "--unit", "3.1", "--file", str(receipt)],
+                        cwd=root, home=root / "home",
+                    )
+                    self.assertEqual(rc, 0 if anchor in accepted else 1, out + err)
+                    if rc:
+                        self.assertIn("anchor", out)
+
     def test_pure_validator_and_core_schema_contracts(self) -> None:
-        # All 6 legal anchor families
         for anchor in ("AC-1", "AC-42", "TE-1", "TE-12", "C1", "C9", "HR-1", "HR-5", "高危面#1", "高危面#5", "I1", "I8"):
             self.assertIsNotNone(REVIEW_BLOCKING_ANCHOR_RE.fullmatch(anchor), anchor)
             self.assertIsNone(
@@ -898,8 +915,7 @@ class TestReviewBlockingItemsHardValidation(unittest.TestCase):
                 anchor,
             )
 
-        # Illegal anchors (zero index, out-of-range HR/I, trailing newline, free text)
-        for bad_anchor in ("", "AC-0", "TE-0", "C0", "HR-0", "HR-6", "高危面#0", "高危面#6", "I0", "I9", "AC-1\n", " AC-1", "style"):
+        for bad_anchor in ("", "AC-0", "TE-0", "C0", "HR-0", "SEC-0", "高危面#0", "I0", "sec-1", "AC-1\n", " AC-1", "style"):
             err = validate_review_blocking_items(
                 [_valid_item(anchor=bad_anchor)],
                 blocking=1,

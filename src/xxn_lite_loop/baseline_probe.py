@@ -2232,7 +2232,7 @@ def _resolve_fake_forward_sync(
             [
                 {
                     "sha": clean_anchor,
-                    "reason": f"FakeForge 基线 {baseline_branch} 无法从 {(eff_tip_pre or '?')[:12]} 回溯到不可变锚点 {clean_anchor[:12]}",
+                    "reason": f"模拟账本基线 {baseline_branch} 无法从 {(eff_tip_pre or '?')[:12]} 回溯到不可变锚点 {clean_anchor[:12]}",
                 }
             ]
             + [{"sha": s, "reason": f"基线提交 {s[:12]} 未关联已合入 {baseline_branch} 的 PR（疑似私推）"} for s in unlinked_shas],
@@ -2346,10 +2346,10 @@ def _resolve_fake_forward_sync(
         for c_sha in (b_sha, p1_sha, p2_sha, h_sha):
             raw_t = raw_trees_map.get(c_sha.lower())
             if raw_t is None:
-                return _SyncVerifyOutcome(ok=False, reason=f"FakeForge 缺少提交 {c_sha[:12]} 的 trees 快照（禁止无内容证明放行）")
+                return _SyncVerifyOutcome(ok=False, reason=f"模拟账本缺少提交 {c_sha[:12]} 的 trees 快照（禁止无内容证明放行）")
             norm_t = _normalize_fake_tree(raw_t)
             if norm_t is None:
-                return _SyncVerifyOutcome(ok=False, reason=f"FakeForge 提交 {c_sha[:12]} 的 trees 快照格式非法")
+                return _SyncVerifyOutcome(ok=False, reason=f"模拟账本提交 {c_sha[:12]} 的 trees 快照格式非法")
             trees_four.append(norm_t)
         r1_extra = raw_renames_map.get(f"{b_sha.lower()}..{p1_sha.lower()}", [])
         r2_extra = raw_renames_map.get(f"{b_sha.lower()}..{p2_sha.lower()}", [])

@@ -92,7 +92,7 @@ VALID_CLAIM_MODES = {"worktree", "light"}
 CLAIM_KEY_RE = re.compile(r"^claim:(.+)#([1-9]\d*):([1-9]\d*)$")
 PID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 REVIEW_BLOCKING_ANCHOR_RE = re.compile(
-    r"^(?:AC-[1-9]\d*|TE-[1-9]\d*|C[1-9]\d*|HR-[1-5]|高危面#[1-5]|I[1-8])$"
+    r"^(?:[A-Z][A-Z0-9_]*-[1-9]\d*|C[1-9]\d*|I[1-9]\d*|高危面#[1-9]\d*)$"
 )
 VALID_REVIEW_TRIGGER_SURFACES: frozenset[str] = frozenset(
     {"public_cli_or_api", "external_untrusted_payload", "normal_repo_workflow"}
@@ -503,7 +503,7 @@ def validate_review_blocking_items(
         ):
             return (
                 f"review.blocking_items[{idx}].anchor={anchor!r} 非法，"
-                "须绑定合法契约或高危面标识（AC-N / TE-N / CN / HR-1..5 / 高危面#1..5 / I1..I8）"
+                "须绑定合法契约或高危面标识（如 AC-1、TE-2、SEC-1、ARCH_BOUNDARY-2、C1、HR-6、高危面#6、I9，编号为正整数）"
             )
 
         trigger_surface = item.get("trigger_surface")

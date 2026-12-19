@@ -382,7 +382,7 @@ def _format_behind_guidance(
     return (
         update_cmd,
         f"主干 PR {pr_id} 仅落后于默认主干 {target_base} 且无冲突（merge_state=behind），拒绝盲合；"
-        f"请先执行 `{update_cmd}` 触发双亲正向同步与 CI 重跑，再经 `loop reask` 刷新并确认精确新 head 后合入主干",
+        f"请先执行 `{update_cmd}` 触发双亲正向同步与 CI 重跑，调度完成更新后通知搭档。仅搭档可执行 `loop reask` 刷新并确认精确新 head 后合入主干",
     )
 
 
@@ -761,7 +761,7 @@ def cmd_merge_mainline(
             ask_targets,
             require_evidence=True,
             target_repo=target_repo,
-            reask_hint=f"请执行 `loop reask --ask {issue_ref}:{ask_rec['key']}` 重新确认最新快照",
+            reask_hint=f"调度请通知搭档，仅搭档可执行 `loop reask --ask {issue_ref}:{ask_rec['key']}` 重新确认最新快照",
         )
 
         confirm_cid = folded.comment_id_by_key.get(confirm_rec["key"])
@@ -995,10 +995,12 @@ def cmd_merge_mainline(
                 )
                 return 3
             new_head = str(upd_dict.get("new_head") or "").strip()
+            reask_hint = "调度完成更新后通知搭档，仅搭档可执行 `loop reask` 重新确认新 head。"
             reask_cmd = f"loop reask --ask {issue_ref}:{ask_rec['key']}"
             rec_cmd_after = _build_mainline_merge_cmd(
                 issue_ref, target_repo, pr_id=ex_pr_id, update_branch=False, merge_method=resolved_merge_method,
             )
+            update_message = str(upd_dict.get("message") or "")
             if upd_dict.get("updated") is True and _is_full_sha40(new_head):
                 _emit(
                     {
@@ -1016,10 +1018,10 @@ def cmd_merge_mainline(
                         "new_head": new_head,
                         "reask_cmd": reask_cmd,
                         "recovery_cmd": rec_cmd_after,
-                        "detail": str(upd_dict.get("message") or f"已将 {target_base} 正向同步至 {baseline_branch}，请等待新 head CI 全绿并重确认后再合并"),
+                        "detail": (update_message or f"已将 {target_base} 正向同步至 {baseline_branch}") + "。" + reask_hint,
                         "completed_steps": ["update_mainline_pr_branch"],
                     },
-                    scheduler_reason=f"已对 {target_repo} 主干 PR {ex_pr_id} 执行正向同步（{target_head[:8]} -> {new_head[:8]}），待 CI 全绿并重确认新 head 后合入主干",
+                    scheduler_reason=f"已对 {target_repo} 主干 PR {ex_pr_id} 执行正向同步（{target_head[:8]} -> {new_head[:8]}），待 CI 全绿并重确认新 head 后合入主干。{reask_hint}",
                 )
                 return 3
             _emit(
@@ -1038,10 +1040,10 @@ def cmd_merge_mainline(
                     "new_head": "",
                     "reask_cmd": reask_cmd,
                     "recovery_cmd": rec_cmd_after,
-                    "detail": str(upd_dict.get("message") or f"平台已受理 {ex_pr_id} 的 update-branch（HTTP 202），尚未观测到已证实的双亲新 head，请稍后回读确认"),
+                    "detail": (update_message or f"平台已受理 {ex_pr_id} 的 update-branch（HTTP 202），请稍后回读核实双亲新 head") + "。" + reask_hint,
                     "completed_steps": ["update_mainline_pr_branch_accepted"],
                 },
-                scheduler_reason=f"平台已受理 {target_repo} 主干 PR {ex_pr_id} 的正向同步请求，新 head 待回读核验后再走重确认与合并",
+                scheduler_reason=f"平台已受理 {target_repo} 主干 PR {ex_pr_id} 的正向同步请求，新 head 待回读核验后再走重确认与合并。{reask_hint}",
             )
             return 3
 

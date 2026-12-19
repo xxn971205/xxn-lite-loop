@@ -750,7 +750,7 @@ class TestFollowMediaSecurityAndBehavior(unittest.TestCase):
                         args=_make_fetch_args(issue_ref, message_id="om_sim_1", file_key="img_sim_1"),
                         read_transport_fn=None, write_log=wl,
                     )
-                self.assertIn("FakeForge", str(ctx_sim.exception))
+                self.assertIn("模拟账本模式下禁止回落真实", str(ctx_sim.exception))
 
             # 2) Real Forge mode (non-FakeForge): rejects XXN_LOOP_FOLLOW_LARK_READ_CMD even when empty;
             #    otherwise invokes exact lark-cli argv with cwd == staging_dir!

@@ -39,6 +39,7 @@ from xxn_lite_loop import (  # noqa: E402
     guard,
     host_sessions,
     loop,
+    messages,
     schema,
     store,
 )
@@ -750,6 +751,13 @@ class TestCliSubcommandInventory(unittest.TestCase):
                 for bad_sub in ("unknown", "app", "note", "--out"):
                     ok_bad, _, _ = guard._evaluate_loop_cli([*prefix, "retro", bad_sub], 0, role)
                     self.assertFalse(ok_bad, f"unknown retro subcommand {bad_sub!r} must be denied for role={role!r}")
+
+    def test_template_names_match_parser_and_guard_help(self) -> None:
+        parser = loop.build_parser()
+        commands = next(a.choices for a in parser._actions if isinstance(a.choices, dict))
+        names = next(a.choices for a in commands["template"]._actions if a.dest == "name")
+        self.assertEqual(set(names), set(messages.TEMPLATE_NAMES))
+        self.assertEqual(guard._LOOP_PUBLIC_HELP_SUBACTIONS["template"], set(names))
 
     def test_follow_five_subactions_parser_dispatch_and_guard_full_matrix(self) -> None:
         parser = loop.build_parser()

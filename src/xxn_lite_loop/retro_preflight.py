@@ -199,10 +199,10 @@ def _verify_engineering_forge_routing(
 
     if isinstance(forge, FakeForge):
         if fk != "fake":
-            raise ValidationError(f"当前运行在 FakeForge，禁止对目标 forge_kind={fk!r} 写入")
+            raise ValidationError(f"当前使用模拟账本，禁止对目标 forge_kind={fk!r} 写入")
         return fk, host, repo
     if fk == "fake":
-        raise ValidationError("审批目标为 fake 平台，但当前未运行在 FakeForge，拒绝写入")
+        raise ValidationError("审批目标为 fake 平台，但当前未使用模拟账本，拒绝写入")
 
     if isinstance(forge, MultiRepoForge):
         if repo not in forge._repo_adapters:
@@ -248,7 +248,7 @@ def _validate_loop_platform_target(target: Mapping[str, Any], *, business_forge:
     if fk == "fake":
         if isinstance(business_forge, FakeForge):
             return fk, host
-        raise ValidationError("Loop 去向 target.forge_kind='fake' 仅允许在 FakeForge 测试态下使用")
+        raise ValidationError("Loop 去向 target.forge_kind='fake' 仅允许在模拟账本模式下使用")
     if fk != "github":
         raise ValidationError(f"Loop 去向仅支持公开 GitHub（或测试态 fake），拒绝 forge_kind={fk!r}")
     return fk, _normalize_github_cli_host(host)

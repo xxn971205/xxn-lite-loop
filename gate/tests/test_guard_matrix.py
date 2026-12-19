@@ -454,7 +454,7 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
             "follow cursor", "follow check-reply", "follow poll", "follow send", "follow fetch-media",
             "retro metrics", "retro validate", "retro redact", "retro apply",
             "template design", "template brief", "template receipt", "template ruling",
-            "template bell", "template plan", "template confirm", "template retro",
+            "template bell", "template plan", "template confirm", "template retro", "template follow",
         ]
         for role in all_roles:
             for sub in second_level_cmds:

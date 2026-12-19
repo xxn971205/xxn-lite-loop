@@ -75,7 +75,7 @@ _LOOP_PUBLIC_HELP_SUBACTIONS: dict[str, frozenset[str]] = {
     "follow": frozenset({"cursor", "check-reply", "poll", "send", "fetch-media"}),
     "retro": frozenset({"metrics", "validate", "redact", "apply", "notes"}),
     "config": frozenset({"show", "check", "plan-defaults", "template"}),
-    "template": frozenset({"design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro"}),
+    "template": frozenset({"design", "brief", "receipt", "ruling", "bell", "plan", "confirm", "retro", "follow"}),
     "record": frozenset({"intake", "plan", "run", "confirm", "ask", "bell", "follow", "problem", "patrol"}),
 }
 _LOOP_GLOBAL_VALUE_FLAGS = frozenset(
