@@ -74,41 +74,49 @@ class ReadonlyEtagCacheScope:
     _memory_entries: dict[str, CachedHttpEntry] = field(default_factory=dict, repr=False)
     _memory_evicted: set[str] = field(default_factory=set, repr=False)
     _memo: dict[_GetKey, _InCommandGetMemoEntry] = field(default_factory=dict, repr=False)
-    _inflight: dict[_GetKey, threading.Event] = field(default_factory=dict, repr=False)
+    _inflight: dict[_GetKey, list[threading.Event]] = field(default_factory=dict, repr=False)
     dedup_hits: int = 0
 
     def clear_dedup(self) -> None:
         with self._lock:
             self._memo.clear()
-            for event in self._inflight.values():
-                event.set()
+            for queue in self._inflight.values():
+                for event in queue:
+                    event.set()
             self._inflight.clear()
 
     def acquire_get(
         self, key: _GetKey, refresh: bool, timeout: float,
     ) -> tuple[_InCommandGetMemoEntry | None, threading.Event | None]:
         deadline = time.monotonic() + timeout
+        reservation = None
         while True:
             with self._lock:
                 if not refresh and key in self._memo:
                     self.dedup_hits += 1
                     return self._memo[key], None
-                event = self._inflight.get(key)
-                if event is None:
-                    if refresh:
-                        self._memo.pop(key, None)
-                    event = self._inflight[key] = threading.Event()
-                    return None, event
-            if not event.wait(max(0, deadline - time.monotonic())):
-                # A timed-out reader fetches independently without replacing the owner.
+                queue = self._inflight.setdefault(key, [])
+                if not queue or (refresh and reservation not in queue):
+                    self._memo.pop(key, None)
+                    reservation = threading.Event()
+                    queue.append(reservation)
+                owner = queue[0]
+                if owner is reservation:
+                    return None, owner
+            if not owner.wait(max(0, deadline - time.monotonic())):
+                if reservation is not None:
+                    self.finish_get(key, reservation, None)
                 return None, None
 
     def finish_get(self, key: _GetKey, event: threading.Event, entry: _InCommandGetMemoEntry | None) -> None:
         with self._lock:
-            if self._inflight.get(key) is event:
-                del self._inflight[key]
-                if entry is not None:
-                    self._memo[key] = entry
+            queue = self._inflight.get(key)
+            if queue and event in queue:
+                queue.remove(event)
+                if not queue:
+                    del self._inflight[key]
+                    if entry is not None:
+                        self._memo[key] = entry
             event.set()
 
     def get(self, key: str) -> CachedHttpEntry | None:

@@ -362,6 +362,14 @@ class TestHttpEtagCache(unittest.TestCase):
                     scope.finish_get(key, retry, mock.sentinel.fresh)
                 self.assertEqual(scope.acquire_get(key, False, 0), (mock.sentinel.fresh, None))
 
+    def test_timed_out_refresh_leaves_original_owner_in_charge(self):
+        key = ("github", "github.com", "user", "url")
+        with readonly_etag_cache_scope(persist_writes=False) as scope:
+            _, owner = scope.acquire_get(key, False, 1)
+            self.assertEqual(scope.acquire_get(key, True, 0), (None, None))
+            scope.finish_get(key, owner, mock.sentinel.original)
+            self.assertEqual(scope.acquire_get(key, False, 0), (mock.sentinel.original, None))
+
     def test_failed_leader_waiter_rechecks_retry_and_timeout_preserves_owner(self):
         key = ("github", "github.com", "user", "url")
         with readonly_etag_cache_scope(persist_writes=False) as scope:
