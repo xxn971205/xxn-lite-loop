@@ -31,7 +31,8 @@ from .engine import (
     is_merge_unit, render_brief_body,
 )
 from .engine.state import is_valid_issue_baseline_branch, resolve_brief_repos
-from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError
+from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
+from .host_sessions import ENV_HOST_REFRESH_CMD, FileHostSessionStore, _parse_iso_utc
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
     cleanup_obsolete_prs_for_unit, emit_obsolete_pr_warnings,
@@ -587,7 +588,7 @@ def _format_cli_command(command: list[str]) -> str:
     return shlex.join(command)
 
 
-def _close_retry_command(args: argparse.Namespace, issue_ref: str) -> str:
+def _retry_command_prefix(args: argparse.Namespace) -> list[str]:
     command = ["loop"]
     if getattr(args, "forge", None):
         command.extend(["--forge", str(args.forge)])
@@ -599,7 +600,11 @@ def _close_retry_command(args: argparse.Namespace, issue_ref: str) -> str:
         command.extend(["--host-sessions", str(args.host_sessions)])
     if getattr(args, "host_terminate_cmd", None):
         command.extend(["--host-terminate-cmd", str(args.host_terminate_cmd)])
-    command.append("close")
+    return command
+
+
+def _close_retry_command(args: argparse.Namespace, issue_ref: str) -> str:
+    command = [*_retry_command_prefix(args), "close"]
     if args.action:
         command.extend(["--action", args.action])
     else:
@@ -2363,6 +2368,50 @@ def cmd_close(
         return 0
 
 
+def _stop_trigger_at(refs: list[str], brief: str, by_key: Mapping[str, Any]) -> str | None:
+    times = (_parse_iso_utc(by_key.get(ref, {}).get("at")) for ref in refs if ref != brief)
+    latest = max((at for at in times if at is not None), default=None)
+    return latest.isoformat() if latest is not None else None
+
+
+def _host_running(snap: HostSessionSnapshot, fq_brief: str) -> bool:
+    return snap.trusted and snap.sessions.get(fq_brief, {}).get("state") == "running"
+
+
+def _host_confirmed_stopped(snap: HostSessionSnapshot | None, fq_brief: str) -> bool:
+    return snap is not None and snap.trusted and not _host_running(snap, fq_brief)
+
+
+def _verify_stop_snapshot(
+    store: Any, snap: HostSessionSnapshot, fq_brief: str, trigger_at: str | None,
+) -> tuple[HostSessionSnapshot, dict[str, Any] | None]:
+    if not isinstance(store, FileHostSessionStore):
+        return snap, None
+    refresh_error = None
+    for refreshed in (False, True):
+        if _host_confirmed_stopped(snap, fq_brief):
+            return snap, None
+        fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger_at)
+        if fresh:
+            return snap, None
+        if refreshed or not store.supports_refresh:
+            break
+        ok, refresh_error = store.try_refresh_external_snapshot()
+        if not ok:
+            store.refresh()
+        snap = store.query_sessions()
+
+    if not snap.trusted:
+        return snap, None
+    diagnostic = f"{reason}，快照账龄 {age:.1f} 秒"
+    if refresh_error:
+        diagnostic += f"，{refresh_error}"
+    return snap, {
+        "snapshot_stale": True, "snapshot_age_seconds": age,
+        "snapshot_updated_at": snap.updated_at, "snapshot_diagnostic": diagnostic,
+    }
+
+
 def _apply_post_stop_claim_release(
     *,
     issue_ref: str,
@@ -2390,12 +2439,9 @@ def _apply_post_stop_claim_release(
         }
 
     trusted = bool(getattr(host_snap, "trusted", False))
-    sessions = getattr(host_snap, "sessions", None) if trusted else None
-    sess_entry = sessions.get(fq_brief) if isinstance(sessions, dict) else None
-    host_confirmed_stopped = trusted and not (isinstance(sess_entry, dict) and sess_entry.get("state") == "running")
 
     hint_cmd = f"loop claim --release --brief {fq_brief}"
-    if host_confirmed_stopped:
+    if _host_confirmed_stopped(host_snap, fq_brief):
         released_claims: list[dict[str, Any]] = []
         release_warnings: list[str] = []
         for idx_p, data in local_indices:
@@ -2553,13 +2599,15 @@ def cmd_stop(
                     if hstore is not forge and hasattr(hstore, "refresh"):
                         hstore.refresh()
                     exist_snap = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
+                    exist_fq = f"{issue_ref}:{exist_brief}"
                     if exist_snap is not None:
-                        out_exist["host_verified"] = bool(getattr(exist_snap, "trusted", False))
+                        exist_snap, _ = _verify_stop_snapshot(hstore, exist_snap, exist_fq, rec_exist.get("at"))
+                    out_exist["host_verified"] = _host_confirmed_stopped(exist_snap, exist_fq)
                     out_exist.update(
                         _apply_post_stop_claim_release(
                             issue_ref=issue_ref,
                             local_brief_key=exist_brief,
-                            fq_brief=f"{issue_ref}:{exist_brief}",
+                            fq_brief=exist_fq,
                             unit_id=exist_unit,
                             attempt=exist_att,
                             folded=stop_folded,
@@ -2591,10 +2639,26 @@ def cmd_stop(
                 hstore.terminate_session(fq_brief)
             hstore.refresh()
             host_snap = hstore.query_sessions()
-            session = host_snap.sessions.get(fq_brief) if host_snap.trusted else None
-            if session is None or session.get("state") != "running":
+            if not _host_running(host_snap, fq_brief):
                 break
-        else:
+
+        trigger_at = _stop_trigger_at(refs, local_brief_key, stop_folded.by_key)
+        host_snap, stale = _verify_stop_snapshot(hstore, host_snap, fq_brief, trigger_at)
+        if stale:
+            print(
+                f"{stale['snapshot_diagnostic']}。请刷新 --host-sessions 指向的快照后重试，"
+                f"或设置 {ENV_HOST_REFRESH_CMD} / host_refresh_cmd 自动刷新。",
+                file=sys.stderr,
+            )
+            retry_cmd = [*_retry_command_prefix(args), "stop", "--action", args.action]
+            print(json.dumps({
+                "status": "待刷新快照重试", "stopped": False, "authority_revoked": False,
+                "retryable": True, "retry_after_seconds": 30, **stale,
+                "recovery_cmd": _format_cli_command(retry_cmd),
+            }, ensure_ascii=False))
+            return 3
+
+        if _host_running(host_snap, fq_brief):
             for_tag = f"stop-fail:{issue_ref}:{unit_id}#{attempt}"
             bell_fields = {
                 "key": f"bell:{for_tag}",

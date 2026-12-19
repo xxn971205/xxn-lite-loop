@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import sys
 from datetime import datetime, timezone
 from typing import Any, Mapping
 
@@ -37,7 +38,12 @@ from .forge import (
     pr_identity,
 )
 from .forge_http import PlatformKind
-from .forge_merge import classify_mainline_pr_merge_state, lookup_repo_config, resolve_merge_method_policy
+from .forge_merge import (
+    classify_mainline_pr_merge_state,
+    format_merge_method_config_guidance,
+    lookup_repo_config,
+    resolve_merge_method_policy,
+)
 from .forge_remote import _infer_forge_from_host
 from .pr_hydration import (
     _parse_iso_with_precision,
@@ -483,8 +489,13 @@ def cmd_merge_mainline(
     requested_pr = (getattr(args, "pr", None) or "").strip() or None
     update_branch = bool(getattr(args, "update_branch", False))
 
+    merge_method_notice = None
+
     def _emit(payload: dict[str, Any], *, scheduler_reason: str | None = None) -> None:
         out = dict(payload)
+        if merge_method_notice:
+            out["merge_method_notice"] = merge_method_notice
+            print(f"提示：{merge_method_notice}", file=sys.stderr)
         if ctx.role == "搭档" and scheduler_reason:
             ml_repo = str(out.get("repo") or "").strip()
             out["wakeup"] = build_wakeup_signals(
@@ -760,6 +771,11 @@ def cmd_merge_mainline(
         # ------------------------------------------------------------------
         # Stage A Priority 4: Deduplicate existing open same-repo PR & enforce CI
         # ------------------------------------------------------------------
+        if not update_branch and resolved_merge_method is None:
+            merge_method_notice = (
+                "未指定主干合并方式，将使用平台或仓库默认方式。"
+                + format_merge_method_config_guidance(target_repo, target_platform)
+            )
         existing_pr: dict[str, Any] | None = None
         if requested_pr is not None:
             found_pr = _lookup_pr_by_id(forge, issue_ref, ml_ua_key, target_repo, requested_pr)

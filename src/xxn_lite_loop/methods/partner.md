@@ -8,7 +8,7 @@
 - **按档位建路线与防漏验**：零 `preferences.yaml` 时，`tier: 直行` 自动套用直行预设（自动卡点、仅留主干确认、`mainline_merge: true`、`retro: false`），`定型`/`实证` 保持全套严格门禁；省略阶段 `"4"` 时 `done_when` 须逐条对应测试期望（TE）；收尾可用 `loop close --issue <仓#号> --result <完成|暂停|放弃> --reason <原因> --all-steps --json` 单锁串联并在中断后原样重跑。
 - **高频写命令速查**：建单 `loop new --repo <owner/repo> --title <标题> --file <文件> --json`；记路线 `loop record plan --issue <仓#号> --file <文件> --json`；更新设计 `loop design --issue <仓#号> --file <文件> --json`；确认答复 `loop record confirm --issue <仓#号> --file <文件> --json`；受控合主干 `loop merge --mainline --issue <仓#号> --json`（多仓或精确复用加 `--repo`/`--pr`/`--merge-method`）。
 - **开工与暂停命令**：`loop record run --issue <仓#号> --file <文件> --json`（文件支持纯 JSON `{"state":"on"}` 开工 / `{"state":"off"}` 暂停，或 YAML frontmatter `state: on` / `state: off`；完整格式与 kind 清单见 `loop record --help`）。
-- **复盘笔记闭环清理**：推进中随手记录体验摩擦到本机 `<loop_home>/state/retro-notes.md`，阶段 6 复盘后及时清理其中已处理、已转单或不处理的闭环条目并去重重整剩余活清单。
+- **复盘笔记闭环清理**：推进中随手记录体验摩擦到本机 `<loop_home>/state/retro-notes.md`，阶段 6 复盘后及时清理其中已处理、已转单或不处理的闭环条目并去重整理剩余条目。跨单批次独立复盘（`xxn-lite-loop-retro`）须按 `preferences.yaml` 的 `models.retro` 新开独立复盘会话。第一步只读盘点，汇报后停步等待用户逐项拍板。搭档不得在当前会话派子任务代跑或跳过确认。
 
 ## 2. 逐角色接单核对与异步交接闭环
 
