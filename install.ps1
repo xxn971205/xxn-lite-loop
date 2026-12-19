@@ -421,6 +421,31 @@ function Test-LegacyGuardHookConflicts {
     }
 }
 
+function Sync-GuardHooks {
+    $HooksDir = Join-Path (Expand-LoopHome $env:XXN_LOOP_HOME) "hooks"
+    if ($DryRun) {
+        Write-Output "[dry-run] 将同步守门脚本到 $HooksDir"
+        return
+    }
+    [System.IO.Directory]::CreateDirectory($HooksDir) | Out-Null
+    foreach ($Name in @("loop-guard.sh", "loop-guard.ps1")) {
+        $Source = Join-Path $ResolvedScriptDir "src/xxn_lite_loop/hooks/$Name"
+        $Dest = Join-Path $HooksDir $Name
+        $Tmp = Join-Path $HooksDir ".$Name.$([guid]::NewGuid().ToString('N'))"
+        try {
+            [System.IO.File]::Copy($Source, $Tmp)
+            if ([System.IO.File]::Exists($Dest)) {
+                [System.IO.File]::Replace($Tmp, $Dest, [NullString]::Value)
+            } else {
+                [System.IO.File]::Move($Tmp, $Dest)
+            }
+        } finally {
+            [System.IO.File]::Delete($Tmp)
+        }
+    }
+}
+
+Sync-GuardHooks
 foreach ($RootDir in $SkillRoots) {
     Install-MainSkill $RootDir
     Install-NativeSkill $RootDir $RetroSkillName

@@ -106,9 +106,11 @@ def _assert_role_model_matrix(
             "ruling": [{"model": "m-ruling-1", "use": "争议裁决"}],
             "follow": "m-follow",
             "retro": "m-retro",
+            "subagent": "private-inner",
         }
     )
     out_pos = h.next(iss)
+    assert "private-inner" not in str(out_pos)
     act_pos = _find_open_action(out_pos, unit_prefix=unit_prefix, session=role)
     assert act_pos["model"] == expected_configured, (
         f"role={role}: full models config expected {expected_configured!r}, got {act_pos['model']!r}"
@@ -126,7 +128,6 @@ def _assert_role_model_matrix(
 # ===========================================================================
 
 def scenario_v3_m7_models_no_stage_fallback(h: Harness) -> None:
-    """V3-M7: 12 槽位子阶段覆盖、单串覆盖池型零泄漏、候选池/use 透传、非阶段零回退与 brief 零泄漏"""
     iss = h.new_issue("V3-M7-模型回退宿主默认", with_design_record=True)
     h.record(
         "plan",
@@ -167,6 +168,7 @@ def scenario_v3_m7_models_no_stage_fallback(h: Harness) -> None:
     b31 = h.execute_action(act_stage)
     assert "model_candidates" not in b31, b31
     latest_brief_body = h.issue_data(iss)["comments"][-1]["body"]
+    assert "private-inner" not in latest_brief_body
     assert "model_candidates" not in latest_brief_body and "常规交付" not in latest_brief_body and "m-delivery-1" not in latest_brief_body, (
         latest_brief_body
     )
@@ -1429,7 +1431,7 @@ def scenario_v3_b3_2_receipt_resume_tamper_stop_and_r5h4(h: Harness) -> None:
 
 
 V3_CORE_SCENARIOS = [
-    ("V3-M7", "V3-M7: 12 槽位子阶段覆盖、单串覆盖池型零泄漏、候选池/use 透传、非阶段零回退与 brief 零泄漏", scenario_v3_m7_models_no_stage_fallback),
+    ("V3-M7", "V3-M7: 12 外环 + 1 可选内环槽位，子阶段覆盖、单串覆盖池型零泄漏、候选池/use 透传、非阶段零回退与 brief 零泄漏", scenario_v3_m7_models_no_stage_fallback),
     ("V3-B2", "V3-B2: Astra B2 — 完成收尾核对未停主线会话与可信 H6，放行跟进与暂停/放弃，收尾后 void 不破历史 D1", scenario_v3_b2_close_completion_checks_mainline_and_h6),
     ("V3-P12", "V3-P12: Opus 注记 12 — 切新血统关闭废弃旧开放 PR（含别名/已合保护/歧义告警）与 sync --cleanup-obsolete-prs 幂等补偿", scenario_v3_p12_new_lineage_closes_obsolete_open_prs),
     ("V3-B3-1", "V3-B3-1: Astra B3 — 5 类故障夹具、trusted_inflight（含 landed_unlogged）与 patrol/next/sync 协同、R5-H1 冻结", scenario_v3_b3_1_receipt_resume_faults_and_inflight_coop),

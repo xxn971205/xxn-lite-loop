@@ -16,6 +16,8 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.checker.indep_checker import check_after_write
+from xxn_lite_loop.store import FakeForge
 from gate.cli_worker import RotatingCliWorker
 from gate.tests.claim_git_helpers import IGNORE_GIT_MAINTENANCE, disable_auto_maintenance, run_git
 from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
@@ -215,7 +217,7 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertTrue(noop["confirm_argv"])
             repo = Path(tmp) / "repo-ci"
             self._init_git_repo(repo, remote_url="https://github.com/org/ci.git", with_ci=True)
-            self.assertEqual(check("--dry-run")["needs_answers"], ["mode", "verify_cmd"])
+            self.assertEqual(check("--dry-run")["needs_answers"], ["mode", "allow_mainline_merge", "verify_cmd"])
             confirmed = check("--confirm", ready=True)
             self.assertIsNone(confirmed["confirm_argv"])
             prefs = home / "preferences.yaml"
@@ -640,7 +642,7 @@ class TestLoopInitWizard(unittest.TestCase):
             prev_home = os.environ.get("XXN_LOOP_HOME")
             os.environ["XXN_LOOP_HOME"] = str(loop_home)
             try:
-                answers_reject = iter(["single", "y", "pytest -q", "n"])
+                answers_reject = iter(["single", "y", "n", "", "pytest -q", "n"])
                 rc_rej, payload_rej = run_init(
                     repo_dir=repo_dir,
                     interactive=True,
@@ -650,7 +652,7 @@ class TestLoopInitWizard(unittest.TestCase):
                 self.assertFalse(payload_rej["confirmed"])
                 self.assertFalse((loop_home / ".loop-config.json").exists())
 
-                answers_ok = iter(["multi", "team/web", "y", "pytest -q", "y"])
+                answers_ok = iter(["multi", "team/web", "y", "y", "squash", "pytest -q", "y"])
                 rc_ok, payload_ok = run_init(
                     repo_dir=repo_dir,
                     interactive=True,
@@ -664,7 +666,10 @@ class TestLoopInitWizard(unittest.TestCase):
                 self.assertIn("下一步：直接用一句话说需求；不确定时运行 loop help", _format_init_text(payload_ok))
                 cfg = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
                 self.assertEqual(cfg["repos"], ["team/interactive", "team/web"])
-                self.assertTrue(cfg["repos_config"]["team/interactive"]["allow_no_ci"])
+                entry = cfg["repos_config"]["team/interactive"]
+                self.assertTrue(entry["allow_no_ci"])
+                self.assertTrue(entry["allow_mainline_merge"])
+                self.assertEqual(entry["merge_method"], "squash")
             finally:
                 if prev_home is None:
                     os.environ.pop("XXN_LOOP_HOME", None)
@@ -775,9 +780,11 @@ class TestLoopInitWizard(unittest.TestCase):
                     step["n"] += 1
                     if step["n"] == 1:
                         return "single"
-                    if step["n"] == 2:
+                    if step["n"] in (2, 3):
                         return "n"
-                    if step["n"] == 3:
+                    if step["n"] == 4:
+                        return ""
+                    if step["n"] == 5:
                         rc_b, payload_b = run_init(
                             repo_dir=repo_b,
                             mode="single",
@@ -972,6 +979,62 @@ class TestLoopInitWizard(unittest.TestCase):
                 else:
                     os.environ["XXN_LOOP_HOME"] = prev_home
 
+    def test_partial_hook_sync_reports_completed_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve() / "home"
+            (home / "hooks" / "loop-guard.ps1").mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(home)}):
+                rc, payload = run_init(env_only=True, confirm=True, interactive=False, cwd=tmp)
+            self.assertEqual(rc, 4, payload)
+            self.assertEqual(payload["wrote_files"], [str(home / "hooks" / "loop-guard.sh")])
+
+    def test_confirm_argv_i5_and_stable_hooks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "loop-home"
+            repo = root / "repo a"
+            self._init_git_repo(repo, remote_url="https://github.com/acme/demo.git", with_ci=False)
+            env = {**os.environ, "XXN_LOOP_HOME": str(home)}
+            env.pop("LOOP_CONFIG", None)
+
+            def cli(*args):
+                result = self.worker.run(args, cwd=str(repo), env=env)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                return json.loads(result.stdout)
+
+            opts = ["--forge=github", "--host=github.com", "--owner=alice", "--mode=multi",
+                    "--extra-repo=acme/web", "--allow-no-ci=yes", "--allow-mainline-merge=yes",
+                    "--verify-cmd=", "--merge-method=squash"]
+            argv = cli("init", *opts, "--dry-run", "--json")["confirm_argv"]
+            for opt in opts:
+                self.assertIn(opt, argv)
+            self.assertFalse(home.exists())
+            result = cli(*argv[1:], "--json")
+            config = {**result["planned_config"], "_repos_source": "explicit"}
+            for cwd in (repo, home / "roles" / "搭档"):
+                check_after_write(FakeForge(root / "store.json"), home, "alice", argv, cwd.resolve(),
+                                  {"rc": 0, "json": result}, config=config)
+            self.assertFalse(config["repos_config"]["acme/web"]["allow_mainline_merge"])
+            cli("init", "--confirm", "--json")
+            preview = cli("init", "--dry-run", "--json")
+            self.assertTrue(preview["registration"]["noop"])
+            self.assertTrue(preview["known"]["allow_mainline_merge"])
+            self.assertEqual(preview["known"]["merge_method"], "squash")
+            paths = cli("guard", "--print-hook-paths")
+            for key in ("posix", "powershell"):
+                stable = Path(paths[key])
+                self.assertEqual(stable.parent, home.resolve() / "hooks")
+                self.assertEqual(stable.read_bytes(), Path(paths["bundled"][key]).read_bytes())
+            report = cli("doctor", "--json")["hooks"]
+            self.assertTrue(report["bundled_scripts_ready"])
+            self.assertTrue(report["stable_hooks_synced"])
+            self.assertEqual(report["host_mount_status"], "unknown")
+            Path(paths["posix"]).write_text("stale", encoding="utf-8")
+            self.assertFalse(cli("doctor", "--json")["hooks"]["stable_hooks_synced"])
+            self.assertEqual(cli("guard", "--print-hook-paths")["posix"], paths["bundled"]["posix"])
+            cli("init", "--env-only", "--confirm", "--json")
+            self.assertTrue(cli("doctor", "--json")["hooks"]["stable_hooks_synced"])
+
     def test_pr_b_g1_g2_g3_g4_reentry_idempotency_and_text_outputs(self) -> None:
         parser = build_parser()
         with tempfile.TemporaryDirectory() as tmp:
@@ -998,15 +1061,14 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertEqual(p_env["needs_answers"], [])
             self.assertEqual(p_env["confirm_argv"], ["loop", "init", "--env-only", "--confirm"])
 
-            # G4: Initial dry-run on unregistered no-CI repo -> needs_answers=["mode", "allow_no_ci", "verify_cmd"]
             r_dry0 = _cli("init", "--repo-dir", str(repo_a), "--dry-run", "--json")
             self.assertEqual(r_dry0.returncode, 0, r_dry0.stderr)
             p_dry0 = json.loads(r_dry0.stdout)
             self.assertEqual(p_dry0["registration"]["status"], "unregistered")
             self.assertFalse(p_dry0["registration"]["noop"])
             self.assertEqual(p_dry0["registration"]["added_repos"], ["acme/demo"])
-            self.assertEqual(p_dry0["known"], {"verify_cmd": None, "allow_no_ci": None, "extra_repos": []})
-            self.assertEqual(p_dry0["needs_answers"], ["mode", "allow_no_ci", "verify_cmd"])
+            self.assertEqual(p_dry0["known"], {"verify_cmd": None, "allow_no_ci": None, "extra_repos": [], "allow_mainline_merge": None, "merge_method": None})
+            self.assertEqual(p_dry0["needs_answers"], ["mode", "allow_no_ci", "allow_mainline_merge", "verify_cmd"])
             self.assertIsNone(p_dry0["confirm_argv"])
 
             r_dry0_txt = _cli("init", "--repo-dir", str(repo_a), "--dry-run")
@@ -1019,7 +1081,7 @@ class TestLoopInitWizard(unittest.TestCase):
             # G4: Passing --verify-cmd "" satisfies verify_cmd without creating hints.md
             r_dry_empty_v = _cli(
                 "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
-                "--verify-cmd", "", "--dry-run", "--json",
+                "--allow-mainline-merge=no", "--verify-cmd", "", "--dry-run", "--json",
             )
             self.assertEqual(r_dry_empty_v.returncode, 0, r_dry_empty_v.stderr)
             p_dry_ev = json.loads(r_dry_empty_v.stdout)
@@ -1029,7 +1091,7 @@ class TestLoopInitWizard(unittest.TestCase):
             # G4 + idempotent closure: preview with all answers -> execute confirm_argv -> dry-run yields noop=True
             r_dry1 = _cli(
                 "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
-                "--verify-cmd", "uv run pytest", "--dry-run", "--json",
+                "--allow-mainline-merge", "no", "--verify-cmd", "uv run pytest", "--dry-run", "--json",
             )
             self.assertEqual(r_dry1.returncode, 0, r_dry1.stderr)
             p_dry1 = json.loads(r_dry1.stdout)
@@ -1041,7 +1103,7 @@ class TestLoopInitWizard(unittest.TestCase):
 
             r_dry1_txt = _cli(
                 "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
-                "--verify-cmd", "uv run pytest", "--dry-run",
+                "--allow-mainline-merge", "no", "--verify-cmd", "uv run pytest", "--dry-run",
             )
             self.assertEqual(r_dry1_txt.returncode, 0, r_dry1_txt.stderr)
             self.assertIn("（会写入本机配置）", r_dry1_txt.stdout)
@@ -1139,7 +1201,7 @@ class TestLoopInitWizard(unittest.TestCase):
             self._init_git_repo(repo_ci, remote_url="https://github.com/acme/with-ci.git", with_ci=True)
             r_ci = _cli("init", "--repo-dir", str(repo_ci), "--dry-run", "--json")
             self.assertEqual(r_ci.returncode, 0, r_ci.stderr)
-            self.assertEqual(json.loads(r_ci.stdout)["needs_answers"], ["mode", "verify_cmd"])
+            self.assertEqual(json.loads(r_ci.stdout)["needs_answers"], ["mode", "allow_mainline_merge", "verify_cmd"])
 
             # Text output for confirmed success and doctor failure
             r_ok_txt = _cli("init", "--env-only", "--confirm")
@@ -1305,7 +1367,7 @@ class TestLoopInitWizard(unittest.TestCase):
             self._init_git_repo(repo_empty_v, remote_url="https://github.com/acme/empty-v.git", with_ci=False)
             r_dry_ev = _cli(
                 "init", "--repo-dir", str(repo_empty_v), "--mode", "single", "--allow-no-ci", "no",
-                "--verify-cmd", "", "--dry-run", "--json", cwd=repo_empty_v,
+                "--allow-mainline-merge=no", "--verify-cmd", "", "--dry-run", "--json", cwd=repo_empty_v,
             )
             self.assertEqual(r_dry_ev.returncode, 0, r_dry_ev.stderr)
             ev_argv = json.loads(r_dry_ev.stdout)["confirm_argv"]
@@ -1316,6 +1378,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     repo_dir=Path(ev_parsed.repo_dir) if ev_parsed.repo_dir else None,
                     mode=ev_parsed.mode,
                     extra_repos=list(ev_parsed.extra_repo or []),
+                    allow_mainline_merge=ev_parsed.allow_mainline_merge,
                     allow_no_ci=ev_parsed.allow_no_ci,
                     verify_cmd=ev_parsed.verify_cmd,
                     confirm=bool(ev_parsed.confirm),

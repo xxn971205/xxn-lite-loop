@@ -17,6 +17,7 @@ from .forge_factory import _default_host_for, _normalize_real_forge_kind, _repo_
 from .forge_http import validate_repo_slug
 from .forge_merge import normalize_merge_method
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url as _parse_remote_url
+from .hook_assets import sync_guard_hooks
 from .init_merge import (
     _lookup_repo_entry,
     _merge_loop_config,
@@ -54,6 +55,7 @@ _ROLE_SUBDIRS: tuple[str, ...] = ("搭档", "调度", "巡检")
 _ANSWER_LABELS: Mapping[str, str] = {
     "mode": "单仓还是多仓（--mode single|multi）",
     "allow_no_ci": "无 CI 时是否放行合并（--allow-no-ci yes|no）",
+    "allow_mainline_merge": "是否允许经确认后代合主干（--allow-mainline-merge yes|no）",
     "verify_cmd": "本地验证命令（--verify-cmd <命令>，不设置传空串）",
 }
 
@@ -218,22 +220,25 @@ def _parse_yes_no(raw: str, *, default: bool) -> bool:
     raise ValidationError(f"无法识别的布尔回答: {raw!r}（请使用 yes / no）")
 
 
-def _prompt_three_questions(
+def _prompt_onboarding(
     scan: Mapping[str, Any],
     *,
     mode: str | None,
     extra_repos: Sequence[str],
     allow_no_ci: str | None,
     verify_cmd: str | None,
-    known_allow_no_ci: bool | None = None,
-    known_verify_cmd: str | None = None,
+    allow_mainline_merge: bool | None,
+    merge_method: str | None,
+    known: Mapping[str, Any],
     input_fn: Callable[[str], str],
     out_stream: Any,
-) -> tuple[str, list[str], bool, bool, str]:
+) -> tuple[str, list[str], bool, bool, bool | None, str | None, str]:
+    known_allow_no_ci = known["allow_no_ci"]
+    known_verify_cmd = known["verify_cmd"]
     resolved_mode = mode
     resolved_extras = [r.strip() for r in extra_repos if r.strip()]
     if resolved_mode is None:
-        ans1 = input_fn("1/3 本需求仓库是单仓还是多仓？[single/multi，默认 single]: ").strip().lower()
+        ans1 = input_fn("本需求仓库是单仓还是多仓？[single/multi，默认 single]: ").strip().lower()
         resolved_mode = "multi" if ans1 in {"multi", "m", "多仓"} else "single"
         if resolved_mode == "multi" and not resolved_extras:
             raw_extras = input_fn("    请输入附加参与仓库（逗号分隔 owner/repo，可留空稍后补充）: ").strip()
@@ -245,7 +250,7 @@ def _prompt_three_questions(
             if scan["has_ci"]
             else "未检测到 CI 配置文件"
         )
-        print(f"2/3 {ci_note}。", file=out_stream)
+        print(f"{ci_note}。", file=out_stream)
         if scan["has_ci"]:
             resolved_allow_no_ci = False
             allow_explicit = False
@@ -259,15 +264,26 @@ def _prompt_three_questions(
         resolved_allow_no_ci = _parse_yes_no(allow_no_ci, default=False)
         allow_explicit = True
 
+    if allow_mainline_merge is None:
+        current = bool(known["allow_mainline_merge"])
+        hint = "[Y/n]" if current else "[y/N]"
+        answer = input_fn(f"允许经确认后代合主干吗？{hint}: ").strip()
+        if answer:
+            allow_mainline_merge = _parse_yes_no(answer, default=current)
+    if merge_method is None:
+        current_method = known["merge_method"] or "平台默认"
+        merge_method = input_fn(f"合并方式（merge/squash/rebase，回车沿用{current_method}）: ").strip() or None
+
     if verify_cmd is None:
         if known_verify_cmd:
-            resolved_verify = input_fn(f"3/3 本地验证命令是什么？（回车沿用：{known_verify_cmd}）: ").strip()
+            resolved_verify = input_fn(f"本地验证命令是什么？（回车沿用：{known_verify_cmd}）: ").strip()
         else:
-            resolved_verify = input_fn("3/3 本地验证命令是什么？（例如 uv run pytest 或 npm test，留空跳过写入）: ").strip()
+            resolved_verify = input_fn("本地验证命令是什么？（例如 uv run pytest 或 npm test，留空跳过写入）: ").strip()
     else:
         resolved_verify = verify_cmd.strip()
 
-    return resolved_mode, resolved_extras, resolved_allow_no_ci, allow_explicit, resolved_verify
+    return (resolved_mode, resolved_extras, resolved_allow_no_ci, allow_explicit,
+            allow_mainline_merge, merge_method, resolved_verify)
 
 
 def _partial_failure_payload(
@@ -334,7 +350,7 @@ def _build_optional_init_guidance(*, loop_home: Path, doctor_report: Mapping[str
             "id": "personal_preferences", "writes": False,
             "cmd": "loop config show" if has_prefs else "loop config template --scope personal",
             "why": ("已有 preferences.yaml，可核对当前偏好。" if has_prefs else
-                    "无需个人配置即可使用。要定制 12 个角色的模型或确认节点，可将模板保存到 "
+                    "无需个人配置即可使用。要定制 12 个外环模型和 1 个可选内环子代理模型或确认节点，可将模板保存到 "
                     "<loop_home>/preferences.yaml，再运行 loop config check --json。"),
         },
         {
@@ -361,6 +377,7 @@ def run_init(
     mode: str | None = None,
     extra_repos: Sequence[str] = (),
     allow_no_ci: str | None = None,
+    allow_mainline_merge: str | None = None,
     merge_method: str | None = None,
     verify_cmd: str | None = None,
     confirm: bool = False,
@@ -372,7 +389,6 @@ def run_init(
     out_stream: Any = None,
     cwd: str | Path | None = None,
 ) -> tuple[int, dict[str, Any]]:
-    """Run local environment checkup and optional 3-question confirmed repo onboarding."""
     stream = sys.stderr if out_stream is None else out_stream
     resolved_home = active_loop_home()
     if os.name != "nt" and is_windows_style_path(resolved_home):
@@ -401,11 +417,7 @@ def run_init(
 
     if will_write_repo and repo_slug:
         validate_repo_slug(forge_kind, repo_slug)
-    normalized_merge_method = (
-        normalize_merge_method(merge_method, platform=forge_kind, field_desc="--merge-method")
-        if merge_method is not None
-        else None
-    )
+    mainline_opt = _parse_yes_no(allow_mainline_merge, default=False) if allow_mainline_merge is not None else None
 
     resolved_extras = [r.strip() for r in extra_repos if r.strip()]
     if mode == "single" and resolved_extras:
@@ -441,33 +453,36 @@ def run_init(
         allow_no_ci=allow_no_ci,
         verify_cmd=verify_cmd,
         known=initial_known,
+        allow_mainline_merge=allow_mainline_merge,
     )
 
     allow_no_ci_opt: bool | None = _parse_yes_no(allow_no_ci, default=False) if allow_no_ci is not None else None
     allow_no_ci_explicit = allow_no_ci is not None
     resolved_verify = verify_cmd.strip() if verify_cmd is not None else ""
 
-    if not env_only and scan is not None and scan["is_git_repo"] and repo_slug:
-        if is_tty and not dry_run and not (confirm and not initial_needs):
-            resolved_mode, resolved_extras, allow_no_ci_opt, allow_no_ci_explicit, resolved_verify = _prompt_three_questions(
-                scan,
-                mode=(resolved_mode if (mode is not None or resolved_extras) else None),
-                extra_repos=resolved_extras,
-                allow_no_ci=allow_no_ci,
-                verify_cmd=verify_cmd,
-                known_allow_no_ci=initial_known["allow_no_ci"],
-                known_verify_cmd=known_verify_cmd,
-                input_fn=input_fn,
-                out_stream=stream,
-            )
-            if not confirm:
-                print(
-                    f"即将接入仓库 {repo_slug}（模式={resolved_mode}, forge={forge_kind}, host={host_name}, "
-                    f"allow_no_ci={allow_no_ci_opt}, 目标配置={target_cfg_path}）",
-                    file=stream,
-                )
-                confirm = _parse_yes_no(input_fn("确认写入以上配置？[y/N]: "), default=False)
+    prompt = (will_write_repo and scan and scan["is_git_repo"] and is_tty
+              and not dry_run and not (confirm and not initial_needs))
+    if prompt:
+        (resolved_mode, resolved_extras, allow_no_ci_opt, allow_no_ci_explicit,
+         mainline_opt, merge_method, resolved_verify) = _prompt_onboarding(
+            scan,
+            mode=(resolved_mode if (mode is not None or resolved_extras) else None),
+            extra_repos=resolved_extras,
+            allow_no_ci=allow_no_ci,
+            verify_cmd=verify_cmd,
+            allow_mainline_merge=mainline_opt,
+            merge_method=merge_method,
+            known=initial_known,
+            input_fn=input_fn,
+            out_stream=stream,
+        )
 
+    normalized_merge_method = (
+        normalize_merge_method(merge_method, platform=forge_kind, field_desc="--merge-method")
+        if merge_method is not None else None
+    )
+    effective_mainline = mainline_opt if mainline_opt is not None else bool(initial_known["allow_mainline_merge"])
+    effective_method = normalized_merge_method or initial_known["merge_method"]
     for extra in resolved_extras:
         validate_repo_slug(forge_kind, extra)
 
@@ -476,6 +491,15 @@ def run_init(
         if allow_no_ci_opt is not None
         else (initial_known["allow_no_ci"] if initial_known["allow_no_ci"] is not None else False)
     )
+    if prompt and not confirm:
+        print(
+            f"即将接入仓库 {repo_slug}（模式={resolved_mode}, forge={forge_kind}, host={host_name}, "
+            f"allow_no_ci={effective_allow_no_ci}, allow_mainline_merge={effective_mainline}, "
+            f"merge_method={effective_method or '平台默认'}, 目标配置={target_cfg_path}）",
+            file=stream,
+        )
+        confirm = _parse_yes_no(input_fn("确认写入以上配置？[y/N]: "), default=False)
+
     hints_target = (
         (Path(scan["repo_root"]) / ".xxn-loop" / "hints.md")
         if (will_write_repo and scan and scan["is_git_repo"] and resolved_verify)
@@ -495,6 +519,7 @@ def run_init(
             explicit_owner=explicit_owner,
             allow_no_ci=allow_no_ci_opt,
             allow_no_ci_explicit=allow_no_ci_explicit,
+            allow_mainline_merge=mainline_opt,
             merge_method=normalized_merge_method,
             repo_root=repo_root_str,
             origin_remote=origin_remote,
@@ -506,7 +531,7 @@ def run_init(
         if env_only or not will_write_repo or repo_slug is None or planned_cfg is None:
             return {
                 "registration": None,
-                "known": {"verify_cmd": known_verify_cmd, "allow_no_ci": None, "extra_repos": []},
+                "known": initial_known,
                 "needs_answers": [],
                 "confirm_argv": build_confirm_argv(
                     env_only=env_only, will_write_repo=False, needs_answers=[],
@@ -517,7 +542,7 @@ def run_init(
                     allow_no_ci_arg=allow_no_ci, effective_allow_no_ci=effective_allow_no_ci,
                     merge_method_arg=normalized_merge_method,
                     verify_cmd_arg=verify_cmd, resolved_verify=resolved_verify,
-                    known={"verify_cmd": known_verify_cmd, "allow_no_ci": None, "extra_repos": []},
+                    known=initial_known,
                 ),
             }
         reg = compute_registration_summary(
@@ -530,7 +555,7 @@ def run_init(
         needs = compute_needs_answers(
             will_write_repo=True, status=reg["status"], has_ci=bool(scan and scan.get("has_ci")),
             mode=mode, extra_repos=resolved_extras, allow_no_ci=allow_no_ci, verify_cmd=verify_cmd,
-            known=known_now,
+            known=known_now, allow_mainline_merge=allow_mainline_merge,
         )
         confirm_cmd = build_confirm_argv(
             env_only=False, will_write_repo=True, needs_answers=needs,
@@ -539,7 +564,7 @@ def run_init(
             forge_override=forge_override, host_override=host_override, owner_override=explicit_owner,
             mode=mode, resolved_mode=resolved_mode, resolved_extras=resolved_extras,
             allow_no_ci_arg=allow_no_ci, effective_allow_no_ci=effective_allow_no_ci,
-            merge_method_arg=normalized_merge_method,
+            merge_method_arg=normalized_merge_method, allow_mainline_merge=mainline_opt,
             verify_cmd_arg=verify_cmd, resolved_verify=resolved_verify, known=known_now,
         )
         return {"registration": reg, "known": known_now, "needs_answers": needs, "confirm_argv": confirm_cmd}
@@ -566,6 +591,8 @@ def run_init(
                 "mode": resolved_mode,
                 "extra_repos": resolved_extras if resolved_mode == "multi" else [],
                 "allow_no_ci": effective_allow_no_ci,
+                "allow_mainline_merge": effective_mainline,
+                "merge_method": effective_method,
                 "verify_cmd": resolved_verify,
             },
             "planned_config": preview_cfg,
@@ -593,6 +620,8 @@ def run_init(
                 "mode": resolved_mode,
                 "extra_repos": resolved_extras if resolved_mode == "multi" else [],
                 "allow_no_ci": effective_allow_no_ci,
+                "allow_mainline_merge": effective_mainline,
+                "merge_method": effective_method,
                 "verify_cmd": resolved_verify,
             },
             "planned_config": preview_cfg,
@@ -650,6 +679,8 @@ def run_init(
                     if _write_text_atomically_if_changed(target_cfg_path, rendered_json):
                         wrote_files.append(str(target_cfg_path))
 
+        for written in sync_guard_hooks(home_path):
+            wrote_files.append(written)
         for role_dir in _ROLE_SUBDIRS:
             (home_path / "roles" / role_dir).mkdir(parents=True, exist_ok=True)
 
@@ -733,6 +764,8 @@ def run_init(
             "mode": resolved_mode,
             "extra_repos": resolved_extras if resolved_mode == "multi" else [],
             "allow_no_ci": final_allow_no_ci,
+            "allow_mainline_merge": (final_entry or {}).get("allow_mainline_merge", False),
+            "merge_method": (final_entry or {}).get("merge_method"),
             "verify_cmd": resolved_verify,
         },
         "planned_config": planned_config,
@@ -784,7 +817,9 @@ def _format_init_text(payload: Mapping[str, Any]) -> str:
     known = payload.get("known") or {}
     verify_disp = ans.get("verify_cmd") or known.get("verify_cmd") or "(未设置)"
     lines.append(
-        f"接入确认：mode={ans.get('mode')} | allow_no_ci={ans.get('allow_no_ci')} | verify_cmd={verify_disp}"
+        f"接入确认：mode={ans.get('mode')} | allow_no_ci={ans.get('allow_no_ci')} | "
+        f"allow_mainline_merge={ans.get('allow_mainline_merge')} | "
+        f"merge_method={ans.get('merge_method') or '平台默认'} | verify_cmd={verify_disp}"
     )
     needs = list(payload.get("needs_answers") or [])
     if needs and payload.get("dry_run"):
@@ -827,6 +862,7 @@ def cmd_init(args: argparse.Namespace) -> int:
         mode=getattr(args, "mode", None),
         extra_repos=list(getattr(args, "extra_repo", None) or []),
         allow_no_ci=getattr(args, "allow_no_ci", None),
+        allow_mainline_merge=getattr(args, "allow_mainline_merge", None),
         merge_method=getattr(args, "merge_method", None),
         verify_cmd=getattr(args, "verify_cmd", None),
         confirm=bool(getattr(args, "confirm", False)),

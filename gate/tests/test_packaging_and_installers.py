@@ -166,6 +166,9 @@ class TestWheelAndInstallers(unittest.TestCase):
             )
             self.assertEqual(real.returncode, 0, real.stderr)
             self.assertIn("guard-command.mjs", real.stderr)
+            for name in ("loop-guard.sh", "loop-guard.ps1"):
+                self.assertEqual((fake_home / ".xxn-loop" / "hooks" / name).read_bytes(),
+                                 (REPO_ROOT / "src/xxn_lite_loop/hooks" / name).read_bytes())
             self.assertIn("下一步：在任意仓库目录运行 loop help 查看当前状态与推荐动作", real.stdout)
             self.assertIn("体检：loop doctor --format text", real.stdout)
 
@@ -861,6 +864,9 @@ class TestWheelAndInstallers(unittest.TestCase):
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertGreater(reads, 0)
+            for name in ("loop-guard.sh", "loop-guard.ps1"):
+                self.assertEqual((root / ".xxn-loop" / "hooks" / name).read_bytes(),
+                                 (REPO_ROOT / "src/xxn_lite_loop/hooks" / name).read_bytes())
             self.assertEqual(missing, 0, f"SKILL.md disappeared during {missing} of {reads} reads")
             self.assertEqual(old_skill.read_bytes(), old_content)
             self.assertEqual(old_skill.stat().st_mode & 0o777, 0o444)

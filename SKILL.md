@@ -27,7 +27,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 1. **轻入口、职责切分与先落账再唤醒**：用户只与搭档对话（遵循 `methods/partner.md`：未定做前先只读预览与轻触探，涉大段源码调研派一次性只读调研子任务回收精简摘要，绝不建单、不写平台记录、不唤醒调度或巡检；已立项定型/实证需求由搭档厘清业务目标与边界后建单，深度可行性、波及面与风险核验交由阶段 1 按 `models.intake` 兜底 `models.stage` 执行并沉淀台账，直行小需求轻触探后直接起草进入交付；对客一律大白话，禁倒内部记录 key、哈希摘要与内部字段代号；合主干前提供清晰差异预览）。搭档在已登记业务仓主检出目录完成落账（`new`、`design`、`record` 加 `--json`、`reask`、`ask-downgrade`、`void` 加 `--json`、`close`、`merge --mainline`、`sync --adopt-log`，或启动诊断 `loop help --json`）后，按返回对象中的 `wakeup.scheduler` 与 `wakeup.patrol`（未配或单字符串模型时固定 6 字段：`needed`、`reason`、`model`、`title`、`run_dir`、`first_message`；配置模型候选池时 `model` 填入首项并加性透传第 7 字段 `model_candidates`，内嵌事件锚点 `<仓#号>:<记录键>` 及 `interval_minutes`）决定是否唤醒。重复落账返回 `已存在` 时同样透出 `needed=true`，便于补唤醒。
 2. **逐角色接单核对与非阻塞收轮**：对 `wakeup.scheduler` 与 `wakeup.patrol` 各自独立核查——真正在跑则投递带事件锚点的消息并核实已开始新一轮推进；无在跑、已退场或未接单则在 `run_dir` 按 `title`、`first_message` 与模型规则新拉起对应角色会话（无候选池时应用 `model`，为 `null` 沿用当前默认，绝不借用 `models.stage` 或子阶段槽位；携带 `model_candidates` 时，按用途说明 `use` 明显匹配优先，否则按列表顺位首选 `model`，所选不可用或额度耗尽按池内剩余顺位降级且严禁越权调用池外模型，全池不可用则停止拉起并告知用户）；仅重跑全局只读确认 `patrol_needed=false` 才可省略或撤销巡检。搭档核实接单后立即收轮回复用户，严禁短超时同步等调度或越级轮询单元。
-3. **调度异步主循环、12 槽位模型选优降级与单元自认领**：调度会话遵循 `methods/scheduler.md`（零个人配置时同时由调度唤醒 `first_message` 自包含模型与候选池规则），每次唤醒先执行全仓 `loop next --json` 排干全部即时可做动作；开会话动作按阶段子阶段槽位（`intake`/`planning`/`delivery`/`verification`/`release`，未配整槽回退 `stage`）与非阶段独立槽位（`fix`/`ruling`/`follow`/`retro`，严格零回退 `stage`）返回 `model` 及条件性 `model_candidates`。启动独立顶层单元会话时无候选池则应用 `model`（空值沿用默认），有 `model_candidates` 则优先匹配带 `use` 且与当前卡点/阶段/任务语义明显匹配的候选、否则按顺位首选 `model`、不可用或耗尽按池内剩余顺位降级、严禁越权调用池外模型、全池不可用则停止启动并告知搭档；交付、修复单元在独立 worktree 中工作并统一以 `git push origin HEAD:refs/heads/loopwork/...` 推送，非代码单元按 `workspace_mode=light` 轻量认领、无需新建工作树或分支；启动后休眠等待异步完成回调与门铃事件（严禁短超时循环死等），单元交回后发单行结构化门铃即停手等调度关会。
+3. **调度异步主循环、12 个外环槽位与 1 个可选内环槽位**：`models.subagent` 仅供本机承接、规划、交付和修复的子代理使用。调度会话遵循 `methods/scheduler.md`（零个人配置时同时由调度唤醒 `first_message` 自包含模型与候选池规则），每次唤醒先执行全仓 `loop next --json` 排干全部即时可做动作；开会话动作按阶段子阶段槽位（`intake`/`planning`/`delivery`/`verification`/`release`，未配整槽回退 `stage`）与非阶段独立槽位（`fix`/`ruling`/`follow`/`retro`，严格零回退 `stage`）返回 `model` 及条件性 `model_candidates`。启动独立顶层单元会话时无候选池则应用 `model`（空值沿用默认），有 `model_candidates` 则优先匹配带 `use` 且与当前卡点/阶段/任务语义明显匹配的候选、否则按顺位首选 `model`、不可用或耗尽按池内剩余顺位降级、严禁越权调用池外模型、全池不可用则停止启动并告知搭档；交付、修复单元在独立 worktree 中工作并统一以 `git push origin HEAD:refs/heads/loopwork/...` 推送，非代码单元按 `workspace_mode=light` 轻量认领、无需新建工作树或分支；启动后休眠等待异步完成回调与门铃事件（严禁短超时循环死等），单元交回后发单行结构化门铃即停手等调度关会。
 4. **巡检分层探测与仅按全仓结果退场**：巡检会话遵循 `methods/patrol.md` 分层能力探测（有脚本跑脚本 → 有数据源读数据源 → 有会话读会话 → 零数据源按台账超期提醒 `unverified_session_stale`），优先 0-token 预筛并严守 `patrol.interval_minutes`（默认 15 分钟）；只读三态能力探测、挂载引导与外部预筛契约见 `loop doctor`、`loop patrol --dry-run` 与 `loop patrol --help`。调度与巡检只允许依据**全仓扫描结果**退场，单需求过滤不得触发退场：调度在全仓 `loop next --json` 返回 `idle=true` 复查一次仍无待办和在途会话后，若本轮 0 条状态变更且待用户确认项无变化则静默退场，否则向搭档发单次结构化业务汇总退场；巡检在全仓 `loop patrol` 返回 `patrol_should_stop=true` 复查一次后移交 `partner_handoff_user_waits` 并自行退场。
 5. **随手体感摩擦收录与闭环清理重整**：推进中途用户随口反馈流程或体验摩擦点时，搭档直接追加记录到本机 `<loop_home>/state/retro-notes.md`（写明时间、全限定需求号 `<仓#号>`、环节与现象），不调用平台写接口、不污染需求单、不打断当前推进；阶段 6 复盘通过只读 `loop retro notes --issue <仓#号> --json` 合并盘点，复盘后由搭档或终端通过 `loop retro notes --apply`（支持行内 `[x]`/`[已处理]`/`[已转单: <ref>]`/`[不处理]` 及 `--resolve-id`/`--track-id <id>=<ref>`/`--wontfix-id`）整条移除已闭环项并去重重整剩余活清单。
 
@@ -36,7 +36,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 档位 | 适用场景 | 核心特征 |
 | --- | --- | --- |
 | **直行** | 范围清晰、风险可控的单需求 | 精简确认节点，按既定测试期望快速交付 |
-| **定型** | 需要方案设计、多阶段拆解或跨仓协作 | 阶段 2 单一「需求设计」确认（同时锁定设计正文与测试期望），逐阶段交付并合入需求基线 |
+| **定型** | 需要方案设计、多阶段拆解或跨仓协作 | 默认确认需求设计（含测试期望）、进入环境验证和合并主分支，关闭复盘，评审上限 2 轮 |
 | **实证** | 关键架构、高不确定性或需对抗实测验证 | 从严门禁、强化实跑证据与独立审查 |
 
 ## 常用入口与命令
@@ -46,7 +46,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 你想做什么 | 运行命令或入口 |
 | --- | --- |
 | 体检本机环境与平台 CLI | `loop doctor --format text` |
-| 首次初始化或引导接入新仓库 | `loop init`（先预览可用 `loop init --dry-run`，确认 3 问后写配置） |
+| 首次初始化或引导接入新仓库 | `loop init`（先预览可用 `loop init --dry-run`，按 `needs_answers` 补齐答案并确认后写配置） |
 | 查看或校验分层配置 | `loop config show` / `loop config check` / `loop config template` |
 | 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `xxn-lite-loop-help`） |
 | 查看版本、检查更新或查看发布内容 | `loop --version` / `loop-install --check` / `loop-install --changelog` |

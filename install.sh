@@ -329,6 +329,27 @@ check_legacy_guard_hook_conflicts() (
   fi
 )
 
+sync_guard_hooks() (
+  local home_dir hooks_dir name tmp
+  home_dir="$(expand_tilde "${XXN_LOOP_HOME:-$HOME/.xxn-loop}")"
+  hooks_dir="$home_dir/hooks"
+  if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] 将同步守门脚本到 $hooks_dir"
+    return
+  fi
+  mkdir -p "$hooks_dir"
+  for name in loop-guard.sh loop-guard.ps1; do
+    tmp="$(mktemp "$hooks_dir/.$name.XXXXXX")"
+    trap 'rm -f "$tmp"' EXIT
+    cp "$SCRIPT_DIR/src/xxn_lite_loop/hooks/$name" "$tmp"
+    if [ "$name" = loop-guard.sh ]; then chmod 755 "$tmp"; else chmod 644 "$tmp"; fi
+    [ ! -d "$hooks_dir/$name" ] || exit 1
+    mv -f "$tmp" "$hooks_dir/$name"
+    trap - EXIT
+  done
+)
+
+sync_guard_hooks
 for root_dir in "${SKILL_ROOTS[@]}"; do
   install_main_skill "$root_dir"
   install_native_skill "$root_dir" "$RETRO_SKILL_NAME" || true

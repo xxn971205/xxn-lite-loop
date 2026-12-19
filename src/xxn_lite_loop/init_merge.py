@@ -67,7 +67,7 @@ def extract_known_repo_state(
     status: RepoRegistration,
     known_verify_cmd: str | None,
 ) -> dict[str, Any]:
-    """Build `known` payload (`verify_cmd`, `allow_no_ci`, `extra_repos`) from existing config & hints."""
+    entry = None
     known_allow: bool | None = None
     known_extras: list[str] = []
     if repo and status in ("registered", "unbound"):
@@ -79,6 +79,8 @@ def extract_known_repo_state(
     return {
         "verify_cmd": known_verify_cmd,
         "allow_no_ci": known_allow,
+        "allow_mainline_merge": entry.get("allow_mainline_merge") if entry else None,
+        "merge_method": entry.get("merge_method") if entry else None,
         "extra_repos": known_extras,
     }
 
@@ -94,6 +96,7 @@ def _merge_loop_config(
     explicit_owner: str | None,
     allow_no_ci: bool | None,
     allow_no_ci_explicit: bool | None = None,
+    allow_mainline_merge: bool | None = None,
     merge_method: str | None = None,
     repo_root: str | None,
     origin_remote: RemoteRepoInfo | None,
@@ -191,6 +194,8 @@ def _merge_loop_config(
                 entry["allow_no_ci"] = bool(prior[name].repo_config.get("allow_no_ci", False))
             else:
                 entry["allow_no_ci"] = False
+            if allow_mainline_merge is not None:
+                entry["allow_mainline_merge"] = allow_mainline_merge
             if normalized_merge_method is not None:
                 entry["merge_method"] = normalized_merge_method
             if repo_root:
@@ -292,10 +297,10 @@ def compute_needs_answers(
     mode: str | None,
     extra_repos: Sequence[str],
     allow_no_ci: str | None,
+    allow_mainline_merge: str | None,
     verify_cmd: str | None,
     known: Mapping[str, Any],
 ) -> list[str]:
-    """Return remaining required answers in fixed order `['mode', 'allow_no_ci', 'verify_cmd']`."""
     if not will_write_repo:
         return []
     missing: list[str] = []
@@ -303,6 +308,8 @@ def compute_needs_answers(
         missing.append("mode")
     if (not has_ci) and (known.get("allow_no_ci") is None) and (allow_no_ci is None):
         missing.append("allow_no_ci")
+    if status == "unregistered" and allow_mainline_merge is None:
+        missing.append("allow_mainline_merge")
     if (known.get("verify_cmd") is None) and (verify_cmd is None):
         missing.append("verify_cmd")
     return missing
@@ -325,6 +332,7 @@ def build_confirm_argv(
     resolved_extras: Sequence[str],
     allow_no_ci_arg: str | None,
     effective_allow_no_ci: bool,
+    allow_mainline_merge: bool | None = None,
     merge_method_arg: str | None = None,
     verify_cmd_arg: str | None,
     resolved_verify: str,
@@ -342,35 +350,37 @@ def build_confirm_argv(
     if repo_override:
         argv.extend(["--repo", repo_override])
     if forge_override:
-        argv.extend(["--forge", forge_override])
+        argv.append(f"--forge={forge_override}")
     if host_override:
-        argv.extend(["--host", host_override])
+        argv.append(f"--host={host_override}")
     if owner_override:
-        argv.extend(["--owner", owner_override])
+        argv.append(f"--owner={owner_override}")
 
     before_lower = {r.lower() for r in repos_before}
     deduped_extras = _dedupe_slugs_ci(resolved_extras)
     new_extras = [r for r in deduped_extras if r.lower() not in before_lower]
     if status == "unregistered":
-        argv.extend(["--mode", resolved_mode])
+        argv.append(f"--mode={resolved_mode}")
         if resolved_mode == "multi":
             for ex in deduped_extras:
-                argv.extend(["--extra-repo", ex])
+                argv.append(f"--extra-repo={ex}")
     else:
         if mode == "multi" and deduped_extras:
-            argv.extend(["--mode", "multi"])
+            argv.append("--mode=multi")
         for ex in new_extras:
-            argv.extend(["--extra-repo", ex])
+            argv.append(f"--extra-repo={ex}")
 
     known_allow = known.get("allow_no_ci")
     if allow_no_ci_arg is not None and (known_allow is None or effective_allow_no_ci != known_allow):
-        argv.extend(["--allow-no-ci", "yes" if effective_allow_no_ci else "no"])
+        argv.append("--allow-no-ci=yes" if effective_allow_no_ci else "--allow-no-ci=no")
+    if allow_mainline_merge is not None:
+        argv.append("--allow-mainline-merge=yes" if allow_mainline_merge else "--allow-mainline-merge=no")
     if merge_method_arg is not None:
-        argv.extend(["--merge-method", merge_method_arg])
+        argv.append(f"--merge-method={merge_method_arg}")
 
     known_verify = known.get("verify_cmd")
     if verify_cmd_arg is not None and (known_verify is None or resolved_verify != known_verify):
-        argv.extend(["--verify-cmd", resolved_verify])
+        argv.append(f"--verify-cmd={resolved_verify}")
 
     argv.append("--confirm")
     return argv
