@@ -120,6 +120,40 @@ class TestTE2TailPatrolHelpContract(unittest.TestCase):
 
 
 class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
+    def test_pipe_dimension_with_dispositions_and_free_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.md"
+            free = "- 维度：需要确认分类口径是否清晰\n"
+            path.write_text(free + "".join(
+                f"- [2026-12-19] `org/app#1` | 问题{i} | 维度：工程 {tag}\n"
+                for i, tag in enumerate(("[已处理]", "[不处理]", "[已转单: team/api#7]"))
+            ), encoding="utf-8")
+            result = process_retro_notes(file_path=path, apply=True)
+            self.assertEqual([n["dimension"] for n in result["removed_notes"]], ["工程/引擎"] * 3)
+            self.assertEqual(path.read_text(encoding="utf-8"), free)
+
+    def test_add_leading_dimension_with_and_without_issue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = _base_env(root / "home")
+            for i, issue in enumerate(((), ("--issue", "team/api#1"))):
+                path = root / f"notes-{i}.md"
+                args = ["retro", "notes", "--json", "--file", str(path), *issue, "--add"]
+                for body in ("维度：流程 | 缓存问题", "[维度: 非法] 正文",
+                             "正文 | 维度：流程 [维度: 工程]"):
+                    self.assertEqual(_run_loop_inproc(
+                        [*args, body, "--dimension", "工程"], cwd=root, env=env
+                    )[0], 1)
+                    self.assertFalse(path.exists())
+                for opts in ([], ["--dimension", "engine"]):
+                    rc, out, err = _run_loop_inproc(
+                        [*args, "维度：工程 | 缓存问题", *opts], cwd=root, env=env
+                    )
+                    self.assertEqual(rc, 0, err)
+                    self.assertEqual(json.loads(out)["added_note"]["dimension"], "工程/引擎")
+                    note = parse_retro_notes_text(path.read_text(encoding="utf-8"))[-1]
+                    self.assertEqual((note.dimension, note.clean_body), ("工程/引擎", "缓存问题"))
+
     def test_dimensions_and_legacy_fence_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -321,6 +321,59 @@ class _MockGitHubEtagServer:
 
 
 class TestHttpEtagCache(unittest.TestCase):
+    def test_failed_leader_waiter_rechecks_retry_and_timeout_preserves_owner(self):
+        key = ("github", "github.com", "user", "url")
+        with readonly_etag_cache_scope(persist_writes=False) as scope:
+            _, first = scope.acquire_get(key, False, 1)
+            success = mock.sentinel.success
+
+            def another_waiter_retries(timeout):
+                scope.finish_get(key, first, None)
+                _, retry = scope.acquire_get(key, False, 1)
+                self.assertEqual(scope.acquire_get(key, False, 0), (None, None))
+                retry.wait = mock.Mock(side_effect=lambda remaining: finish_retry(retry))
+                return True
+
+            def finish_retry(retry):
+                scope.finish_get(key, retry, success)
+                return True
+
+            with mock.patch.object(first, "wait", side_effect=another_waiter_retries):
+                self.assertEqual(scope.acquire_get(key, False, 1), (success, None))
+            self.assertEqual(scope.acquire_get(key, False, 1), (success, None))
+
+    def test_timeout_fetches_independently_without_replacing_leader(self):
+        calls = []
+
+        def runner(cmd, **kwargs):
+            index = len(calls)
+            calls.append(cmd)
+            if index == 0:
+                other = client.request("GET", "user", timeout=0.001)
+                self.assertEqual(other.body_json, {"index": 1})
+            return subprocess.CompletedProcess(cmd, 0, _http_resp("HTTP/1.1 200 OK", {"index": index}), b"")
+
+        client = CliHttpClient("github", "github.com", pinned_token="demo", runner=runner)
+        with readonly_etag_cache_scope(persist_writes=False):
+            self.assertEqual(client.get_json("user"), {"index": 0})
+            self.assertEqual(client.get_json("user"), {"index": 0})
+            self.assertEqual(len(calls), 2)
+
+    def test_queued_refresh_hides_prior_value_even_if_refresh_fails(self):
+        key = ("github", "github.com", "user", "url")
+        with readonly_etag_cache_scope(persist_writes=False) as scope:
+            _, first = scope.acquire_get(key, False, 1)
+
+            def complete_initial_read(timeout):
+                scope.finish_get(key, first, mock.sentinel.pending)
+                return True
+
+            with mock.patch.object(first, "wait", side_effect=complete_initial_read):
+                _, refresh = scope.acquire_get(key, True, 1)
+            self.assertEqual(scope.acquire_get(key, False, 0), (None, None))
+            scope.finish_get(key, refresh, None)
+            self.assertIsNone(scope.acquire_get(key, False, 1)[0])
+
     def test_single_flight_isolated_objects_without_repo_or_etag(self):
         calls = []
 

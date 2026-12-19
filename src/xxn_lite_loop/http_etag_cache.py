@@ -11,6 +11,7 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -86,23 +87,21 @@ class ReadonlyEtagCacheScope:
     def acquire_get(
         self, key: _GetKey, refresh: bool, timeout: float,
     ) -> tuple[_InCommandGetMemoEntry | None, threading.Event | None]:
-        with self._lock:
-            if refresh:
-                self._memo.pop(key, None)
-            elif key in self._memo:
-                self.dedup_hits += 1
-                return self._memo[key], None
-            event = self._inflight.get(key)
-            if event is None:
-                event = self._inflight[key] = threading.Event()
-                return None, event
-        event.wait(timeout)
-        with self._lock:
-            if not refresh and key in self._memo:
-                self.dedup_hits += 1
-                return self._memo[key], None
-            event = self._inflight[key] = threading.Event()
-            return None, event
+        deadline = time.monotonic() + timeout
+        while True:
+            with self._lock:
+                if not refresh and key in self._memo:
+                    self.dedup_hits += 1
+                    return self._memo[key], None
+                event = self._inflight.get(key)
+                if event is None:
+                    if refresh:
+                        self._memo.pop(key, None)
+                    event = self._inflight[key] = threading.Event()
+                    return None, event
+            if not event.wait(max(0, deadline - time.monotonic())):
+                # A timed-out reader fetches independently without replacing the owner.
+                return None, None
 
     def finish_get(self, key: _GetKey, event: threading.Event, entry: _InCommandGetMemoEntry | None) -> None:
         with self._lock:

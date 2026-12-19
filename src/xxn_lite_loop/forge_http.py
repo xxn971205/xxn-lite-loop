@@ -992,7 +992,8 @@ class CliHttpClient:
             )
             self._record_verified_github_repo_id(endpoint, resp)
             return resp
-        assert event is not None
+        if event is None:
+            return fetch()
         entry = None
         try:
             resp = fetch()

@@ -469,7 +469,9 @@ _DIMENSION_ALIASES = {
     ))
     for alias in (name, *aliases)
 }
-_DIMENSION_MARKER = re.compile(r"\[维度\s*[:：]([^\]]*)\]|(?:^|\|)\s*维度\s*[:：]([^|]*)(?=\||$)")
+_DIMENSION_MARKER = re.compile(
+    r"\[维度\s*[:：]([^\]]*)\]|(?:^|\|)\s*维度\s*[:：]([^|\[]*)(?=\||\[维度\s*[:：]|$)"
+)
 
 
 def normalize_dimension(value: str) -> str:
@@ -481,14 +483,25 @@ def normalize_dimension(value: str) -> str:
 
 def _extract_dimension(first: str, spans: Sequence[tuple[int, int]]) -> tuple[str, str | None]:
     found = set()
+    date = _BRACKET_DATE_PREFIX_RE.match(first)
+    start = date.end() if date else 0
 
     def strip_marker(match):
-        if _overlaps_any_code(match.start(), match.end(), spans):
+        if _overlaps_any_code(start + match.start(), start + match.end(), spans):
             return match.group()
-        found.add(normalize_dimension(match[1] if match[1] is not None else match[2]))
+        if match[1] is not None:
+            found.add(normalize_dimension(match[1]))
+        else:
+            name = _DIMENSION_ALIASES.get(match[2].strip().casefold())
+            if not name:
+                return match.group()
+            found.add(name)
         return ""
 
-    body = _DIMENSION_MARKER.sub(strip_marker, first).strip()
+    body = _DIMENSION_MARKER.sub(strip_marker, first[start:]).strip()
+    if found and first[start:].startswith("维度"):
+        body = body.removeprefix("|").strip()
+    body = (first[:start] + body).strip()
     if len(found) > 1:
         raise ValidationError("同一便签不能标记多个不同维度")
     return body, next(iter(found), None)
@@ -524,12 +537,14 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
         non_fence_cont.append(cont_lines[ci])
         ci += 1
     scan_text = "\n".join((first_content, *non_fence_cont))
-    first_content, dimension = _extract_dimension(first_content, _find_inline_code_spans(scan_text))
-    code_spans = _find_inline_code_spans("\n".join((first_content, *non_fence_cont)))
+    code_spans = _find_inline_code_spans(scan_text)
 
     disposition: DispositionStatus = "open"
     tracked_ref, has_wontfix, has_resolved_tag, has_bare_tracked, semantic_first = _extract_inline_markers(
         first_content, code_spans
+    )
+    semantic_first, dimension = _extract_dimension(
+        semantic_first, _find_inline_code_spans("\n".join((semantic_first, *non_fence_cont)))
     )
     inline_warning: str | None = None
 
@@ -1098,13 +1113,16 @@ def add_retro_note(
     norm_text = _normalize_bare_refs_in_add_text(raw_text, default_repo=default_repo)
 
     eff_date = (date_str or datetime.now().strftime("%Y-%m-%d")).strip()
-    item_lines = _format_add_note_lines(norm_text, eff_date=eff_date, norm_issue=norm_issue)
     if dimension is not None:
         dimension = normalize_dimension(dimension)
-        head, inline = _extract_dimension(item_lines[0], _find_inline_code_spans("\n".join(item_lines)))
+        first, sep, tail = norm_text.partition("\n")
+        head, inline = _extract_dimension(first, _find_inline_code_spans(norm_text))
         if inline and inline != dimension:
             raise ValidationError("--dimension 与行内维度标记冲突")
-        item_lines = (f"{head} [维度: {dimension}]", *item_lines[1:])
+        norm_text = head + sep + tail
+    item_lines = _format_add_note_lines(norm_text, eff_date=eff_date, norm_issue=norm_issue)
+    if dimension is not None:
+        item_lines = (f"{item_lines[0]} [维度: {dimension}]", *item_lines[1:])
     item_text = "\n".join(item_lines)
     reparsed_blocks = parse_retro_notes_text(item_text + "\n")
     if len(reparsed_blocks) != 1 or not isinstance(reparsed_blocks[0], ParsedNote):
