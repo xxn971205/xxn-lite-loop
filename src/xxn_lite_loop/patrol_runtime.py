@@ -20,10 +20,12 @@ from .engine import (
     all_unstopped_briefs,
     fold_issue,
     is_mainline_confirm_valid,
+    issue_lifecycle,
     is_retro_on,
     loop_next,
     mainline_targets_drifted,
 )
+from .repo_scope import RepoScope
 from .engine.state import _extract_comment_human_body, resolve_brief_repos
 from .forge import ForgeError
 from .pr_hydration import hydrate_issue_prs
@@ -691,6 +693,9 @@ def _collect_time_based_reminders_and_handoff(
     scope: str,
     has_active_findings_or_suspects: bool,
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
+    selection: RepoScope = RepoScope(),
+    issue_filter: str | None = None,
+    incomplete_repos: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], bool | None, list[dict[str, Any]]]:
     """Compute 15m bell reminders, 24h user-wait reminders, and global `patrol_should_stop` + partner handoff."""
     next_out = loop_next(
@@ -698,6 +703,9 @@ def _collect_time_based_reminders_and_handoff(
         config,
         host_sessions=host_sessions,
         inflight_by_issue=inflight_by_issue,
+        scope=selection,
+        issue_filter=issue_filter,
+        incomplete_repos=incomplete_repos,
     )
     bell_sec = int(thresholds["bell_reminder_minutes"]) * 60
     user_wait_sec = int(thresholds["user_wait_reminder_hours"]) * 3600
@@ -757,6 +765,9 @@ def _collect_time_based_reminders_and_handoff(
             continue
         wref = str(w.get("ref") or "")
         local_wref = _local_key_for_ref(iref, wref)
+        if (issue_lifecycle(folded) == "未开工/已停" and not folded.takeover_pending
+                and local_wref == (folded.run or folded.intake or {}).get("key")):
+            continue
         if quiet_mainline_wait_eligible and local_wref.startswith("confirm:ask:合并主分支:"):
             conf_rec = folded.by_key.get(local_wref)
             if is_mainline_confirm_valid(folded, conf_rec) and _is_healthy_mainline(iref, folded):
@@ -787,6 +798,7 @@ def _collect_time_based_reminders_and_handoff(
     user_waits_all: list[dict[str, Any]] = []
     for iref in sorted(folded_by_ref.keys()):
         folded = folded_by_ref[iref]
+        paused = folded.run is not None and folded.run.get("state") == "off"
         for ask in folded.active_unanswered_asks:
             ask_key = str(ask.get("key") or "")
             if not ask_key:
@@ -798,7 +810,7 @@ def _collect_time_based_reminders_and_handoff(
             elapsed_hours = _finite_hours(elapsed)
 
             u_rkey = f"user-wait:{iref}:{fq_key}"
-            if elapsed >= user_wait_sec:
+            if not paused and elapsed >= user_wait_sec:
                 if _elapsed_seconds_since(prev_waits.get(u_rkey), now_dt=now_dt) >= user_wait_sec:
                     reminders.append(
                         {
@@ -813,7 +825,7 @@ def _collect_time_based_reminders_and_handoff(
                         }
                     )
                     new_reminded_waits[u_rkey] = now_str
-            elif elapsed >= bell_sec:
+            elif not paused and elapsed >= bell_sec:
                 ask_is_quiet_mainline = (
                     quiet_mainline_wait_eligible
                     and ask_key.startswith("ask:合并主分支:")
@@ -859,7 +871,7 @@ def _collect_time_based_reminders_and_handoff(
                 }
             )
 
-    if scope != "global":
+    if scope not in {"global", "repo", "group"}:
         return reminders, new_reminded_bells, new_reminded_waits, None, []
 
     should_stop = (not bool(next_out.get("patrol_needed"))) and (not has_active_findings_or_suspects)

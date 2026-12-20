@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .config_schema import normalize_repo_groups
 from .forge_factory import (
     _dedupe_slugs_ci,
     _normalize_host_key,
@@ -203,6 +204,8 @@ def _merge_loop_config(
         else:
             entry["allow_no_ci"] = False
     merged["repos_config"] = repos_cfg
+    if "groups" in merged:
+        merged["groups"] = normalize_repo_groups(merged)
 
     merged_targets = resolve_repo_targets(merged, default_forge=merged_forge)
     after = bind_repo_owners(merged_targets, configured_main_owner(merged, next(iter(merged_targets.values()))))

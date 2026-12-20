@@ -117,6 +117,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_portable_protocol": 0.233,
     "test_forge_contract": 0.231,
     "test_pr_hydration_receipt_ruling": 0.217,
+    "test_repo_scope_and_patrol_isolation": 0.3,
     "test_patrol_v3": 0.189,
     "test_drill_identity_scope": 0.167,
     "test_follow_media_v32": 0.159,

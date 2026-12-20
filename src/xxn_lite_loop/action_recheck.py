@@ -245,6 +245,8 @@ def collect_eval_inputs_with_faults(
     ignore_corrupt_log: bool = False,
     prefetched_issue: tuple[dict[str, Any], set[int]] | None = None,
     readonly_skip_merged_prs: bool = False,
+    target_repos: tuple[str, ...] = (),
+    quota_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None, set[str]]:
     """Read-only collection of hydrated issues, trusted in-flight info, H6 host sessions, and faulted repos."""
     owner = config["owner"]
@@ -289,13 +291,16 @@ def collect_eval_inputs_with_faults(
 
     if issue_ref and not has_session_limit:
         _append_target_issue()
-    elif issue_ref and has_session_limit:
-        canon_target = canonicalize_issue_ref(issue_ref)
+    elif has_session_limit and (issue_ref or target_repos):
+        canon_target = canonicalize_issue_ref(issue_ref) if issue_ref else None
         repos = list(dict.fromkeys(config.get("repos", [])))
+        if quota_only and not issue_ref:
+            repos = [r for r in repos if r not in target_repos]
 
         def _list_repo(repo_slug: str) -> tuple[bool, Any]:
             try:
-                return True, list(forge.list_loop_issues([repo_slug], owner, include_ended=False))
+                ended = include_ended and not issue_ref and repo_slug in target_repos
+                return True, list(forge.list_loop_issues([repo_slug], owner, include_ended=ended))
             except ForgeError:
                 return False, str(repo_slug)
 
@@ -308,8 +313,10 @@ def collect_eval_inputs_with_faults(
                 continue
             for raw_i in payload:
                 raw_ref = _issue_ref_of(raw_i)
-                is_target = raw_ref == issue_ref or canonicalize_issue_ref(raw_ref) == canon_target
+                is_target = (canonicalize_issue_ref(raw_ref) == canon_target if issue_ref else repo in target_repos)
                 if is_target:
+                    if quota_only:
+                        continue
                     target_seen = True
                 listed_items.append((str(repo), raw_i, is_target))
 
@@ -319,7 +326,7 @@ def collect_eval_inputs_with_faults(
             if is_target:
                 if prefetched_issue is not None:
                     continue
-                if not _is_target_issue_eligible(raw_i, owner, allow_ended_explicit=allow_ended_explicit):
+                if issue_ref and not _is_target_issue_eligible(raw_i, owner, allow_ended_explicit=allow_ended_explicit):
                     continue
             remote_indices.append(idx)
             remote_tasks.append((repo, raw_i, is_target))
@@ -348,12 +355,12 @@ def collect_eval_inputs_with_faults(
                 issue_pairs.append(value)
             else:
                 incomplete_repos.add(str(value))
-        if not target_seen:
+        if issue_ref and not target_seen and not quota_only:
             _append_target_issue()
     else:
         raw_issues = list(
             forge.list_loop_issues(
-                config.get("repos", []),
+                list(target_repos) or config.get("repos", []),
                 owner,
                 include_ended=include_ended,
             )
@@ -372,7 +379,7 @@ def collect_eval_inputs_with_faults(
             "takeover_pending": is_issue_takeover_pending(iss_item, owner, wl_entries),
         }
 
-    host_sessions = query_host_sessions_for_eval(hstore)
+    host_sessions = None if quota_only else query_host_sessions_for_eval(hstore)
     return issues, inflight_by_issue, host_sessions, incomplete_repos
 
 
