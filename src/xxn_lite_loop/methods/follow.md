@@ -1,7 +1,6 @@
 # 群跟进方法论（全篇为 Loop 硬协议，不可覆盖）
 
 ## 1. 定位、拉取节奏与游标隔离
-
 - 同一需求最多开一个群跟进会话（关联群写在路线 `follow_group` 或开启记录中），不占主线会话名额。
 - 默认在工作日 `09:00-20:00` 按配置间隔（`follow(开始)` 的 `interval_minutes` > 路线 `follow_interval_minutes` > 缺省 15 分钟，范围 1–120）优先通过纯 CLI 预筛 `loop follow poll --issue <仓#号> --quiet-if-empty --save-empty-cursor --json` 拉取群增量消息；无新非机器人消息直接零输出短路，有新消息再交给只读跟进流程研判；只读子代理**绝不回群、绝不写 Git**。
 - **严禁绕过受控命令直接调用 `lark-cli` 等外部命令发群**：`loop guard` 对 Loop 根目录内全角色拦截直接发群命令 `lark-cli im +messages-send` 与 `+messages-reply`，提醒改用受控通道。所有对外群回复须由跟进会话经唯一受控通道 `loop follow send --issue <仓#号> --group <群或别名> --file <回复稿.md> --scenario <...> [--dry-run]` 向已授权绑定群发送 5.6 允许的业务直答或规定兜底话术（发送前自动内联预检，亦可用只读 `loop follow check-reply` 或 `--dry-run` 预览 `reply_sha256`；发送前先向 stderr 输出幂等键，结果未知时 1 小时内可带原 `--idempotency-key` 重试，超时须先核对群消息）。
@@ -12,7 +11,6 @@
 - 收到停跟或收尾信号后立即停止跟进、清理拉取定时，等待调度结束会话并记 `stopped`。
 
 ## 2. 只读排查能力与五不红线
-
 - **五不红线（硬约束）**：**只读、不写代码、不改环境数据、不改计划、不私自承诺**。
 - **诚实双层安全边界**：真实环境与数据安全由工程提供的只读数据库账号、只读从库与只读排查入口保证；`loop guard` 仅作为静态防误撞护栏拦截写文件、变更子命令与显式写动词。
 - **只读代码仓视角**：可查阅需求基线分支与只读 Git 历史（`git status` / `git log` / `git diff` / `git show` / 只读 PR/MR 视图），严禁切分支、提交、修改文件或推送。

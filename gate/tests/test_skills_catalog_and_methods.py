@@ -82,6 +82,24 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
         for skill in ("reframe", "sharpen", "benchmark-checklist"):
             self.assertIn(skill, first)
 
+    def test_planning_fanout_and_scheduler_scope_are_hard_protocol(self) -> None:
+        for name in ("planning.md", "common.md", "scheduler.md"):
+            text = (METHODS_REPO_DIR / name).read_text(encoding="utf-8")
+            hard = text.partition("## 默认内环实践")[0]
+            if name in ("planning.md", "common.md"):
+                with self.subTest(method=name, rule="fanout"):
+                    self.assertIn("阶段 2 跨 `>= 3` 个子系统或预计核验 `>= 15` 个源码文件", hard)
+                    self.assertIn("即使已有阶段 1 台账或复盘交接材料", hard)
+                    self.assertIn("必须先按独立调查域并行扇出只读取证", hard)
+                    self.assertIn("主会话汇总定稿", hard)
+                    self.assertIn("严禁主会话串行通读全仓", hard)
+            if name in ("planning.md", "scheduler.md"):
+                with self.subTest(method=name, rule="scope"):
+                    self.assertIn("纯调度必须原样投递 `loop brief` 标准简报", hard)
+                    self.assertIn("严禁在简报外擅自添加或收窄可改文件白名单", hard)
+                    self.assertIn("路线串行依赖", hard)
+                    self.assertIn("独立工作分支", hard)
+
     def test_independent_retro_first_step(self) -> None:
         from xxn_lite_loop.design_validate import check_no_host_call_table
 
@@ -148,8 +166,8 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             self.assertTrue(path.is_file(), f"Missing {path}")
             text = path.read_text(encoding="utf-8")
             lines = text.splitlines()
+            self.assertLessEqual(len(lines), 45, f"{fname} has {len(lines)} lines")
             if fname == "common.md":
-                self.assertLessEqual(len(lines), 45, f"{fname} has {len(lines)} lines")
                 self.assertIn("非作者", text)
                 self.assertIn("独立实证", text)
                 self.assertIn("高危按需深审", text)
@@ -176,7 +194,6 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("pending_high_priority_commitments", text)
                 self.assertIn("收到，这件事需要负责人确认，确认后在群里回复。", text)
             else:
-                self.assertLessEqual(len(lines), 45, f"{fname} has {len(lines)} lines")
                 if fname == "patrol.md":
                     for anchor in (
                         "有脚本跑脚本",
@@ -205,7 +222,6 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     ):
                         self.assertIn(anchor, text, f"methods/scheduler.md missing required clause: {anchor}")
                 elif fname == "partner.md":
-                    self.assertLessEqual(len(lines), 45, f"{fname} has {len(lines)} lines (must be <= 45)")
                     for anchor in (
                         "先只读预览",
                         "轻触探",
