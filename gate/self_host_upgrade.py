@@ -1309,7 +1309,10 @@ def _check_upgrade_target(
             host.pop("XDG_DATA_HOME", None)
             host.pop("XDG_BIN_HOME", None)
             protected.update((tool_dir(host), tool_dir(host, "--bin")))
-        if all(Path(path).resolve() not in protected for path in (tools, bins)):
+        if host.pop("HOME", None) is not None:
+            protected.update((tool_dir(host), tool_dir(host, "--bin")))
+        targets = (Path(tools).resolve(), Path(bins).resolve())
+        if not any(path.is_relative_to(root) for path in targets for root in protected):
             return
     raise RuntimeError("非默认升级目标须同时隔离 UV_TOOL_DIR 和 UV_TOOL_BIN_DIR，拒绝修改宿主工具目录")
 
