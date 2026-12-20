@@ -164,8 +164,9 @@ def _sanitize_issue_scope(raw: Any) -> str | list[str] | None:
 def clone_session_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     """Shallow-copy a session entry while safely copying nested mutable telemetry containers."""
     out = dict(entry)
-    if isinstance(out.get("active_spans"), list):
-        out["active_spans"] = [dict(s) if isinstance(s, Mapping) else s for s in out["active_spans"]]
+    for key in ("active_spans", "round_usage", "usage_windows"):
+        if isinstance(out.get(key), list):
+            out[key] = [dict(s) if isinstance(s, Mapping) else s for s in out[key]]
     if isinstance(out.get("issue_scope"), list):
         out["issue_scope"] = list(out["issue_scope"])
     return out
@@ -404,6 +405,93 @@ def _resolve_r1_split_dt(
     return split_dt
 
 
+def _snapshot_r1_split(entry: Mapping[str, Any]) -> datetime | None:
+    explicit = parse_iso_dt_tz(entry.get("r1_split_at"))
+    if explicit is not None:
+        return explicit
+    rows = entry.get("round_usage")
+    if not isinstance(rows, list):
+        return None
+    ends, starts = [], []
+    for row in rows:
+        if not isinstance(row, Mapping) or not _is_nonneg_strict_int(row.get("round")) or not row["round"]:
+            return None
+        first = row["round"] == 1
+        field = "end" if first else "start"
+        if field in row:
+            stamp = parse_iso_dt_tz(row[field])
+            if stamp is None:
+                return None
+            (ends if first else starts).append(stamp)
+    if ends and (not starts or max(ends) <= min(starts)):
+        return max(ends)
+    return None
+
+
+def _split_mixed_usage(
+    entry: Mapping[str, Any], split_dt: datetime | None,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Partition one session, accepting only usage backed by a matching session total."""
+    rows = entry.get("round_usage")
+    by_round = isinstance(rows, list) and any(
+        isinstance(row, Mapping) and any(k in row for k in (*TELEMETRY_INT_FIELDS, *TELEMETRY_FLOAT_FIELDS))
+        for row in rows
+    )
+    if not by_round:
+        rows = entry.get("usage_windows")
+    if not isinstance(rows, list):
+        return None
+
+    before, after = [], []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        if by_round:
+            rnd = row.get("round")
+            if not _is_nonneg_strict_int(rnd) or rnd < 1:
+                return None
+            first = rnd == 1
+        else:
+            start = parse_iso_dt_tz(row.get("start"))
+            end = parse_iso_dt_tz(row.get("end"))
+            if split_dt is None or start is None or end is None or end < start or start < split_dt < end:
+                return None
+            first = end <= split_dt
+        (before if first else after).append(row)
+    if not before or not after:
+        return None
+
+    ordered = before + after
+    cut = len(before)
+    left, right = {}, {}
+    for field in TELEMETRY_INT_FIELDS:
+        if field == "tokens":
+            total = extract_session_total_tokens(entry)
+            values = [extract_session_total_tokens(row) for row in ordered]
+        else:
+            total = entry.get(field)
+            values = [row.get(field) for row in ordered]
+        if total is None or all(v is None for v in values):
+            continue
+        if not all(_is_nonneg_strict_int(v) for v in values) or sum(values) != total:
+            return None
+        left[field] = sum(values[:cut])
+        right[field] = total - left[field]
+
+    total_cost = _extract_session_cost_usd(entry)
+    if total_cost is not None:
+        costs = [_extract_session_cost_usd(row) for row in ordered]
+        if any(c is None for c in costs):
+            return None
+        a, b = sum(costs[:cut]), sum(costs[cut:])
+        if abs(a + b - total_cost) > 1e-5 + math.ulp(total_cost):
+            return None
+        smaller = min(a, b, total_cost)
+        larger = total_cost - smaller
+        left["cost_usd"], right["cost_usd"] = (smaller, larger) if a <= b else (larger, smaller)
+    return left, right
+
+
 def _split_intervals_at(
     intervals: Sequence[tuple[datetime, datetime]],
     split_dt: datetime,
@@ -605,6 +693,8 @@ def compute_issue_telemetry(
     effective_entries: list[dict[str, Any]] = []
     rework_entries: list[dict[str, Any]] = []
     mixed_entries: list[dict[str, Any]] = []
+    mixed_effective: list[dict[str, Any]] = []
+    mixed_rework: list[dict[str, Any]] = []
 
     effective_ledger_iv: list[tuple[datetime, datetime]] = []
     rework_ledger_iv: list[tuple[datetime, datetime]] = []
@@ -678,9 +768,13 @@ def compute_issue_telemetry(
                     effective_ledger_iv.append((b_dt, att_end_dt))
             else:
                 mixed_unit_brief_count += 1
+                split_dt = _snapshot_r1_split(sess_entry or {}) or _resolve_r1_split_dt(att, b_dt, att_end_dt)
                 if sess_entry is not None:
                     mixed_entries.append(sess_entry)
-                split_dt = _resolve_r1_split_dt(att, b_dt, att_end_dt)
+                    split = _split_mixed_usage(sess_entry, split_dt)
+                    if split is not None:
+                        mixed_effective.append(split[0])
+                        mixed_rework.append(split[1])
                 effective_span_expected += 1
                 rework_span_expected += 1
                 effective_ledger_expected += 1
@@ -818,16 +912,18 @@ def compute_issue_telemetry(
     else:
         ext_wait_s = 0.0
 
-    has_mixed_cost = mixed_unit_brief_count > 0
+    unsplit = len(mixed_effective) != mixed_unit_brief_count
+    if unsplit:
+        mixed_effective = mixed_rework = mixed_entries
     eff_bucket = _summarize_cost_bucket(
         effective_unit_brief_count + mixed_unit_brief_count,
-        [*effective_entries, *mixed_entries],
-        force_unavailable=has_mixed_cost,
+        [*effective_entries, *mixed_effective],
+        force_unavailable=unsplit,
     )
     rew_bucket = _summarize_cost_bucket(
         rework_unit_brief_count + mixed_unit_brief_count,
-        [*rework_entries, *mixed_entries],
-        force_unavailable=has_mixed_cost,
+        [*rework_entries, *mixed_rework],
+        force_unavailable=unsplit,
     )
     ctrl_bucket = _summarize_cost_bucket(
         len(mgmt_entries),
@@ -927,21 +1023,13 @@ def _derive_unit_cost_bucket(breakdown: Mapping[str, Any]) -> dict[str, Any]:
     if eff_s + rew_s + ctrl_s == tot_s:
         return _combine_disjoint_cost_buckets([eff_b, rew_b])
 
-    unit_sessions = max(0, tot_s - ctrl_s)
-    unit_covered = max(0, int(tot_b.get("covered_sessions", 0)) - int(ctrl_b.get("covered_sessions", 0)))
-    return {
-        "sessions": unit_sessions,
-        "covered_sessions": unit_covered,
-        "child_sessions_count": NOT_PROVIDED,
-        "turns": NOT_PROVIDED,
-        "input_tokens": NOT_PROVIDED,
-        "cache_read_tokens": NOT_PROVIDED,
-        "cache_write_tokens": NOT_PROVIDED,
-        "output_tokens": NOT_PROVIDED,
-        "reasoning_tokens": NOT_PROVIDED,
-        "total_tokens": NOT_PROVIDED,
-        "cost_usd": NOT_PROVIDED,
-    }
+    # Mixed sessions occur in both buckets, but their usage is disjoint when available.
+    unit = _aggregate_cost_bucket([eff_b, rew_b])
+    unit["sessions"] = max(0, tot_s - ctrl_s)
+    unit["covered_sessions"] = max(
+        0, int(tot_b.get("covered_sessions", 0)) - int(ctrl_b.get("covered_sessions", 0))
+    )
+    return unit
 
 
 def aggregate_cost_breakdowns(
