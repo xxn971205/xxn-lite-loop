@@ -113,6 +113,7 @@ class ParsedNote:
     had_open_checkbox: bool = False
     bare_issue_nums: tuple[str, ...] = ()
     dimension: str | None = None
+    dimension_warning: str | None = None
     legacy_note_id: str | None = None
 
 
@@ -512,7 +513,7 @@ def _note_id(key: str, dimension: str | None) -> str:
     return f"n-{hashlib.sha256(identity.encode('utf-8')).hexdigest()[:10]}"
 
 
-def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
+def _parse_single_note(lines: tuple[str, ...], *, preview_line: int | None = None) -> ParsedNote:
     m_bullet = _BULLET_LINE_RE.match(lines[0])
     assert m_bullet is not None
     first_content = m_bullet.group(2).strip()
@@ -543,9 +544,16 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
     tracked_ref, has_wontfix, has_resolved_tag, has_bare_tracked, semantic_first = _extract_inline_markers(
         first_content, code_spans
     )
-    semantic_first, dimension = _extract_dimension(
-        semantic_first, _find_inline_code_spans("\n".join((semantic_first, *non_fence_cont)))
-    )
+    dimension_warning = None
+    try:
+        semantic_first, dimension = _extract_dimension(
+            semantic_first, _find_inline_code_spans("\n".join((semantic_first, *non_fence_cont)))
+        )
+    except ValidationError as exc:
+        if preview_line is None:
+            raise
+        dimension = None
+        dimension_warning = f"第 {preview_line} 行 {exc}，按未分类保留。写入前请修正维度。"
     inline_warning: str | None = None
 
     if tracked_ref is not None:
@@ -630,13 +638,14 @@ def _parse_single_note(lines: tuple[str, ...]) -> ParsedNote:
         disposition=disposition,
         tracked_ref=tracked_ref,
         inline_warning=inline_warning,
+        dimension_warning=dimension_warning,
         dedup_key=dedup_key,
         had_open_checkbox=had_open_checkbox,
         bare_issue_nums=bare_issue_nums,
     )
 
 
-def parse_retro_notes_text(text: str) -> list[_FreeBlock | ParsedNote]:
+def parse_retro_notes_text(text: str, *, preview: bool = False) -> list[_FreeBlock | ParsedNote]:
     """Parse LF-normalized retro-notes Markdown into ordered free blocks and note items."""
     lines = text.split("\n")
     if lines and lines[-1] == "":
@@ -685,6 +694,7 @@ def parse_retro_notes_text(text: str) -> list[_FreeBlock | ParsedNote]:
 
         if not _HRULE_RE.match(line) and _BULLET_LINE_RE.match(line):
             _flush_free()
+            preview_line = i + 1 if preview else None
             item_lines = [line]
             i += 1
             legacy_id = None
@@ -699,14 +709,14 @@ def parse_retro_notes_text(text: str) -> list[_FreeBlock | ParsedNote]:
                     if fence_end is None:
                         break
                     if legacy_id is None:
-                        legacy_id = _parse_single_note(tuple(item_lines)).note_id
+                        legacy_id = _parse_single_note(tuple(item_lines), preview_line=preview_line).note_id
                 if fence_end is not None:
                     item_lines.extend(lines[i : fence_end + 1])
                     i = fence_end + 1
                     continue
                 item_lines.append(lines[i])
                 i += 1
-            blocks.append(replace(_parse_single_note(tuple(item_lines)), legacy_note_id=legacy_id))
+            blocks.append(replace(_parse_single_note(tuple(item_lines), preview_line=preview_line), legacy_note_id=legacy_id))
             continue
 
         free_buf.append(line)
@@ -870,11 +880,12 @@ def _plan_transform(
     lf_text: str,
     *,
     needs_encoding_norm: bool,
+    preview: bool = False,
     cli_dispositions: dict[str, _CliDisposition],
     issue_filter: list[str],
     default_repo: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    blocks = parse_retro_notes_text(lf_text)
+    blocks = parse_retro_notes_text(lf_text, preview=preview)
     all_notes = [b for b in blocks if isinstance(b, ParsedNote)]
 
     dimensions: dict[str, str] = {}
@@ -917,6 +928,8 @@ def _plan_transform(
     for idx, block in enumerate(blocks):
         if not isinstance(block, ParsedNote):
             continue
+        if block.dimension_warning:
+            warning_entries.append((block.issue_refs, block.bare_issue_nums, block.dimension_warning))
         cli_disp = cli_dispositions.get(block.note_id)
         if cli_disp is not None:
             removed_indices.add(idx)
@@ -962,7 +975,7 @@ def _plan_transform(
 
     merged_renders: dict[str, tuple[tuple[str, ...], str | None, list[str], tuple[str, ...]]] = {}
     for key, group in open_groups.items():
-        if len(group) > 1:
+        if len(group) > 1 and not any(note.dimension_warning for note in group):
             best_date, merged_refs, merged_bare = _collect_group_metadata(group)
             candidate = _try_render_merged_note(group, best_date=best_date, merged_refs=merged_refs)
             if candidate is not None:
@@ -1152,6 +1165,7 @@ def add_retro_note(
             if not live_exists or not live_lf_text:
                 new_text = item_text + "\n"
             else:
+                parse_retro_notes_text(live_lf_text)
                 prefix = live_lf_text if live_lf_text.endswith("\n") else (live_lf_text + "\n")
                 new_text = prefix + item_text + "\n"
             atomic_write_text(target_path, new_text, newline="\n")
@@ -1251,6 +1265,7 @@ def process_retro_notes(
 
     rendered_text, summary = _plan_transform(
         lf_text,
+        preview=not apply and not cli_dispositions,
         needs_encoding_norm=needs_encoding_norm,
         cli_dispositions=cli_dispositions,
         issue_filter=norm_issues,

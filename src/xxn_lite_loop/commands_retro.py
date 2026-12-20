@@ -635,7 +635,12 @@ def _format_notes_text(payload: dict[str, Any]) -> str:
         return f"复盘笔记已追加：{payload['path']}\n  - {added.get('id', '')}{refs}: {added.get('text', '')}"
     if not payload.get("exists"):
         return f"复盘笔记不存在：{payload['path']}（未执行写入）"
-    mode_lbl = "已落盘" if payload.get("written") else ("预览（有变更，加 --apply 落盘）" if payload.get("changed") else "无变更")
+    if payload.get("written"):
+        mode_lbl = "已落盘"
+    elif payload.get("changed"):
+        mode_lbl = "预览（有变更，请先检查告警）" if payload.get("warnings") else "预览（有变更，加 --apply 落盘）"
+    else:
+        mode_lbl = "无变更"
     lines = [
         f"复盘笔记{mode_lbl}：{payload['path']}",
         (
