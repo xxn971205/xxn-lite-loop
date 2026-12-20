@@ -2,13 +2,43 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any, Literal
 
 from .config_schema import normalize_repo_groups
 from .schema import ValidationError
 from .session_context import classify_path_context
+
+
+@dataclass(frozen=True)
+class QuotaBucket:
+    kind: Literal["group", "repo"]
+    key: str
+    label: str = field(compare=False)
+
+    @property
+    def display_name(self) -> str:
+        return f"工程组 {self.label}" if self.kind == "group" else f"单仓 {self.label}"
+
+
+def resolve_quota_buckets(repos: Iterable[str], config: Mapping[str, Any]) -> tuple[QuotaBucket, ...]:
+    by_repo: dict[str, list[QuotaBucket]] = {}
+    for name, members in normalize_repo_groups(config).items():
+        bucket = QuotaBucket("group", name.casefold(), name)
+        for member in members:
+            by_repo.setdefault(member.casefold(), []).append(bucket)
+
+    registered = {r.strip().casefold(): r.strip() for r in config.get("repos", [])}
+    buckets = []
+    for repo in repos:
+        slug = repo.strip()
+        key = slug.casefold()
+        if key in by_repo:
+            buckets.extend(by_repo[key])
+        else:
+            buckets.append(QuotaBucket("repo", key, registered.get(key, slug)))
+    return tuple(dict.fromkeys(buckets))
 
 
 @dataclass(frozen=True)

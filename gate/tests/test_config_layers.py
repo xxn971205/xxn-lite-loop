@@ -61,6 +61,7 @@ from xxn_lite_loop.design_validate import ValidationError, check_no_host_call_ta
 from xxn_lite_loop.doctor import format_doctor_text, run_doctor  # noqa: E402
 from xxn_lite_loop.forge_factory import build_cli_runtime  # noqa: E402
 from xxn_lite_loop.guard import evaluate_guard_command  # noqa: E402
+from xxn_lite_loop.repo_scope import resolve_quota_buckets  # noqa: E402
 from xxn_lite_loop.schema import parse_comment_record, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge, now_iso  # noqa: E402
 
@@ -82,6 +83,107 @@ _FORBIDDEN_BRAND_TOKENS_B64: tuple[str, ...] = (
 
 def _all_tools_ok(name: str) -> str | None:
     return f"/usr/bin/{name}"
+
+
+class TestGroupConcurrency(unittest.TestCase):
+    def test_personal_limits_and_runtime_projection(self) -> None:
+        self.assertEqual(ConcurrencyPreferences(4, 2).to_dict(), {
+            "max_mainline_sessions": 4, "max_follow_sessions": 2, "max_group_mainline_sessions": None,
+        })
+        with tempfile.TemporaryDirectory() as tmp:
+            for limits, total, group in (
+                ({}, None, None),
+                ({"max_mainline_sessions": None, "max_group_mainline_sessions": None}, None, None),
+                ({"max_mainline_sessions": 4}, 4, None),
+                ({"max_group_mainline_sessions": 2}, None, 2),
+                ({"max_mainline_sessions": 2, "max_group_mainline_sessions": 2}, 2, 2),
+                ({"max_mainline_sessions": 5, "max_group_mainline_sessions": 2}, 5, 2),
+            ):
+                with self.subTest(limits=limits):
+                    Path(tmp, "preferences.yaml").write_text(
+                        f"concurrency: {json.dumps(limits)}\n", encoding="utf-8",
+                    )
+                    config = {"max_group_mainline_sessions": None}
+                    result = hydrate_runtime_config(config, config_explicit=False, env={"XXN_LOOP_HOME": tmp})
+                    self.assertEqual(result.effective.concurrency, ConcurrencyPreferences(total, None, group))
+                    self.assertEqual(config.get("max_mainline_sessions"), total)
+                    self.assertEqual(config["max_group_mainline_sessions"], group)
+
+    def test_invalid_limits_rejected_by_schema_and_check(self) -> None:
+        field = "max_group_mainline_sessions"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": tmp}, clear=True):
+            for limits in (
+                *({field: value} for value in (True, False, 0, -1, 1.5, "2", [1], {})),
+                {"max_mainline_sessions": 2, field: 3},
+                {"max_group_sessions": 1},
+            ):
+                with self.subTest(limits=limits):
+                    with self.assertRaises(ValidationError):
+                        validate_preferences_mapping({"concurrency": limits})
+                    Path(tmp, "preferences.yaml").write_text(
+                        f"concurrency: {json.dumps(limits)}\n", encoding="utf-8",
+                    )
+                    with redirect_stdout(io.StringIO()) as out:
+                        self.assertEqual(loop_mod.main(["config", "check", "--json"]), 1)
+                    errors = json.loads(out.getvalue())["config_errors"]
+                    self.assertIn(field if field in limits else "max_group_sessions", str(errors))
+
+    def test_group_limit_is_personal_yaml_only(self) -> None:
+        yaml = "concurrency:\n  max_group_mainline_sessions: 1\n"
+        with self.assertRaisesRegex(ValidationError, "concurrency"):
+            parse_preferences_yaml(yaml, scope="repo")
+        with self.assertRaisesRegex(ValidationError, "max_group_mainline_sessions"):
+            hydrate_runtime_config({"max_group_mainline_sessions": 2}, config_explicit=True)
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": tmp}, clear=True):
+            repo = Path(tmp, "repo")
+            (repo / ".xxn-loop").mkdir(parents=True)
+            (repo / ".xxn-loop" / "preferences.yaml").write_text(yaml, encoding="utf-8")
+            cfg = Path(tmp, ".loop-config.json")
+            cfg.write_text('{"max_group_mainline_sessions": 1}', encoding="utf-8")
+            with redirect_stdout(io.StringIO()) as out:
+                args = ["--config", str(cfg), "config", "check", "--repo-dir", str(repo), "--json"]
+                self.assertEqual(loop_mod.main(args), 1)
+            errors = json.loads(out.getvalue())["config_errors"]
+            self.assertTrue(any("max_group_mainline_sessions" in e for e in errors))
+            self.assertTrue(any("concurrency" in e for e in errors))
+
+    def test_show_check_and_help_expose_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": tmp}):
+            Path(tmp, "preferences.yaml").write_text(
+                "concurrency:\n  max_mainline_sessions: 4\n  max_group_mainline_sessions: 2\n", encoding="utf-8",
+            )
+            expected = {"max_mainline_sessions": 4, "max_follow_sessions": None, "max_group_mainline_sessions": 2}
+            for action in ("show", "check"):
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(loop_mod.main(["config", action, "--json"]), 0)
+                self.assertEqual(json.loads(out.getvalue())["effective"]["concurrency"], expected)
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(loop_mod.main(["config", action]), 0)
+                self.assertIn('"max_group_mainline_sessions": 2', out.getvalue())
+            store = Path(tmp, "store.json")
+            FakeForge(store).save()
+            cfg = Path(tmp, "config.json")
+            cfg.write_text(json.dumps({"owner": "alice", "repos": ["org/api"]}), encoding="utf-8")
+            args = ["--store", str(store), "--config", str(cfg)]
+            with redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(loop_mod.main([*args, "help", "--topic", "config", "--json"]), 0)
+            self.assertEqual(json.loads(out.getvalue())["config_summary"]["effective_summary"]["concurrency"], expected)
+
+    def test_shared_and_ungrouped_quota_buckets(self) -> None:
+        config = {
+            "repos": ["Org/Shared", "Org/Api", "Org/Solo"],
+            "groups": {"Zulu": ["org/shared", "ORG/API"], "Alpha": ["ORG/SHARED"]},
+        }
+        buckets = resolve_quota_buckets(
+            ["ORG/shared", "org/api", "org/solo", "Org/Solo", " Ext/Web ", "ext/web"], config,
+        )
+        self.assertEqual([(b.kind, b.key, b.display_name) for b in buckets], [
+            ("group", "zulu", "工程组 Zulu"), ("group", "alpha", "工程组 Alpha"),
+            ("repo", "org/solo", "单仓 Org/Solo"), ("repo", "ext/web", "单仓 Ext/Web"),
+        ])
+        external, = resolve_quota_buckets(["EXT/WEB"], {})
+        self.assertIn(external, set(buckets))
+        self.assertEqual(resolve_quota_buckets([], config), ())
 
 
 class TestConfigSchemaValidation(unittest.TestCase):

@@ -140,6 +140,8 @@ from .actions import (
     _ensure_running_sessions_in_waiting,
     _apply_i8_mainline_gate,
     parse_session_limit,
+    parse_concurrency_limits,
+    has_any_session_limit,
     _open_action_readiness,
 )
 from .mainline import (
@@ -156,6 +158,7 @@ from .fold import (
     _fold_clean_records,
     evaluate_void_chain,
     fold_issue,
+    resolve_issue_participating_repos,
     has_stop_trigger_before_delivery,
     running_session_stop_reason,
 )
@@ -310,6 +313,8 @@ __all__ = [
     "_ensure_running_sessions_in_waiting",
     "_apply_i8_mainline_gate",
     "parse_session_limit",
+    "parse_concurrency_limits",
+    "has_any_session_limit",
     "_open_action_readiness",
     "_handover_trigger",
     "_evaluate_standalone_ruling_outcome",
@@ -319,6 +324,7 @@ __all__ = [
     "has_stop_trigger_before_delivery",
     "evaluate_void_chain",
     "fold_issue",
+    "resolve_issue_participating_repos",
     "_fold_clean_records",
     "evaluate_all_issues",
     "evaluate_issue",

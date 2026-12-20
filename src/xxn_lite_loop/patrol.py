@@ -24,6 +24,7 @@ from .engine import (
     all_running_briefs,
     all_unstopped_briefs,
     fold_issue,
+    has_any_session_limit,
     is_merge_unit,
     issue_lifecycle,
     running_session_stop_reason,
@@ -593,7 +594,7 @@ def _cmd_patrol_scan(
     quota_issues: list[dict[str, Any]] = []
     quota_inflight: dict[str, dict[str, Any]] = {}
     incomplete_repos: set[str] = set()
-    if selection.repos and (config.get("max_mainline_sessions") or config.get("max_follow_sessions")):
+    if (selection.repos or args.issue) and has_any_session_limit(config):
         quota_issues, quota_inflight, _, incomplete_repos = collect_eval_inputs_with_faults(
             forge, config, issue_ref=args.issue, target_repos=selection.repos, quota_only=True,
             write_log=wl_store,

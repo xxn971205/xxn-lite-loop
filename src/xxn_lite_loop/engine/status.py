@@ -11,7 +11,7 @@ from ..paths import FIX_BATCH_RE, is_fix_batch_unit
 from ..telemetry_metrics import compute_issue_telemetry
 from .actions import _unit_task_and_done_when
 from .evaluate import evaluate_all_issues
-from .fold import _claim_participating_repos_from_context
+from .fold import resolve_issue_participating_repos
 from .policies import (
     _completion_basis_info,
     _host_contradictions_for_issue,
@@ -46,7 +46,6 @@ from .state import (
     is_retro_on,
     is_session_running,
     is_session_unstopped,
-    resolve_brief_repos,
 )
 
 STATUS_SCHEMA_VERSION = 1
@@ -387,6 +386,11 @@ def _select_current_unit_id(
     return None
 
 
+def _is_quota_wait(wait: dict[str, Any]) -> bool:
+    why = wait.get("why") or ""
+    return why == "等名额" or why.startswith("等名额（")
+
+
 def _compute_unit_status(
     folded: FoldedIssue,
     lifecycle: str,
@@ -400,7 +404,7 @@ def _compute_unit_status(
     has_user_wait = any(w.get("on") == "用户" and w.get("unit") == unit_id for w in waiting)
     has_ask_action = any(a.get("type") == "记待您确认并敲搭档" and a.get("unit") == unit_id for a in actions)
     has_open_or_queue = any(a.get("type") == "开会话" and a.get("unit") == unit_id for a in actions) or any(
-        w.get("why") == "等名额" and w.get("unit") == unit_id for w in waiting
+        _is_quota_wait(w) and w.get("unit") == unit_id for w in waiting
     )
     has_partner_wait = any(w.get("on") == "搭档" and w.get("unit") == unit_id for w in waiting)
 
@@ -569,20 +573,10 @@ def build_issue_status(
                 }
             )
 
-    participating = _claim_participating_repos_from_context(
-        folded.issue, ref, {}, folded.plan, folded.intake
-    )
     active_sessions: list[dict[str, Any]] = []
     for u_id, att in all_unstopped_briefs(folded):
         assert att.brief is not None
         bkey = str(att.brief["key"])
-        plan_at_brief = folded.plan_effective_at(folded.record_index.get(bkey, att.first_idx))
-        brief = att.brief
-        if isinstance(brief.get("workdir"), list):
-            brief = {**brief, "workdir": None}
-        participating.update(_claim_participating_repos_from_context(
-            folded.issue, ref, brief, plan_at_brief, folded.intake
-        ))
         fq_bkey = format_fq_key(ref, bkey)
         if is_inflight_delivered(folded, u_id, att):
             git_state = "inflight_delivered"
@@ -734,7 +728,7 @@ def build_issue_status(
 
     return {
         "issue": ref,
-        "repos": list(dict.fromkeys([*resolve_brief_repos(folded), *sorted(participating)])),
+        "repos": resolve_issue_participating_repos(folded),
         "repo": str(folded.issue["repo"]),
         "number": int(folded.issue["number"]),
         "title": str(folded.issue.get("title") or ""),
