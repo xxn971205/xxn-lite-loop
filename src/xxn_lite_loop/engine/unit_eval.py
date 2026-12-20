@@ -421,6 +421,8 @@ def _evaluate_unit(
                     waiting=waiting,
                 )
                 return actions, waiting
+            if paused:
+                return actions, waiting
             return _evaluate_standalone_ruling_outcome(folded, unit_id, att_ru, in_retro=in_retro)
 
     # B12: Done

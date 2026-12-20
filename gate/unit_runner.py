@@ -39,7 +39,7 @@ DEFAULT_BUCKET_TIMEOUT_SECONDS = 600.0
 
 # Scheduling hints for wall-clock microbenchmark modules that must execute in an
 # exclusive serial tail bucket after all parallel worker buckets have exited.
-SERIAL_MODULES: tuple[str, ...] = ("test_hooks_fastpath_bench",)
+SERIAL_MODULES: tuple[str, ...] = ("test_control_plane_read_perf_and_retry", "test_hooks_fastpath_bench")
 
 # Measured local seconds. Unregistered files still run with the median weight.
 MODULE_WEIGHT_SECONDS: dict[str, float] = {
@@ -56,10 +56,11 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_self_host_upgrade": 4.234,
     "test_scenario_budget_guard": 5.289,
     "test_command_split_and_commit_stages": 5.105,
-    "test_control_plane_read_perf_and_retry": 4.991,
     "test_brief_protocol_decoupling": 4.723,
     "test_pr_create": 4.657,
     "test_unit_runner": 4.473,
+    "test_worktree_gc": 2.406,
+    "test_stop_snapshot_and_paused_closure": 1.340,
     "test_follow_v3": 2.398,
     "test_d4_ade_reconcile_and_stop_release": 3.870,
     "test_retro_redact_and_apply": 3.783,
@@ -117,6 +118,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_portable_protocol": 0.233,
     "test_forge_contract": 0.231,
     "test_pr_hydration_receipt_ruling": 0.217,
+    "test_repo_scope_and_patrol_isolation": 0.3,
     "test_patrol_v3": 0.189,
     "test_drill_identity_scope": 0.167,
     "test_follow_media_v32": 0.159,
@@ -492,6 +494,7 @@ def build_worker_env(
 
     env["HOME"] = str(bucket_home)
     env["USERPROFILE"] = str(bucket_home)
+    env["XXN_LOOP_HOME"] = str(bucket_home / ".xxn-loop")
     env["TMPDIR"] = str(bucket_tmp)
     env["TEMP"] = str(bucket_tmp)
     env["TMP"] = str(bucket_tmp)

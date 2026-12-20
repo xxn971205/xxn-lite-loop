@@ -7,6 +7,7 @@ import json
 import os
 from typing import Any
 
+from .repo_scope import resolve_repo_scope
 from .action_recheck import collect_eval_inputs_with_faults, query_trusted_host_snapshot
 from .commit_errors import format_takeover_recovery_guidance
 from .engine import current_stage_obj, fold_issue, issue_lifecycle, loop_next, loop_status
@@ -658,6 +659,7 @@ def cmd_status(
     host_store: Any | None = None,
 ) -> int:
     owner = config["owner"]
+    scope = resolve_repo_scope(args, config)
     as_json = bool(getattr(args, "json", False))
     include_ended = bool(getattr(args, "include_ended", False))
     wl_store = _resolve_write_log(write_log, forge=forge)
@@ -678,6 +680,7 @@ def cmd_status(
                 issue_ref=args.issue,
                 include_ended=include_ended,
                 allow_ended_explicit=True,
+                target_repos=scope.repos,
                 write_log=wl_store,
                 write_log_entries=wl_entries,
                 host_store=eff_host_store,
@@ -693,6 +696,7 @@ def cmd_status(
                 inflight_by_issue=inflight_by_issue,
                 include_ended=include_ended,
                 incomplete_repos=incomplete_repos,
+                scope=scope,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
@@ -702,7 +706,7 @@ def cmd_status(
             visible = is_owned_loop_issue(iss, owner) if include_ended else issue_visible_to_owner(iss, owner)
             issues = [iss] if visible else []
         else:
-            issues = forge.list_loop_issues(config.get("repos", []), owner, include_ended=include_ended)
+            issues = forge.list_loop_issues(list(scope.repos) or config.get("repos", []), owner, include_ended=include_ended)
         folded_pairs = run_readonly_bounded(
             issues,
             lambda iss: (
@@ -758,6 +762,7 @@ def cmd_next(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
+    scope = resolve_repo_scope(args, config)
     with readonly_etag_cache_scope():
         issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
             forge,
@@ -765,6 +770,7 @@ def cmd_next(
             issue_ref=args.issue,
             include_ended=False,
             allow_ended_explicit=False,
+            target_repos=scope.repos,
             write_log=write_log,
             host_store=host_store,
             ignore_corrupt_log=False,
@@ -774,6 +780,7 @@ def cmd_next(
         issues,
         config,
         issue_filter=args.issue,
+        scope=scope,
         host_sessions=host_sessions,
         inflight_by_issue=inflight_by_issue,
         incomplete_repos=incomplete_repos,

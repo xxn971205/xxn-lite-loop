@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -480,7 +481,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
             (
                 "incomplete_repos",
                 0,
-                json.dumps({**_idle_status_payload(), "incomplete_repos": ["owner/repo"]}),
+                json.dumps({**_idle_status_payload(), "incomplete_repos": ["xxn971205/xxn-lite-loop"]}),
             ),
             (
                 "total_issues_nonzero",
@@ -524,6 +525,19 @@ class TestSelfHostUpgrade(unittest.TestCase):
             ),
             ("missing_summary", 0, json.dumps({"issues": []})),
         ]
+
+        local = "xxn971205/xxn-lite-loop"
+        for name, issue in (
+            ("local", {"issue": f"{local}#1", "repos": [local]}),
+            ("not_joined", {"issue": "owner/repo#1", "repos": ["owner/repo", local]}),
+            ("old_unknown", {"issue": "owner/repo#1"}),
+            ("paused_running", {"issue": f"{local}#1", "lifecycle": "未开工/已停", "active_sessions": [{}]}),
+        ):
+            item = {"lifecycle": "在跑", "active_sessions": [], **issue}
+            cases.append((name, 0, json.dumps({
+                "summary": {"total_issues": 1, "active_session_count": len(item["active_sessions"])},
+                "issues": [item],
+            })))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -569,20 +583,21 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 json.dumps(
                     {
                         "v": 1,
-                        "issue_ref": "owner/repo#189",
-                        "fq_claim_id": "owner/repo#189:claim:3.4#1:1",
+                        "issue_ref": "xxn971205/xxn-lite-loop#189",
+                        "fq_claim_id": "xxn971205/xxn-lite-loop#189:claim:3.4#1:1",
                         "released_at": None,
                     }
                 ),
             ),
             (
                 "released_at_blank",
-                json.dumps({"v": 1, "issue_ref": "owner/repo#189", "released_at": "   "}),
+                json.dumps({"v": 1, "issue_ref": "xxn971205/xxn-lite-loop#189", "released_at": "   "}),
             ),
             (
                 "released_at_missing",
-                json.dumps({"v": 1, "issue_ref": "owner/repo#189"}),
+                json.dumps({"v": 1, "issue_ref": "xxn971205/xxn-lite-loop#189"}),
             ),
+            ("local_join", json.dumps({"repo": "xxn971205/xxn-lite-loop", "issue_ref": "owner/repo#189"})),
             ("corrupt_json", "{corrupt"),
             ("non_dict_json", "[1, 2, 3]"),
         ]
@@ -650,6 +665,18 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            (claims_dir / "other.json").write_text(
+                json.dumps({"repo": "owner/repo", "issue_ref": "owner/repo#1", "released_at": None}),
+                encoding="utf-8",
+            )
+            status = {
+                "summary": {"total_issues": 2, "active_session_count": 1},
+                "incomplete_repos": ["other/repo"],
+                "issues": [
+                    {"issue": "owner/repo#1", "lifecycle": "未开工/已停", "active_sessions": []},
+                    {"issue": "owner/repo#2", "repos": ["owner/repo"], "lifecycle": "在跑", "active_sessions": [{}]},
+                ],
+            }
             history_path = shu.resolve_history_path(loop_home)
             shu.append_upgrade_history(
                 history_path,
@@ -679,7 +706,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
                     "--loop-home",
                     str(loop_home),
                 ],
-                runner=_make_status_runner(returncode=0),
+                runner=_make_status_runner(stdout=json.dumps(status)),
                 install_fn=_fake_install,
                 now_fn=lambda: "2026-12-17T04:40:00+08:00",
             )
@@ -806,6 +833,50 @@ class TestSelfHostUpgrade(unittest.TestCase):
             fake_win_exe.write_bytes(b"MZ\x90\x00" + f"#!{fake_win_py}\r\n".encode("utf-8") + b"PK\x05\x06")
             self.assertEqual(shu._parse_windows_embedded_python(fake_win_exe), fake_win_py)
 
+    def test_upgrade_refuses_custom_paths_without_both_isolated_uv_dirs(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        repo, _, _ = self._copy_fixture_repo(root)
+        fake_loop = root / "loop"
+        fake_loop.touch()
+        status = _make_status_runner(stdout=json.dumps({
+            "summary": {"total_issues": 1, "active_session_count": 1},
+            "issues": [{"issue": "other/app#1", "repos": ["other/app"], "active_sessions": ["s"]}],
+        }))
+        uv = str(root / "uv")
+        calls = []
+
+        def runner(cmd, **kwargs):
+            if cmd[0] != uv:
+                return status(cmd, **kwargs)
+            if cmd[1:3] == ["tool", "dir"]:
+                name = "bin" if "--bin" in cmd else "tools"
+                home = Path(kwargs["env"].get("HOME", root / "host"))
+                return subprocess.CompletedProcess(cmd, 0, str(home / name), "")
+            calls.append(cmd[1:3])
+            return subprocess.CompletedProcess(cmd, 1, "", "unexpected uv invocation")
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("UV_TOOL_", "XDG_"))}
+        env["HOME"] = str(root / "host")
+        for overrides in (
+            {"HOME": str(root / "fake-home"), "UV_TOOL_DIR": str(root / "host/tools"),
+             "UV_TOOL_BIN_DIR": str(root / "host/bin")},
+            {"UV_TOOL_DIR": str(root / "host/tools/sub"), "UV_TOOL_BIN_DIR": str(root / "bin")},
+            {}, {"UV_TOOL_DIR": str(root / "tools")}, {"UV_TOOL_BIN_DIR": str(root / "bin")},
+            {"UV_TOOL_DIR": str(root / "host/tools"), "UV_TOOL_BIN_DIR": str(root / "bin")},
+            {"UV_TOOL_DIR": str(root / "tools"), "UV_TOOL_BIN_DIR": str(root / "host/bin")},
+        ):
+            with self.subTest(overrides=overrides):
+                calls.clear()
+                rc, out, _ = _run_main_captured(
+                    ["upgrade", "--repo-root", str(repo), "--loop-bin", str(fake_loop),
+                     "--loop-home", str(root / "home"), "--package-dir", str(root), "--json"],
+                    env=env | overrides, which_fn=lambda _: uv, runner=runner,
+                )
+                self.assertEqual(calls, [])
+                self.assertEqual(rc, 1)
+                self.assertIn("UV_TOOL_DIR", json.loads(out)["error"])
+                self.assertFalse(shu.resolve_history_path(root / "home").exists())
+
     def test_reinstall_from_commit_uses_clean_git_archive_not_dirty_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -817,28 +888,50 @@ class TestSelfHostUpgrade(unittest.TestCase):
             observed_archive_cli: list[bytes] = []
             observed_has_git: list[bool] = []
             observed_has_skill: list[bool] = []
-            real_run = subprocess.run
+            installed = []
+            entry = "xxn_lite_loop.cli:main"
 
             def _capture_runner(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[object]:
-                if len(cmd) >= 6 and cmd[1:5] == ["tool", "install", "--force", "--reinstall"]:
-                    src_dir = Path(cmd[5])
-                    observed_archive_cli.append((src_dir / "src" / "xxn_lite_loop" / "cli.py").read_bytes())
-                    observed_has_git.append((src_dir / ".git").exists())
-                    observed_has_skill.append((src_dir / "SKILL.md").is_file())
+                if cmd[0] != "fixture-uv":
+                    return subprocess.run(cmd, *args, **kwargs)
+                self.assertIn("--offline", cmd)
+                if cmd[1:3] == ["tool", "install"]:
+                    installed.append(Path(cmd[-1]).name)
                     return subprocess.CompletedProcess(cmd, 0, "installed", "")
-                return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+                self.assertEqual(cmd[1], "build")
+                src_dir = Path(cmd[-1])
+                cli = (src_dir / "src" / "xxn_lite_loop" / "cli.py").read_bytes()
+                observed_archive_cli.append(cli)
+                observed_has_git.append((src_dir / ".git").exists())
+                observed_has_skill.append((src_dir / "SKILL.md").is_file())
+                if entry is None:
+                    return subprocess.CompletedProcess(cmd, 1, "", "build failed")
+                wheel = Path(cmd[cmd.index("--out-dir") + 1]) / "xxn_lite_loop-4.0.0-py3-none-any.whl"
+                with zipfile.ZipFile(wheel, "w") as archive:
+                    archive.writestr("xxn_lite_loop/__init__.py", "")
+                    archive.writestr("xxn_lite_loop/cli.py", cli)
+                    info = "xxn_lite_loop-4.0.0.dist-info"
+                    archive.writestr(f"{info}/METADATA", "Name: xxn-lite-loop\nVersion: 4.0.0\n")
+                    if entry:
+                        archive.writestr(f"{info}/entry_points.txt", f"[console_scripts]\nloop = {entry}\n")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
 
-            shu.reinstall_from_commit(
-                repo,
-                sha2,
-                which_fn=lambda name: "/usr/bin/uv" if name == "uv" else None,
-                runner=_capture_runner,
-            )
+            def reinstall():
+                shu.reinstall_from_commit(repo, sha2, which_fn=lambda _: "fixture-uv", runner=_capture_runner)
+
+            reinstall()
+            self.assertEqual(installed, ["xxn_lite_loop-4.0.0-py3-none-any.whl"])
             self.assertEqual(observed_archive_cli, [b'def main() -> int:\n    return 0  # v2\n'])
             self.assertEqual(observed_has_git, [False])
             self.assertEqual(observed_has_skill, [True])
             self.assertEqual((repo / "src" / "xxn_lite_loop" / "cli.py").read_bytes(), b"# DIRTY WORKTREE\n")
             self.assertTrue((repo / "UNTRACKED.txt").is_file())
+
+            installed.clear()
+            for entry in (None, "", "xxn_lite_loop.cli:missing"):
+                with self.subTest(entry=entry), self.assertRaises(RuntimeError):
+                    reinstall()
+                self.assertEqual(installed, [])
 
     def test_upgrade_blocks_fail_closed_when_claims_dir_unreadable(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

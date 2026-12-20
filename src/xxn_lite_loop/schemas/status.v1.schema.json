@@ -9,6 +9,7 @@
     "schema_version",
     "owner",
     "filter",
+    "incomplete_repos",
     "summary",
     "issues"
   ],
@@ -20,6 +21,7 @@
     "owner": {
       "type": "string"
     },
+    "incomplete_repos": {"$ref": "#/$defs/RepoList"},
     "filter": {
       "type": "object",
       "additionalProperties": false,
@@ -31,6 +33,8 @@
         "issue": {
           "type": ["string", "null"]
         },
+        "repos": {"$ref": "#/$defs/RepoList"},
+        "group": {"type": "string"},
         "include_ended": {
           "type": "boolean"
         }
@@ -47,6 +51,7 @@
     }
   },
   "$defs": {
+    "RepoList": {"type": "array", "items": {"type": "string"}},
     "NonNegativeInt": {
       "type": "integer",
       "minimum": 0
@@ -386,6 +391,7 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "incomplete_repos",
         "total_issues",
         "by_lifecycle",
         "blocked_issues",
@@ -396,6 +402,7 @@
         "patrol_needed"
       ],
       "properties": {
+        "incomplete_repos": {"$ref": "#/$defs/RepoList"},
         "total_issues": {
           "$ref": "#/$defs/NonNegativeInt"
         },
@@ -1171,6 +1178,7 @@
       "additionalProperties": false,
       "required": [
         "issue",
+        "repos",
         "repo",
         "number",
         "title",
@@ -1197,6 +1205,7 @@
         "duration_breakdown"
       ],
       "properties": {
+        "repos": {"$ref": "#/$defs/RepoList"},
         "issue": {
           "type": "string"
         },

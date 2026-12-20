@@ -177,6 +177,7 @@ class TestPatrolIntervalAndWakeup(unittest.TestCase):
         for stamp in (None, "invalid", "9999-12-31T23:59:59-12:00", "2026-01-01T10:30:00Z"):
             record = {"key": "ask:设计:2#1", "at": stamp}
             folded = SimpleNamespace(ref=ref, records=[record], by_key={"pending": record},
+                                     issue={}, run={"state": "on"}, close=None, takeover_pending=False,
                                      unit_attempts={}, active_unanswered_asks=[record])
             brief = SimpleNamespace(brief={"at": stamp, "key": "brief:2#1"}, attempt=1)
             with mock.patch.object(runtime, "all_running_briefs", return_value=[("2", brief)]):

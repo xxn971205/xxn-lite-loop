@@ -6,10 +6,12 @@ from collections.abc import Collection
 from typing import Any
 
 from ..forge import HostSessionSnapshot, format_fq_key
+from ..repo_scope import RepoScope
 from ..paths import FIX_BATCH_RE, is_fix_batch_unit
 from ..telemetry_metrics import compute_issue_telemetry
 from .actions import _unit_task_and_done_when
 from .evaluate import evaluate_all_issues
+from .fold import _claim_participating_repos_from_context
 from .policies import (
     _completion_basis_info,
     _host_contradictions_for_issue,
@@ -44,6 +46,7 @@ from .state import (
     is_retro_on,
     is_session_running,
     is_session_unstopped,
+    resolve_brief_repos,
 )
 
 STATUS_SCHEMA_VERSION = 1
@@ -566,10 +569,20 @@ def build_issue_status(
                 }
             )
 
+    participating = _claim_participating_repos_from_context(
+        folded.issue, ref, {}, folded.plan, folded.intake
+    )
     active_sessions: list[dict[str, Any]] = []
     for u_id, att in all_unstopped_briefs(folded):
         assert att.brief is not None
         bkey = str(att.brief["key"])
+        plan_at_brief = folded.plan_effective_at(folded.record_index.get(bkey, att.first_idx))
+        brief = att.brief
+        if isinstance(brief.get("workdir"), list):
+            brief = {**brief, "workdir": None}
+        participating.update(_claim_participating_repos_from_context(
+            folded.issue, ref, brief, plan_at_brief, folded.intake
+        ))
         fq_bkey = format_fq_key(ref, bkey)
         if is_inflight_delivered(folded, u_id, att):
             git_state = "inflight_delivered"
@@ -721,6 +734,7 @@ def build_issue_status(
 
     return {
         "issue": ref,
+        "repos": list(dict.fromkeys([*resolve_brief_repos(folded), *sorted(participating)])),
         "repo": str(folded.issue["repo"]),
         "number": int(folded.issue["number"]),
         "title": str(folded.issue.get("title") or ""),
@@ -763,6 +777,7 @@ def loop_status(
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     include_ended: bool = False,
     incomplete_repos: Collection[str] | None = None,
+    scope: RepoScope = RepoScope(),
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> Schema v1 JSON status output."""
     eff_sessions = (
@@ -782,6 +797,7 @@ def loop_status(
         ref
         for ref in ordered_refs
         if (issue_filter is None or ref == issue_filter)
+        and scope.contains(ref)
         and folded_map[ref].intake is not None
         and (include_ended or issue_filter is not None or lc_map[ref] != "已结束")
     ]
@@ -831,8 +847,12 @@ def loop_status(
         "filter": {
             "issue": issue_filter,
             "include_ended": bool(include_ended),
+            **({"repos": list(scope.repos)} if scope.repos and not scope.group else {}),
+            **({"group": scope.group} if scope.group else {}),
         },
+        "incomplete_repos": sorted(incomplete_repos or ()),
         "summary": {
+            "incomplete_repos": sorted(incomplete_repos or ()),
             "total_issues": len(issue_items),
             "by_lifecycle": by_lifecycle,
             "blocked_issues": sum(1 for it in issue_items if it["blocked"]),

@@ -32,6 +32,7 @@ else:
     import fcntl
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SELF_REPO = "xxn971205/xxn-lite-loop"
 DEFAULT_REF = "main"
 HISTORY_REL_PATH = Path("state") / "cli-upgrade-history.jsonl"
 HISTORY_LOCK_NAME = ".cli-upgrade-history.lock"
@@ -884,6 +885,17 @@ def _is_non_bool_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _valid_repo(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[^/\s#]+(?:/[^/\s#]+)+", value) is not None
+
+
+def _valid_issue(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    repo, _, number = value.partition("#")
+    return _valid_repo(repo) and number.isdecimal()
+
+
 def check_status_window(
     loop_exe: Path,
     *,
@@ -926,48 +938,42 @@ def check_status_window(
     if not isinstance(payload, dict):
         return False, ("loop status --json 顶层结果不是 JSON 对象",)
 
-    reasons: list[str] = []
-    if "incomplete_repos" in payload and payload["incomplete_repos"] is not None:
-        inc = payload["incomplete_repos"]
-        if not isinstance(inc, list):
-            reasons.append("loop status --json 中 incomplete_repos 字段类型非法")
-        elif inc:
-            reasons.append(f"存在未完成查询的仓库 incomplete_repos={inc}")
-
     summary = payload.get("summary")
-    if not isinstance(summary, dict):
-        reasons.append("loop status --json 缺少合法 summary 对象")
-    else:
-        if "incomplete_repos" in summary and summary["incomplete_repos"] is not None:
-            inc_sum = summary["incomplete_repos"]
-            if not isinstance(inc_sum, list):
-                reasons.append("loop status --json 中 summary.incomplete_repos 字段类型非法")
-            elif inc_sum:
-                reasons.append(f"存在未完成查询的仓库 summary.incomplete_repos={inc_sum}")
-
-        total_issues = summary.get("total_issues")
-        if not _is_non_bool_int(total_issues):
-            reasons.append(f"summary.total_issues 缺失或类型非法: {total_issues!r}")
-        elif total_issues != 0:
-            reasons.append(f"存在活跃在途需求: summary.total_issues={total_issues}")
-
-        active_sessions = summary.get("active_session_count")
-        if not _is_non_bool_int(active_sessions):
-            reasons.append(f"summary.active_session_count 缺失或类型非法: {active_sessions!r}")
-        elif active_sessions != 0:
-            reasons.append(f"存在活跃在途会话: summary.active_session_count={active_sessions}")
-
     issues = payload.get("issues")
-    if not isinstance(issues, list):
-        reasons.append("loop status --json 缺少合法 issues 列表")
-    elif issues:
-        issue_refs = [
-            str(item.get("issue"))
-            for item in issues
-            if isinstance(item, dict) and item.get("issue")
-        ]
-        suffix = f" ({', '.join(issue_refs)})" if issue_refs else ""
-        reasons.append(f"issues 列表非空，共有 {len(issues)} 条在途需求{suffix}")
+    if not isinstance(summary, dict) or not isinstance(issues, list):
+        return False, ("loop status --json 缺少合法 summary 或 issues",)
+    reasons: list[str] = []
+    for section in (payload, summary):
+        incomplete = section.get("incomplete_repos", [])
+        if not isinstance(incomplete, list) or not all(_valid_repo(r) for r in incomplete):
+            return False, ("loop status --json 中 incomplete_repos 字段类型非法",)
+        if SELF_REPO in {r.casefold() for r in incomplete}:
+            return False, (f"本仓未完成查询 incomplete_repos={incomplete}",)
+
+    session_count = 0
+    for item in issues:
+        if not isinstance(item, dict) or not _valid_issue(item.get("issue")):
+            return False, ("loop status --json 包含无法识别的需求",)
+        ref = item["issue"]
+        sessions = item.get("active_sessions", [])
+        if not isinstance(sessions, list):
+            return False, (f"{ref} 的 active_sessions 非法",)
+        session_count += len(sessions)
+        paused = item.get("lifecycle") == "未开工/已停"
+        if paused and not sessions:
+            continue
+        repos = item.get("repos")
+        if ref.partition("#")[0].casefold() == SELF_REPO:
+            reasons.append(f"本仓存在在途需求或未停会话：{ref}")
+        elif not isinstance(repos, list) or not repos or not all(_valid_repo(r) for r in repos):
+            reasons.append(f"{ref} 缺少有效参与仓列表，无法排除本仓参与")
+        elif SELF_REPO in {r.casefold() for r in repos}:
+            reasons.append(f"本仓参与的需求或会话尚未结束：{ref}")
+
+    for key, expected in (("total_issues", len(issues)), ("active_session_count", session_count)):
+        count = summary.get(key)
+        if not _is_non_bool_int(count) or count != expected:
+            reasons.append(f"summary.{key} 与需求明细不符：{count!r}，预期 {expected}")
 
     return not reasons, tuple(reasons)
 
@@ -1024,6 +1030,17 @@ def check_claims_window(
             continue
 
         issue_ref = payload.get("issue_ref") if isinstance(payload.get("issue_ref"), str) else None
+        repo = payload.get("repo")
+        if ((repo is not None and not _valid_repo(repo))
+                or ("issue_ref" in payload and not _valid_issue(issue_ref))
+                or not (repo or issue_ref)
+                or (released_at is not None and not isinstance(released_at, str))):
+            reason = f"认领文件归属或释放状态损坏: {claim_path}"
+            corrupt.append(ClaimFinding(path=str(claim_path), kind="corrupt", reason=reason))
+            reasons.append(reason)
+            continue
+        if SELF_REPO not in {(repo or "").casefold(), (issue_ref or "").partition("#")[0].casefold()}:
+            continue
         claim_id = (
             payload.get("fq_claim_id")
             if isinstance(payload.get("fq_claim_id"), str)
@@ -1244,6 +1261,77 @@ def _extract_tar_archive(archive_bytes: bytes, dest_dir: Path) -> None:
             tf.extractall(path=dest_dir)
 
 
+def _check_upgrade_target(
+    repo_root: Path,
+    loop_exe: Path,
+    loop_home: Path,
+    package_dir: str | None,
+    *,
+    env: Mapping[str, str],
+    which_fn: Callable[[str], str | None] | None,
+    runner: Callable[..., Any],
+) -> None:
+    uv = which_fn("uv") if which_fn else _default_which("uv", env)
+    if not uv:
+        raise FileNotFoundError("未找到 uv 可执行文件，无法确认工具目录")
+
+    def tool_dir(settings: Mapping[str, str], *flags: str) -> Path:
+        proc = runner(
+            [uv, "tool", "dir", *flags], env=dict(settings), capture_output=True,
+            text=True, encoding="utf-8", check=False,
+        )
+        if proc.returncode or not Path(proc.stdout.strip()).is_absolute():
+            raise RuntimeError("无法确认 uv 工具目录，已中止升级")
+        return Path(proc.stdout.strip()).resolve()
+
+    host = dict(env)
+    tools = host.pop("UV_TOOL_DIR", "")
+    bins = host.pop("UV_TOOL_BIN_DIR", "")
+    host_tools = tool_dir(host)
+    host_bin = tool_dir(host, "--bin")
+    launcher = "loop.exe" if os.name == "nt" else "loop"
+    if (
+        not tools
+        and not bins
+        and repo_root.resolve() == REPO_ROOT
+        and loop_home.resolve() == resolve_loop_home(env=env).resolve()
+        and loop_exe.resolve() == (host_bin / launcher).resolve()
+        and package_dir
+        and _is_same_or_subpath(Path(package_dir), host_tools / "xxn-lite-loop")
+    ):
+        _, installed = resolve_installed_package_dir(loop_exe, env=env, which_fn=which_fn, runner=runner)
+        if installed == Path(package_dir):
+            return
+
+    if Path(tools).is_absolute() and Path(bins).is_absolute():
+        protected = {host_tools, host_bin}
+        if "XDG_DATA_HOME" in host or "XDG_BIN_HOME" in host:
+            host.pop("XDG_DATA_HOME", None)
+            host.pop("XDG_BIN_HOME", None)
+            protected.update((tool_dir(host), tool_dir(host, "--bin")))
+        if host.pop("HOME", None) is not None:
+            protected.update((tool_dir(host), tool_dir(host, "--bin")))
+        targets = (Path(tools).resolve(), Path(bins).resolve())
+        if not any(path.is_relative_to(root) for path in targets for root in protected):
+            return
+    raise RuntimeError("非默认升级目标须同时隔离 UV_TOOL_DIR 和 UV_TOOL_BIN_DIR，拒绝修改宿主工具目录")
+
+
+_WHEEL_PROBE = """
+import sys
+from importlib.metadata import distributions
+
+sys.path.insert(0, sys.argv[1])
+dist, = distributions(path=[sys.argv[1]])
+entries = dist.entry_points.select(group="console_scripts", name="loop")
+if dist.name != "xxn-lite-loop" or len(entries) != 1:
+    raise SystemExit("wheel 必须是 xxn-lite-loop 且包含唯一的 loop 命令")
+entry, = entries
+if entry.value != "xxn_lite_loop.cli:main" or not callable(entry.load()):
+    raise SystemExit("无效的 xxn-lite-loop 或 loop 入口")
+"""
+
+
 def reinstall_from_commit(
     repo_root: Path,
     commit_sha: str,
@@ -1271,17 +1359,27 @@ def reinstall_from_commit(
         install_env = dict(env_map)
         install_env["PYTHONUTF8"] = "1"
         install_env["PYTHONIOENCODING"] = "utf-8"
-        proc = exec_fn(
-            [uv_bin, "tool", "install", "--force", "--reinstall", str(src_dir)],
-            env=install_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
+        output = Path(tmp_dir) / "wheels"
+        output.mkdir()
+
+        def run_step(cmd: list[str], action: str) -> None:
+            proc = exec_fn(
+                cmd, env=install_env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+                raise RuntimeError(f"{action}失败: {detail}")
+
+        run_step(
+            [uv_bin, "build", "--offline", "--wheel", "--out-dir", str(output), str(src_dir)],
+            "离线构建 wheel",
         )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            raise RuntimeError(f"uv tool install 重装失败: {detail}")
+        wheels = list(output.glob("*.whl"))
+        if len(wheels) != 1:
+            raise RuntimeError("离线构建未产出唯一 wheel，已中止升级")
+        wheel = str(wheels[0])
+        run_step([sys.executable, "-I", "-S", "-c", _WHEEL_PROBE, wheel], "wheel 的 loop 入口校验")
+        run_step([uv_bin, "tool", "install", "--offline", "--force", "--reinstall", wheel], "uv tool install 重装")
 
 
 def run_upgrade(
@@ -1430,7 +1528,12 @@ def run_upgrade(
         if install_fn is not None:
             install_fn(repo_root, main_sha)
         else:
-            reinstall_from_commit(repo_root, main_sha, env=env, which_fn=which_fn, runner=runner)
+            install_env = dict(os.environ if env is None else env)
+            _check_upgrade_target(
+                repo_root, loop_exe, resolved_home, before_status.package_dir,
+                env=install_env, which_fn=which_fn, runner=runner or subprocess.run,
+            )
+            reinstall_from_commit(repo_root, main_sha, env=install_env, which_fn=which_fn, runner=runner)
     except (FileNotFoundError, OSError, RuntimeError) as exc:
         return UpgradeReport(
             ok=False,

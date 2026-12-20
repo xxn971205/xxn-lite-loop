@@ -16,6 +16,7 @@ from .config_schema import (
     _discover_repo_dir_from_cwd,
     _norm_path,
     reject_legacy_json_preferences,
+    normalize_repo_groups,
     validate_repos_config_flags,
     validate_loop_home_layout,
     validate_preferences_for_doctor,
@@ -204,6 +205,7 @@ def run_doctor(
                     "path": str(active_cfg_path),
                     "owner": cfg.get("owner"),
                     "repos": cfg.get("repos", []),
+                    **({"groups": normalize_repo_groups(cfg)} if "groups" in cfg else {}),
                 }
             )
         except Exception as exc:

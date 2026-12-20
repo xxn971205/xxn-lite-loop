@@ -120,6 +120,31 @@ class TestTE2TailPatrolHelpContract(unittest.TestCase):
 
 
 class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
+    def test_te8_nonstandard_dimensions_read_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path = root / "retro-notes.md"
+            original = "- [维度: 自定义] 甲\n- 乙 [维度: 工程] [维度: 流程]\n- 丙 [维度: 工程]\n"
+            path.write_text(original, encoding="utf-8")
+
+            def run(*args):
+                return _run_loop_inproc(["retro", "notes", "--file", str(path), *args],
+                                        cwd=root, env=_base_env(root / "home"))
+
+            rc, out, err = run("--json")
+            self.assertEqual(rc, 0, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["open_count"], 3)
+            self.assertEqual(len(payload["warnings"]), 2)
+            self.assertEqual([n["dimension"] for n in payload["open_notes"]], [None, None, "工程/引擎"])
+            rc, out, err = run()
+            self.assertEqual(rc, 0, err)
+            for warning in payload["warnings"]:
+                self.assertIn(warning, out)
+            for args in (("--add", "新条目"), ("--add", "[维度: 自定义] 丁"), ("--apply",), ("--dimension", "非法")):
+                self.assertEqual(run(*args)[0], 1, args)
+            self.assertEqual(path.read_text(encoding="utf-8"), original)
+
     def test_pipe_dimension_with_dispositions_and_free_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "notes.md"

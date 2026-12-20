@@ -165,7 +165,9 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     )
     p_rcpt.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
     p_rcpt.add_argument("--file", required=True, help="回执 Markdown 文件路径（YAML frontmatter + 正文）")
-    p_rcpt.add_argument("--design-file", dest="design_file")
+    p_rcpt.add_argument(
+        "--design-file", help="阶段 1、2 随回执附设计时优先传文件，避免 YAML 多行缩进错误",
+    )
     p_rcpt.add_argument("--max-chars", dest="max_chars", type=int)
     p_rcpt.add_argument("--detail-link", dest="detail_link")
     p_rcpt.add_argument("--companion-out", dest="companion_out")
@@ -244,7 +246,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_pat.add_argument("--obs-id", dest="obs_id")
     p_pat.add_argument("--observed-at", dest="observed_at")
     p_pat.add_argument("--evidence")
-    p_pat.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    p_pat.add_argument("--json", action="store_true", help="以 JSON 输出巡检结果")
 
     p_reask = _add_sub(sub, "reask")
     p_reask.add_argument("--ask", required=True, help="Fully-qualified ask key <repo>#<num>:ask:入口:... or ask:合并主分支:...")
@@ -366,6 +368,12 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_nx = _add_sub(sub, "next")
     p_nx.add_argument("--issue")
     p_nx.add_argument("--json", action="store_true")
+
+    for command in (p_st, p_nx, p_pat):
+        selection = command.add_mutually_exclusive_group()
+        selection.add_argument("--repo", dest="scope_repos", action="append", metavar="OWNER/REPO",
+                               help="仅处理指定仓库，可重复或用逗号分隔，. 表示当前仓库")
+        selection.add_argument("--group", help="仅处理 .loop-config.json 中已登记的工程组")
 
     p_gd = _add_sub(
         sub,

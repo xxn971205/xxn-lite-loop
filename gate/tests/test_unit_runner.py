@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -16,8 +17,38 @@ from unittest import mock
 
 from gate import unit_runner
 
+BENCHMARK_MODULES = ("test_control_plane_read_perf_and_retry", "test_hooks_fastpath_bench")
+
 
 class TestUnitJobsAndBucketPlanning(unittest.TestCase):
+    def test_te9_direct_unittest_isolates_inherited_home(self):
+        if marker := os.environ.get("GATE_HOME_PROBE"):
+            from xxn_lite_loop.paths import active_loop_home
+
+            home = Path(os.environ["HOME"])
+            self.assertEqual(home, Path(os.environ["USERPROFILE"]))
+            target = Path(active_loop_home())
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "probe").touch()
+            self.assertEqual(Path(os.environ["XXN_LOOP_HOME"]), home / ".xxn-loop")
+            self.assertEqual(target.resolve(), (home / ".xxn-loop").resolve())
+            Path(marker).write_text(str(home), encoding="utf-8")
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "marker"
+            env = dict(os.environ, HOME=tmp, USERPROFILE=tmp, XXN_LOOP_HOME=str(root / "real"),
+                       GATE_HOME_PROBE=str(marker))
+            proc = subprocess.run(
+                [sys.executable, "-m", "unittest", "gate/tests/test_unit_runner.py",
+                 "-k", "test_te9_direct_unittest_isolates_inherited_home"],
+                cwd=unit_runner.REPO_ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(list(root.iterdir()), [marker])
+            self.assertFalse(Path(marker.read_text(encoding="utf-8")).exists())
+
     def test_resolve_unit_jobs_precedence_and_defaults(self) -> None:
         self.assertEqual(unit_runner.resolve_unit_jobs(1, env={"LOOP_UNIT_JOBS": "4"}, cpu_count=16), 1)
         self.assertEqual(unit_runner.resolve_unit_jobs(4, env={"LOOP_UNIT_JOBS": "bad"}, cpu_count=1), 4)
@@ -39,7 +70,7 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
     def test_platform_weights_cover_all_parallel_modules(self) -> None:
         serial = set(unit_runner.SERIAL_MODULES)
         modules = set(unit_runner.discover_test_modules())
-        self.assertEqual(serial, {"test_hooks_fastpath_bench"})
+        self.assertEqual(serial, set(BENCHMARK_MODULES))
         self.assertTrue(serial <= modules)
         for win in (True, False):
             with mock.patch("shutil.which", return_value=None):
@@ -172,7 +203,7 @@ class TestWorkerEnvIsolation(unittest.TestCase):
             self.assertEqual(worker_env["TMPDIR"], str(bucket_root / "tmp"))
             self.assertEqual(worker_env["TEMP"], str(bucket_root / "tmp"))
             self.assertEqual(worker_env["TMP"], str(bucket_root / "tmp"))
-            self.assertNotIn("XXN_LOOP_HOME", worker_env)
+            self.assertEqual(worker_env["XXN_LOOP_HOME"], str(bucket_root / "home" / ".xxn-loop"))
             self.assertNotIn("XXN_LOOP_HOST_SESSIONS", worker_env)
             self.assertNotIn("LOOP_FORGE", worker_env)
 
@@ -477,7 +508,6 @@ class Pending(unittest.TestCase):
             self.assertFalse(late_marker.exists(), "timed-out grandchild survived reaping and wrote late marker")
 
     def test_serial_tail_phase_zero_overlap_isolation_and_global_count_closure(self) -> None:
-        self.assertIn("test_hooks_fastpath_bench", unit_runner.SERIAL_MODULES)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tests_dir = root / "tests"
@@ -505,31 +535,28 @@ class Pending(unittest.TestCase):
 
             for mod in ("test_par_0", "test_par_1", "test_par_2"):
                 self._write_module(tests_dir, mod, _make_timed_module(mod, 0.15))
-            for mod in ("test_ser_a", "test_ser_b"):
+            for mod in BENCHMARK_MODULES:
                 self._write_module(tests_dir, mod, _make_timed_module(mod, 0.05))
-
-            serial_spec = ("test_ser_a", "test_ser_b", "test_unmatched_serial")
 
             out_par = io.StringIO()
             s_par = unit_runner.run_unit_suite(
                 jobs=3,
                 tests_dir=tests_dir,
                 cold_spawn=True,
-                serial_modules=serial_spec,
                 replay_logs=False,
                 stream=out_par,
             )
             self.assertTrue(s_par.passed, s_par.integrity_errors)
             self.assertEqual(len(s_par.buckets), 4)
             self.assertEqual(s_par.buckets[3].bucket_index, 3)
-            self.assertEqual(s_par.buckets[3].modules, ("test_ser_a", "test_ser_b"))
+            self.assertEqual(s_par.buckets[3].modules, BENCHMARK_MODULES)
             self.assertIn("mode=parallel(3 buckets + 1 serial)", out_par.getvalue())
             self.assertEqual(len(s_par.discovered), 5)
             self.assertEqual(Counter(s_par.discovered), Counter(s_par.started))
             self.assertEqual(Counter(s_par.started), Counter(s_par.stopped))
 
             par_traces = [json.loads((trace_dir / f"test_par_{i}.json").read_text(encoding="utf-8")) for i in range(3)]
-            ser_traces = [json.loads((trace_dir / f"test_ser_{s}.json").read_text(encoding="utf-8")) for s in ("a", "b")]
+            ser_traces = [json.loads((trace_dir / f"{mod}.json").read_text(encoding="utf-8")) for mod in BENCHMARK_MODULES]
 
             max_par_end = max(t["end_ns"] for t in par_traces)
             min_ser_start = min(t["start_ns"] for t in ser_traces)
@@ -549,7 +576,6 @@ class Pending(unittest.TestCase):
                 jobs=1,
                 tests_dir=tests_dir,
                 cold_spawn=True,
-                serial_modules=serial_spec,
                 replay_logs=False,
                 stream=out_s1,
             )

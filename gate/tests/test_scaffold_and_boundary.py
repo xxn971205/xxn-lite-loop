@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -822,6 +823,25 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
                 for key, name in job_names.items()
             ]
             self.assertEqual(len(rendered_names), len(set(rendered_names)), f"duplicate job name in tier={tier}: {rendered_names}")
+
+    def test_te9_packaging_covers_installer_dependencies_and_asset_locators(self):
+        jobs = self._extract_job_blocks((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+        script = self._extract_step_run(jobs["changes"], "Detect tier, engine, and packaging changes")
+        _, packaging = re.findall(r"grep -Eq '([^']+)'", script)
+        package = REPO_ROOT / "src/xxn_lite_loop"
+        required = {"installer.py", "__init__.py"}
+        for path in package.rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Name) and node.id == "__file__":
+                    required.add(path.relative_to(package).as_posix())
+                if path.name == "installer.py" and isinstance(node, ast.ImportFrom) and node.level == 1:
+                    if node.module:
+                        required.add(node.module.replace(".", "/") + ".py")
+                    else:
+                        required.update(a.name + ".py" for a in node.names if (package / (a.name + ".py")).is_file())
+        missing = sorted(name for name in required if not re.search(packaging, "src/xxn_lite_loop/" + name))
+        self.assertEqual(missing, [])
 
     def test_ci_detect_path_classification_and_truth_table_behavior(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")

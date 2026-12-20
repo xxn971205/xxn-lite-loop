@@ -71,7 +71,7 @@ VALID_DESIGN_MD = """# D4 收尾适配测试
 """
 
 
-class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
+class SessionFixture:
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
@@ -196,6 +196,8 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
         path = root / "sessions.json"
         return fq, key, marker, path
 
+
+class TestD4AdeReconcileAndStopRelease(SessionFixture, unittest.TestCase):
     def test_stop_uses_latest_trigger_not_brief(self):
         records = {
             "brief": {"at": "2026-12-18T12:00:00Z"},
@@ -339,11 +341,11 @@ class TestD4AdeReconcileAndStopRelease(unittest.TestCase):
                 with (
                     mock.patch.object(commands_session, "cmd_stop", stop),
                     mock.patch.object(commands_session, "_STOP_RECHECK_SECONDS", 0.0),
-                    mock.patch("subprocess.run") as external,
+                    mock.patch("subprocess.run", wraps=subprocess.run) as external,
                 ):
                     rc, out, err = self._run_cli(["stop", "--action", key], cwd=sched,
                                                 extra_env={"XXN_LOOP_PATROL_PRESCREEN_CMD": "unused-prescreen"})
-                external.assert_not_called()
+                self.assertTrue(all(call.args[0][0] == "git" for call in external.call_args_list))
                 self.assertEqual(rc, 3 if state == "untrusted" else 0, err)
                 self.assertEqual(calls, [fq, fq])
                 result = json.loads(out)

@@ -8,6 +8,7 @@ from typing import Any
 
 from ..body_hash import issue_body_matches_hash, issue_body_sha256
 from ..schema import CorruptedRecord, is_fix_batch_unit
+from ..repo_scope import RepoScope
 from ..forge import format_fq_key, issue_assignees
 
 from .state import (
@@ -998,6 +999,7 @@ def loop_next(
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     *,
     incomplete_repos: Collection[str] | None = None,
+    scope: RepoScope = RepoScope(),
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> 5.2 JSON output (with R5-R10 concurrency limits)."""
     ordered_refs, folded_map, lc_map, eval_actions, eval_waiting = evaluate_all_issues(
@@ -1008,7 +1010,7 @@ def loop_next(
         incomplete_repos=incomplete_repos,
     )
 
-    target_refs = [ref for ref in ordered_refs if issue_filter is None or ref == issue_filter]
+    target_refs = [ref for ref in ordered_refs if (issue_filter is None or ref == issue_filter) and scope.contains(ref)]
 
     actions: list[dict[str, Any]] = []
     waiting: list[dict[str, Any]] = []

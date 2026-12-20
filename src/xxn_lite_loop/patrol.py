@@ -11,7 +11,8 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from .action_recheck import _untrusted_void_cids_if_logged
+from .action_recheck import _untrusted_void_cids_if_logged, collect_eval_inputs_with_faults
+from .repo_scope import RepoScope, resolve_repo_scope
 from .config_layers import resolve_patrol_grace_seconds_map
 from .engine import (
     BRIEF_KEY_RE,
@@ -24,6 +25,7 @@ from .engine import (
     all_unstopped_briefs,
     fold_issue,
     is_merge_unit,
+    issue_lifecycle,
     running_session_stop_reason,
 )
 from .file_locks import atomic_write_json, file_lock
@@ -45,7 +47,7 @@ from .patrol_runtime import (
     _patrol_thresholds,
     _takeover_fingerprint_matches,
 )
-from .pr_hydration import hydrate_issue_prs
+from .pr_hydration import _resolve_hydration_fold, hydrate_issue_prs
 from .reconcile import commit_pending_duplicates, reconcile_issue_with_state
 from .remote_path_guard import sanitize_local_machine_paths, sanitize_local_paths_in_value
 from .schema import ValidationError, parse_comment_record
@@ -215,6 +217,24 @@ def _capture_host_snapshot_for_patrol(
     raw_err = getattr(snap, "error", None)
     err_text = str(raw_err).strip() if isinstance(raw_err, str) and raw_err.strip() else None
     return snap, None, err_text, updated_at
+
+
+def _snapshot_precedes_session(folded: FoldedIssue, brief: Mapping[str, Any], updated_at: str | None) -> bool:
+    updated = _parse_iso_dt(updated_at)
+    started = _parse_iso_dt(brief.get("at"))
+    toggled = _parse_iso_dt(folded.run.get("at")) if folded.run else started
+    return updated is None or started is None or toggled is None or updated < max(started, toggled)
+
+
+def _needs_host_refresh(folded: FoldedIssue, sessions: Mapping[str, Any], updated_at: str | None) -> bool:
+    paused = issue_lifecycle(folded) == "未开工/已停"
+    for _, att in all_unstopped_briefs(folded):
+        assert att.brief is not None
+        if _snapshot_precedes_session(folded, att.brief, updated_at):
+            return True
+        if paused and sessions.get(f"{folded.ref}:{att.brief['key']}", {}).get("state") == "running":
+            return True
+    return False
 
 
 def _run_step2_record_finding(
@@ -418,6 +438,9 @@ def _prescreen_keys(report: Mapping[str, Any]) -> list[dict[str, Any]]:
         if item["status"] not in {"in_sync", "skipped_due_to_anomaly"}:
             add("view_sync", issue=item["issue"], status=item["status"])
     for item in report.get("session_diagnostics", []):
+        if item.get("paused_snapshot_stale"):
+            add("paused_snapshot_stale", issue=item["issue"], target=item["target"])
+            continue
         if item.get("transient_grace_active"):
             item = {k: v for k, v in item.items() if k not in {"remaining_seconds", "reason"}}
         elif item.get("activity_unavailable"):
@@ -437,18 +460,33 @@ def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError:
-            wake = bool(keys)
+            state = {"v": 2, "scopes": {}}
+        invalid = "巡检预筛冷却状态损坏，请检查 patrol-prescreen-state.json"
+        if not isinstance(state, dict):
+            raise ValidationError(invalid)
+        migrate = state.get("v") == 1
+        if migrate:
+            scopes = {"global": {k: state.get(k) for k in ("keys", "last_wake_at")}}
+        elif state.get("v") == 2 and isinstance(state.get("scopes"), dict):
+            scopes = state["scopes"]
         else:
-            last = _parse_iso_dt(state.get("last_wake_at")) if isinstance(state, dict) else None
-            if (last is None or last > now or state.get("v") != 1 or not isinstance(state.get("keys"), list)
-                    or any(not isinstance(k, dict) or not k.get("group") for k in state["keys"])):
-                raise ValidationError("巡检预筛冷却状态损坏，请检查 patrol-prescreen-state.json")
-            previous = {json.dumps(k, sort_keys=True) for k in state["keys"]}
-            wake = bool(keys) and ((now - last).total_seconds() >= cooldown or
-                                   any(json.dumps(k, sort_keys=True) not in previous for k in keys))
+            raise ValidationError(invalid)
+        scope_key = report.get("scope_key", "global")
+        wake = bool(keys)
+        for name, bucket in scopes.items():
+            last = _parse_iso_dt(bucket.get("last_wake_at")) if isinstance(bucket, dict) else None
+            if (last is None or last > now or not isinstance(bucket.get("keys"), list)
+                    or any(not isinstance(k, dict) or not k.get("group") for k in bucket["keys"])):
+                raise ValidationError(invalid)
+            if name == scope_key:
+                previous = {json.dumps(k, sort_keys=True) for k in bucket["keys"]}
+                wake = bool(keys) and ((now - last).total_seconds() >= cooldown or
+                                       any(json.dumps(k, sort_keys=True) not in previous for k in keys))
         wake = force or wake
         if wake:
-            atomic_write_json(path, {"v": 1, "last_wake_at": now.isoformat(), "keys": keys})
+            scopes[scope_key] = {"last_wake_at": now.isoformat(), "keys": keys}
+        if wake or migrate:
+            atomic_write_json(path, {"v": 2, "scopes": scopes})
     report["prescreen"] = {"wake": wake, "keys": keys, "cooldown_seconds": cooldown}
     return 0 if wake else 10
 
@@ -480,6 +518,7 @@ def cmd_patrol(
         if ctx.role != "巡检":
             raise ValidationError(f"loop patrol 只能由巡检执行，当前目录角色为 {ctx.role!r}（I5）")
 
+    selection = resolve_repo_scope(args, config)
     hstore = host_store if host_store is not None else forge
     wl_store = _resolve_write_log(write_log, forge=forge)
 
@@ -489,7 +528,8 @@ def cmd_patrol(
         )
 
     with (readonly_etag_cache_scope(persist_writes=True, reject_linked_home=True) if dry_run else contextlib.nullcontext()):
-        return _cmd_patrol_scan(args, forge, config, cwd=cwd, owner=owner, dry_run=dry_run, hstore=hstore, wl_store=wl_store)
+        return _cmd_patrol_scan(args, forge, config, cwd=cwd, owner=owner, dry_run=dry_run,
+                                hstore=hstore, wl_store=wl_store, selection=selection)
 
 
 def _cmd_patrol_scan(
@@ -502,6 +542,7 @@ def _cmd_patrol_scan(
     dry_run: bool,
     hstore: Any,
     wl_store: WriteLogStore,
+    selection: RepoScope,
 ) -> int:
     fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
     runtime_store = PatrolRuntimeStore(fallback_dir=fb_dir)
@@ -520,7 +561,7 @@ def _cmd_patrol_scan(
         scope = "single_issue"
     else:
         screened_list = forge.list_loop_issues(
-            config.get("repos", []), owner, include_ended=True, include_comments=False
+            list(selection.repos) or config.get("repos", []), owner, include_ended=True, include_comments=False
         )
         target_refs = []
         for iss in screened_list:
@@ -529,6 +570,9 @@ def _cmd_patrol_scan(
             screened_by_ref[ref_str] = iss
         repos_source = str(config.get("_repos_source") or ("explicit" if config.get("repos") else "empty"))
         scope = "global" if (repos_source == "explicit" and bool(config.get("repos"))) else "partial_repo_inferred"
+
+        if selection.repos:
+            scope = "group" if selection.group else "repo"
 
     if prescreen and not target_refs:
         wl_store.load_all_entries()
@@ -546,14 +590,24 @@ def _cmd_patrol_scan(
     hydrated_issues: list[dict[str, Any]] = []
     folded_by_ref: dict[str, FoldedIssue] = {}
     inflight_by_issue: dict[str, dict[str, Any]] = {}
+    quota_issues: list[dict[str, Any]] = []
+    quota_inflight: dict[str, dict[str, Any]] = {}
+    incomplete_repos: set[str] = set()
+    if selection.repos and (config.get("max_mainline_sessions") or config.get("max_follow_sessions")):
+        quota_issues, quota_inflight, _, incomplete_repos = collect_eval_inputs_with_faults(
+            forge, config, issue_ref=args.issue, target_repos=selection.repos, quota_only=True,
+            write_log=wl_store,
+        )
     takeover_pending_issues: list[dict[str, Any]] = []
     rt_issue_updates: dict[str, dict[str, Any]] = {}
     unverified_stale_reminders: list[dict[str, Any]] = []
     new_unverified_stale_bells: dict[str, str] = {}
     has_running_cached_session = False
     has_transient_grace_session = False
+    latest_snapshot: HostSessionSnapshot | None = None
     latest_host_sessions: dict[str, Any] | None = None
     host_sessions_queried = False
+    refresh_attempted = False
     recorded_untrusted_diags: set[tuple[str, str]] = set()
     dry_run_captured: tuple[HostSessionSnapshot | None, dict[str, Any] | None, str | None, str | None] | None = None
 
@@ -574,12 +628,12 @@ def _cmd_patrol_scan(
         )
 
     def _get_dry_run_snapshot() -> tuple[HostSessionSnapshot | None, dict[str, Any] | None, str | None, str | None]:
-        nonlocal dry_run_captured, latest_host_sessions, host_sessions_queried
+        nonlocal dry_run_captured, latest_snapshot, latest_host_sessions, host_sessions_queried
         if dry_run_captured is None:
             if hstore is not forge and hasattr(hstore, "refresh"):
                 hstore.refresh()
             dry_run_captured = _capture_host_snapshot_for_patrol(hstore)
-            latest_host_sessions = dry_run_captured[1]
+            latest_snapshot, latest_host_sessions = dry_run_captured[:2]
             host_sessions_queried = True
         return dry_run_captured
 
@@ -589,7 +643,7 @@ def _cmd_patrol_scan(
         if dry_run:
             _, initial_host_sessions, _, _ = _get_dry_run_snapshot()
         else:
-            _, initial_host_sessions, _, _ = _capture_host_snapshot_for_patrol(hstore)
+            latest_snapshot, initial_host_sessions, _, _ = _capture_host_snapshot_for_patrol(hstore)
             latest_host_sessions = initial_host_sessions
             host_sessions_queried = True
         deep_scan_refs = []
@@ -688,7 +742,8 @@ def _cmd_patrol_scan(
         return res
 
     def _scan_single_issue(issue_ref: str) -> None:
-        nonlocal latest_host_sessions, host_sessions_queried, has_running_cached_session, has_transient_grace_session
+        nonlocal latest_snapshot, latest_host_sessions, host_sessions_queried, refresh_attempted
+        nonlocal has_running_cached_session, has_transient_grace_session
         forge.refresh()
         if dry_run:
             raw_snap, host_sessions, snap_error, snap_updated_at = _get_dry_run_snapshot()
@@ -696,7 +751,7 @@ def _cmd_patrol_scan(
             if hstore is not forge and hasattr(hstore, "refresh"):
                 hstore.refresh()
             raw_snap, host_sessions, snap_error, snap_updated_at = _capture_host_snapshot_for_patrol(hstore)
-            latest_host_sessions = host_sessions
+            latest_snapshot, latest_host_sessions = raw_snap, host_sessions
             host_sessions_queried = True
 
         iss = forge.get_issue(issue_ref)
@@ -705,6 +760,22 @@ def _cmd_patrol_scan(
         wl_entries = wl_store.load_all_entries()
         dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
         untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
+        if hstore is forge and snap_updated_at is None:
+            snap_updated_at = now_dt.isoformat()
+        if not dry_run and not refresh_attempted and getattr(hstore, "supports_refresh", False):
+            preview, _ = _resolve_hydration_fold(
+                iss, owner, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
+            )
+            if host_sessions is None or _needs_host_refresh(preview, host_sessions, snap_updated_at):
+                refresh_attempted = True
+                ok, error = hstore.try_refresh_external_snapshot()
+                if ok:
+                    raw_snap, host_sessions, snap_error, snap_updated_at = _capture_host_snapshot_for_patrol(hstore)
+                else:
+                    snap_error = error or "宿主会话快照刷新失败"
+                    raw_snap = HostSessionSnapshot(trusted=False, sessions={}, error=snap_error)
+                    host_sessions = None
+                latest_snapshot, latest_host_sessions = raw_snap, host_sessions
         if host_sessions is None:
             _record_untrusted_snapshot_diag(issue_ref, snap_error)
         reconcile_hstore = _FrozenHostSessionStore(raw_snap) if raw_snap is not None else hstore
@@ -974,6 +1045,7 @@ def _cmd_patrol_scan(
             unverified_stale_reminders.extend(stale_rems)
             new_unverified_stale_bells.update(stale_bells)
         else:
+            paused = issue_lifecycle(folded) == "未开工/已停"
             for unit_id, att in all_running_briefs(folded):
                 assert att.brief is not None
                 pre_att = (folded_before_patrol_write.unit_attempts.get(unit_id) or {}).get(att.attempt)
@@ -985,13 +1057,23 @@ def _cmd_patrol_scan(
                 sess = dict(raw_sess) if isinstance(raw_sess, Mapping) else None
                 existing_findings = {p.get("finding") for p in att.patrols if p.get("target") == bkey}
 
+                stale = (paused or snap_updated_at is not None) and _snapshot_precedes_session(
+                    folded, att.brief, snap_updated_at
+                )
+                if paused and stale:
+                    session_diagnostics.append({
+                        "issue": folded.ref, "target": bkey, "paused_snapshot_stale": True,
+                        "updated_at": snap_updated_at, "reason": "快照未覆盖简报及最近开停工记录，暂缓失联判定",
+                    })
+                    continue
                 if sess is None:
                     elapsed = _elapsed_seconds_since(att.brief.get("at"), now_dt=now_dt)
-                    if elapsed >= grace_sec and "失联" not in existing_findings:
+                    if not stale and (paused or elapsed >= grace_sec) and "失联" not in existing_findings:
+                        reason = "需求已停" if paused else f"已超宽限期 {grace_sec}s"
                         _emit_session_finding(
                             unit_id, att.attempt, "失联", bkey,
                             {"host_state": "missing", "exit_reason": "not_registered_on_host"},
-                            f"查宿主状态未找到简报 {fq_brief} 对应运行中会话（已超宽限期 {grace_sec}s），判定失联",
+                            f"查宿主状态未找到简报 {fq_brief} 对应运行中会话（{reason}），判定失联",
                         )
                 elif sess.get("state") != "running":
                     raw_tgrace = sess.get("transient_grace_seconds")
@@ -1005,7 +1087,7 @@ def _cmd_patrol_scan(
                         else 0.0
                     )
                     in_transient_grace = False
-                    if tgrace_val > 0.0:
+                    if not paused and tgrace_val > 0.0:
                         changed_field: str | None = None
                         changed_ts: Any = None
                         for cand_field in ("state_changed_at", "exited_at", "last_activity_at"):
@@ -1052,7 +1134,7 @@ def _cmd_patrol_scan(
                                         ),
                                     }
                                 )
-                    if not in_transient_grace and "失联" not in existing_findings:
+                    if not stale and not in_transient_grace and "失联" not in existing_findings:
                         exit_reason = sess.get("exit_reason") or "exited"
                         _emit_session_finding(
                             unit_id, att.attempt, "失联", bkey,
@@ -1187,11 +1269,18 @@ def _cmd_patrol_scan(
                 lock_cm.__exit__(None, None, None)
 
     if not host_sessions_queried:
-        _, latest_host_sessions, _, _ = _capture_host_snapshot_for_patrol(hstore)
+        latest_snapshot, latest_host_sessions, _, _ = _capture_host_snapshot_for_patrol(hstore)
         host_sessions_queried = True
 
+    management = latest_host_sessions
+    if latest_snapshot and latest_snapshot.trusted:
+        management = dict(latest_snapshot.sessions)
+        for key, telemetry in latest_snapshot.management_sessions.items():
+            management[key] = {**telemetry, **management.get(key, {})}
+        if selection.repos:
+            management = {key: sess for key, sess in management.items() if selection.includes_session(sess)}
     reminders, new_mgmt_bells = _collect_management_context_reminders(
-        latest_host_sessions,
+        management,
         context_pct_threshold=thresholds["context_pct"],
         max_turns_threshold=thresholds["max_turns"],
         rt_all=rt_all,
@@ -1212,7 +1301,7 @@ def _cmd_patrol_scan(
     has_active_work = bool(findings or would_record or suspects) or has_running_patrolled_session or has_spoofed_ended
     time_reminders, new_bells, new_waits, patrol_should_stop, handoff_waits = (
         _collect_time_based_reminders_and_handoff(
-            hydrated_issues=hydrated_issues,
+            hydrated_issues=hydrated_issues + quota_issues,
             folded_by_ref=folded_by_ref,
             config=config,
             host_sessions=latest_host_sessions,
@@ -1220,8 +1309,11 @@ def _cmd_patrol_scan(
             rt_all=rt_all,
             now_dt=now_dt,
             scope=scope,
+            selection=selection,
+            issue_filter=args.issue,
+            incomplete_repos=incomplete_repos,
             has_active_findings_or_suspects=has_active_work,
-            inflight_by_issue=inflight_by_issue,
+            inflight_by_issue=quota_inflight | inflight_by_issue,
         )
     )
     reminders.extend(unverified_stale_reminders)
@@ -1246,6 +1338,10 @@ def _cmd_patrol_scan(
         "patrol_should_stop": patrol_should_stop,
         "partner_handoff_user_waits": handoff_waits,
     }
+    if selection.repos or args.issue:
+        out_patrol["scope_key"] = selection.key(args.issue)
+    if incomplete_repos:
+        out_patrol["incomplete_repos"] = sorted(incomplete_repos)
     if dry_run:
         out_patrol["would_record"] = would_record
         raw_hs_arg = getattr(args, "host_sessions", None)

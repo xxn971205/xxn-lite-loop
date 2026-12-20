@@ -261,7 +261,7 @@ class FileHostSessionStore:
         age = (now - updated).total_seconds()
         trigger = _parse_iso_utc(trigger_at)
         if trigger is not None and (trigger - now).total_seconds() <= MAX_FUTURE_SKEW_SECONDS:
-            if updated.replace(microsecond=0) < trigger.replace(microsecond=0):
+            if updated < trigger:
                 return False, age, f"快照早于停止触发记录（{trigger_at}）"
         elif age > self._stop_max_age_seconds:
             return False, age, f"缺少有效触发时间且快照账龄超过 {self._stop_max_age_seconds:g} 秒"
