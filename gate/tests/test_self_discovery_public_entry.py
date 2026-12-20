@@ -127,6 +127,34 @@ def _replace_path_placeholders(obj: Any, target_dir: str) -> Any:
 
 
 class TestP0RunStartSelfDiscovery(unittest.TestCase):
+    def test_te9_patrol_json_and_receipt_design_guidance(self):
+        self.assertIn("--json", _subcommand_help("patrol"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "config.json"
+            config.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
+            patrol = root / "home" / "roles" / "巡检"
+            patrol.mkdir(parents=True)
+            env = {"XXN_LOOP_HOME": str(root / "home")}
+            rc, out, err = _run_cli(
+                ["--forge", "fake", "--store", str(root / "store.json"), "--config", str(config),
+                 "patrol", "--dry-run", "--json"], cwd=patrol, env_overrides=env,
+            )
+            self.assertEqual(rc, 0, err)
+            self.assertIsInstance(json.loads(out), dict)
+            rc, template, err = _run_cli(["template", "receipt"], cwd=root, env_overrides=env)
+            self.assertEqual(rc, 0, err)
+            receipt = root / "receipt.md"
+            receipt.write_text("---\nstatus: 完成\ndesign:\n  body: |\n正文漏缩进\n---\n", encoding="utf-8")
+            rc, out, err = _run_cli(
+                ["template", "receipt", "--validate", "--brief", "brief:2#1", "--file", str(receipt)],
+                cwd=root, env_overrides=env,
+            )
+            self.assertEqual(rc, 1, err)
+            for text in (template, _subcommand_help("receipt"), json.loads(out)["note"]):
+                for term in ("--design-file", "优先", "YAML", "缩进"):
+                    self.assertIn(term, text)
+
     def test_record_help_lists_kinds_examples_and_run_json_works_live(self) -> None:
         rec_help = _subcommand_help("record")
         self.assertEqual(check_no_host_or_model_binding(rec_help, label="loop record --help"), [])

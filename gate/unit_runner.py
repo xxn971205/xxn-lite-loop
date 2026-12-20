@@ -494,6 +494,7 @@ def build_worker_env(
 
     env["HOME"] = str(bucket_home)
     env["USERPROFILE"] = str(bucket_home)
+    env["XXN_LOOP_HOME"] = str(bucket_home / ".xxn-loop")
     env["TMPDIR"] = str(bucket_tmp)
     env["TEMP"] = str(bucket_tmp)
     env["TMP"] = str(bucket_tmp)

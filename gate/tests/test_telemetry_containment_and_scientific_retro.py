@@ -57,6 +57,7 @@ from xxn_lite_loop.skills_catalog import (  # noqa: E402
     check_no_host_or_model_binding,
     validate_bundled_skills_and_methods,
 )
+from xxn_lite_loop.telemetry_metrics import aggregate_cost_breakdowns
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 
 OWNER = "alice"
@@ -913,6 +914,144 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.assertEqual(ab["cost_efficiency"]["cost_breakdown"]["total"]["cost_usd"], 13.0)
         self.assertEqual(ab["duration_bottlenecks"]["duration_breakdown"]["控制面调度"]["active_seconds"], 300.0)
 
+    def _make_mixed_issue(
+        self, title: str,
+        *,
+        r1_at: str,
+        r2_at: str,
+        rcpt_at: str,
+        stopped_at: str,
+        span_start: str,
+        span_end: str,
+    ) -> tuple[str, Path]:
+        iss = self.forge.create_issue(repo=REPO, title=title, body="init", assignee=OWNER, labels=["loop"])
+        ref = iss["ref"]
+        _add_rec(self.forge, ref, {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "at": "2026-12-01T14:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
+            "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        })
+        _add_rec(self.forge, ref, {
+            "v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": ["intake"],
+            "at": "2026-12-01T14:00:00Z", "version": 1, "hash": "a" * 64, "design_hash": "a" * 64,
+            "te_hash": "b" * 64, "origin": "现成", "missing": [],
+        })
+        _add_rec(self.forge, ref, {
+            "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": ["intake"],
+            "at": "2026-12-01T14:00:00Z", "version": 1, "tier": "定型", "review_limit": 2,
+            "stages": [{"id": "3.2", "name": "交付2"}],
+            "gates": {"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
+            "confirm": {"需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+            "retro": True,
+        })
+        _add_rec(self.forge, ref, {
+            "v": 1, "kind": "brief", "key": "brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
+            "refs": ["plan:v1"], "at": "2026-12-01T14:00:00Z", "session": "阶段", "done_when": ["C1"],
+        })
+        _add_rec(self.forge, ref, {
+            "v": 1, "kind": "review", "key": "review:3.2#1-r1", "by": "阶段", "stage": "3.2", "attempt": 1,
+            "refs": ["brief:3.2#1"], "at": r1_at, "round": 1, "pass": False, "blocking": 1,
+            "blocking_items": [{"anchor": "TE-4", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
+        })
+        _add_rec(self.forge, ref, {
+            "v": 1, "kind": "review", "key": "review:3.2#1-r2", "by": "阶段", "stage": "3.2", "attempt": 1,
+            "refs": ["brief:3.2#1"], "at": r2_at, "round": 2, "pass": False, "blocking": 1,
+            "blocking_items": [{"anchor": "TE-4", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
+        })
+        _add_rec(self.forge, ref, {
+            "v": 1, "kind": "receipt", "key": "receipt:3.2#1", "by": "阶段", "stage": "3.2", "attempt": 1,
+            "refs": ["brief:3.2#1"], "at": rcpt_at, "status": "卡住", "reason": "卡住",
+            "checks": [{"id": "C1", "ok": False, "evidence": "blocked"}],
+        })
+        _add_rec(self.forge, ref, {
+            "v": 1, "kind": "stopped", "key": "stopped:brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
+            "refs": ["brief:3.2#1", "receipt:3.2#1"], "at": stopped_at,
+            "brief": "brief:3.2#1", "reason": "正常交回",
+        })
+        snap_p = self.root / f"snap-{iss['number']}.json"
+        snap_p.write_text(
+            json.dumps({
+                "v": 1,
+                "trusted": True,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "sessions": {
+                    f"{ref}:brief:3.2#1": {
+                        "state": "exited",
+                        "turns": 10,
+                        "cost_usd": 4.0,
+                        "active_spans": [{"start": span_start, "end": span_end}],
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        return ref, snap_p
+
+    def test_te7_h6_usage_splits_before_sequential_reviews(self):
+        start, split, end = ("2026-12-01T14:" + t + ":00Z" for t in ("00", "10", "40"))
+        ref, path = self._make_mixed_issue(
+            "相隔一秒发评", r1_at="2026-12-01T14:38:58Z", r2_at="2026-12-01T14:38:59Z",
+            rcpt_at=end, stopped_at=end, span_start=start, span_end=end,
+        )
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        snapshot["management_sessions"] = {
+            "m": {"role": "partner", "issue_scope": ref, "state": "exited", "tokens": 3, "cost_usd": 1.0},
+        }
+        key = f"{ref}:brief:3.2#1"
+        session = dict(snapshot["sessions"][key], tokens=100)
+        cli = ["--forge", "fake", "--store", str(self.store_path), "--config", str(self.config_path),
+               "--host-sessions", str(path)]
+
+        def check(details, *, seconds=600, available=True):
+            snapshot["sessions"][key] = {**session, **details}
+            path.write_text(json.dumps(snapshot), encoding="utf-8")
+            results = []
+            for command in (["retro", "metrics"], ["status"]):
+                rc, out, err = _run_cli_inproc([*cli, *command, "--issue", ref, "--json"],
+                                              cwd=self.root, home=self.home)
+                self.assertEqual(rc, 0, err)
+                results.append(json.loads(out))
+            metrics, status = results
+            costs = metrics["cost_efficiency"]["cost_breakdown"]
+            duration = metrics["duration_bottlenecks"]["duration_breakdown"]
+            self.assertEqual(status["issues"][0]["cost_breakdown"], costs)
+            self.assertEqual(status["issues"][0]["duration_breakdown"], duration)
+            self.assertEqual(duration["有效施工"]["active_seconds"], seconds)
+            self.assertEqual(duration["审稿返工"]["active_seconds"], 2400 - seconds)
+            for name, tokens, turns, usd in (("有效交付", 30, 3, 1.0), ("审稿返工", 70, 7, 3.0)):
+                self.assertEqual(costs[name]["total_tokens"], tokens if available else NOT_PROVIDED)
+                self.assertEqual(costs[name]["turns"], turns if available else NOT_PROVIDED)
+                if available:
+                    self.assertLessEqual(round(abs(costs[name]["cost_usd"] - usd), 6), 1e-5)
+                else:
+                    self.assertEqual(costs[name]["cost_usd"], NOT_PROVIDED)
+            self.assertEqual(metrics["cost_efficiency"]["unit_cost_total"]["total_tokens"], 100)
+            if available:
+                pooled = aggregate_cost_breakdowns(
+                    [costs], host_snapshot=FileHostSessionStore(path).query_sessions(), issue_refs=[ref],
+                )
+                for field in ("sessions", "covered_sessions", "total_tokens", "cost_usd"):
+                    self.assertEqual(pooled["total"][field], costs["total"][field])
+
+        a = dict(tokens=30, turns=3, cost_usd=1.000009, end=split)
+        b = dict(tokens=70, turns=7, cost_usd=3.0, start=split)
+        rounds = [dict(a, round=1), dict(b, round=2)]
+        windows = [dict(a, start=start), dict(b, end=end)]
+        check(dict(round_usage=rounds))
+        check(dict(round_usage=[dict(rounds[0], cost_usd=0.99999), rounds[1]]))
+        check(dict(round_usage=[dict(rounds[0], cost_usd=1.00001), rounds[1]]))
+        check(dict(round_usage=[dict(round=1, tokens=10, turns=1, cost_usd=0.5, end=start),
+                                dict(round=1, tokens=20, turns=2, cost_usd=0.5, end=split), rounds[1]]))
+        check(dict(round_usage=rounds, r1_split_at="2026-12-01T14:12:00Z"), seconds=720)
+        check(dict(usage_windows=windows, r1_split_at=split))
+        check(dict(usage_windows=windows, round_usage=[dict(round=1, end=split), dict(round=2, start=split)]))
+        check(dict(round_usage=[rounds[0], dict(rounds[1], start=start)]), seconds=2338)
+        check(dict(usage_windows=windows), seconds=2338, available=False)
+        check(dict(r1_split_at=split), available=False)
+        for change in (dict(tokens=71), dict(turns=6), dict(cost_usd=3.00001), dict(round=True)):
+            with self.subTest(change=change):
+                check(dict(r1_split_at=split, round_usage=[rounds[0], dict(rounds[1], **change)]), available=False)
+
     def test_te4_same_second_mixed_r2_does_not_fabricate_split_and_preserves_provable_r1_split(self) -> None:
         base_cli = [
             "--forge", "fake",
@@ -920,81 +1059,8 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
             "--config", str(self.config_path),
         ]
 
-        def _make_mixed_issue(
-            title: str,
-            *,
-            r1_at: str,
-            r2_at: str,
-            rcpt_at: str,
-            stopped_at: str,
-            span_start: str,
-            span_end: str,
-        ) -> tuple[str, Path]:
-            iss = self.forge.create_issue(repo=REPO, title=title, body="init", assignee=OWNER, labels=["loop"])
-            ref = iss["ref"]
-            _add_rec(self.forge, ref, {
-                "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
-                "at": "2026-12-01T14:00:00Z", "owner": OWNER, "source": "用户", "repos": [REPO],
-                "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-            })
-            _add_rec(self.forge, ref, {
-                "v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": ["intake"],
-                "at": "2026-12-01T14:00:00Z", "version": 1, "hash": "a" * 64, "design_hash": "a" * 64,
-                "te_hash": "b" * 64, "origin": "现成", "missing": [],
-            })
-            _add_rec(self.forge, ref, {
-                "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": ["intake"],
-                "at": "2026-12-01T14:00:00Z", "version": 1, "tier": "定型", "review_limit": 2,
-                "stages": [{"id": "3.2", "name": "交付2"}],
-                "gates": {"进入阶段交付": "自动", "进入环境验证": "自动", "进入上线准备": "自动"},
-                "confirm": {"需求设计": "关", "测试期望": "关", "确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
-                "retro": True,
-            })
-            _add_rec(self.forge, ref, {
-                "v": 1, "kind": "brief", "key": "brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
-                "refs": ["plan:v1"], "at": "2026-12-01T14:00:00Z", "session": "阶段", "done_when": ["C1"],
-            })
-            _add_rec(self.forge, ref, {
-                "v": 1, "kind": "review", "key": "review:3.2#1-r1", "by": "阶段", "stage": "3.2", "attempt": 1,
-                "refs": ["brief:3.2#1"], "at": r1_at, "round": 1, "pass": False, "blocking": 1,
-                "blocking_items": [{"anchor": "TE-4", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_initial"}],
-            })
-            _add_rec(self.forge, ref, {
-                "v": 1, "kind": "review", "key": "review:3.2#1-r2", "by": "阶段", "stage": "3.2", "attempt": 1,
-                "refs": ["brief:3.2#1"], "at": r2_at, "round": 2, "pass": False, "blocking": 1,
-                "blocking_items": [{"anchor": "TE-4", "trigger_surface": "public_cli_or_api", "scope_origin": "r1_unfixed"}],
-            })
-            _add_rec(self.forge, ref, {
-                "v": 1, "kind": "receipt", "key": "receipt:3.2#1", "by": "阶段", "stage": "3.2", "attempt": 1,
-                "refs": ["brief:3.2#1"], "at": rcpt_at, "status": "卡住", "reason": "卡住",
-                "checks": [{"id": "C1", "ok": False, "evidence": "blocked"}],
-            })
-            _add_rec(self.forge, ref, {
-                "v": 1, "kind": "stopped", "key": "stopped:brief:3.2#1", "by": "调度", "stage": "3.2", "attempt": 1,
-                "refs": ["brief:3.2#1", "receipt:3.2#1"], "at": stopped_at,
-                "brief": "brief:3.2#1", "reason": "正常交回",
-            })
-            snap_p = self.root / f"snap-{iss['number']}.json"
-            snap_p.write_text(
-                json.dumps({
-                    "v": 1,
-                    "trusted": True,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                    "sessions": {
-                        f"{ref}:brief:3.2#1": {
-                            "state": "exited",
-                            "turns": 10,
-                            "cost_usd": 4.0,
-                            "active_spans": [{"start": span_start, "end": span_end}],
-                        }
-                    },
-                }),
-                encoding="utf-8",
-            )
-            return ref, snap_p
-
         # Counterexample 1: R1, R2, and receipt all stamped at 14:38:59Z while active_span ends 3 min later
-        ref_same, snap_same = _make_mixed_issue(
+        ref_same, snap_same = self._make_mixed_issue(
             "同秒交回误拆反例",
             r1_at="2026-12-01T14:38:59Z",
             r2_at="2026-12-01T14:38:59Z",
@@ -1024,7 +1090,7 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.assertEqual(s1_payload["issues"][0]["duration_breakdown"], db_same)
 
         # Counterexample 2: R1 == R2 same second even when receipt is later -> still unprovable split
-        ref_r12, snap_r12 = _make_mixed_issue(
+        ref_r12, snap_r12 = self._make_mixed_issue(
             "R1与R2同秒反例",
             r1_at="2026-12-01T14:30:00Z",
             r2_at="2026-12-01T14:30:00Z",
@@ -1041,7 +1107,7 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.assertEqual(db_r12["审稿返工"]["seconds"], NOT_PROVIDED)
 
         # Positive control: independent R1 strictly earlier than R2 and receipt -> exact split preserved
-        ref_ok, snap_ok = _make_mixed_issue(
+        ref_ok, snap_ok = self._make_mixed_issue(
             "独立R1边界正向对照",
             r1_at="2026-12-01T14:20:00Z",
             r2_at="2026-12-01T14:35:00Z",

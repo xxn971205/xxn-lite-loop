@@ -168,6 +168,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
         self.home = self.root / ".xxn-loop"
+        self.enterContext(mock.patch.dict(os.environ, XXN_LOOP_HOME=str(self.home)))
         for role in ("搭档", "调度", "巡检", "跟进"):
             (self.home / "roles" / role).mkdir(parents=True, exist_ok=True)
         self.store_path = self.root / "store.json"
@@ -417,7 +418,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         )
         forge = FakeForge(self.store_path)
         raw_issue = forge.get_issue(issue_ref)
-        explicit_wd = default_workdir(raw_issue, "3.1", 1, repos=["org/backend"]).replace("~/.xxn-loop", str(self.home))
+        explicit_wd = default_workdir(raw_issue, "3.1", 1, repos=["org/backend"])
 
         # Manual --workdir writes both workdir & repos, echoes workdir
         rc, out_m, err_m = self._run_cli(
@@ -453,7 +454,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         )
         forge.reload()
         hist_issue = forge.get_issue(issue_hist)
-        hist_wd = default_workdir(hist_issue, "1", 1, repos=["org/backend"]).replace("~/.xxn-loop", str(self.home))
+        hist_wd = default_workdir(hist_issue, "1", 1, repos=["org/backend"])
         hist_rec = {
             "v": 1,
             "kind": "brief",
@@ -546,7 +547,7 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
         forge.reload()
         folded3 = fold_issue(forge.get_issue(iss3), OWNER)
         self.assertIsNone(_resolve_brief_hints_repo_dir(self.config_data, folded3, "1", "org/backend"))
-        legacy_wd_str = default_workdir(forge.get_issue(iss3), "1", 1, repos=["org/backend"]).replace("~/.xxn-loop", str(self.home))
+        legacy_wd_str = default_workdir(forge.get_issue(iss3), "1", 1, repos=["org/backend"])
         (Path(legacy_wd_str) / ".xxn-loop").mkdir(parents=True, exist_ok=True)
         (Path(legacy_wd_str) / ".xxn-loop" / "hints.md").write_text("LEGACY_WORKDIR_HINT_SHOULD_NOT_LOAD", encoding="utf-8")
 

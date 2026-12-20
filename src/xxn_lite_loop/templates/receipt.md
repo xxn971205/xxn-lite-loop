@@ -33,7 +33,9 @@ checks:
 # R1 申诉通道：路线 review_limit >= 2（或未设上限）且 round=1 遇违背设计/明确不防的阻塞项时，
 # 可推分支并执行 loop pr create 锁定候选 PR，再填 status: 卡住、reason: 争议 并附 round=1 真实评审与反证直达完整权限独立裁决。
 # 阶段 1 只需在正文写可行性、事实、涉及仓库、范围与风险，无需完整设计。
-# 阶段 2 先跑 loop design-check --tier <档位> --file <设计文件>，随回执附设计正文（或用 --design-file）：
+# 阶段 2 先跑 loop design-check --tier <档位> --file <设计文件>。
+# 阶段 1、2 需要附设计时，优先在 loop receipt 命令中加 --design-file <设计文件>，避免 YAML 多行缩进错误。
+# 如需内联设计，正文每行都要比 body: | 多缩进两格。
 # design:
 #   origin: "design.md"
 #   body: |

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from gate.scenarios.r4_scenarios import _open_stage4
 from gate.scenarios.r5_scenarios import _open_stage31
@@ -607,7 +609,8 @@ class TestDeliveryHandoff(unittest.TestCase):
             before = h.issue_data(issue)
             for unit, attempt in (("4", 2), ("3.1", 1)):
                 with self.subTest(unit=unit, attempt=attempt):
-                    workdir = default_workdir(before, unit, attempt).replace("~/.xxn-loop", str(h.loop_home))
+                    with mock.patch.dict(os.environ, XXN_LOOP_HOME=str(h.loop_home)):
+                        workdir = default_workdir(before, unit, attempt)
                     result = h.cli(
                         "brief", "--issue", issue, "--stage", "3.1", "--attempt", "2",
                         "--workdir", workdir, cwd_role=ROLE_SCHED, expect_ok=None,
@@ -622,11 +625,12 @@ class TestDeliveryHandoff(unittest.TestCase):
                 h = Harness(Path(tmp), "manual-brief-workdir-scope")
                 issue, _ = _open_stage31(h, "手动简报目录归属", retro=False)
                 other = h.new_issue("另一个需求")
-                valid = default_workdir(h.issue_data(issue), "3.1", 2).replace("~/.xxn-loop", str(h.loop_home))
-                if scope == "issue":
-                    invalid = default_workdir(h.issue_data(other), "3.1", 2).replace("~/.xxn-loop", str(h.loop_home))
-                else:
-                    invalid = str(Path(valid).with_name("other+repo"))
+                with mock.patch.dict(os.environ, XXN_LOOP_HOME=str(h.loop_home)):
+                    valid = default_workdir(h.issue_data(issue), "3.1", 2)
+                    if scope == "issue":
+                        invalid = default_workdir(h.issue_data(other), "3.1", 2)
+                    else:
+                        invalid = str(Path(valid).with_name("other+repo"))
                 before = h.store.read_bytes()
                 args = ("--stage", "3.1", "--attempt", "2", "--workdir")
                 result = h.cli("brief", "--issue", issue, *args, invalid, cwd_role=ROLE_SCHED, expect_ok=None)
