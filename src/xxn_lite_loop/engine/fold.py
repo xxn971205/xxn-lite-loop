@@ -46,6 +46,8 @@ from .state import (
     _unit_has_delivery,
     _unit_record_target_brief,
     _valid_patrols_for_attempt,
+    all_unstopped_briefs,
+    resolve_brief_repos,
     effective_plan_tier,
     is_retro_on,
     collect_merge_evidence_errors,
@@ -229,6 +231,27 @@ def _claim_participating_repos_from_context(
         if isinstance(stage, dict) and isinstance(stage.get("repo"), str) and stage["repo"].strip():
             repos.add(stage["repo"].strip())
     return repos
+
+
+def resolve_issue_participating_repos(folded: FoldedIssue) -> list[str]:
+    """Include the plan in force when each still-open brief was issued."""
+    participating = _claim_participating_repos_from_context(
+        folded.issue, folded.ref, {}, folded.plan, folded.intake
+    )
+    for _, att in all_unstopped_briefs(folded):
+        brief = att.brief
+        assert brief is not None
+        plan = folded.plan_effective_at(folded.record_index.get(brief["key"], att.first_idx))
+        if isinstance(brief.get("workdir"), list):
+            brief = {**brief, "workdir": None}
+        participating.update(_claim_participating_repos_from_context(
+            folded.issue, folded.ref, brief, plan, folded.intake
+        ))
+
+    repos: dict[str, str] = {}
+    for repo in [*resolve_brief_repos(folded), *sorted(participating)]:
+        repos.setdefault(repo.casefold(), repo)
+    return list(repos.values())
 
 
 def _normalize_ref_simple(value: str) -> str:

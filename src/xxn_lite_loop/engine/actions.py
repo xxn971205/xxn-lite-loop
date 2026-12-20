@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from ..config_schema import resolve_runtime_model_slot
+from ..config_schema import ConcurrencyPreferences, resolve_runtime_model_slot
 from ..forge import format_fq_key
 from ..messages import render_bell_message
 from ..schema import ValidationError, is_delivery_substage, is_fix_batch_unit, unit_to_session_role
@@ -525,6 +525,22 @@ def parse_session_limit(config: dict[str, Any], field_name: str) -> int | None:
     if not isinstance(val, int) or isinstance(val, bool) or val < 1:
         raise ValidationError(f"配置项 {field_name}={val!r} 非法：必须为正整数或 null（R5-R10）")
     return val
+
+
+def parse_concurrency_limits(config: dict[str, Any]) -> ConcurrencyPreferences:
+    total = parse_session_limit(config, "max_mainline_sessions")
+    follow = parse_session_limit(config, "max_follow_sessions")
+    group = parse_session_limit(config, "max_group_mainline_sessions")
+    if total is not None and group is not None and group > total:
+        raise ValidationError(
+            f"单工程组或单仓上限 max_group_mainline_sessions={group} "
+            f"不能大于全机主线上限 max_mainline_sessions={total}"
+        )
+    return ConcurrencyPreferences(total, follow, group)
+
+
+def has_any_session_limit(config: dict[str, Any]) -> bool:
+    return any(parse_concurrency_limits(config).to_dict().values())
 
 
 def _open_action_readiness(folded: FoldedIssue, act: dict[str, Any]) -> tuple[int, str]:

@@ -21,16 +21,30 @@ loop status --json --include-ended
 
 也可在 `.loop-config.json` 添加 `"groups": {"apps": ["team/api", "team/web"]}`，然后运行 `loop status --json --group apps`。组名与仓库名忽略大小写，成员须已登记。`--repo` 和 `--group` 二选一。同时指定 `--issue` 时，该需求必须在所选范围内。
 
-启用全局并发上限后，其他仓库的会话仍会占用名额。若名额无法核实，系统暂停开新会话。巡检只对选中范围对账，`patrol --dry-run --prescreen` 为全局、各组和各仓库组合分别记录唤醒时间。
+启用任一并发上限后，系统先扫描全部登记仓库，算完在跑会话和本轮候选的名额，再按 `--issue`、`--repo` 或 `--group` 筛选结果。若 `incomplete_repos` 非空，所有开会话动作暂停，`waiting[].on` 为 `搭档`，`why` 列出查询失败的仓库。巡检只对选中范围对账，`patrol --dry-run --prescreen` 为全局、各组和各仓库组合分别记录唤醒时间。
 
 不传 `--json` 时，`loop status` 保持原有旧版列表输出格式不变。
 
 ## 一致性、只读与零个人配置保证
 
-1. **与 `loop next` 100% 同源**：`loop status --json` 与 `loop next` 共用 `evaluate_all_issues(...)` 折叠与全局并发名额排队（`max_mainline_sessions` / `max_follow_sessions`）。对于所有非 `已结束` 目标需求，两者输出的 `waiting`、`pending_actions`、`summary.idle` 与 `summary.patrol_needed` 逐条等价。即使传 `--issue`，仍先按全局活跃需求计算并发名额排队（`why: "等名额"`）。
+1. **与 `loop next` 100% 同源**：`loop status --json` 与 `loop next` 共用 `evaluate_all_issues(...)` 折叠与并发名额排队。对于所有非 `已结束` 目标需求，两者输出的 `waiting`、`pending_actions`、`summary.idle` 与 `summary.patrol_needed` 逐条等价。
 2. **绝对只读、零写入**：命令不创建或修改任何 Git Issue、评论、标签、PR、本机存储目录或 `write-log.jsonl`。批量查询仅读取一次 `write-log.jsonl`；与 `loop next` 一致，尾部半行残缺自动容错跳过，若 `write-log.jsonl` 中间行损坏则 fail-closed 返回退出码 `1` 并输出错误信息（不输出误导性 JSON，避免缺失本机去重证据后将正常重复回执误报为 `corrupted_record`）。
 3. **零个人配置依赖**：最小配置仅需 `{"owner": "<账号>", "repos": ["<owner>/<repo>"]}`，在空或不存在的 `XXN_LOOP_HOME` 下可直接运行。
 4. **权限隔离**：仅返回 `assignees` 包含当前 `owner` 且带 `loop` 标签的需求；他人需求或非 `loop` 需求不会出现在列表或 `--issue` 结果中。
+
+### 并发名额与等待原因
+
+个人偏好 `concurrency.max_mainline_sessions` 限制全机主线总数，`max_group_mainline_sessions` 限制每个工程组或未分组单仓的主线数。两项均可单独设置，默认 `null` 表示该层不限。组上限不能超过全机主线上限。
+
+一条主线会话在全机只占一席，在参与仓所属的每个组或独立单仓也各占一席。同组多个仓只算一次。按就绪顺序检查候选，所有相关组和单仓都有余量、全机也有余量时才放行。某组满额时，后面的其他组仍可获得名额。
+
+排队时 `waiting[].on` 为 `会话`，初开和返工重开的单元均为 `pending_open`。`waiting[].why` 按以下顺序说明原因，不新增字段。
+
+| 情况 | `why` 示例 |
+| --- | --- |
+| 组或单仓已满，列出所有满额项 | `等名额（工程组 A、单仓 team/api 并发已达上限 2/2）` |
+| 已启用组上限，只有全机主线已满 | `等名额（全机主线并发已达上限 5/5）` |
+| 仅设全机主线上限，或独立的全机跟进池 `max_follow_sessions` 已满 | `等名额` |
 
 ## Schema v1 字段说明
 
@@ -65,7 +79,7 @@ loop status --json --include-ended
 | --- | --- | --- |
 | `issue` | `string` | 规范引用 `<repo>#<number>` |
 | `repo` | `string` | 需求主仓 |
-| `repos` | `string[]` | 需求登记的参与仓，包括尚未认领的仓库 |
+| `repos` | `string[]` | 配额核算使用的参与仓，包括当前路线、尚未认领的仓库和未停止简报创建时的历史路线参与仓。忽略大小写，保留首次出现的写法 |
 | `number` | `integer >= 1` | Issue 编号 |
 | `title` | `string` | Issue 标题 |
 | `state` | `"open" \| "closed"` | 平台 Issue 开闭状态 |
