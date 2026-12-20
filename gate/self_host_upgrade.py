@@ -1261,6 +1261,77 @@ def _extract_tar_archive(archive_bytes: bytes, dest_dir: Path) -> None:
             tf.extractall(path=dest_dir)
 
 
+def _check_upgrade_target(
+    repo_root: Path,
+    loop_exe: Path,
+    loop_home: Path,
+    package_dir: str | None,
+    *,
+    env: Mapping[str, str],
+    which_fn: Callable[[str], str | None] | None,
+    runner: Callable[..., Any],
+) -> None:
+    uv = which_fn("uv") if which_fn else _default_which("uv", env)
+    if not uv:
+        raise FileNotFoundError("未找到 uv 可执行文件，无法确认工具目录")
+
+    def tool_dir(settings: Mapping[str, str], *flags: str) -> Path:
+        proc = runner(
+            [uv, "tool", "dir", *flags], env=dict(settings), capture_output=True,
+            text=True, encoding="utf-8", check=False,
+        )
+        if proc.returncode or not Path(proc.stdout.strip()).is_absolute():
+            raise RuntimeError("无法确认 uv 工具目录，已中止升级")
+        return Path(proc.stdout.strip()).resolve()
+
+    host = dict(env)
+    tools = host.pop("UV_TOOL_DIR", "")
+    bins = host.pop("UV_TOOL_BIN_DIR", "")
+    host_tools = tool_dir(host)
+    host_bin = tool_dir(host, "--bin")
+    launcher = "loop.exe" if os.name == "nt" else "loop"
+    if (
+        not tools
+        and not bins
+        and repo_root.resolve() == REPO_ROOT
+        and loop_home.resolve() == resolve_loop_home(env=env).resolve()
+        and loop_exe.resolve() == (host_bin / launcher).resolve()
+        and package_dir
+        and _is_same_or_subpath(Path(package_dir), host_tools / "xxn-lite-loop")
+    ):
+        _, installed = resolve_installed_package_dir(loop_exe, env=env, which_fn=which_fn, runner=runner)
+        if installed == Path(package_dir):
+            return
+
+    if Path(tools).is_absolute() and Path(bins).is_absolute():
+        protected = {host_tools, host_bin}
+        if "XDG_DATA_HOME" in host or "XDG_BIN_HOME" in host:
+            host.pop("XDG_DATA_HOME", None)
+            host.pop("XDG_BIN_HOME", None)
+            protected.update((tool_dir(host), tool_dir(host, "--bin")))
+        if host.pop("HOME", None) is not None:
+            protected.update((tool_dir(host), tool_dir(host, "--bin")))
+        targets = (Path(tools).resolve(), Path(bins).resolve())
+        if not any(path.is_relative_to(root) for path in targets for root in protected):
+            return
+    raise RuntimeError("非默认升级目标须同时隔离 UV_TOOL_DIR 和 UV_TOOL_BIN_DIR，拒绝修改宿主工具目录")
+
+
+_WHEEL_PROBE = """
+import sys
+from importlib.metadata import distributions
+
+sys.path.insert(0, sys.argv[1])
+dist, = distributions(path=[sys.argv[1]])
+entries = dist.entry_points.select(group="console_scripts", name="loop")
+if dist.name != "xxn-lite-loop" or len(entries) != 1:
+    raise SystemExit("wheel 必须是 xxn-lite-loop 且包含唯一的 loop 命令")
+entry, = entries
+if entry.value != "xxn_lite_loop.cli:main" or not callable(entry.load()):
+    raise SystemExit("无效的 xxn-lite-loop 或 loop 入口")
+"""
+
+
 def reinstall_from_commit(
     repo_root: Path,
     commit_sha: str,
@@ -1288,17 +1359,27 @@ def reinstall_from_commit(
         install_env = dict(env_map)
         install_env["PYTHONUTF8"] = "1"
         install_env["PYTHONIOENCODING"] = "utf-8"
-        proc = exec_fn(
-            [uv_bin, "tool", "install", "--force", "--reinstall", str(src_dir)],
-            env=install_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            check=False,
+        output = Path(tmp_dir) / "wheels"
+        output.mkdir()
+
+        def run_step(cmd: list[str], action: str) -> None:
+            proc = exec_fn(
+                cmd, env=install_env, capture_output=True, text=True, encoding="utf-8", check=False,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
+                raise RuntimeError(f"{action}失败: {detail}")
+
+        run_step(
+            [uv_bin, "build", "--offline", "--wheel", "--out-dir", str(output), str(src_dir)],
+            "离线构建 wheel",
         )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout or f"exit code {proc.returncode}").strip()
-            raise RuntimeError(f"uv tool install 重装失败: {detail}")
+        wheels = list(output.glob("*.whl"))
+        if len(wheels) != 1:
+            raise RuntimeError("离线构建未产出唯一 wheel，已中止升级")
+        wheel = str(wheels[0])
+        run_step([sys.executable, "-I", "-S", "-c", _WHEEL_PROBE, wheel], "wheel 的 loop 入口校验")
+        run_step([uv_bin, "tool", "install", "--offline", "--force", "--reinstall", wheel], "uv tool install 重装")
 
 
 def run_upgrade(
@@ -1447,7 +1528,12 @@ def run_upgrade(
         if install_fn is not None:
             install_fn(repo_root, main_sha)
         else:
-            reinstall_from_commit(repo_root, main_sha, env=env, which_fn=which_fn, runner=runner)
+            install_env = dict(os.environ if env is None else env)
+            _check_upgrade_target(
+                repo_root, loop_exe, resolved_home, before_status.package_dir,
+                env=install_env, which_fn=which_fn, runner=runner or subprocess.run,
+            )
+            reinstall_from_commit(repo_root, main_sha, env=install_env, which_fn=which_fn, runner=runner)
     except (FileNotFoundError, OSError, RuntimeError) as exc:
         return UpgradeReport(
             ok=False,
