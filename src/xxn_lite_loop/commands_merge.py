@@ -51,6 +51,7 @@ from .pr_hydration import (
 from .pr_ownership import verify_pr_ownership
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
+from .worktree_gc import reclaim_worktrees
 from .write_log import WriteLogStore
 from .write_ops import (
     CommitStageError,
@@ -569,6 +570,12 @@ def cmd_merge(
                         out_ok["settled_from_pending"] = True
                     if sync_warn:
                         out_ok["sync_warning"] = sync_warn
+                    warnings = reclaim_worktrees(
+                        target_issue_ref, write_log=wl_store, brief=f"brief:{target_ua_key}",
+                        merged_repo=repo, merged_head=expected_head,
+                    )
+                    if warnings:
+                        out_ok["worktree_warnings"] = warnings
                     print(json.dumps(out_ok, ensure_ascii=False))
                     return 0
                 drift_detail = (

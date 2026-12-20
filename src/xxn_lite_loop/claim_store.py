@@ -528,6 +528,7 @@ def release_claim_local(
     *,
     marker_path: Path | None = None,
     released_at: str | None = None,
+    allow_corrupt_marker: bool = True,
 ) -> dict[str, Any]:
     """D4.2/D4.3: Remove `<gitdir>/xxn-loop.json` marker if owned by this claim, and keep index with `released_at`."""
     expected_claim_id = str(index_payload.get("claim_id") or "")
@@ -538,30 +539,13 @@ def release_claim_local(
 
     marker_removed = False
     if target_marker is not None and (target_marker.exists() or target_marker.is_symlink()):
-        should_remove = True
-        if not target_marker.is_symlink() and target_marker.is_file():
-            git_dir = target_marker.parent
-            wt_root = Path(str(index_payload.get("worktree_root") or git_dir))
-            parsed_m, _ = parse_claim_marker_file(
-                target_marker,
-                git_dir=git_dir,
-                worktree_root=wt_root,
-                main_checkout=index_payload.get("main_checkout") if isinstance(index_payload.get("main_checkout"), str) else None,
-            )
-            if parsed_m is not None and expected_claim_id:
-                m_local = (
-                    parsed_m.claim_id.split(":", 1)[1]
-                    if ":claim:" in parsed_m.claim_id and "#" in parsed_m.claim_id.split(":", 1)[0]
-                    else parsed_m.claim_id
-                )
-                same_issue = (
-                    not expected_issue_ref
-                    or canonicalize_issue_ref(parsed_m.issue_ref).lower()
-                    == canonicalize_issue_ref(expected_issue_ref).lower()
-                )
-                if not same_issue or m_local != expected_claim_id:
-                    should_remove = False
-        if should_remove:
+        status, detail = is_claim_marker_owned_by(
+            target_marker, issue_ref=expected_issue_ref, local_claim_id=expected_claim_id,
+            worktree_root=index_payload.get("worktree_root"), main_checkout=index_payload.get("main_checkout"),
+        )
+        if status == "corrupt" and not allow_corrupt_marker:
+            raise ValidationError(detail or "无法核验认领标记归属")
+        if status in {"owned", "corrupt"}:
             try:
                 target_marker.unlink()
                 marker_removed = True
