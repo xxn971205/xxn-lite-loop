@@ -148,7 +148,7 @@ class TestGroupConcurrency(unittest.TestCase):
             self.assertTrue(any("concurrency" in e for e in errors))
 
     def test_show_check_and_help_expose_limits(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": tmp}, clear=True):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": tmp}):
             Path(tmp, "preferences.yaml").write_text(
                 "concurrency:\n  max_mainline_sessions: 4\n  max_group_mainline_sessions: 2\n", encoding="utf-8",
             )
