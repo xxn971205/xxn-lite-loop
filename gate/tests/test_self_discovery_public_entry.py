@@ -144,7 +144,14 @@ class TestP0RunStartSelfDiscovery(unittest.TestCase):
             self.assertIsInstance(json.loads(out), dict)
             rc, template, err = _run_cli(["template", "receipt"], cwd=root, env_overrides=env)
             self.assertEqual(rc, 0, err)
-            for text in (template, _subcommand_help("receipt")):
+            receipt = root / "receipt.md"
+            receipt.write_text("---\nstatus: 完成\ndesign:\n  body: |\n正文漏缩进\n---\n", encoding="utf-8")
+            rc, out, err = _run_cli(
+                ["template", "receipt", "--validate", "--brief", "brief:2#1", "--file", str(receipt)],
+                cwd=root, env_overrides=env,
+            )
+            self.assertEqual(rc, 1, err)
+            for text in (template, _subcommand_help("receipt"), json.loads(out)["note"]):
                 for term in ("--design-file", "优先", "YAML", "缩进"):
                     self.assertIn(term, text)
 

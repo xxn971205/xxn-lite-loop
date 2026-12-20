@@ -265,13 +265,13 @@ def cmd_template(args: argparse.Namespace) -> int:
                 raw_brief_arg = getattr(args, "brief", None)
                 try:
                     rcpt_meta, _ = parse_markdown_frontmatter(text)
-                    inferred_unit, _, _, _ = infer_receipt_unit_from_context(
-                        rcpt_meta, unit_id=raw_unit_arg, brief_key=raw_brief_arg
-                    )
-                    if inferred_unit:
-                        meta["unit"] = inferred_unit
                 except ValidationError:
-                    pass
+                    rcpt_meta = {}
+                inferred_unit, _, _, _ = infer_receipt_unit_from_context(
+                    rcpt_meta, unit_id=raw_unit_arg, brief_key=raw_brief_arg
+                )
+                if inferred_unit:
+                    meta["unit"] = inferred_unit
                 meta["note"] = (
                     "离线无台账单文件静态预检（含 blocking_items 3 要素与 round>=2 限域校验）；"
                     "远端路线 review_limit、沿用原分支返工（attempt>=2）限域锁与迟到判定以在线 loop receipt 校验为准"
