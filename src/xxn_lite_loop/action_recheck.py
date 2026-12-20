@@ -12,7 +12,7 @@ from .engine import (
     has_stop_trigger_before_delivery,
     issue_lifecycle,
     loop_next,
-    parse_session_limit,
+    has_any_session_limit,
 )
 from .follow import deterministic_follow_key
 from .forge import ForgeError, HostSessionSnapshot, is_owned_loop_issue, issue_visible_to_owner, parse_fq_key
@@ -257,9 +257,7 @@ def collect_eval_inputs_with_faults(
         if write_log_entries is not None
         else load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
     )
-    max_mainline = parse_session_limit(config, "max_mainline_sessions")
-    max_follow = parse_session_limit(config, "max_follow_sessions")
-    has_session_limit = (max_mainline is not None) or (max_follow is not None)
+    has_session_limit = has_any_session_limit(config)
     concurrent = not getattr(forge, "self_hydrated_prs", False)
 
     issue_pairs: list[tuple[dict[str, Any], set[int], set[int]]] = []
