@@ -850,12 +850,17 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 return status(cmd, **kwargs)
             if cmd[1:3] == ["tool", "dir"]:
                 name = "bin" if "--bin" in cmd else "tools"
-                return subprocess.CompletedProcess(cmd, 0, str(root / "host" / name), "")
+                home = Path(kwargs["env"].get("HOME", root / "host"))
+                return subprocess.CompletedProcess(cmd, 0, str(home / name), "")
             calls.append(cmd[1:3])
             return subprocess.CompletedProcess(cmd, 1, "", "unexpected uv invocation")
 
         env = {k: v for k, v in os.environ.items() if not k.startswith(("UV_TOOL_", "XDG_"))}
+        env["HOME"] = str(root / "host")
         for overrides in (
+            {"HOME": str(root / "fake-home"), "UV_TOOL_DIR": str(root / "host/tools"),
+             "UV_TOOL_BIN_DIR": str(root / "host/bin")},
+            {"UV_TOOL_DIR": str(root / "host/tools/sub"), "UV_TOOL_BIN_DIR": str(root / "bin")},
             {}, {"UV_TOOL_DIR": str(root / "tools")}, {"UV_TOOL_BIN_DIR": str(root / "bin")},
             {"UV_TOOL_DIR": str(root / "host/tools"), "UV_TOOL_BIN_DIR": str(root / "bin")},
             {"UV_TOOL_DIR": str(root / "tools"), "UV_TOOL_BIN_DIR": str(root / "host/bin")},
