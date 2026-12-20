@@ -55,6 +55,33 @@ class WorktreeTests(SessionFixture, unittest.TestCase):
         self.assertTrue(self.stop()["stopped"])
         self.assert_reclaimed()
 
+    def test_two_claims_on_one_tree(self):
+        second = self.cli("claim", "--brief", self.brief["fq_key"], "--json", cwd=self.wt)
+        other = Path(second["index_path"])
+        self.assertNotEqual(self.index, other)
+        result = self.stop()
+        self.assertFalse(result.get("worktree_warnings"), result)
+        self.assert_reclaimed()
+        self.assertTrue(json.loads(other.read_text(encoding="utf-8"))["worktree_reclaimed_at"])
+
+    def test_removed_before_stop(self):
+        run_git(self.main, "worktree", "remove", str(self.wt))
+        result = self.stop()
+        self.assertFalse(result.get("worktree_warnings"), result)
+        self.assert_reclaimed()
+
+    def test_missing_tree_with_new_marker(self):
+        from xxn_lite_loop.worktree_gc import reclaim_worktrees
+
+        run_git(self.main, "worktree", "lock", str(self.wt))
+        self.stop()
+        self.wt.rename(self.root / "moved")
+        self.marker.write_text("new owner", encoding="utf-8")
+        warnings = reclaim_worktrees(self.ref, write_log=JsonlWriteLogStore(self.home / "write-log.jsonl"))
+        self.assertEqual(warnings[0]["code"], "worktree_claimed")
+        self.assertTrue(self.marker.exists())
+        self.assertFalse(self.read_index().get("worktree_reclaimed_at"))
+
     def test_dirty_then_close(self):
         dirty = self.wt / "untracked"
         dirty.touch()

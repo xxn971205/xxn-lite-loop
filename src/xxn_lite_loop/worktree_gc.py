@@ -39,12 +39,21 @@ def _remove_if_safe(data: dict[str, Any], recorded_head: str | None) -> tuple[st
     marker = git_dir / MARKER_FILENAME
     if not root.is_absolute() or root == main or root.resolve() != root or main.resolve() != main:
         return "invalid_worktree", "认领路径非独立工作树或经过链接"
-    info = root.lstat()
+    if not git_dir.is_absolute() or data.get("marker_path") != str(marker):
+        return "invalid_worktree", "认领标记路径与 Git 私有目录不符"
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        try:
+            marker.lstat()
+        except FileNotFoundError:
+            return None
+        return "worktree_claimed", "存在认领标记"
     if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
         return "invalid_worktree", "工作树不是普通目录"
     inspected = inspect_linked_worktree(root)
     if (inspected.worktree_root != str(root) or inspected.git_dir != str(git_dir)
-            or inspected.main_checkout != str(main) or data.get("marker_path") != str(marker)
+            or inspected.main_checkout != str(main)
             or (root / ".git").is_symlink() or not (git_dir / "gitdir").is_file()):
         return "invalid_worktree", "Git 工作树与认领索引不符"
     backref = (git_dir / "gitdir").read_text(encoding="utf-8").strip()
