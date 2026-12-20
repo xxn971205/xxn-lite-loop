@@ -107,7 +107,9 @@ def render_config_template(scope: str = "personal") -> str:
     lines.append("")
 
     if "concurrency" in expected_keys:
-        lines.append("# 并发上限（仅个人配置可声明；正整数或 null 表示不限制）")
+        lines.append("# 并发上限仅限个人配置。填正整数，默认 null 表示不限。")
+        lines.append("# max_group_mainline_sessions 限制每个工程组或未分组单仓的主线会话数，不能超过全机上限 max_mainline_sessions。")
+        lines.append("# max_follow_sessions 单独限制全机跟进会话数。")
         lines.append("concurrency:")
         conc_map = concurrency.to_dict()
         for field_name in sorted(CONCURRENCY_FIELDS):

@@ -60,6 +60,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 - `confirm` 选哪些节点等你确认，合主干必须确认。`gates` 选进入阶段时自动继续还是停下。`review_limit` 限制每个单元的评审轮数。
 - `models` 和 `concurrency` 只能配在个人文件里，分别决定角色用什么模型、同时能开多少会话。按 `models_overview` 说明 12 个外环槽位和 1 个可选内环槽位的来源和候选数。`models.subagent` 仅供本机承接、规划、交付和修复的子代理使用。阶段 1 至 5 单独配置时整槽覆盖 `stage`，未配时沿用它。修复、裁决、跟进、复盘、巡检和调度未配时直接用宿主默认。候选可写用途，编码与验收可选不同厂商。核对具体名称用 `loop config show`，答复里不复述模型名。
+- 从 `config_summary.effective_summary.concurrency` 读取并发上限。`max_mainline_sessions` 限制全机主线会话数，`max_group_mainline_sessions` 分别限制每个工程组或未分组单仓。共享仓须同时满足所属各组的上限。`max_follow_sessions` 单独限制全机跟进会话数。各项填正整数，默认 `null` 表示不限。两层主线上限都设置时，单组上限不能超过全机上限。
 - `patrol` 控制巡检间隔和提醒阈值，`follow` 控制跟进时段和频率。`prod_verify` 决定是否上线后验证，`retro` 决定是否收尾复盘。
 - 按 `deprecation_notices` 说明哪些旧键已合并，例如测试期望随需求设计一起确认。用 `loop config check --json` 核对冲突。`optional_suggestions` 只列按需建议。
 

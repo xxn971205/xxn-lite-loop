@@ -311,6 +311,7 @@ def _collect_config_summary(
             "effective_summary": {
                 "retro": layered.effective.retro, "prod_verify": layered.effective.prod_verify,
                 "review_limit": layered.effective.review_limit,
+                "concurrency": layered.effective.concurrency.to_dict(),
                 "patrol_interval_minutes": layered.effective.patrol.interval_minutes,
                 "confirm": dict(layered.effective.confirm), "gates": dict(layered.effective.gates),
             },
