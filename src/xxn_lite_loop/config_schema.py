@@ -122,6 +122,7 @@ LEGACY_JSON_PREFERENCE_KEYS: frozenset[str] = frozenset(
         "review_limit",
         "max_mainline_sessions",
         "max_follow_sessions",
+        "max_group_mainline_sessions",
         "concurrency",
         "models",
         "patrol_grace_seconds",
@@ -214,6 +215,7 @@ CONCURRENCY_FIELDS: frozenset[str] = frozenset(
     {
         "max_mainline_sessions",
         "max_follow_sessions",
+        "max_group_mainline_sessions",
     }
 )
 
@@ -310,11 +312,13 @@ class FollowPreferences:
 class ConcurrencyPreferences:
     max_mainline_sessions: int | None = None
     max_follow_sessions: int | None = None
+    max_group_mainline_sessions: int | None = None
 
     def to_dict(self) -> dict[str, int | None]:
         return {
             "max_mainline_sessions": self.max_mainline_sessions,
             "max_follow_sessions": self.max_follow_sessions,
+            "max_group_mainline_sessions": self.max_group_mainline_sessions,
         }
 
 
@@ -507,6 +511,13 @@ def _validate_concurrency_map(raw: Any, *, source_label: str) -> dict[str, int |
     out: dict[str, int | None] = {}
     for k, v in mapping.items():
         out[k] = _require_optional_pos_int(v, f"{source_label}:concurrency.{k}")
+    total = out.get("max_mainline_sessions")
+    group = out.get("max_group_mainline_sessions")
+    if total is not None and group is not None and group > total:
+        raise ValidationError(
+            f"{source_label}:concurrency 单工程组或单仓上限 max_group_mainline_sessions={group} "
+            f"不能大于全机主线上限 max_mainline_sessions={total}"
+        )
     return out
 
 
@@ -754,7 +765,7 @@ def validate_preferences_mapping(
     if scope == "repo":
         if "concurrency" in mapping:
             raise ValidationError(
-                f"{source_label} 不允许配置 concurrency（并发上限仅允许在本机个人层配置，跨全部需求共享全局并发池）"
+                f"{source_label} 不允许配置 concurrency（并发上限仅允许在本机个人层配置）"
             )
         if "models" in mapping:
             raise ValidationError(

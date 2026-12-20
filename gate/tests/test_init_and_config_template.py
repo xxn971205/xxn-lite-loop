@@ -93,6 +93,7 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 if scope == "personal":
                     self.assertEqual(set(validated["concurrency"].keys()), CONCURRENCY_FIELDS)
                     self.assertEqual(validated["concurrency"], eff["concurrency"])
+                    self.assertIsNone(validated["concurrency"]["max_group_mainline_sessions"])
                     self.assertEqual(tuple(validated["models"].keys()), MODEL_ROLE_KEYS)
                     self.assertEqual(validated["models"], eff["models"])
                     self.assertEqual(check_no_host_or_model_binding(yaml_text, label="template:personal"), [])

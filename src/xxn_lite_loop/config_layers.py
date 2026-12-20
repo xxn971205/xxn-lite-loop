@@ -339,7 +339,7 @@ def resolve_layered_config(
         "retro": True,
         "prod_verify": False,
         "review_limit": None,
-        "concurrency": {"max_mainline_sessions": None, "max_follow_sessions": None},
+        "concurrency": ConcurrencyPreferences().to_dict(),
         "models": {k: None for k in MODEL_ROLE_KEYS},
         "patrol": PatrolPreferences().to_dict(),
         "follow": {
@@ -407,10 +407,7 @@ def resolve_layered_config(
         retro=bool(state["retro"]),
         prod_verify=bool(state["prod_verify"]),
         review_limit=state["review_limit"],
-        concurrency=ConcurrencyPreferences(
-            max_mainline_sessions=state["concurrency"]["max_mainline_sessions"],
-            max_follow_sessions=state["concurrency"]["max_follow_sessions"],
-        ),
+        concurrency=ConcurrencyPreferences(**state["concurrency"]),
         models={k: state["models"].get(k) for k in MODEL_ROLE_KEYS},
         patrol=PatrolPreferences(**state["patrol"]),
         follow=FollowPreferences(
@@ -496,18 +493,12 @@ def hydrate_runtime_config(
     if non_empty_models or "models" in config:
         config["models"] = non_empty_models
 
-    if eff.concurrency.max_mainline_sessions is not None:
-        config["max_mainline_sessions"] = eff.concurrency.max_mainline_sessions
-    elif "max_mainline_sessions" in config:
-        config["max_mainline_sessions"] = None
-
-    if eff.concurrency.max_follow_sessions is not None:
-        config["max_follow_sessions"] = eff.concurrency.max_follow_sessions
-    elif "max_follow_sessions" in config:
-        config["max_follow_sessions"] = None
-
+    concurrency = eff.concurrency.to_dict()
+    for key, limit in concurrency.items():
+        if limit is not None or key in config:
+            config[key] = limit
     if "concurrency" in config:
-        config["concurrency"] = eff.concurrency.to_dict()
+        config["concurrency"] = concurrency
 
     config["patrol"] = eff.patrol.to_dict()
     config["follow"] = eff.follow.to_dict()
@@ -786,6 +777,10 @@ def _format_deprecation_notices_lines(notices: Sequence[str]) -> list[str]:
     return ["已合并/废弃配置提示（非阻塞，静默兼容）：", *(f"  - {n}" for n in items)]
 
 
+def _format_concurrency(effective: Mapping[str, Any]) -> str:
+    return f"并发上限（concurrency）：{json.dumps(effective['concurrency'], ensure_ascii=False)}"
+
+
 def format_config_show_text(payload: Mapping[str, Any]) -> str:
     eff = payload["effective"]
     lines: list[str] = [
@@ -794,7 +789,7 @@ def format_config_show_text(payload: Mapping[str, Any]) -> str:
         f"确认节点（confirm）：{json.dumps(eff['confirm'], ensure_ascii=False)}",
         f"入口卡点（gates）：{json.dumps(eff['gates'], ensure_ascii=False)}",
         f"复盘/生产验证/评审上限：retro={eff['retro']} | prod_verify={eff['prod_verify']} | review_limit={eff['review_limit']}",
-        f"并发上限（concurrency）：{json.dumps(eff['concurrency'], ensure_ascii=False)}",
+        _format_concurrency(eff),
         f"角色模型（models）：{json.dumps(eff['models'], ensure_ascii=False)}",
         MODEL_ROLE_GUIDANCE["subagent"]["pairing_hint"],
         f"巡检阈值（patrol）：{json.dumps(eff['patrol'], ensure_ascii=False)}",
@@ -863,6 +858,7 @@ def format_config_check_text(payload: Mapping[str, Any]) -> str:
         f"工程目录：{payload.get('repo_dir') or '(未指定)'}",
     ]
     if payload.get("effective"):
+        lines.append(_format_concurrency(payload["effective"]))
         models = payload["effective"]["models"]
         lines.append(f"内环子代理（models.subagent）：{json.dumps(models['subagent'], ensure_ascii=False)}")
     layout_errs = list(payload.get("layout_errors") or [])
