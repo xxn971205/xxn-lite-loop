@@ -1,5 +1,3 @@
-"""Isolate direct unittest runs before importing individual test modules."""
-
 import atexit
 import os
 import sys

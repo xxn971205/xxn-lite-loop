@@ -431,7 +431,6 @@ def _snapshot_r1_split(entry: Mapping[str, Any]) -> datetime | None:
 def _split_mixed_usage(
     entry: Mapping[str, Any], split_dt: datetime | None,
 ) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """Partition one session, accepting only usage backed by a matching session total."""
     rows = entry.get("round_usage")
     by_round = isinstance(rows, list) and any(
         isinstance(row, Mapping) and any(k in row for k in (*TELEMETRY_INT_FIELDS, *TELEMETRY_FLOAT_FIELDS))
@@ -1023,7 +1022,6 @@ def _derive_unit_cost_bucket(breakdown: Mapping[str, Any]) -> dict[str, Any]:
     if eff_s + rew_s + ctrl_s == tot_s:
         return _combine_disjoint_cost_buckets([eff_b, rew_b])
 
-    # Mixed sessions occur in both buckets, but their usage is disjoint when available.
     unit = _aggregate_cost_bucket([eff_b, rew_b])
     unit["sessions"] = max(0, tot_s - ctrl_s)
     unit["covered_sessions"] = max(
