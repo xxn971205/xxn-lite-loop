@@ -1,6 +1,6 @@
 # `loop status --json` 状态接口参考（Schema v1）
 
-`loop status --json` 提供版本化、纯只读的需求状态快照，以 Git 事实为主源，并结合只读 H6 宿主会话快照与基于 `write-log.jsonl` 推导的在途子评论证据经状态机折叠模型推算（与 `loop next` 保持一致），不依赖任何个人偏好配置，也不对 Git 远端或本机磁盘产生任何写入副作用。
+`loop status --json` 提供版本化、纯只读的需求状态快照，以 Git 事实为主源，并结合只读 H6 宿主会话快照与基于 `write-log.jsonl` 推导的在途子评论证据经状态机折叠模型推算（与 `loop next` 保持一致），不要求预先配置个人偏好，不对 Git 远端或本机磁盘产生任何写入副作用。
 
 机器可校验的 JSON Schema Draft 2020-12 定义位于 [`src/xxn_lite_loop/schemas/status.v1.schema.json`](../src/xxn_lite_loop/schemas/status.v1.schema.json)，所有顶层与子对象均启用 `additionalProperties: false`（`Workdir` 的多仓路径字典分支除外，该字段支持字符串、字符串列表、仓库路径映射或 `null`）。
 
@@ -16,6 +16,12 @@ loop status --json --issue <repo>#<number>
 # 包含已结束（loop:已结束）需求的全量列表（若底层 Forge 适配器不支持全量列出已结束需求，命令显式返回错误，不静默漏数）
 loop status --json --include-ended
 ```
+
+`status`、`next` 和 `patrol` 默认扫描全部登记仓库。用 `--repo team/api,team/web` 或重复传入 `--repo` 按需求主仓筛选。用 `--repo .` 选择当前主检出、传统工作目录或已认领工作树所属的仓库。巡检仍须满足原有目录权限。
+
+也可在 `.loop-config.json` 添加 `"groups": {"apps": ["team/api", "team/web"]}`，然后运行 `loop status --json --group apps`。组名与仓库名忽略大小写，成员须已登记。`--repo` 和 `--group` 二选一。同时指定 `--issue` 时，该需求必须在所选范围内。
+
+启用全局并发上限后，其他仓库的会话仍会占用名额。若名额无法核实，系统暂停开新会话。巡检只对选中范围对账，`patrol --dry-run --prescreen` 为全局、各组和各仓库组合分别记录唤醒时间。
 
 不传 `--json` 时，`loop status` 保持原有旧版列表输出格式不变。
 
@@ -34,7 +40,8 @@ loop status --json --include-ended
 | --- | --- | --- |
 | `schema_version` | `1`（const） | Schema 主版本号，破坏性变更递增 |
 | `owner` | `string` | 当前查询负责人账号 |
-| `filter` | `object` | 查询过滤条件：`{"issue": string \| null, "include_ended": boolean}` |
+| `filter` | `object` | 含 `issue` 和 `include_ended`。指定仓库时附 `repos`，指定工程组时附 `group` |
+| `incomplete_repos` | `string[]` | 核算名额时未能查全的仓库 |
 | `summary` | `object` | 跨需求聚合摘要 |
 | `issues` | `IssueStatus[]` | 命中的需求状态数组 |
 
@@ -42,6 +49,7 @@ loop status --json --include-ended
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
+| `incomplete_repos` | `string[]` | 与顶层同名字段一致 |
 | `total_issues` | `integer >= 0` | `issues` 数组长度 |
 | `by_lifecycle` | `object` | 6 个生命周期键的计数映射（键固定齐全） |
 | `blocked_issues` | `integer >= 0` | `blocked == true` 的需求数 |
@@ -56,7 +64,8 @@ loop status --json --include-ended
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `issue` | `string` | 规范引用 `<repo>#<number>` |
-| `repo` | `string` | 仓库名 |
+| `repo` | `string` | 需求主仓 |
+| `repos` | `string[]` | 需求登记的参与仓，包括尚未认领的仓库 |
 | `number` | `integer >= 1` | Issue 编号 |
 | `title` | `string` | Issue 标题 |
 | `state` | `"open" \| "closed"` | 平台 Issue 开闭状态 |
@@ -124,7 +133,9 @@ loop status --json --include-ended
     "issue": "team/api#1",
     "include_ended": false
   },
+  "incomplete_repos": [],
   "summary": {
+    "incomplete_repos": [],
     "total_issues": 1,
     "by_lifecycle": {
       "未开工/已停": 0,
@@ -145,6 +156,7 @@ loop status --json --include-ended
     {
       "issue": "team/api#1",
       "repo": "team/api",
+      "repos": ["team/api"],
       "number": 1,
       "title": "导出功能",
       "state": "open",

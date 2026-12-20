@@ -32,6 +32,7 @@ else:
     import fcntl
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+SELF_REPO = "xxn971205/xxn-lite-loop"
 DEFAULT_REF = "main"
 HISTORY_REL_PATH = Path("state") / "cli-upgrade-history.jsonl"
 HISTORY_LOCK_NAME = ".cli-upgrade-history.lock"
@@ -884,6 +885,17 @@ def _is_non_bool_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _valid_repo(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[^/\s#]+(?:/[^/\s#]+)+", value) is not None
+
+
+def _valid_issue(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    repo, _, number = value.partition("#")
+    return _valid_repo(repo) and number.isdecimal()
+
+
 def check_status_window(
     loop_exe: Path,
     *,
@@ -926,48 +938,42 @@ def check_status_window(
     if not isinstance(payload, dict):
         return False, ("loop status --json 顶层结果不是 JSON 对象",)
 
-    reasons: list[str] = []
-    if "incomplete_repos" in payload and payload["incomplete_repos"] is not None:
-        inc = payload["incomplete_repos"]
-        if not isinstance(inc, list):
-            reasons.append("loop status --json 中 incomplete_repos 字段类型非法")
-        elif inc:
-            reasons.append(f"存在未完成查询的仓库 incomplete_repos={inc}")
-
     summary = payload.get("summary")
-    if not isinstance(summary, dict):
-        reasons.append("loop status --json 缺少合法 summary 对象")
-    else:
-        if "incomplete_repos" in summary and summary["incomplete_repos"] is not None:
-            inc_sum = summary["incomplete_repos"]
-            if not isinstance(inc_sum, list):
-                reasons.append("loop status --json 中 summary.incomplete_repos 字段类型非法")
-            elif inc_sum:
-                reasons.append(f"存在未完成查询的仓库 summary.incomplete_repos={inc_sum}")
-
-        total_issues = summary.get("total_issues")
-        if not _is_non_bool_int(total_issues):
-            reasons.append(f"summary.total_issues 缺失或类型非法: {total_issues!r}")
-        elif total_issues != 0:
-            reasons.append(f"存在活跃在途需求: summary.total_issues={total_issues}")
-
-        active_sessions = summary.get("active_session_count")
-        if not _is_non_bool_int(active_sessions):
-            reasons.append(f"summary.active_session_count 缺失或类型非法: {active_sessions!r}")
-        elif active_sessions != 0:
-            reasons.append(f"存在活跃在途会话: summary.active_session_count={active_sessions}")
-
     issues = payload.get("issues")
-    if not isinstance(issues, list):
-        reasons.append("loop status --json 缺少合法 issues 列表")
-    elif issues:
-        issue_refs = [
-            str(item.get("issue"))
-            for item in issues
-            if isinstance(item, dict) and item.get("issue")
-        ]
-        suffix = f" ({', '.join(issue_refs)})" if issue_refs else ""
-        reasons.append(f"issues 列表非空，共有 {len(issues)} 条在途需求{suffix}")
+    if not isinstance(summary, dict) or not isinstance(issues, list):
+        return False, ("loop status --json 缺少合法 summary 或 issues",)
+    reasons: list[str] = []
+    for section in (payload, summary):
+        incomplete = section.get("incomplete_repos", [])
+        if not isinstance(incomplete, list) or not all(_valid_repo(r) for r in incomplete):
+            return False, ("loop status --json 中 incomplete_repos 字段类型非法",)
+        if SELF_REPO in {r.casefold() for r in incomplete}:
+            return False, (f"本仓未完成查询 incomplete_repos={incomplete}",)
+
+    session_count = 0
+    for item in issues:
+        if not isinstance(item, dict) or not _valid_issue(item.get("issue")):
+            return False, ("loop status --json 包含无法识别的需求",)
+        ref = item["issue"]
+        sessions = item.get("active_sessions", [])
+        if not isinstance(sessions, list):
+            return False, (f"{ref} 的 active_sessions 非法",)
+        session_count += len(sessions)
+        paused = item.get("lifecycle") == "未开工/已停"
+        if paused and not sessions:
+            continue
+        repos = item.get("repos")
+        if ref.partition("#")[0].casefold() == SELF_REPO:
+            reasons.append(f"本仓存在在途需求或未停会话：{ref}")
+        elif not isinstance(repos, list) or not repos or not all(_valid_repo(r) for r in repos):
+            reasons.append(f"{ref} 缺少有效参与仓列表，无法排除本仓参与")
+        elif SELF_REPO in {r.casefold() for r in repos}:
+            reasons.append(f"本仓参与的需求或会话尚未结束：{ref}")
+
+    for key, expected in (("total_issues", len(issues)), ("active_session_count", session_count)):
+        count = summary.get(key)
+        if not _is_non_bool_int(count) or count != expected:
+            reasons.append(f"summary.{key} 与需求明细不符：{count!r}，预期 {expected}")
 
     return not reasons, tuple(reasons)
 
@@ -1024,6 +1030,17 @@ def check_claims_window(
             continue
 
         issue_ref = payload.get("issue_ref") if isinstance(payload.get("issue_ref"), str) else None
+        repo = payload.get("repo")
+        if ((repo is not None and not _valid_repo(repo))
+                or ("issue_ref" in payload and not _valid_issue(issue_ref))
+                or not (repo or issue_ref)
+                or (released_at is not None and not isinstance(released_at, str))):
+            reason = f"认领文件归属或释放状态损坏: {claim_path}"
+            corrupt.append(ClaimFinding(path=str(claim_path), kind="corrupt", reason=reason))
+            reasons.append(reason)
+            continue
+        if SELF_REPO not in {(repo or "").casefold(), (issue_ref or "").partition("#")[0].casefold()}:
+            continue
         claim_id = (
             payload.get("fq_claim_id")
             if isinstance(payload.get("fq_claim_id"), str)

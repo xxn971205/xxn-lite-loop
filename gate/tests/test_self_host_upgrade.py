@@ -480,7 +480,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
             (
                 "incomplete_repos",
                 0,
-                json.dumps({**_idle_status_payload(), "incomplete_repos": ["owner/repo"]}),
+                json.dumps({**_idle_status_payload(), "incomplete_repos": ["xxn971205/xxn-lite-loop"]}),
             ),
             (
                 "total_issues_nonzero",
@@ -524,6 +524,19 @@ class TestSelfHostUpgrade(unittest.TestCase):
             ),
             ("missing_summary", 0, json.dumps({"issues": []})),
         ]
+
+        local = "xxn971205/xxn-lite-loop"
+        for name, issue in (
+            ("local", {"issue": f"{local}#1", "repos": [local]}),
+            ("not_joined", {"issue": "owner/repo#1", "repos": ["owner/repo", local]}),
+            ("old_unknown", {"issue": "owner/repo#1"}),
+            ("paused_running", {"issue": f"{local}#1", "lifecycle": "未开工/已停", "active_sessions": [{}]}),
+        ):
+            item = {"lifecycle": "在跑", "active_sessions": [], **issue}
+            cases.append((name, 0, json.dumps({
+                "summary": {"total_issues": 1, "active_session_count": len(item["active_sessions"])},
+                "issues": [item],
+            })))
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -569,20 +582,21 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 json.dumps(
                     {
                         "v": 1,
-                        "issue_ref": "owner/repo#189",
-                        "fq_claim_id": "owner/repo#189:claim:3.4#1:1",
+                        "issue_ref": "xxn971205/xxn-lite-loop#189",
+                        "fq_claim_id": "xxn971205/xxn-lite-loop#189:claim:3.4#1:1",
                         "released_at": None,
                     }
                 ),
             ),
             (
                 "released_at_blank",
-                json.dumps({"v": 1, "issue_ref": "owner/repo#189", "released_at": "   "}),
+                json.dumps({"v": 1, "issue_ref": "xxn971205/xxn-lite-loop#189", "released_at": "   "}),
             ),
             (
                 "released_at_missing",
-                json.dumps({"v": 1, "issue_ref": "owner/repo#189"}),
+                json.dumps({"v": 1, "issue_ref": "xxn971205/xxn-lite-loop#189"}),
             ),
+            ("local_join", json.dumps({"repo": "xxn971205/xxn-lite-loop", "issue_ref": "owner/repo#189"})),
             ("corrupt_json", "{corrupt"),
             ("non_dict_json", "[1, 2, 3]"),
         ]
@@ -650,6 +664,18 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 encoding="utf-8",
             )
 
+            (claims_dir / "other.json").write_text(
+                json.dumps({"repo": "owner/repo", "issue_ref": "owner/repo#1", "released_at": None}),
+                encoding="utf-8",
+            )
+            status = {
+                "summary": {"total_issues": 2, "active_session_count": 1},
+                "incomplete_repos": ["other/repo"],
+                "issues": [
+                    {"issue": "owner/repo#1", "lifecycle": "未开工/已停", "active_sessions": []},
+                    {"issue": "owner/repo#2", "repos": ["owner/repo"], "lifecycle": "在跑", "active_sessions": [{}]},
+                ],
+            }
             history_path = shu.resolve_history_path(loop_home)
             shu.append_upgrade_history(
                 history_path,
@@ -679,7 +705,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
                     "--loop-home",
                     str(loop_home),
                 ],
-                runner=_make_status_runner(returncode=0),
+                runner=_make_status_runner(stdout=json.dumps(status)),
                 install_fn=_fake_install,
                 now_fn=lambda: "2026-12-17T04:40:00+08:00",
             )

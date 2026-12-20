@@ -196,7 +196,7 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         run(main, 10)
         run(wt, 1)
         expired = json.loads(state.read_text(encoding="utf-8"))
-        expired["last_wake_at"] = "2000-01-01T00:00:00Z"
+        expired["scopes"]["global"]["last_wake_at"] = "2000-01-01T00:00:00Z"
         state.write_text(json.dumps(expired), encoding="utf-8")
         run(main, 0)
         run(self.root, 0, "--force")

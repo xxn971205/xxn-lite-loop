@@ -64,6 +64,7 @@ __all__ = [
     "resolve_runtime_model_slot",
     "serialize_model_slot_value",
     "validate_asset_rel_paths",
+    "normalize_repo_groups",
     "validate_repos_config_flags",
     "validate_loop_home_layout",
     "validate_preferences_for_doctor",
@@ -516,7 +517,32 @@ def resolve_repo_bool_flag(entry: Mapping[str, Any], flag: str, *, repo: str) ->
     return value
 
 
+def normalize_repo_groups(config: Mapping[str, Any]) -> dict[str, list[str]]:
+    groups = config.get("groups", {})
+    if not isinstance(groups, Mapping):
+        raise ValidationError("groups 必须是工程组名到仓库列表的映射")
+    if not groups:
+        return {}
+    registered = {r.casefold(): r for r in _unique_config_repos(config)}
+    result: dict[str, list[str]] = {}
+    seen: set[str] = set()
+    for name, members in groups.items():
+        if not isinstance(name, str) or not name.strip() or name.strip().casefold() in seen:
+            raise ValidationError(f"groups 工程组名为空或重复：{name!r}")
+        seen.add(name.strip().casefold())
+        if not isinstance(members, list) or not members:
+            raise ValidationError(f"groups.{name} 必须是非空仓库列表")
+        repos = []
+        for member in members:
+            if not isinstance(member, str) or member.strip().casefold() not in registered:
+                raise ValidationError(f"groups.{name} 包含未登记仓库：{member!r}")
+            repos.append(registered[member.strip().casefold()])
+        result[name.strip()] = list(dict.fromkeys(repos))
+    return result
+
+
 def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
+    normalize_repo_groups(config)
     entries = config.get("repos_config", {})
     if not isinstance(entries, Mapping):
         raise ValidationError("repos_config 必须是仓库配置对象")
