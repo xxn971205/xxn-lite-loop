@@ -50,6 +50,7 @@ from .schema import (
 )
 from .wakeup import build_wakeup_signals
 from .forge import parse_fq_key
+from .worktree_gc import reclaim_worktrees
 from .write_log import WriteLogStore, canonicalize_issue_ref, content_digest
 from .write_ops import (
     CommitStageError, _append_write_log, _issue_lock_for, _record_reconcile_mismatch_bell,
@@ -1911,6 +1912,7 @@ def _cmd_close_all_steps(
                     labels.add(step_act["label_add"])
                 forge.update_issue(issue_ref, labels=sorted(labels))
                 if is_mark_ended:
+                    all_worktree_warnings.extend(reclaim_worktrees(issue_ref, write_log=wl_store, folded=folded_cur))
                     _, purge_errors = purge_claim_indices_for_issue(
                         issue_ref,
                         fallback_dir=_resolve_fallback_dir(wl_store, forge=forge),
@@ -2151,6 +2153,7 @@ def cmd_close(
                         labels.add(act["label_add"])
                     forge.update_issue(issue_ref, labels=sorted(labels))
                     if is_mark_ended:
+                        report_step.warnings.extend(reclaim_worktrees(issue_ref, write_log=wl_store, folded=folded_step))
                         _, purge_errors = purge_claim_indices_for_issue(
                             issue_ref,
                             fallback_dir=_resolve_fallback_dir(wl_store, forge=forge),
@@ -2383,14 +2386,14 @@ def _host_confirmed_stopped(snap: HostSessionSnapshot | None, fq_brief: str) -> 
 
 
 def _verify_stop_snapshot(
-    store: Any, snap: HostSessionSnapshot, trigger_at: str | None,
+    store: Any, snap: HostSessionSnapshot, trigger_at: str | None, fq_brief: str,
 ) -> tuple[HostSessionSnapshot | None, dict[str, Any] | None]:
     if not isinstance(store, FileHostSessionStore):
         return snap, None
     fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger_at)
-    if fresh:
+    if fresh and not (store.supports_refresh and _host_running(snap, fq_brief)):
         return snap, None
-    diagnostic = reason or "快照不可信"
+    diagnostic = reason or "快照仍显示会话运行中"
     if store.supports_refresh:
         ok, error = store.try_refresh_external_snapshot()
         if ok:
@@ -2442,8 +2445,10 @@ def _apply_post_stop_claim_release(
         released_claims: list[dict[str, Any]] = []
         release_warnings: list[str] = []
         for idx_p, data in local_indices:
+            if data.get("released_at"):
+                continue
             try:
-                rel_info = release_claim_local(idx_p, data)
+                rel_info = release_claim_local(idx_p, data, allow_corrupt_marker=False)
             except (OSError, ValidationError) as exc:
                 msg = f"释放认领 {data.get('claim_id')} 失败（不影响 stopped 收尾）：{exc}"
                 release_warnings.append(msg)
@@ -2460,6 +2465,9 @@ def _apply_post_stop_claim_release(
             "claim_release_required": bool(release_warnings),
             "claim_release_hint": hint_cmd if release_warnings else None,
         }
+        gc_warnings = reclaim_worktrees(issue_ref, write_log=wl_store, brief=local_brief_key, folded=folded)
+        if gc_warnings:
+            extra["worktree_warnings"] = gc_warnings
         if released_claims:
             extra["released_claims"] = released_claims
         if release_warnings:
@@ -2599,7 +2607,7 @@ def cmd_stop(
                     exist_snap = hstore.query_sessions() if hasattr(hstore, "query_sessions") else None
                     exist_fq = f"{issue_ref}:{exist_brief}"
                     if exist_snap is not None:
-                        exist_snap, diagnostic = _verify_stop_snapshot(hstore, exist_snap, rec_exist.get("at"))
+                        exist_snap, diagnostic = _verify_stop_snapshot(hstore, exist_snap, rec_exist.get("at"), exist_fq)
                         if diagnostic:
                             out_exist.update(diagnostic)
                     out_exist["host_verified"] = _host_confirmed_stopped(exist_snap, exist_fq)
@@ -2643,7 +2651,7 @@ def cmd_stop(
                 break
 
         trigger_at = _stop_trigger_at(refs, local_brief_key, stop_folded.by_key)
-        host_snap, stale = _verify_stop_snapshot(hstore, host_snap, trigger_at)
+        host_snap, stale = _verify_stop_snapshot(hstore, host_snap, trigger_at, fq_brief)
         if stale:
             print(
                 f"{stale['snapshot_diagnostic']}。请刷新 --host-sessions 指向的快照后重试，"

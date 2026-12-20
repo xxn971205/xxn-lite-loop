@@ -136,7 +136,8 @@ class TestFileHostSessionStore(unittest.TestCase):
         store = FileHostSessionStore(self.snap_path, now_fn=lambda: now)
         _write_snapshot(self.snap_path, updated_at="2026-12-18T11:56:00Z")
         snap = store.query_sessions()
-        for trigger, expected in (("2026-12-18T19:56:00.999+08:00", True),
+        for trigger, expected in (("2026-12-18T19:56:00.999+08:00", False),
+                                  ("2026-12-18T19:56:00+08:00", True),
                                   ("2026-12-18T11:55:59Z", True), ("2026-12-18T11:56:01Z", False),
                                   ("invalid", False), (None, False)):
             fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger)

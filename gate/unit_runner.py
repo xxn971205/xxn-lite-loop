@@ -59,6 +59,8 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_brief_protocol_decoupling": 4.723,
     "test_pr_create": 4.657,
     "test_unit_runner": 4.473,
+    "test_worktree_gc": 2.406,
+    "test_stop_snapshot_and_paused_closure": 1.340,
     "test_follow_v3": 2.398,
     "test_d4_ade_reconcile_and_stop_release": 3.870,
     "test_retro_redact_and_apply": 3.783,
