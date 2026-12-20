@@ -276,6 +276,8 @@ def cmd_template(args: argparse.Namespace) -> int:
                     "离线无台账单文件静态预检（含 blocking_items 3 要素与 round>=2 限域校验）；"
                     "远端路线 review_limit、沿用原分支返工（attempt>=2）限域锁与迟到判定以在线 loop receipt 校验为准"
                 )
+                if meta.get("unit") in {"1", "2"}:
+                    meta["note"] += "。附设计时优先用 loop receipt --design-file <设计文件>，避免 YAML 多行缩进错误"
                 errors.extend(
                     validate_receipt_markdown(
                         text,

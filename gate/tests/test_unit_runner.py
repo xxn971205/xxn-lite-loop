@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -20,6 +21,34 @@ BENCHMARK_MODULES = ("test_control_plane_read_perf_and_retry", "test_hooks_fastp
 
 
 class TestUnitJobsAndBucketPlanning(unittest.TestCase):
+    def test_te9_direct_unittest_isolates_inherited_home(self):
+        if marker := os.environ.get("GATE_HOME_PROBE"):
+            from xxn_lite_loop.paths import active_loop_home
+
+            home = Path(os.environ["HOME"])
+            self.assertEqual(home, Path(os.environ["USERPROFILE"]))
+            target = Path(active_loop_home())
+            target.mkdir(parents=True, exist_ok=True)
+            (target / "probe").touch()
+            self.assertEqual(Path(os.environ["XXN_LOOP_HOME"]), home / ".xxn-loop")
+            self.assertEqual(target.resolve(), (home / ".xxn-loop").resolve())
+            Path(marker).write_text(str(home), encoding="utf-8")
+            return
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "marker"
+            env = dict(os.environ, HOME=tmp, USERPROFILE=tmp, XXN_LOOP_HOME=str(root / "real"),
+                       GATE_HOME_PROBE=str(marker))
+            proc = subprocess.run(
+                [sys.executable, "-m", "unittest", "gate/tests/test_unit_runner.py",
+                 "-k", "test_te9_direct_unittest_isolates_inherited_home"],
+                cwd=unit_runner.REPO_ROOT, env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(list(root.iterdir()), [marker])
+            self.assertFalse(Path(marker.read_text(encoding="utf-8")).exists())
+
     def test_resolve_unit_jobs_precedence_and_defaults(self) -> None:
         self.assertEqual(unit_runner.resolve_unit_jobs(1, env={"LOOP_UNIT_JOBS": "4"}, cpu_count=16), 1)
         self.assertEqual(unit_runner.resolve_unit_jobs(4, env={"LOOP_UNIT_JOBS": "bad"}, cpu_count=1), 4)
@@ -174,7 +203,7 @@ class TestWorkerEnvIsolation(unittest.TestCase):
             self.assertEqual(worker_env["TMPDIR"], str(bucket_root / "tmp"))
             self.assertEqual(worker_env["TEMP"], str(bucket_root / "tmp"))
             self.assertEqual(worker_env["TMP"], str(bucket_root / "tmp"))
-            self.assertNotIn("XXN_LOOP_HOME", worker_env)
+            self.assertEqual(worker_env["XXN_LOOP_HOME"], str(bucket_root / "home" / ".xxn-loop"))
             self.assertNotIn("XXN_LOOP_HOST_SESSIONS", worker_env)
             self.assertNotIn("LOOP_FORGE", worker_env)
 

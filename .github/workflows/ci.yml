@@ -53,7 +53,7 @@ jobs:
             echo "engine=false" >> "$GITHUB_OUTPUT"
           fi
 
-          if grep -Eq '^(install\.sh$|install\.ps1$|pyproject\.toml$|uv\.lock$|\.python-version$|\.gitignore$|\.gitattributes$|SKILL\.md$|README\.md$|CHANGELOG\.md$|src/xxn_lite_loop/(__init__\.py$|installer\.py$|update_check\.py$|skills_catalog\.py$|skills/|hooks/|methods/|templates/|schemas/|assets/)|gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL\.md$|\.github/workflows/ci\.yml$)' <<< "$files"; then
+          if grep -Eq '^(install\.sh$|install\.ps1$|pyproject\.toml$|uv\.lock$|\.python-version$|\.gitignore$|\.gitattributes$|SKILL\.md$|README\.md$|CHANGELOG\.md$|src/xxn_lite_loop/(__init__\.py$|installer\.py$|hook_assets\.py$|paths\.py$|design_validate\.py$|update_check\.py$|skills_catalog\.py$|skills/|hooks/|methods/|templates/|schemas/|assets/)|gate/tests/fixtures/legacy_loop_help_v3_0_0_SKILL\.md$|\.github/workflows/ci\.yml$)' <<< "$files"; then
             echo "packaging=true" >> "$GITHUB_OUTPUT"
           else
             echo "packaging=false" >> "$GITHUB_OUTPUT"
