@@ -17,7 +17,7 @@ from gate.checker.indep_checker import check_after_next
 from gate.tests.claim_git_helpers import init_offline_repo, run_git
 from xxn_lite_loop import loop
 from xxn_lite_loop.action_recheck import _recheck_action
-from xxn_lite_loop.forge import ForgeNetworkError
+from xxn_lite_loop.forge import ForgeAuthError, ForgeNetworkError
 
 OTHER = "team/web"
 THIRD = "misc/docs"
@@ -120,7 +120,68 @@ class RepoScopeTest(unittest.TestCase):
         for cwd in (legacy, wt):
             self.assertEqual(self.cli("next", "--repo", ".", cwd=cwd)["waiting"][0]["issue"], other)
 
+    def test_upgrade_checks_stage_and_live_brief_repos_before_join(self):
+        from gate.self_host_upgrade import SELF_REPO, check_status_window
+        from gate.tests.test_self_host_upgrade import _make_status_runner
+
+        self.config["repos"].append(SELF_REPO)
+        plan = _plan_rec()
+        plan["stages"][0]["repo"] = SELF_REPO
+        stage = self.seed(REPO, _design_rec(1), plan, _run_rec(), _brief_rec("3.1"))
+        brief = self.seed(OTHER, _design_rec(1), _plan_rec(), _run_rec(),
+                          dict(_brief_rec("3.1"), repos=[OTHER, SELF_REPO]))
+        for ref in (stage, brief):
+            with self.subTest(ref=ref):
+                status = self.cli("status", "--json", "--issue", ref)
+                assert_valid_status_v1(status)
+                self.assertEqual(status["summary"]["active_session_count"], 1)
+                runner = _make_status_runner(stdout=json.dumps(status))
+                allowed, reasons = check_status_window(self.root / "loop", runner=runner)
+                self.assertFalse(allowed, status["issues"][0]["repos"])
+                self.assertIn(ref, " ".join(reasons))
+                self.assertIn(SELF_REPO, status["issues"][0]["repos"])
+
+    def test_target_query_failure_does_not_report_idle(self):
+        self.seed(REPO)
+        (self.home / "preferences.yaml").write_text("concurrency:\n  max_follow_sessions: 1\n", encoding="utf-8")
+        for error, rc in ((ForgeNetworkError, 3), (ForgeAuthError, 1)):
+            for flags in (("--repo", REPO.upper()), ("--group", "Apps")):
+                with self.subTest(error=error, flags=flags), patch.object(
+                    FakeForge, "list_loop_issues", side_effect=error("unavailable")
+                ):
+                    self.assertIsNone(self.cli("next", *flags, rc=rc))
+                    self.assertIsNone(self.cli("status", "--json", *flags, rc=rc))
+
+    def test_management_telemetry_preserves_live_fields_and_scope(self):
+        from xxn_lite_loop.host_sessions import FileHostSessionStore
+
+        path = self.home / "host-sessions.json"
+        path.write_text(json.dumps({
+            "v": 1, "trusted": True, "updated_at": datetime.now(timezone.utc).isoformat(),
+            "max_age_seconds": 300,
+            "sessions": {
+                "role:调度": {"state": "running", "context_pct": 95},
+                "role:巡检": {"state": "exited", "context_pct": 90},
+            },
+            "management_sessions": {
+                "role:调度": {"role": "scheduler", "issue_scope": [f"{REPO}#1"], "turns": 5},
+                "role:巡检": {"role": "patrol", "state": "running", "context_pct": 99},
+                "partner": {"role": "partner", "state": "running", "context_pct": 85,
+                            "issue_scope": f"{THIRD}#1"},
+            },
+        }), encoding="utf-8")
+        with patch.object(FakeForge, "query_sessions", FileHostSessionStore(path).query_sessions):
+            for flags, expected in (
+                ((), {"role:调度": 95, "partner": 85}),
+                (("--group", "Apps"), {"role:调度": 95}),
+                (("--repo", THIRD), {"partner": 85}),
+            ):
+                with self.subTest(flags=flags):
+                    report = self.cli("patrol", "--dry-run", *flags)
+                    self.assertEqual({r["session_key"]: r["context_pct"] for r in report["reminders"]}, expected)
+
     def test_global_quota_and_recheck(self):
+        self.old = (datetime.now(timezone.utc) - timedelta(seconds=30)).isoformat()
         target = self.seed(REPO, _design_rec(1), _plan_rec(), _run_rec(), {
             "kind": "confirm", "key": "confirm:自动:确认开工:ask:入口:3.1:p0:r1", "by": "偏好",
             "stage": "3.1", "decision": "同意", "refs": ["plan:v1"],
@@ -154,6 +215,12 @@ class RepoScopeTest(unittest.TestCase):
             self.assertEqual(status["incomplete_repos"], [THIRD])
             self.assertEqual(status["issues"][0]["pending_actions"], [])
             self.assertIn("名额暂不可核实", self.cli("next", "--repo", REPO)["waiting"][0]["why"])
+
+            report = self.cli("patrol", "--repo", REPO, "--dry-run", "--prescreen", "--force")
+            self.assertEqual(report["incomplete_repos"], [THIRD])
+            self.assertEqual(report["reminders"], [])
+            self.assertIs(report["patrol_should_stop"], False)
+            self.assertNotIn({"group": "lifecycle", "kind": "patrol_should_stop"}, report["prescreen"]["keys"])
 
     def test_prescreen_migrates_and_keeps_independent_cooldowns(self):
         state = self.home / "state/patrol-prescreen-state.json"

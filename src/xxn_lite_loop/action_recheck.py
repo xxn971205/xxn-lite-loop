@@ -294,14 +294,18 @@ def collect_eval_inputs_with_faults(
     elif has_session_limit and (issue_ref or target_repos):
         canon_target = canonicalize_issue_ref(issue_ref) if issue_ref else None
         repos = list(dict.fromkeys(config.get("repos", [])))
+        targets = {r.strip().casefold() for r in target_repos}
         if quota_only and not issue_ref:
-            repos = [r for r in repos if r not in target_repos]
+            repos = [r for r in repos if r.strip().casefold() not in targets]
 
         def _list_repo(repo_slug: str) -> tuple[bool, Any]:
+            selected = not issue_ref and repo_slug.strip().casefold() in targets
             try:
-                ended = include_ended and not issue_ref and repo_slug in target_repos
+                ended = include_ended and selected
                 return True, list(forge.list_loop_issues([repo_slug], owner, include_ended=ended))
             except ForgeError:
+                if selected:
+                    raise
                 return False, str(repo_slug)
 
         repo_outcomes = run_readonly_bounded(repos, _list_repo, enabled=concurrent)
@@ -313,7 +317,7 @@ def collect_eval_inputs_with_faults(
                 continue
             for raw_i in payload:
                 raw_ref = _issue_ref_of(raw_i)
-                is_target = (canonicalize_issue_ref(raw_ref) == canon_target if issue_ref else repo in target_repos)
+                is_target = (canonicalize_issue_ref(raw_ref) == canon_target if issue_ref else repo.strip().casefold() in targets)
                 if is_target:
                     if quota_only:
                         continue

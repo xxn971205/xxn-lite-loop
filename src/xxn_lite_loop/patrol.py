@@ -1222,9 +1222,12 @@ def _cmd_patrol_scan(
         host_sessions_queried = True
 
     management = latest_host_sessions
-    if selection.repos and latest_snapshot and latest_snapshot.trusted:
-        sessions = {**latest_snapshot.sessions, **latest_snapshot.management_sessions}
-        management = {key: sess for key, sess in sessions.items() if selection.includes_session(sess)}
+    if latest_snapshot and latest_snapshot.trusted:
+        management = dict(latest_snapshot.sessions)
+        for key, telemetry in latest_snapshot.management_sessions.items():
+            management[key] = {**telemetry, **management.get(key, {})}
+        if selection.repos:
+            management = {key: sess for key, sess in management.items() if selection.includes_session(sess)}
     reminders, new_mgmt_bells = _collect_management_context_reminders(
         management,
         context_pct_threshold=thresholds["context_pct"],

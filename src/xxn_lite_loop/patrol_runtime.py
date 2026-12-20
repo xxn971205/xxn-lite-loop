@@ -874,6 +874,6 @@ def _collect_time_based_reminders_and_handoff(
     if scope not in {"global", "repo", "group"}:
         return reminders, new_reminded_bells, new_reminded_waits, None, []
 
-    should_stop = (not bool(next_out.get("patrol_needed"))) and (not has_active_findings_or_suspects)
+    should_stop = not (next_out.get("patrol_needed") or has_active_findings_or_suspects or incomplete_repos)
     handoff = user_waits_all if should_stop else []
     return reminders, new_reminded_bells, new_reminded_waits, should_stop, handoff

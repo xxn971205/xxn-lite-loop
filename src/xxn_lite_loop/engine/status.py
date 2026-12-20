@@ -11,6 +11,7 @@ from ..paths import FIX_BATCH_RE, is_fix_batch_unit
 from ..telemetry_metrics import compute_issue_telemetry
 from .actions import _unit_task_and_done_when
 from .evaluate import evaluate_all_issues
+from .fold import _claim_participating_repos_from_context
 from .policies import (
     _completion_basis_info,
     _host_contradictions_for_issue,
@@ -568,10 +569,20 @@ def build_issue_status(
                 }
             )
 
+    participating = _claim_participating_repos_from_context(
+        folded.issue, ref, {}, folded.plan, folded.intake
+    )
     active_sessions: list[dict[str, Any]] = []
     for u_id, att in all_unstopped_briefs(folded):
         assert att.brief is not None
         bkey = str(att.brief["key"])
+        plan_at_brief = folded.plan_effective_at(folded.record_index.get(bkey, att.first_idx))
+        brief = att.brief
+        if isinstance(brief.get("workdir"), list):
+            brief = {**brief, "workdir": None}
+        participating.update(_claim_participating_repos_from_context(
+            folded.issue, ref, brief, plan_at_brief, folded.intake
+        ))
         fq_bkey = format_fq_key(ref, bkey)
         if is_inflight_delivered(folded, u_id, att):
             git_state = "inflight_delivered"
@@ -723,7 +734,7 @@ def build_issue_status(
 
     return {
         "issue": ref,
-        "repos": resolve_brief_repos(folded),
+        "repos": list(dict.fromkeys([*resolve_brief_repos(folded), *sorted(participating)])),
         "repo": str(folded.issue["repo"]),
         "number": int(folded.issue["number"]),
         "title": str(folded.issue.get("title") or ""),
