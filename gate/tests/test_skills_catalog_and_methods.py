@@ -118,6 +118,23 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             for token in tokens:
                 self.assertIn(token, text, name)
 
+    def test_partner_delegated_decisions_in_hard_protocol(self) -> None:
+        partner = (METHODS_REPO_DIR / "partner.md").read_text(encoding="utf-8")
+        hard = partner.split("## 默认内环实践", 1)[0]
+        _, heading, body = hard.partition("授权代拍板与代裁决边界")
+        self.assertTrue(heading, "搭档硬协议缺少授权代拍板与代裁决边界")
+        section = body.split("\n### ", 1)[0]
+        for anchors in (
+            ("用户亲自拍板", "显式授权", "单号或批次"),
+            ("既定目标与验收标准", "纯技术或流程", "门禁全绿", "不可逆外部影响", "停步等用户"),
+            ("复用上游", "单路独立精审", "第二路复核"),
+            ("局部契约缺口", "不影响主体架构", "更新设计并放行"),
+            ("平台确认或裁决记录", "授权依据", "复核结论", "代拍结果与风险"),
+        ):
+            with self.subTest(clause=anchors[0]):
+                for anchor in anchors:
+                    self.assertIn(anchor, section)
+
     def test_validate_bundled_skills_and_methods_passes_cleanly(self) -> None:
         report = validate_bundled_skills_and_methods(require_native=True)
         self.assertTrue(report.ok, f"Unexpected validation errors: {report.errors}")
