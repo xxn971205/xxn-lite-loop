@@ -17,6 +17,8 @@ from .config_schema import (
     _norm_path,
     reject_legacy_json_preferences,
     normalize_repo_groups,
+    _unique_config_repos,
+    resolve_repo_owner,
     validate_repos_config_flags,
     validate_loop_home_layout,
     validate_preferences_for_doctor,
@@ -117,6 +119,9 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
         f"守门协议自检（仅检查 stdin JSON）：{hooks.get('self_check')}",
         f"全局规则隔离：{report.get('rule_isolation') or GENERIC_RULE_ISOLATION_GUIDANCE}",
     ]
+    for check in report.get("checks", []):
+        for repo, owner in check.get("repo_owners", {}).items():
+            lines.append(f"仓库账号 {repo}：{owner or '未配置'}")
     lines.extend(_format_methods_and_hints_lines(report))
     lines.extend(format_zero_token_patrol_lines(report.get("zero_token_patrol")))
     failed_checks = [c for c in report.get("checks", []) if isinstance(c, dict) and not c.get("ok")]
@@ -204,7 +209,8 @@ def run_doctor(
                     "ok": True,
                     "path": str(active_cfg_path),
                     "owner": cfg.get("owner"),
-                    "repos": cfg.get("repos", []),
+                    "repos": _unique_config_repos(cfg),
+                    "repo_owners": {repo: resolve_repo_owner(cfg, repo) for repo in _unique_config_repos(cfg)},
                     **({"groups": normalize_repo_groups(cfg)} if "groups" in cfg else {}),
                 }
             )

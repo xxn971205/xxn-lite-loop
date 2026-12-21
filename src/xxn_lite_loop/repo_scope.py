@@ -6,7 +6,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from .config_schema import normalize_repo_groups
+from .config_schema import _unique_config_repos, normalize_repo_groups
 from .schema import ValidationError
 from .session_context import classify_path_context
 from .telemetry_metrics import sanitize_session_telemetry, session_repos
@@ -30,7 +30,7 @@ def resolve_quota_buckets(repos: Iterable[str], config: Mapping[str, Any]) -> tu
         for member in members:
             by_repo.setdefault(member.casefold(), []).append(bucket)
 
-    registered = {r.strip().casefold(): r.strip() for r in config.get("repos", [])}
+    registered = {r.casefold(): r for r in _unique_config_repos(config)}
     buckets = []
     for repo in repos:
         slug = repo.strip()
@@ -78,7 +78,7 @@ def resolve_repo_scope(args: argparse.Namespace, config: Mapping[str, Any]) -> R
             raise ValidationError(f"未登记的工程组：{group!r}")
         scope = RepoScope(tuple(groups[name]), name)
     elif raw:
-        registered = {r.casefold(): r for r in config.get("repos", [])}
+        registered = {r.casefold(): r for r in _unique_config_repos(config)}
         selected = []
         for arg in raw:
             for part in arg.split(","):

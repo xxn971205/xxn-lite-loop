@@ -8,9 +8,10 @@ import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal, Mapping, Sequence
-from urllib.parse import urlparse
 
-from .config_schema import CONFIG_LOCATION_HINT, validate_repos_config_flags
+from .config_schema import (
+    CONFIG_LOCATION_HINT, _normalize_host_key, _unique_config_repos, resolve_issue_owner, validate_repos_config_flags,
+)
 from .forge import (
     ClosePrResult,
     ForgeAuthError,
@@ -127,13 +128,7 @@ def _normalize_real_forge_kind(raw: Any, *, field_desc: str) -> RealForgeKind:
 
 
 class MultiRepoForge:
-    """Ch5 §5.10 multi-repo Forge router binding main issue repo and per-repo PR/MR adapters.
-
-    - Main issue repo's `(forge, host, owner)` governs `list_loop_issues`, comments, issue metadata,
-      write-log reconciliation, and `fold_issue`.
-    - Each participating sub-repo's `(forge, host, owner)` governs `find_prs`, `get_pr`,
-      `check_pr_required_ci`, `close_pr`, `carry_over_pr`, and `merge_pr`.
-    """
+    """Route issues and critical comments by issue repository, and PR/MR writes by code repository."""
 
     self_hydrated_prs: bool = False
 
@@ -156,7 +151,10 @@ class MultiRepoForge:
         self._default_adapter = default_adapter
         self._repo_adapters: dict[str, GitHubForge | GitLabForge] = dict(repo_adapters)
         self._repo_targets: dict[str, RepoTargetConfig] = dict(repo_targets)
-        self._unowned_cross_repos: frozenset[str] = frozenset(unowned_cross_repos)
+        self._canonical = {name.casefold(): name for name in repo_adapters}
+        self._unowned_cross_repos = frozenset(
+            name.casefold() for name in unowned_cross_repos
+        ) | frozenset(name.casefold() for name, target in repo_targets.items() if target.owner is None)
         self._unique_adapters: list[GitHubForge | GitLabForge] = []
         seen_ids: set[int] = set()
         for adapter in (default_adapter, *repo_adapters.values()):
@@ -166,7 +164,7 @@ class MultiRepoForge:
 
     def _assert_write_owner_configured(self, repo: str, op: str) -> None:
         clean = repo.strip()
-        if clean in self._unowned_cross_repos:
+        if clean.casefold() in self._unowned_cross_repos:
             raise ForgeAuthError(
                 f"跨平台/跨主机子仓 {clean!r} 未配置预期 owner，拒绝执行写入操作 {op}（B7）"
             )
@@ -176,12 +174,17 @@ class MultiRepoForge:
         return self._repo_adapters.get(self.main_repo, self._default_adapter)
 
     def adapter_for_repo(self, repo: str) -> GitHubForge | GitLabForge:
-        clean = repo.strip()
-        if clean in self._repo_adapters:
-            return self._repo_adapters[clean]
-        return self._default_adapter
+        name = self._canonical.get(repo.strip().casefold(), repo)
+        return self._repo_adapters.get(name, self._default_adapter)
 
-    def resolve_configured_repo(self, repo: str, *, case_insensitive: bool = False) -> str:
+    def repo_owner_for(self, repo: str, *, require_configured: bool = False) -> str | None:
+        name = self._canonical.get(repo.strip().casefold())
+        target = self._repo_targets.get(name) if name else None
+        if require_configured and (not target or not target.owner):
+            raise ForgeAuthError(f"仓库 {repo!r} 未登记或未配置预期 owner，拒绝写入（B7）")
+        return target.owner if target else None
+
+    def resolve_configured_repo(self, repo: str, *, case_insensitive: bool = True) -> str:
         """Resolve `repo` strictly against configured adapters (never falls back to `_default_adapter`)."""
         clean = repo.strip()
         if not clean:
@@ -201,7 +204,7 @@ class MultiRepoForge:
             f"仓库 {clean!r} 未在多仓配置中登记，拒绝回落默认适配器执行写入操作"
         )
 
-    def assert_configured_write_repo(self, repo: str, op: str, *, case_insensitive: bool = False) -> str:
+    def assert_configured_write_repo(self, repo: str, op: str, *, case_insensitive: bool = True) -> str:
         """Verify `repo` is registered and has a configured write owner (B7), returning canonical repo slug."""
         canonical_repo = self.resolve_configured_repo(repo, case_insensitive=case_insensitive)
         self._assert_write_owner_configured(canonical_repo, op)
@@ -257,11 +260,19 @@ class MultiRepoForge:
         include_ended: bool = False,
         include_comments: bool = True,
     ) -> list[dict[str, Any]]:
+        def scan(repo: str) -> list[dict[str, Any]]:
+            name = self._canonical.get(repo.strip().casefold(), repo)
+            if name.casefold() in self._unowned_cross_repos:
+                return []
+            target_owner = self.repo_owner_for(name) if self._repo_targets else owner
+            if not target_owner:
+                return []
+            return self.adapter_for_repo(name).list_loop_issues(
+                [name], target_owner, include_ended=include_ended, include_comments=include_comments
+            )
+
         chunks = run_readonly_bounded(
-            list(repos),
-            lambda repo: self.adapter_for_repo(repo).list_loop_issues(
-                [repo], owner, include_ended=include_ended, include_comments=include_comments
-            ),
+            list(repos), scan,
             enabled=not getattr(self, "self_hydrated_prs", False),
         )
         results: list[dict[str, Any]] = []
@@ -320,7 +331,7 @@ class MultiRepoForge:
         )
 
     def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
-        canonical_repo = self.assert_configured_write_repo(repo, "ensure_baseline_branch", case_insensitive=(os.name == "nt"))
+        canonical_repo = self.assert_configured_write_repo(repo, "ensure_baseline_branch")
         return self._repo_adapters[canonical_repo].ensure_baseline_branch(canonical_repo, branch)
 
     def create_pr(
@@ -332,7 +343,7 @@ class MultiRepoForge:
         title: str,
         body: str = "",
     ) -> dict[str, Any]:
-        canonical_repo = self.assert_configured_write_repo(repo, "create_pr", case_insensitive=(os.name == "nt"))
+        canonical_repo = self.assert_configured_write_repo(repo, "create_pr")
         return self._repo_adapters[canonical_repo].create_pr(
             canonical_repo,
             head_branch=head_branch,
@@ -378,7 +389,7 @@ class MultiRepoForge:
         title: str,
         body: str = "",
     ) -> dict[str, Any]:
-        canonical_repo = self.assert_configured_write_repo(repo, "create_mainline_pr", case_insensitive=(os.name == "nt"))
+        canonical_repo = self.assert_configured_write_repo(repo, "create_mainline_pr")
         return self._repo_adapters[canonical_repo].create_mainline_pr(
             canonical_repo,
             head_branch=head_branch,
@@ -396,7 +407,7 @@ class MultiRepoForge:
         expected_base_branch: str,
     ) -> dict[str, Any]:
         canonical_repo = self.assert_configured_write_repo(
-            repo, "update_mainline_pr_branch", case_insensitive=(os.name == "nt")
+            repo, "update_mainline_pr_branch"
         )
         return self._repo_adapters[canonical_repo].update_mainline_pr_branch(
             canonical_repo,
@@ -549,15 +560,6 @@ class MultiRepoForge:
         )
 
 
-def _normalize_host_key(raw_host: str) -> str:
-    text = raw_host.strip().lower()
-    if "://" in text:
-        parsed = urlparse(text)
-        if parsed.hostname:
-            return parsed.hostname.lower() if parsed.port is None else f"{parsed.hostname.lower()}:{parsed.port}"
-    return text.rstrip("/")
-
-
 def _scope_env_for_host(
     base_env: Mapping[str, str] | None,
     *,
@@ -606,6 +608,7 @@ def _build_single_adapter(
     retry_sleep: Callable[[float], None] | None = None,
     issue_fetcher: Callable[[str], Mapping[str, Any]] | None = None,
     issue_owner: str | None = None,
+    issue_owner_resolver: Callable[[str], str | None] | None = None,
     multi_gitlab_hosts: bool = False,
 ) -> GitHubForge | GitLabForge:
     scoped_env = _scope_env_for_host(
@@ -626,6 +629,7 @@ def _build_single_adapter(
             retry_sleep=retry_sleep,
             issue_fetcher=issue_fetcher,
             issue_owner=issue_owner,
+            issue_owner_resolver=issue_owner_resolver,
         )
     return GitLabForge(
         host=host,
@@ -638,6 +642,7 @@ def _build_single_adapter(
         retry_sleep=retry_sleep,
         issue_fetcher=issue_fetcher,
         issue_owner=issue_owner,
+        issue_owner_resolver=issue_owner_resolver,
     )
 
 
@@ -664,13 +669,10 @@ def _dedupe_slugs_ci(slugs: Sequence[str]) -> list[str]:
 
 
 def _repo_names(config: Mapping[str, Any]) -> list[str]:
+    if config.get("repos") is not None and not isinstance(config["repos"], list):
+        raise ValidationError("配置字段 repos 必须为列表")
     validate_repos_config_flags(config)
-    raw_repos = config.get("repos")
-    listed = (
-        [r.strip() for r in raw_repos if isinstance(r, str) and r.strip()]
-        if isinstance(raw_repos, list) else []
-    )
-    return _dedupe_slugs_ci([*listed, *_repo_config_map(config)])
+    return _unique_config_repos(config)
 
 
 def infer_config_forge(config: Mapping[str, Any]) -> RealForgeKind | None:
@@ -778,6 +780,12 @@ def create_multi_repo_forge(
         gitlab_hosts.add(_normalize_host_key(main_host))
     multi_gitlab_hosts = len(gitlab_hosts) > 1
 
+    def fetch_issue(ref: str) -> Mapping[str, Any]:
+        return router.get_issue(ref)
+
+    def issue_owner(ref: str) -> str | None:
+        return resolve_issue_owner(config, ref, forge=router, require_configured=True)
+
     # Step 1: Build main repo adapter and resolve owner on zero-config cold start (Ch5 §5.7)
     main_host_key = _normalize_host_key(main_host)
     main_group_rcfg = {
@@ -796,6 +804,8 @@ def create_multi_repo_forge(
         scheme=main_scheme,
         owner=main_owner,
         repos_config=main_group_rcfg,
+        issue_fetcher=fetch_issue,
+        issue_owner_resolver=issue_owner,
         runner=runner,
         base_env=base_env,
         timeout=timeout,
@@ -821,12 +831,6 @@ def create_multi_repo_forge(
     # Ensure main_adapter holds full repos_config for its group
     main_adapter._repos_config = {k: dict(v) for k, v in grouped_rcfg[main_key].items()}
 
-    # Deferred issue_fetcher holder so sub-repo adapters route Stage-1 issue reads back to MultiRepoForge
-    router_holder: list[MultiRepoForge] = []
-
-    def _route_issue_fetch(issue_ref: str) -> Mapping[str, Any]:
-        return router_holder[0].get_issue(issue_ref)
-
     adapters_by_group: dict[tuple[RealForgeKind, str, str, str | None], GitHubForge | GitLabForge] = {
         main_key: main_adapter
     }
@@ -844,8 +848,8 @@ def create_multi_repo_forge(
             base_env=base_env,
             timeout=timeout,
             retry_sleep=retry_sleep,
-            issue_fetcher=_route_issue_fetch,
-            issue_owner=resolved_main_owner,
+            issue_fetcher=fetch_issue,
+            issue_owner_resolver=issue_owner,
             multi_gitlab_hosts=multi_gitlab_hosts,
         )
         adapters_by_group[gkey] = sub_adapter
@@ -860,9 +864,7 @@ def create_multi_repo_forge(
         default_adapter=main_adapter,
         repo_adapters=repo_adapters,
         repo_targets=targets,
-        unowned_cross_repos=[name for name, target in targets.items() if target.owner is None],
     )
-    router_holder.append(router)
     return router, resolved_main_owner
 
 
@@ -1000,7 +1002,8 @@ def build_cli_runtime(
                 raise ValidationError(f"配置文件 {config_path} 根节点必须是 JSON 对象")
             config = dict(loaded_fake)
             loaded_config_path = config_path
-        if config.get("repos") or _repo_config_map(config):
+        config["repos"] = _repo_names(config)
+        if config["repos"]:
             config.setdefault("_repos_source", "explicit")
         else:
             config.setdefault("_repos_source", "empty")
@@ -1018,6 +1021,7 @@ def build_cli_runtime(
         forge_store_arg = str(store_path) if cwd is not None else getattr(args, "store", str(store_path))
         forge = fake_forge_cls(forge_store_arg)
         forge.repos_config = _repo_config_map(config)
+        forge.owner_config = config
         write_log: WriteLogStore = JsonlWriteLogStore(fallback_dir=store_path.parent)
         return CliRuntime(mode="fake", forge=forge, host_store=forge, config=config, write_log=write_log)
 
@@ -1034,10 +1038,8 @@ def build_cli_runtime(
         origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
 
     # Cold-start repo inference when config omits `repos` (track provenance for patrol global stop-check completeness)
-    if config.get("repos"):
-        config.setdefault("_repos_source", "explicit")
-    elif repo_configs := _repo_config_map(config):
-        config["repos"] = list(repo_configs)
+    config["repos"] = _repo_names(config)
+    if config["repos"]:
         config.setdefault("_repos_source", "explicit")
     else:
         hint_repo = _extract_repo_hint_from_args(args)

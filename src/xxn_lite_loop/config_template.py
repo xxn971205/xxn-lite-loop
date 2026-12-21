@@ -54,6 +54,7 @@ def render_config_template(scope: str = "personal") -> str:
                 "<owner>/<repo>": {
                     "forge": "github",
                     "host": "github.com",
+                    "owner": "<该仓库所在平台的登录账号>",
                     "required_ci": [],
                     "allow_no_ci": False,
                     "allow_mainline_merge": False,

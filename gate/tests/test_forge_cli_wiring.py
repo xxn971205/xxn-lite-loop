@@ -619,7 +619,7 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
                     self.assertEqual(rt.forge.main_adapter.host, "gitlab.corp.local")
                     self.assertEqual(rt.forge.main_adapter.scheme, "http")
 
-    def test_b4_bulk_list_loop_issues_respects_caller_owner_not_subrepo_pr_owner(self) -> None:
+    def test_b4_bulk_list_loop_issues_uses_each_registered_owner(self) -> None:
         gh_srv = MockGitHubServer(active_token="ghp_alice_b4", active_login="alice")
         gl_srv = _OfflineGitLabServer(host="gitlab.example.local", scheme="https", auth_user="bob")
 
@@ -637,12 +637,114 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
         }
         router, _ = create_multi_repo_forge(cfg, default_forge="github", runner=_runner, base_env={})
         iss_alice = router.create_issue("team/main", "AliceIssue", "b", "alice", labels=["loop"])
-        # Seed a Bob-assigned Loop issue on the GitLab sub-repo
-        router.adapter_for_repo("group/sub/svc").create_issue("group/sub/svc", "BobIssue", "b", "bob", labels=["loop"])
+        iss_bob = router.create_issue("group/sub/svc", "BobIssue", "b", "bob", labels=["loop"])
+        router.create_issue("group/sub/svc", "Other", "b", "alice", labels=["loop"])
 
-        # Bulk scan under alice MUST return ONLY Alice's issues (never Bob's sub-repo issue)
         listed = router.list_loop_issues(["team/main", "group/sub/svc"], "alice")
-        self.assertEqual([i["ref"] for i in listed], [iss_alice["ref"]])
+        self.assertEqual([i["ref"] for i in listed], [iss_alice["ref"], iss_bob["ref"]])
+
+    def test_registered_owners_and_fake_scope(self) -> None:
+        from xxn_lite_loop import config_schema as schema
+        from xxn_lite_loop.repo_scope import resolve_repo_scope, resolve_quota_buckets
+
+        cfg = {
+            "repos": ["Org/Main", "org/main"], "owner": "old", "forge": "github",
+            "repos_config": {
+                "org/main": {"owner": "alice"}, "org/lib": {"host": "GITHUB.COM/"},
+                "grp/Sub": {"forge": "gitlab", "owner": "alice.smith"},
+                "grp/missing": {"forge": "gitlab"}, "org/other": {"host": "github.example.test"},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "cfg.json"
+            path.write_text(json.dumps(cfg), encoding="utf-8")
+            args = argparse.Namespace(config=str(path), _config_explicit=True, forge="fake")
+            rt = build_cli_runtime(args, cwd=tmp, env={})
+            self.assertEqual(rt.config["repos"], ["Org/Main", "org/lib", "grp/Sub", "grp/missing", "org/other"])
+            scope = resolve_repo_scope(argparse.Namespace(scope_repos=["grp/sub"]), cfg)
+            self.assertEqual(scope.repos, ("grp/Sub",))
+            self.assertEqual(resolve_quota_buckets(["grp/sub"], cfg), resolve_quota_buckets(scope.repos, cfg))
+            for slug in rt.config["repos"]:
+                for owner in ("alice", "alice.smith", "third"):
+                    rt.forge.create_issue(slug, owner, "", owner, labels=["loop"])
+            self.assertEqual([i["title"] for i in rt.forge.list_loop_issues(rt.config["repos"], "old")],
+                             ["alice", "alice", "alice.smith"])
+            for slug in ("grp/missing", "org/other"):
+                self.assertEqual(rt.forge.list_loop_issues([slug], "alice", include_ended=True), [])
+                self.assertIsNone(schema.resolve_repo_owner(cfg, slug))
+                with self.assertRaises(ForgeAuthError):
+                    schema.resolve_issue_owner(cfg, slug + "#1", forge=rt.forge, require_configured=True)
+            self.assertEqual(schema.resolve_issue_owner(cfg, {"repo": "GRP/SUB"}), "alice.smith")
+            self.assertEqual(len(rt.forge.list_loop_issues(["org/lib"], "old")), 1)
+        for bad in ("", "  ", 1, False):
+            with self.assertRaises(ValidationError):
+                schema.validate_repos_config_flags({"repos_config": {"org/main": {"owner": bad}}})
+
+    def test_main_forge_casing_preserves_host_for_owner_fallback(self) -> None:
+        from xxn_lite_loop.config_schema import resolve_repo_owner
+
+        cfg = {"repos": ["grp/main"], "owner": "alice", "host": "gitlab.example.test",
+               "repos_config": {"grp/main": {"forge": "GITLAB"}, "grp/sub": {"host": "gitlab.example.test"},
+                                "grp/cloud": {"host": "gitlab.com"}}}
+        router, _ = create_multi_repo_forge(
+            cfg, default_forge="gitlab", runner=lambda cmd, **kw: _proc(cmd, rc=1), base_env={},
+        )
+        for repo, expected in (("grp/sub", "alice"), ("grp/cloud", None)):
+            self.assertEqual(router.repo_owner_for(repo), expected)
+            self.assertEqual(resolve_repo_owner(cfg, repo), expected)
+
+    def test_standalone_fake_does_not_treat_first_override_as_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            forge = FakeForge(Path(tmp) / "store.json", repos_config={
+                "grp/sub": {"forge": "gitlab", "host": "gitlab.example.test"},
+                "grp/owned": {"forge": "gitlab", "owner": "bob"},
+            })
+            for repo in ("org/main", "grp/sub", "grp/owned"):
+                forge.create_issue(repo, repo, "", "alice", labels=["loop"])
+            forge.create_issue("grp/owned", "assigned", "", "bob", labels=["loop"])
+            for repos, expected in (
+                (["org/main", "grp/sub"], ["org/main"]),
+                (["grp/sub"], []),
+                (["grp/sub", "grp/owned", "org/main"], ["assigned", "org/main"]),
+            ):
+                issues = forge.list_loop_issues(repos, "alice", include_ended=True)
+                self.assertEqual([issue["title"] for issue in issues], expected)
+
+    def test_sub_issue_owner_guards_local_and_cross_repo_merges(self) -> None:
+        from xxn_lite_loop.forge import ForgeNetworkError
+
+        gh = MockGitHubServer(active_token="ghp_alice_b1", active_login="alice")
+        gl = _OfflineGitLabServer(host="gitlab.example.test", scheme="https", auth_user="bob")
+
+        def runner(cmd, **kwargs):
+            return (gh if cmd[0] == "gh" else gl.runner)(cmd, **kwargs)
+
+        cfg = {"owner": "alice", "repos": ["org/main"], "repos_config": {
+            "grp/sub": {"forge": "gitlab", "host": gl.host, "owner": "bob", "allow_no_ci": True},
+            "org/main": {"allow_no_ci": True},
+        }}
+        router, _ = create_multi_repo_forge(cfg, default_forge="github", runner=runner, base_env={})
+        ref = router.create_issue("grp/sub", "Sub", "", "bob", labels=["loop"])["ref"]
+        record = {"v": 1, "kind": "design", "key": "design:v1", "by": "阶段", "stage": "2",
+                  "version": 1, "refs": [], "at": "2026-12-06T11:59:50Z"}
+        router.add_comment(ref, render_record_comment("Sub", record, "v1"), author="bob")
+        note = gl.notes[("grp/sub", 1)][0]
+        sha, base = "e" * 40, "loop/grp+sub-1"
+        for repo, seed in (("org/main", gh.seed_pr), ("grp/sub", gl.seed_mr)):
+            with self.subTest(repo=repo):
+                pr = seed(repo, number=15, head=sha, head_branch="loopwork/grp+sub-1-3.1", base_branch=base)
+                kwargs = dict(repo=repo, pr_id=pr, expected_head=sha, expected_base_branch=base)
+                note["created_at"] = "invalid"
+                with self.assertRaisesRegex(ForgeNetworkError, "关键评论"):
+                    router.merge_pr(ref, "3.1#1", **kwargs)
+                legacy = (ff_mod.GitHubForge if repo == "org/main" else ff_mod.GitLabForge)(
+                    host=router.adapter_for_repo(repo).host, runner=runner, base_env={},
+                    issue_fetcher=router.get_issue, issue_owner="bob",
+                )
+                with self.assertRaisesRegex(ForgeNetworkError, "关键评论"):
+                    legacy.merge_pr(ref, "3.1#1", **kwargs)
+                note["created_at"] = record["at"]
+                self.assertTrue(router.merge_pr(ref, "3.1#1", **kwargs).merged)
 
     def test_b5_string_false_allow_no_ci_rejected_at_factory_and_github_adapter(self) -> None:
         gh_srv = MockGitHubServer(active_token="ghp_alice_b5", active_login="alice")

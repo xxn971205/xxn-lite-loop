@@ -6,7 +6,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Iterator, Literal, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Iterator, Literal, Protocol, Sequence, runtime_checkable
 
 AMBIGUOUS_PR_ERROR = "找到多个匹配 PR，无法唯一确定"
 ALLOW_NO_CI_DETAIL_MARKER = "allow_no_ci"
@@ -134,6 +134,17 @@ def parse_issue_ref(issue_ref: str) -> tuple[str, int]:
     if not repo or not num_str.isdecimal():
         raise ValueError(f"invalid issue ref (expected <repo>#<number>): {issue_ref}")
     return repo, int(num_str)
+
+
+def merge_issue_owner(
+    issue_ref: str, resolver: Callable[[str], str | None] | None, fallback: str,
+) -> str:
+    if resolver is None:
+        return fallback
+    owner = resolver(issue_ref)
+    if not owner:
+        raise ForgeAuthError(f"需求 {issue_ref} 未配置 owner，拒绝合并（B7）")
+    return owner
 
 
 def format_issue_ref(repo: str, number: int) -> str:
@@ -379,6 +390,8 @@ class Forge(Protocol):
     ) -> list[dict[str, Any]]:
         """Scan open and closed issues across repos with assignee=owner and label 'loop' (excluding 'loop:已结束' unless `include_ended=True`).
 
+        Multi-repo backends use each registered repository's owner, skipping cross-platform
+        or cross-host targets without one. Single-platform adapters use the supplied owner.
         When `include_comments=False`, adapters may return issue metadata only (`comments=[]` with `comments_count` / `updated_at` when available)
         without fetching per-issue comment lists.
         """
