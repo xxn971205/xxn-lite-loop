@@ -2221,11 +2221,12 @@ def inspect_remote_default_ancestor(
             raise ValueError("unknown commit")
         return True
 
-    def missing_release(branch: str, branches: Sequence[str]) -> bool:
-        if len(branches) != 2 or branch != branches[0] or branch == branches[1]:
-            return False
+    def distinct_release(branch: str, branches: Sequence[str]) -> bool:
+        return len(branches) == 2 and branch == branches[0] and branch != branches[1]
+
+    def branch_tip(branch: str) -> str | None:
         path = "repository/branches" if gitlab else "branches"
-        return read_branch_head(client, f"{project}/{path}/{_encode_ref(branch)}", "id" if gitlab else "sha") is None
+        return read_branch_head(client, f"{project}/{path}/{_encode_ref(branch)}", "id" if gitlab else "sha")
 
     def accepted(sha: str) -> bool:
         if in_base(sha):
@@ -2233,10 +2234,14 @@ def inspect_remote_default_ancestor(
         uncertain = False
         branches = accepted_branches or ()
         for branch in reversed(branches):
-            if missing_release(branch, branches):
-                continue
             try:
-                if in_base(sha, branch):
+                optional = distinct_release(branch, branches)
+                ref = branch_tip(branch) if gitlab or optional else branch
+                if ref is None:
+                    if not optional:
+                        uncertain = True
+                    continue
+                if in_base(sha, ref if gitlab else branch):
                     return True
             except (ForgeError, ValueError, TypeError, OSError):
                 uncertain = True
@@ -2254,7 +2259,7 @@ def inspect_remote_default_ancestor(
         for source in dict.fromkeys(sources):
             if not is_valid_git_branch_name(source):
                 return unknown
-            if missing_release(source, sources):
+            if distinct_release(source, sources) and branch_tip(source) is None:
                 continue
             if gitlab:
                 mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(source)}&refs[]={head_sha}")
@@ -4149,7 +4154,15 @@ def inspect_gitlab_mainline_landing(
         f"&source_branch={_encode_ref(baseline_branch)}"
         f"&target_branch={_encode_ref(default_branch)}&per_page=100"
     )
+    target_ref = default_branch
+    operation = "发布目标"
     try:
+        if target_branch is not None:
+            tip = read_branch_head(client, f"projects/{enc}/repository/branches/{_encode_ref(target_branch)}", "id")
+            if tip is None:
+                raise ForgeNotFoundError(f"发布分支 {target_branch} 不存在")
+            target_ref = tip
+        operation = "主干 MR"
         raw_mrs = client.paginate_list(mrs_ep, max_pages=max_pages)
     except ForgeError as exc:
         return _make_mainline_result(
@@ -4158,7 +4171,7 @@ def inspect_gitlab_mainline_landing(
             expected_baseline_tip=clean_expected_tip, required_stage_commits=req_shas,
             latest_stage_merged_at=clean_latest_at, baseline_covers_required=baseline_covers_required,
             prs=[], direct_ancestry=None, verified=False,
-            error=f"GitLab 查询主干 MR 失败（{repo} {baseline_branch}->{default_branch}）：{exc}",
+            error=f"GitLab 查询{operation}失败（{repo} {baseline_branch}->{default_branch}）：{exc}",
         )
 
     eligible_mrs: list[tuple[Mapping[str, Any], int, bool, str, bool, str, str]] = []
@@ -4226,7 +4239,7 @@ def inspect_gitlab_mainline_landing(
                     landed_sha = mg_sha
                 elif not sq_sha and not mg_sha:
                     # Fast-forward MR: both merge_commit_sha and squash_commit_sha are empty.
-                    ff_anc, ff_ok, _ = _gitlab_is_ancestor(client, enc, pr_head, default_branch, cache=None)
+                    ff_anc, ff_ok, _ = _gitlab_is_ancestor(client, enc, pr_head, target_ref, cache=None)
                     if not ff_ok:
                         compare_valid = False
                     elif ff_anc:
@@ -4234,7 +4247,7 @@ def inspect_gitlab_mainline_landing(
                         landed_on_default = True
 
             if landed_sha and not landed_on_default and compare_valid:
-                l_anc, l_ok, _ = _gitlab_is_ancestor(client, enc, landed_sha, default_branch, cache=None)
+                l_anc, l_ok, _ = _gitlab_is_ancestor(client, enc, landed_sha, target_ref, cache=None)
                 if not l_ok:
                     compare_valid = False
                 landed_on_default = l_anc and l_ok
@@ -4280,7 +4293,7 @@ def inspect_gitlab_mainline_landing(
     ):
         (on_def, def_ok, _), (anc_ok, anc_valid, _) = run_readonly_bounded(
             [
-                (baseline_tip, default_branch, None),
+                (baseline_tip, target_ref, None),
                 (clean_anchor, baseline_tip, compare_cache),
             ],
             lambda pair: _gitlab_is_ancestor(client, enc, pair[0], pair[1], cache=pair[2]),
