@@ -28,11 +28,14 @@ from hooks_e2e_helpers import (  # noqa: E402
     available_posix_shells,
     available_powershell_shells,
     base_env,
+    create_counting_loop_spy,
     decode_utf8,
+    read_spy_count,
     resolve_loop_exe,
     run_posix_hook,
     run_ps_hook,
     setup_workspace_dirs,
+    setup_worktree_fixtures,
 )
 from xxn_lite_loop import guard_git  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
@@ -233,6 +236,45 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_directory_alias_fast_path_and_fallback(self) -> None:
+        wt = setup_worktree_fixtures(self.root)
+        outside = self.dirs["outside"]
+        other = str(wt["main_repo"])
+        claimed = str(wt["claimed_wt"])
+        counter = self.root / "alias.count"
+        spy = create_counting_loop_spy(self.root / "alias-spy", counter, delegate_to=self.loop_exe)
+        live = base_env(self.dirs["loop_home"], loop_bin=str(spy))
+        missing = base_env(self.dirs["loop_home"], loop_bin=str(self.root / "absent"))
+        cmd = {"command": "gh pr merge 1"}
+        cases = [
+            ({"cwd": str(outside), "tool_input": {**cmd, "workdir": other}}, 0, 0),
+            ({"tool_input": {**cmd, "working_directory": other}, "cwd": str(outside)}, 0, 0),
+            ({"cwd": str(outside), "tool_input": {**cmd, "workdir": claimed}}, 1, 2),
+            ({"cwd": str(outside), "tool_input": {"command": "git status", "working_directory": claimed}}, 1, 0),
+            ({"toolCall": {"args": json.dumps({**cmd, "workdir": claimed})}}, 1, 2),
+            ({"workdir": other, "tool_input": {**cmd, "cwd": str(outside)}}, 1, 2),
+            ({"tool_input": {"command": "echo }", "cwd": other, "working_directory": str(outside)}}, 1, 2),
+            ({"cwd": other, "tool_input": {**cmd, "workdir": other, "working_directory": str(outside)}}, 1, 2),
+            ({"cwd": str(outside), "workdir": ".", **cmd}, 1, 0),
+            ({"working_directory": str(self.root / "missing"), **cmd}, 1, 0),
+            ({"note": "x" * 70000, "workdir": claimed, **cmd}, 1, 2),
+            ({"tool_input": {**cmd, "cwd": other}, "toolCall": {"args": {"workdir": str(outside)}}}, 1, 2),
+        ]
+        wrappers = [(run_posix_hook, POSIX_HOOK, *shell) for shell in self.posix_shells[:1]]
+        wrappers.extend((run_ps_hook, PS_HOOK, *shell) for shell in self.ps_shells[:1])
+        self.assertTrue(wrappers)
+        for run, hook, name, exe in wrappers:
+            for i, (obj, calls, code) in enumerate(cases):
+                with self.subTest(shell=name, case=i):
+                    raw = json.dumps(obj).encode()
+                    before = read_spy_count(counter)
+                    result = run(exe, hook, ["--protocol", "exit-code"], cwd=outside, env=live, stdin_bytes=raw)
+                    self.assertEqual((result.returncode, result.stdout), (code, b""), result.stderr)
+                    self.assertEqual(read_spy_count(counter) - before, calls)
+                    if calls:
+                        fallback = run(exe, hook, ["--protocol", "exit-code"], cwd=outside, env=missing, stdin_bytes=raw)
+                        self.assertEqual((fallback.returncode, fallback.stdout), (2, b""), fallback.stderr)
+
     def _run_wrapper_matrix(self, run_fn, hook_path: Path, shell_label: str) -> None:
         live_env = base_env(self.dirs["loop_home"], loop_bin=self.loop_exe)
         miss_env = base_env(self.dirs["loop_home"], loop_bin="/nonexistent/loop-missing", clear_path=True)
@@ -246,6 +288,14 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
         r_ec_blk = run_fn(hook_path, ["--protocol", "exit-code"], cwd=self.dirs["outside"], env=live_env, stdin_bytes=deny_in)
         self.assertEqual((r_ec_blk.returncode, r_ec_blk.stdout), (2, b""))
         self.assertIn("GUARD BLOCKED:", decode_utf8(r_ec_blk.stderr))
+
+        for command, expected in (("gh pr merge 1", 2), ("git status", 0)):
+            payload = json.dumps({"cwd": str(self.dirs["outside"]),
+                                  "tool_input": {"command": command, "workdir": str(self.dirs["stage"])}}).encode()
+            for env, code in ((live_env, expected), (miss_env, 2)):
+                result = run_fn(hook_path, ["--protocol", "exit-code"], cwd=self.dirs["outside"],
+                                env=env, stdin_bytes=payload)
+                self.assertEqual((result.returncode, result.stdout), (code, b""), (shell_label, result.stderr))
 
         # 2. Explicit decision-json: allow & deny & C8 outside-cwd with Loop in workspacePaths
         dj_c8_in = json.dumps({

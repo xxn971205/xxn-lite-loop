@@ -60,7 +60,8 @@ DEFAULT_GUARD_TIMEOUT_SECONDS: float = 8.0
 DECISION_JSON_FALLBACK_REASON: str = "LOOP GUARD FAIL-CLOSED: guard execution failed; check stderr"
 
 _COMMAND_ALIAS_KEYS: tuple[str, ...] = ("CommandLine", "commandLine", "command_line", "command", "cmd")
-_ARGS_CWD_KEYS: tuple[str, ...] = ("Cwd", "cwd")
+_ARGS_CWD_KEYS: tuple[str, ...] = ("Cwd", "cwd", "workdir", "working_directory")
+_TOP_ARGS_CWD_KEYS = ("Cwd", "workdir", "working_directory")
 _DECISION_JSON_MARKER_KEYS: frozenset[str] = frozenset({"toolCall", "hookEventName", "conversationId", "workspacePaths"})
 _DECISION_JSON_RAW_MARKERS: tuple[str, ...] = ('"toolCall"', '"hookEventName"', '"conversationId"', '"workspacePaths"', '"CommandLine"')
 _EXIT_CODE_MARKER_KEYS: frozenset[str] = frozenset({"hook_event_name", "tool_name"})
@@ -364,7 +365,7 @@ def parse_hook_stdin_payload(raw_text: str, *, valid_shells: frozenset[str]) -> 
 
     recognized_tool_call = False
     cmd_entries: list[tuple[str, str]] = []
-    args_cwd_entries: list[tuple[str, str]] = []
+    containers: list[tuple[str, Mapping[str, Any]]] = []
 
     if "toolCall" in data:
         tc = data["toolCall"]
@@ -378,7 +379,7 @@ def parse_hook_stdin_payload(raw_text: str, *, valid_shells: frozenset[str]) -> 
         if has_args and tc["args"] is not None:
             tc_args = _decode_mapping_container(tc["args"], "toolCall.args")
             cmd_entries.extend(_extract_str_aliases(tc_args, "toolCall.args", _COMMAND_ALIAS_KEYS))
-            args_cwd_entries.extend(_extract_str_aliases(tc_args, "toolCall.args", _ARGS_CWD_KEYS, require_non_empty=True))
+            containers.append(("toolCall.args", tc_args))
             if "CommandLine" in tc_args or "Cwd" in tc_args:
                 inferred_protocol = "decision-json"
 
@@ -386,7 +387,7 @@ def parse_hook_stdin_payload(raw_text: str, *, valid_shells: frozenset[str]) -> 
         ti = _decode_mapping_container(data["tool_input"], "tool_input")
         recognized_tool_call = True
         cmd_entries.extend(_extract_str_aliases(ti, "tool_input", _COMMAND_ALIAS_KEYS))
-        args_cwd_entries.extend(_extract_str_aliases(ti, "tool_input", _ARGS_CWD_KEYS, require_non_empty=True))
+        containers.append(("tool_input", ti))
 
     for key in _COMMAND_ALIAS_KEYS:
         if key in data:
@@ -395,12 +396,9 @@ def parse_hook_stdin_payload(raw_text: str, *, valid_shells: frozenset[str]) -> 
                 raise ValueError(f"--stdin-json 中顶层 {key} 必须为字符串，收到: {type(val).__name__}")
             cmd_entries.append((key, val))
 
-    for entries, kind_label in ((cmd_entries, "命令别名字段"), (args_cwd_entries, "工作目录别名")):
-        if len(entries) > 1:
-            first_src, first_val = entries[0]
-            for other_src, other_val in entries[1:]:
-                if other_val != first_val:
-                    raise ValueError(f"--stdin-json {kind_label}冲突：{first_src} 与 {other_src} 值不一致")
+    for source, command in cmd_entries[1:]:
+        if command != cmd_entries[0][1]:
+            raise ValueError(f"--stdin-json 命令别名字段冲突：{cmd_entries[0][0]} 与 {source} 值不一致")
 
     has_sr = "session_root" in data
     sr_val = data.get("session_root") if has_sr else None
@@ -427,11 +425,17 @@ def parse_hook_stdin_payload(raw_text: str, *, valid_shells: frozenset[str]) -> 
             raise ValueError(f"--stdin-json 中 shell 字段非法: {data['shell']!r}")
         stdin_shell = data["shell"]
 
-    args_cwd = args_cwd_entries[0][1] if args_cwd_entries else None
     if cmd_entries:
+        directories = [
+            entry
+            for label, container in containers
+            for entry in _extract_str_aliases(container, label, _ARGS_CWD_KEYS, require_non_empty=True)
+        ]
+        directories.extend(_extract_str_aliases(data, "顶层", _TOP_ARGS_CWD_KEYS, require_non_empty=True))
+        args_cwd = _command_directory(directories, top_cwd)
         return ParsedHookPayload("command", cmd_entries[0][1], sr_val, has_sr, top_cwd, args_cwd, tuple(workspace_paths), stdin_shell, inferred_protocol)
     if recognized_tool_call:
-        return ParsedHookPayload("non_command_tool", None, sr_val, has_sr, top_cwd, args_cwd, tuple(workspace_paths), stdin_shell, inferred_protocol)
+        return ParsedHookPayload("non_command_tool", None, sr_val, has_sr, top_cwd, None, tuple(workspace_paths), stdin_shell, inferred_protocol)
     raise ValueError("--stdin-json 结构无法识别且缺少有效命令字段")
 
 
@@ -462,6 +466,24 @@ def canonicalize_hook_dir(raw: str, *, base_dir: str | None = None, label: str =
             raise ValueError(f"{label} 拼接后的 Windows 路径非法: {raw!r}")
         return norm
     return canonicalize_posix_path(os.path.join(base_dir, raw))
+
+
+def _command_directory(entries: list[tuple[str, str]], top_cwd: str | None) -> str | None:
+    if not entries:
+        return None
+    first_source, first_value = entries[0]
+    if len(entries) > 1:
+        base = canonicalize_hook_dir(top_cwd, label="stdin.cwd") if top_cwd is not None else None
+
+        def path_key(source: str, value: str) -> str:
+            path = canonicalize_hook_dir(value, base_dir=base, label=source)
+            return path.lower() if is_windows_style_path(path) else path
+
+        first_key = path_key(first_source, first_value)
+        for source, value in entries[1:]:
+            if path_key(source, value) != first_key:
+                raise ValueError(f"--stdin-json 工作目录别名冲突：{first_source} 与 {source} 路径不一致")
+    return first_value
 
 
 def _normalize_explicit_session_root(raw: Any, label: str) -> tuple[str, str]:

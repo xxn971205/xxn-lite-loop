@@ -395,6 +395,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
         epilog=(
             "打包守门 Hook 脚本（hooks/loop-guard.sh 与 hooks/loop-guard.ps1）获取与挂载：\n"
             "  loop guard --print-hook-paths（stable 为稳定路径，bundled 为随包路径，同步时优先使用稳定副本）\n\n"
+            "顶层 cwd 是会话目录，也是相对路径的基准。命令目录可用 Cwd、cwd、workdir 或 working_directory，\n"
+            "其中小写 cwd 仅在命令参数内表示命令目录。多个别名解析到不同目录时，守门会拦截该冲突。\n\n"
             "宿主中立 stdin JSON 协议示例（直接通过管道喂给 loop-guard.sh / loop-guard.ps1 或 loop guard --stdin-json）：\n"
             "  1) exit-code 协议（--protocol exit-code；退出码 0 放行且 stdout 洁净，退出码 2 拦截）：\n"
             '     受管目录拦截示例：{"hook_event_name": "PreToolUse", "tool_name": "shell", "cwd": "/path/to/managed/dir", "tool_input": {"command": "git push --force origin main"}}\n'

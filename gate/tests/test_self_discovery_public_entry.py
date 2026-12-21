@@ -617,6 +617,10 @@ class TestP1MainChainDocsAndExternalProtocols(unittest.TestCase):
             "SKILL.md": SKILL_PATH.read_text(encoding="utf-8"),
         }
 
+        help_text = sources["loop guard --help"]
+        for term in ("Cwd", "cwd", "workdir", "working_directory", "冲突"):
+            self.assertIn(term, help_text)
+        self.assertEqual(sum("tool_input" in o or "toolCall" in o for o in _extract_json_objects(help_text)), 4)
         for label, text in sources.items():
             objs = _extract_json_objects(text)
             exit_code_objs = [o for o in objs if "hook_event_name" in o and "tool_input" in o]

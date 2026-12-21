@@ -308,6 +308,22 @@ class TestPosixHookEndToEnd(unittest.TestCase):
 
         self.assertEqual(read_spy_count(counter), 0, "Unmarked external dirs must never invoke XXN_LOOP_BIN")
 
+    def test_directory_alias_case_insensitive_loop_home(self) -> None:
+        variant = self.root / "LOOP-HOME" / "roles"
+        if not variant.is_dir():
+            self.skipTest("case-sensitive filesystem")
+        counter = self.root / "case.count"
+        spy = create_counting_loop_spy(self.root / "case-spy", counter, delegate_to=self.loop_exe)
+        env = base_env(self.dirs["loop_home"], loop_bin=str(spy))
+        raw = json.dumps({"workdir": str(variant), "command": "gh pr merge 1"}).encode()
+        for name, exe in self.shells:
+            with self.subTest(shell=name):
+                before = read_spy_count(counter)
+                result = run_posix_hook(exe, POSIX_HOOK, ["--protocol", "exit-code"],
+                                        cwd=self.dirs["outside"], env=env, stdin_bytes=raw)
+                self.assertEqual((result.returncode, result.stdout), (2, b""), result.stderr)
+                self.assertEqual(read_spy_count(counter) - before, 1)
+
     def test_claimed_worktree_markers_and_payload_cwd_fall_back_and_fail_closed(self) -> None:
         wt = setup_worktree_fixtures(self.root)
         counter = self.root / "spy-claimed.count"
@@ -500,6 +516,7 @@ class TestPosixHookEndToEnd(unittest.TestCase):
 
         # Unclosed stdin carrying managed, truncated, or clean-prefix scope signals MUST fail closed on timeout
         for wp_label, wp_partial in (
+            ("workdir_partial", b'{"hookEventName":"PreToolUse","workdir":"'),
             ("wp_claimed", json.dumps({"hookEventName": "PreToolUse", "workspacePaths": [str(wt["claimed_wt"]), str(self.dirs["outside"])]}).encode("utf-8")),
             ("wp_truncated", f'{{"hookEventName":"PreToolUse","workspacePaths":["{self.dirs["outside"]}"'.encode("utf-8")),
             ("wp_clean_prefix_unfinished", f'{{"hookEventName":"PreToolUse","workspacePaths":["{self.dirs["outside"]}"],'.encode("utf-8")),
