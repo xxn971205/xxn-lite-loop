@@ -57,7 +57,12 @@ from xxn_lite_loop.skills_catalog import (  # noqa: E402
     check_no_host_or_model_binding,
     validate_bundled_skills_and_methods,
 )
-from xxn_lite_loop.telemetry_metrics import aggregate_cost_breakdowns
+from xxn_lite_loop.repo_scope import RepoScope
+from xxn_lite_loop.telemetry_metrics import (
+    aggregate_cost_breakdowns,
+    aggregate_duration_breakdowns,
+    sanitize_management_sessions,
+)
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 
 OWNER = "alice"
@@ -1051,6 +1056,191 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         for change in (dict(tokens=71), dict(turns=6), dict(cost_usd=3.00001), dict(round=True)):
             with self.subTest(change=change):
                 check(dict(r1_split_at=split, round_usage=[rounds[0], dict(rounds[1], **change)]), available=False)
+
+    def test_te7_unique_gap_points_ambiguity_and_round_labels(self):
+        start, split, end = ("2026-12-01T14:" + t + ":00Z" for t in ("00", "10", "40"))
+        point = split.replace("00Z", "00.250Z")
+        later = split.replace("00Z", "00.750Z")
+        ref, path = self._make_mixed_issue(
+            "整秒切分", r1_at=split, r2_at=end, rcpt_at=end, stopped_at=end, span_start=start, span_end=end,
+        )
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        entry = snapshot["sessions"][f"{ref}:brief:3.2#1"]
+        entry.update(child_sessions_count=4, tokens=100)
+        a = dict(start=start, end=point, tokens=30, cost_usd=1)
+        b = dict(start=later, end=end, tokens=70, cost_usd=3)
+        previous = dict(a, end="2026-12-01T14:09:59.999Z")
+        for windows, seconds in (
+            ([previous, dict(start=split, end=point, tokens=0, cost_usd=0), b], NOT_PROVIDED),
+            ([previous, dict(b, start=point, end=later)], 600),
+            ([a, b], 600.25),
+            ([dict(a, end=split), b], 600),
+            ([dict(a, end=start), b], 600),
+            ([dict(a, end=start), dict(a, start=point, tokens=0, cost_usd=0), dict(b, start=end)], 600.25),
+            ([dict(a, start=point), dict(b, start=end)], 600.25),
+            ([dict(a, start=point, child_sessions_count=1), dict(b, start=end)], 600.25),
+            ([a, dict(start=later, end=later, tokens=0, cost_usd=0), dict(b, start=end)], NOT_PROVIDED),
+            ([a, dict(b, start=split)], NOT_PROVIDED),
+            ([dict(a, round=1, end=start), dict(b, round=2)], 0),
+            ([dict(a, round=1), dict(b, round=2, start=start)], NOT_PROVIDED),
+        ):
+            with self.subTest(windows=windows):
+                entry["usage_windows"] = windows
+                path.write_text(json.dumps(snapshot), encoding="utf-8")
+                metrics = collect_issue_retro_metrics(self.forge, self.config, ref, host_store=FileHostSessionStore(path))
+                costs = metrics["cost_efficiency"]["cost_breakdown"]
+                duration = metrics["duration_bottlenecks"]["duration_breakdown"]
+                self.assertEqual(duration["有效施工"]["active_seconds"], seconds)
+                self.assertEqual(costs["有效交付"]["child_sessions_count"], NOT_PROVIDED)
+                self.assertEqual(costs["total"]["child_sessions_count"], 4)
+                for name, tokens, usd in (("有效交付", 30, 1), ("审稿返工", 70, 3)):
+                    self.assertEqual(costs[name]["total_tokens"], tokens if seconds != NOT_PROVIDED else NOT_PROVIDED)
+                    self.assertEqual(costs[name]["cost_usd"], usd if seconds != NOT_PROVIDED else NOT_PROVIDED)
+
+    def test_te7_subsecond_alignment_must_precede_next_review(self):
+        start, split, end = ("2026-12-01T14:" + t + ":00Z" for t in ("00", "10", "40"))
+        ref, path = self._make_mixed_issue(
+            "同秒评审上界", r1_at=split, r2_at="2026-12-01T14:10:00.100Z",
+            rcpt_at=end, stopped_at=end, span_start=start, span_end=end,
+        )
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        snapshot["sessions"][f"{ref}:brief:3.2#1"]["usage_windows"] = [
+            dict(start=start, end="2026-12-01T14:10:00.250Z", cost_usd=1),
+            dict(start="2026-12-01T14:10:00.750Z", end=end, cost_usd=3),
+        ]
+        path.write_text(json.dumps(snapshot), encoding="utf-8")
+        metrics = collect_issue_retro_metrics(self.forge, self.config, ref, host_store=FileHostSessionStore(path))
+        self.assertEqual(metrics["cost_efficiency"]["cost_breakdown"]["有效交付"]["cost_usd"], NOT_PROVIDED)
+        self.assertEqual(metrics["duration_bottlenecks"]["duration_breakdown"]["有效施工"]["seconds"], NOT_PROVIDED)
+
+    def test_te8_management_roles_and_invalid_fields(self):
+        entries = sanitize_management_sessions({
+            "role:调度": {"state": ["bad"], "repo": REPO, "cost_usd": 2},
+            "scheduler:a": {"issue_scope": ["*", "broken"]},
+            "partner:a": {"repos": [REPO, 5]},
+            "role:patrol": {"group_scope": ["bad"]},
+            "a": {"role": "巡检", "group_scope": "Apps", "group": None, "issue_scope": None, "repos": None},
+            "b": {"role": "搭档", "repos": ["other/api"]},
+        })
+        sched = entries["role:调度"]
+        self.assertEqual((sched["role"], sched["cost_usd"], sched["_state_unknown"]), ("scheduler", 2, True))
+        self.assertNotIn("state", sched)
+        scope = RepoScope((REPO,))
+        self.assertTrue(scope.includes_session(sched))
+        self.assertTrue(scope.includes_session(entries["a"], {"Apps": [REPO]}))
+        self.assertFalse(scope.includes_session(entries["a"], {"Apps": ["other/api"]}))
+        self.assertFalse(scope.includes_session(entries["b"]))
+        for key in ("scheduler:a", "partner:a", "role:patrol"):
+            self.assertTrue(entries[key]["_scope_invalid"])
+            self.assertFalse(scope.includes_session(entries[key]))
+
+    def test_te8_merge_management_identity_before_scoping(self):
+        ref = REPO + "#1"
+        group = {"group": "Apps", "session_id": "shared"}
+        spans = [{"start": "2026-12-01T00:00:00Z", "end": "2026-12-01T00:00:05Z"}]
+        snapshot = HostSessionSnapshot(
+            trusted=True,
+            sessions={"role:调度": dict(group, state="running", tokens=17)},
+            management_sessions={"shared": dict(group, role="scheduler", cost_usd=5, active_spans=spans)},
+        )
+        args = dict(host_snapshot=snapshot, issue_refs=[ref], allowed_repos=[REPO], repo_groups={"Apps": [REPO]})
+        control = aggregate_cost_breakdowns([], **args)["控制面"]
+        self.assertEqual((control["sessions"], control["cost_usd"], control["total_tokens"]), (1, 5, 17))
+        self.assertEqual(aggregate_duration_breakdowns([], **args)["控制面调度"]["active_seconds"], 5)
+        snapshot.sessions["role:调度"]["issue_scope"] = "broken"
+        self.assertEqual(aggregate_cost_breakdowns([], **args)["控制面"]["sessions"], 0)
+
+    def test_te8_group_activity_cannot_reuse_single_issue_idle_time(self):
+        ref = REPO + "#1"
+        start, mid, end = ("2026-12-01T00:00:" + t + "Z" for t in ("00", "05", "10"))
+        snapshot = HostSessionSnapshot(trusted=True, sessions={}, management_sessions={
+            "partner:a": dict(issue_scope=ref, active_spans=[dict(start=start, end=mid)]),
+            "scheduler:a": dict(repo=REPO, active_spans=[dict(start=mid, end=end)]),
+        })
+        single = {"控制面调度": dict(window_seconds=10, active_seconds=5, silent_idle_seconds=5)}
+        summary = aggregate_duration_breakdowns(
+            [single], host_snapshot=snapshot, issue_refs=[ref], allowed_repos=[REPO],
+        )["控制面调度"]
+        self.assertEqual(summary["active_seconds"], 10)
+        self.assertEqual(summary["silent_idle_seconds"], NOT_PROVIDED)
+
+    def test_te8_scoped_metrics_cli(self):
+        other = "org/beta"
+        self.config.update(repos=[REPO, other], groups={"group_a": [REPO], "group_b": [other]})
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        start, end = "2026-12-01T14:00:00Z", "2026-12-01T14:00:10Z"
+        sessions, refs = {}, []
+        for repo in (REPO, REPO, other):
+            with mock.patch(__name__ + ".REPO", repo):
+                ref, path = self._make_mixed_issue(
+                    "三分账", r1_at=end, r2_at=end, rcpt_at=end, stopped_at=end, span_start=start, span_end=end,
+                )
+            refs.append(ref)
+            self.forge.update_issue(ref, labels=["loop", "loop:已结束"])
+            _add_rec(self.forge, ref, {
+                "v": 1, "kind": "close", "key": "close", "by": "搭档", "stage": "",
+                "refs": ["receipt:3.2#1"], "at": end, "result": "完成", "reason": "done",
+            })
+            sessions[f"{ref}:brief:3.2#1"] = dict(state="exited", cost_usd=4, usage_windows=[
+                dict(round=1, start=start, end=start, cost_usd=1), dict(round=2, start=end, end=end, cost_usd=3),
+            ])
+        a, b, c = refs
+        management = {
+            "role:调度": dict(group_scope="group_a", cost_usd=1),
+            "搭档:1": dict(repo_scope=[REPO], cost_usd=2),
+            "patrol:1": dict(issue_scope=[a, b], cost_usd=4),
+            "scheduler:2": dict(group="group_b", issue_scope="*", cost_usd=8),
+            "scheduler:3": dict(group="group_a", issue_scope="broken", cost_usd=16),
+            "scheduler:4": dict(issue_scope="*", cost_usd=32),
+            "scheduler:5": dict(repo=REPO, issue_scope=b, cost_usd=64),
+            "scheduler:6": dict(repos=[REPO, other], cost_usd=128),
+        }
+        for e in management.values():
+            e.update(state="exited", active_spans=[dict(start=start, end=end)])
+        sessions["搭档:1"] = management["搭档:1"]
+        path.write_text(json.dumps(dict(v=1, trusted=True, updated_at=datetime.now(timezone.utc).isoformat(),
+                                        sessions=sessions, management_sessions=management)), encoding="utf-8")
+        cli = ["--forge", "fake", "--store", str(self.store_path), "--config", str(self.config_path),
+               "--host-sessions", str(path)]
+
+        def run(*args, expected=0):
+            rc, out, err = _run_cli_inproc([*cli, *args, "--json"], cwd=self.root, home=self.home)
+            self.assertEqual(rc, expected, (out, err))
+            return json.loads(out) if not rc else None
+
+        for args, count, control in (
+            (["--issue", a, "--group", "group_a"], 1, 7),
+            (["--issue", a, "--repo", REPO, "--issue", a], 1, 7),
+            (["--issue", a, "--issue", b, "--repo", REPO], 2, 71),
+            (["--issue", a, "--issue", b], 2, 71),
+            (["--all-ended", "--group", "group_a"], 2, 71),
+            (["--all-ended"], 3, 239),
+        ):
+            with self.subTest(args=args):
+                summary = run("retro", "metrics", *args)["summary"]
+                self.assertEqual(summary["issue_count"], count)
+                costs = summary["cost_efficiency"]["cost_breakdown"]
+                self.assertEqual([costs[k]["cost_usd"] for k in ("有效交付", "审稿返工", "控制面", "total")],
+                                 [count, 3 * count, control, 4 * count + control])
+                self.assertEqual(summary["duration_bottlenecks"]["duration_breakdown"]["控制面调度"]["active_seconds"], 10)
+        run("retro", "metrics", "--issue", a, "--issue", c, "--group", "group_a", expected=1)
+        run("retro", "metrics", "--issue", a, "--repo", REPO, "--group", "group_a", expected=2)
+        single = run("retro", "metrics", "--issue", a)
+        self.assertNotIn("summary", single)
+        self.assertEqual(single["cost_efficiency"]["cost_breakdown"]["控制面"]["cost_usd"], NOT_PROVIDED)
+        assert_valid_status_v1(run("status", "--issue", a, "--include-ended"))
+
+        management = {
+            "partner:a": dict(issue_scope=a, cost_usd=5),
+            "scheduler:b": dict(issue_scope="*", repos=[other], cost_usd=8),
+        }
+        path.write_text(json.dumps(dict(v=1, trusted=True, updated_at=datetime.now(timezone.utc).isoformat(),
+                                        sessions=sessions, management_sessions=management)), encoding="utf-8")
+        single = run("retro", "metrics", "--issue", a)["cost_efficiency"]["cost_breakdown"]
+        status = run("status", "--issue", a, "--include-ended")
+        assert_valid_status_v1(status)
+        self.assertEqual(single, status["issues"][0]["cost_breakdown"])
+        self.assertEqual((single["控制面"]["sessions"], single["控制面"]["cost_usd"], single["total"]["cost_usd"]), (1, 5, 9))
 
     def test_te4_same_second_mixed_r2_does_not_fabricate_split_and_preserves_provable_r1_split(self) -> None:
         base_cli = [

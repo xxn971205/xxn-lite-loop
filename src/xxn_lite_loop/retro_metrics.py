@@ -1215,6 +1215,9 @@ def aggregate_retro_metrics(
     issue_metrics: Sequence[Mapping[str, Any]],
     *,
     host_sessions: HostSessionSnapshot | Mapping[str, Any] | None = None,
+    repo_groups: Mapping[str, Sequence[str]] | None = None,
+    allowed_repos: Sequence[str] | None = None,
+    allow_global: bool = False,
 ) -> dict[str, Any]:
     """Aggregate multiple single-issue retro metrics by pooling numerators and denominators."""
     issues = list(issue_metrics)
@@ -1267,13 +1270,13 @@ def aggregate_retro_metrics(
     agg_cost_breakdown = aggregate_cost_breakdowns(
         [c.get("cost_breakdown") for c in c_list],
         host_snapshot=resolved_snap,
-        issue_refs=issue_refs,
+        issue_refs=issue_refs, repo_groups=repo_groups, allowed_repos=allowed_repos, allow_global=allow_global,
         unit_totals=[c.get("unit_cost_total") for c in c_list],
     )
     agg_duration_breakdown = aggregate_duration_breakdowns(
         [d.get("duration_breakdown") for d in d_list],
         host_snapshot=resolved_snap,
-        issue_refs=issue_refs,
+        issue_refs=issue_refs, repo_groups=repo_groups, allowed_repos=allowed_repos, allow_global=allow_global,
     )
 
     return {

@@ -369,12 +369,6 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_nx.add_argument("--issue")
     p_nx.add_argument("--json", action="store_true")
 
-    for command in (p_st, p_nx, p_pat):
-        selection = command.add_mutually_exclusive_group()
-        selection.add_argument("--repo", dest="scope_repos", action="append", metavar="OWNER/REPO",
-                               help="仅处理指定仓库，可重复或用逗号分隔，. 表示当前仓库")
-        selection.add_argument("--group", help="仅处理 .loop-config.json 中已登记的工程组")
-
     p_gd = _add_sub(
         sub,
         "guard",
@@ -568,6 +562,12 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     ret_sub = p_ret.add_subparsers(dest="retro_action", required=True)
 
     p_rmet = _add_sub(ret_sub, "metrics")
+    for command in (p_st, p_nx, p_pat, p_rmet):
+        selection = command.add_mutually_exclusive_group()
+        selection.add_argument("--repo", dest="scope_repos", action="append", metavar="OWNER/REPO",
+                               help="仅处理指定仓库，可重复或用逗号分隔，. 表示当前仓库")
+        selection.add_argument("--group", help="仅处理 .loop-config.json 中已登记的工程组")
+
     p_rmet.add_argument("--issue", action="append", default=[])
     p_rmet.add_argument("--since-issue", action="append", default=[], help="仅盘点指定仓中高于此号的已结束需求")
     p_rmet.add_argument("--since-watermark", action="store_true", help="按仓盘点水位后和低号补结需求")

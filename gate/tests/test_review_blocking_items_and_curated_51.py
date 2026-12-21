@@ -17,8 +17,11 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -46,6 +49,7 @@ from xxn_lite_loop.engine import (  # noqa: E402
     ruling_policy_for_unit,
 )
 from xxn_lite_loop.engine.render import render_brief_body  # noqa: E402
+from xxn_lite_loop.receipt_bundle import verify_landed_review_timestamps
 from xxn_lite_loop.messages import load_template, validate_receipt_markdown  # noqa: E402
 from xxn_lite_loop.schema import (  # noqa: E402
     RESTRICTED_REVIEW_SCOPE_ORIGINS,
@@ -988,6 +992,83 @@ class TestReviewBlockingItemsHardValidation(unittest.TestCase):
         ):
             self.assertIsNotNone(validate_record_core_schema(tampered, strict=False), tampered)
             self.assertIsNotNone(validate_record_core_schema(tampered, strict=True), tampered)
+
+    def test_te7_review_times_offline_and_online(self):
+        start, first, second = ("2026-02-01T00:00:0" + str(n) + "Z" for n in (1, 2, 3))
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch(__name__ + ".now_iso", return_value=start):
+                forge, home, store, config, _, ref, brief, wd, _ = _seed_stage31_env(Path(td))
+            path = wd / "receipt.md"
+            args = ["--brief", brief, "--file", str(path)]
+            initial = len(forge.get_issue(ref)["comments"]), _write_log_count(home)
+            for a, b, offline, online in (
+                ({"at": first[:-1]}, second, 1, 1),
+                ({"at": first, "completed_at": start}, second, 1, 1),
+                ({"at": "2026-02-01T00:00:00Z"}, second, 0, 1),
+                ({"at": second}, second, 1, 1),
+                ({"at": second}, first, 1, 1),
+                ({"at": first}, "2099-01-01T00:00:00Z", 1, 1),
+                ({"at": first}, second, 0, 0),
+            ):
+                reviews = [
+                    {"round": 1, "pass": False, "blocking": 1, "blocking_items": [_valid_item()], **a},
+                    {"round": 2, "pass": True, "blocking": 0, "completed_at": b},
+                ]
+                path.write_text(_receipt_md(reviews=reviews), encoding="utf-8")
+                rc, out, err = _run_cli(["template", "receipt", "--validate", *args], cwd=wd, home=home)
+                self.assertEqual(rc, offline, (a, b, out, err))
+                rc, out, err = _run_cli(["receipt", *args], cwd=wd, home=home, store_path=store, config_path=config)
+                self.assertEqual(rc, online, (a, b, out, err))
+                forge.reload()
+                comments = forge.get_issue(ref)["comments"]
+                if online:
+                    self.assertEqual((len(comments), _write_log_count(home)), initial)
+            records = [parse_comment_record(c) for c in comments]
+            self.assertEqual([r["at"] for r in records if r and r["kind"] == "review"], [first, second])
+
+    def test_te7_review_and_receipt_within_one_second(self):
+        instant = datetime.fromisoformat("2026-02-01T00:00:02.750+00:00")
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch(__name__ + ".now_iso", return_value="2026-02-01T00:00:01Z"):
+                forge, home, store, config, _, ref, brief, wd, _ = _seed_stage31_env(Path(td))
+            path = wd / "receipt.md"
+            args = ["--brief", brief, "--file", str(path)]
+            with mock.patch("xxn_lite_loop.forge.datetime") as clock, mock.patch("xxn_lite_loop.messages.datetime", clock, create=True):
+                clock.now.return_value = instant
+                for millis, expected in (("800", 1), ("500", 0)):
+                    reviews = [
+                        {"round": 1, "pass": False, "blocking": 1, "blocking_items": [_valid_item()],
+                         "completed_at": f"2026-02-01T00:00:02.{millis}Z"},
+                        {"round": 2, "pass": True, "blocking": 0},
+                    ]
+                    path.write_text(_receipt_md(reviews=reviews), encoding="utf-8")
+                    rc, out, err = _run_cli(["template", "receipt", "--validate", *args], cwd=wd, home=home)
+                    self.assertEqual(rc, expected, (out, err))
+                    rc, out, err = _run_cli(["receipt", *args], cwd=wd, home=home, store_path=store, config_path=config)
+                    self.assertEqual(rc, expected, (out, err))
+            forge.reload()
+            records = [parse_comment_record(c) for c in forge.get_issue(ref)["comments"]]
+            times = [datetime.fromisoformat(r["at"]) for r in records if r and r["kind"] in {"review", "receipt"}]
+            self.assertEqual(times, [instant.replace(microsecond=500000), instant, instant])
+
+    def test_te7_landed_review_sequence(self):
+        start, first, second, retry = ("2026-02-01T00:00:0" + str(n) + "Z" for n in range(4))
+        r1 = dict(kind="review", key="review:3.1#1-r1", at=first)
+        r2 = dict(kind="review", key="review:3.1#1-r2", at=retry)
+        planned = SimpleNamespace(
+            comments=[(r1, ""), (r2, ""), (dict(kind="receipt", at=retry), "")],
+            explicit_review_timestamps={r1["key"]: first},
+        )
+        brief = dict(at=start)
+        landed = [({}, r1), ({}, dict(r2, at=second))]
+        verify_landed_review_timestamps(planned, landed[:1], brief)
+        verify_landed_review_timestamps(planned, landed, brief, dict(at=second))
+        with self.assertRaises(ValidationError):
+            verify_landed_review_timestamps(planned, [({}, dict(r1, at=start))], brief)
+        with self.assertRaises(ValidationError):
+            verify_landed_review_timestamps(planned, landed, brief, dict(at=first))
+        with self.assertRaises(ValidationError):
+            verify_landed_review_timestamps(planned, [({}, r1), ({}, dict(r2, at=first))], brief)
 
     def test_te5_offline_and_online_parity_rejects_bad_blocking_items_zero_writes(self) -> None:
         bad_cases = (
