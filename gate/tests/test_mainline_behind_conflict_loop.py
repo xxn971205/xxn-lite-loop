@@ -673,6 +673,97 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5", 2)
         self.finish()
 
+    def test_te2_retest_reopens_conflict_pid(self):
+        for waiting in (True, False):
+            with self.subTest(waiting=waiting):
+                h = self.prepare()
+                self.stage("4")
+                self.stage("5", stuck=True)
+                fix = self.confirm_repair(REPO, "5", "4")
+                pid, = fix["problems"]
+                self.land_fix(REPO, fix)
+                retest = h.execute_action(self.one("开会话"))
+                self.assertEqual(retest["key"], "brief:4#2")
+                problems = [dict(pid=p, triage="修", state="待修", baseline="s2") for p in (pid, "P2")]
+                md = _receipt_done_md("有问题", problems=problems)
+                if waiting:
+                    md = md.replace("status: 完成", "status: 待确认\nafter_confirm: 完成\nquestion: 范围？\noptions: [确认, 再看]")
+                h.submit_receipt(retest["fq_key"], md, workdir=retest["workdir"])
+                if waiting:
+                    ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                    self.assertEqual(ask, "ask:回执提问:4#2")
+                else:
+                    second = h.execute_action(self.one("开会话"))
+                    self.assertEqual(second["key"], "brief:3.修-B2#1")
+                    md = _receipt_fix_md({pid: "没修好", "P2": "修好"})
+                    h.submit_receipt(second["fq_key"], md, workdir=second["workdir"])
+                    h.drain_merge_auto_confirm(self.ref, "3.修-B2")
+                    action = self.one("开会话")
+                    self.assertEqual((action["unit"], action["attempt"]), ("4", 3))
+                h.check_final()
+
+    def test_te3_partner_mainline_rejection_preserves_problem_fields(self):
+        h = self.prepare()
+        self.stage("4")
+        self.stage("5")
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        item = dict(pid="P1", baseline="s1", repo=REPO, repro="bench --all", smoke_repro="bench --one")
+        h.record("confirm", self.ref, _confirm_md(decision="拒绝", problems=[item]), refs=[ask], cwd_role=ROLE_PARTNER)
+        problem, = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).pending_problems()
+        self.assertEqual((problem.repo, problem.smoke_repro), (REPO, "bench --one"))
+        h.check_final()
+
+    def test_te3_partner_confirm_smoke_repro(self):
+        h = self.prepare()
+        self.stage("4")
+        self.conflict()
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        problems = [
+            {"pid": "P1", "repro": "bench --all", "smoke_repro": "bench --one"},
+            {"pid": "P2", "repro": "check legacy"},
+            {"pid": "P3", "repro": "old full", "smoke_repro": "old quick"},
+        ]
+        md = _confirm_md(choice="转入3.修解冲突", problems=problems)
+        h.record("confirm", self.ref, md, refs=[ask], cwd_role=ROLE_PARTNER)
+        problem = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).problems["P3"]
+        self.assertEqual(problem.smoke_repro, "old quick")
+        h.record("problem", self.ref,
+                 f"---\npid: P3\ntriage: 修\nstate: 待修\nbaseline: {problem.baseline}\nrepro: new full\n---\n更新",
+                 cwd_role=ROLE_PARTNER)
+        brief = h.execute_action(self.one("开会话"))["brief"]
+        task, rest = brief.split("3. 完成判定：")
+        checks, basis = rest.split("4. 依据：")
+        for section in (task, checks):
+            self.assertIn("bench --one", section)
+            self.assertNotIn("bench --all", section)
+            self.assertIn("check legacy", section)
+            self.assertIn("new full", section)
+            self.assertNotIn("old quick", section)
+        self.assertIn("阶段 4#2", basis)
+        self.assertIn("bench --all", basis)
+        h.check_final()
+
+    def test_conflict_refs_must_be_a_list(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        h.execute_action(self.one("记待您确认并敲搭档"))
+        before = h.issue_data(self.ref)["comments"]
+        md = _confirm_md(choice="转入3.修解冲突").replace("choice:", "refs: 7\nchoice:")
+        result = h.record("confirm", self.ref, md, cwd_role=ROLE_PARTNER, expect_ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(h.issue_data(self.ref)["comments"], before)
+
+    def test_te3_partner_rejects_non_string_smoke_before_writing(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        before = h.issue_data(self.ref)["comments"]
+        md = _confirm_md(choice="转入3.修解冲突", problems=[{"pid": "P1"}, {"pid": "P2", "smoke_repro": 1}])
+        result = h.record("confirm", self.ref, md, refs=[ask], cwd_role=ROLE_PARTNER, expect_ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(h.issue_data(self.ref)["comments"], before)
+
     def test_te2_replan_close_survives_clean_probe(self):
         for source in ("4", "5"):
             with self.subTest(source=source):
