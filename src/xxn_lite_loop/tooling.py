@@ -7,7 +7,6 @@ import json
 import os
 from typing import Any
 
-from .config_schema import resolve_issue_owner
 from .http_etag_cache import readonly_etag_cache_scope
 from .engine import (
     all_unstopped_briefs,
@@ -20,7 +19,7 @@ from .paths import (
     parse_loop_workdir,
 )
 from .write_log import WriteLogStore
-from .write_ops import hydrate_and_fold_issue
+from .write_ops import hydrate_and_fold_issue, require_issue_owner
 
 __all__ = ["cmd_where"]
 
@@ -34,7 +33,7 @@ def cmd_where(
     write_log: WriteLogStore | None = None,
 ) -> int:
     """R5-P2: `loop where --issue <仓#号>` (只读，零写入)."""
-    owner = resolve_issue_owner(config, args.issue, forge=forge)
+    owner = require_issue_owner(config, args.issue, forge)
     cwd = os.getcwd()
     ctx = parse_loop_workdir(cwd)
     issue = forge.get_issue(args.issue)

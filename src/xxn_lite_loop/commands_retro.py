@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from .http_etag_cache import readonly_etag_cache_scope
 from . import forge_factory
-from .action_recheck import fold_issue_for_command
+from .action_recheck import _bound_owner_forge, fold_issue_for_command
 from .claim_auth import normalize_claim_arg, resolve_unit_caller_context, verify_active_claim_for_attempt
 from .claim_store import parse_local_claim_key
 from .config_schema import _unique_config_repos, normalize_repo_groups, resolve_issue_owner
@@ -43,7 +43,7 @@ from .schema import ValidationError
 from .session_context import require_partner_or_outside_session
 from .store import FakeForge
 from .write_log import canonicalize_issue_ref
-from .write_ops import load_config
+from .write_ops import load_config, require_issue_owner
 
 __all__ = [
     "cmd_retro",
@@ -318,7 +318,7 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
             for iss in forge.list_loop_issues(repos, config["owner"], include_ended=True):
                 if not scope.contains(iss.get("ref") or iss["repo"]):
                     continue
-                owner = resolve_issue_owner(config, iss, forge=forge)
+                owner = resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge))
                 if not owner:
                     continue
                 folded = fold_issue_for_command(iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
@@ -462,7 +462,7 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
         folded_by_ref: dict[str, Any] = {}
         with _readonly_forge_guard(forge):
             for ref in dict.fromkeys(raw_issues):
-                owner = resolve_issue_owner(config, ref, forge=forge, require_configured=True)
+                owner = require_issue_owner(config, ref, forge)
                 raw_iss = forge.get_issue(ref)
                 f_iss = fold_issue_for_command(raw_iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
                 folded_issues.append(f_iss)

@@ -477,7 +477,7 @@ def _validate_new_delegated_mainline_confirm(
     )
 
 
-def require_issue_owner(config: Mapping[str, Any], issue_ref: str, forge: Any) -> str:
+def require_issue_owner(config: Mapping[str, Any], issue_ref: str | Mapping[str, Any], forge: Any) -> str:
     owner = resolve_issue_owner(config, issue_ref, forge=_bound_owner_forge(forge), require_configured=True)
     assert owner is not None
     return owner

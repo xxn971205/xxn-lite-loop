@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import chdir
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -18,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
 
+from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.action_recheck import fold_issue_for_command  # noqa: E402
 from xxn_lite_loop.forge import ForgeNetworkError  # noqa: E402
 from xxn_lite_loop.forge_factory import MultiRepoForge, RepoTargetConfig  # noqa: E402
@@ -78,6 +80,51 @@ def _seed_source_issue(forge: FakeForge, repo: str, title: str, group_name: str,
         },
     )
     return ref
+
+
+class TestRetroCliOwner(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        partner = self.home / "roles" / "搭档"
+        partner.mkdir(parents=True)
+        self.enterContext(chdir(partner))
+        self.enterContext(mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}, clear=True))
+        store = FakeForge(self.home / "issues.json")
+        self.ref = _seed_source_issue(store, "org/repo", "复盘", "联调群", "service.example.test")
+        _add_rec(store, self.ref, {
+            "v": 1, "kind": "close", "key": "close", "by": "搭档", "at": "2026-12-06T00:00:00+00:00",
+            "result": "完成", "reason": "上线完成",
+        })
+        self.enterContext(mock.patch.object(GitHubForge, "authenticated_user", return_value="alice"))
+        self.enterContext(mock.patch.object(GitHubForge, "get_issue", side_effect=store.get_issue))
+
+    def _run(self, *args):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            rc = loop_mod.main(["--forge", "github", *args, "--issue", self.ref])
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_zero_config_retro_uses_signed_in_owner_outside_git(self):
+        Path("draft.md").write_text("联调群", encoding="utf-8")
+        with self.subTest("redact"):
+            rc, out, err = self._run("retro", "redact", "--file", "draft.md", "--json")
+            self.assertEqual(rc, 0, err)
+            self.assertNotIn("联调群", json.loads(out)["redacted_text"])
+        with self.subTest("metrics"):
+            rc, out, err = self._run("retro", "metrics", "--json")
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["close_result"], "完成")
+
+    def test_explicit_reads_reject_cross_host_without_owner(self):
+        config = {"owner": "alice", "repos": ["org/main"], "repos_config": {
+            "org/repo": {"forge": "github", "host": "git.example.test"},
+        }}
+        (self.home / ".loop-config.json").write_text(json.dumps(config), encoding="utf-8")
+        for args in [("where",), ("retro", "metrics", "--json")]:
+            with self.subTest(args=args):
+                rc, out, err = self._run(*args)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("B7", err)
+                self.assertEqual(out, "")
 
 
 class TestRetroRedactSecurity(unittest.TestCase):
