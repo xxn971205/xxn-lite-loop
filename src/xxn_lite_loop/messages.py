@@ -16,6 +16,8 @@ from .design_validate import (
     ValidationError,
     check_no_host_call_table,
 )
+from .forge import now_iso
+from .telemetry_metrics import parse_iso_dt_tz
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
 from .record_validate import evaluate_reviews_against_limit
 from .remote_path_guard import assert_rendered_records_no_local_path_leaks, normalize_design_origin
@@ -319,6 +321,33 @@ def infer_receipt_unit_from_context(
     )
 
 
+def review_timestamp(item: dict[str, Any], bundle_now: str) -> str:
+    if "at" in item and "completed_at" in item and item["at"] != item["completed_at"]:
+        raise ValidationError("评审 at 与 completed_at 不一致")
+    stamp = item.get("at", item.get("completed_at", bundle_now))
+    if parse_iso_dt_tz(stamp) is None:
+        raise ValidationError("评审 at 必须是带时区的 ISO-8601 时间")
+    return stamp
+
+
+def validate_review_timestamps(
+    stamps: Sequence[str], receipt_at: str, *, first_explicit: bool, brief_at: str | None = None,
+) -> None:
+    if not stamps:
+        return
+    times = [parse_iso_dt_tz(value) for value in [*stamps, receipt_at]]
+    if None in times:
+        raise ValidationError("评审和回执 at 必须是带时区的 ISO-8601 时间")
+    if brief_at is not None:
+        start = parse_iso_dt_tz(brief_at)
+        if start is None or start > times[0]:
+            raise ValidationError("简报 at 非法或晚于首轮评审")
+    if any(a > b for a, b in zip(times, times[1:])):
+        raise ValidationError("各轮评审时间必须依次递增或相等，且不晚于回执")
+    if first_explicit and len(stamps) >= 2 and times[0] == times[1]:
+        raise ValidationError("显式首轮评审时间必须早于第二轮和回执")
+
+
 def validate_receipt_markdown(
     md_text: str,
     *,
@@ -353,6 +382,7 @@ def validate_receipt_markdown(
     eff_brief_key = inferred_bkey or f"brief:{eff_unit}#{eff_attempt}"
     eff_role = str((brief_rec or {}).get("session") or unit_to_session_role(eff_unit))
 
+    bundle_now = now_iso()
     core = dict(meta)
     core.pop("unit", None)
     core.pop("late", None)
@@ -397,6 +427,11 @@ def validate_receipt_markdown(
                     continue
                 if item.get("round") != idx_r or isinstance(item.get("round"), bool):
                     errors.append(f"回执 reviews[{idx_r - 1}].round 必须从 1 起连续递增（期望 {idx_r}）")
+                try:
+                    stamp = review_timestamp(item, bundle_now)
+                except ValidationError as exc:
+                    errors.append(str(exc))
+                    continue
                 r_rec: dict[str, Any] = {
                     "v": 1,
                     "kind": "review",
@@ -408,7 +443,7 @@ def validate_receipt_markdown(
                     "round": item.get("round"),
                     "pass": item.get("pass"),
                     "blocking": item.get("blocking"),
-                    "at": "2026-01-01T00:00:00+00:00",
+                    "at": stamp,
                 }
                 if "blocking_items" in item:
                     r_rec["blocking_items"] = item["blocking_items"]
@@ -466,7 +501,7 @@ def validate_receipt_markdown(
                     "triage": item.get("triage"),
                     "state": item.get("state"),
                     "baseline": item.get("baseline"),
-                    "at": "2026-01-01T00:00:00+00:00",
+                    "at": bundle_now,
                 }
                 if item.get("repro") is not None:
                     p_rec["repro"] = str(item["repro"])
@@ -492,9 +527,13 @@ def validate_receipt_markdown(
         "stage": eff_unit,
         "attempt": eff_attempt,
         "refs": [eff_brief_key],
-        "at": "2026-01-01T00:00:00+00:00",
+        "at": core.get("at") or bundle_now,
     }
     try:
+        validate_review_timestamps(
+            [rec["at"] for rec, _ in comments if rec["kind"] == "review"], rcpt_rec["at"],
+            first_explicit=bool(parsed_reviews and ("at" in parsed_reviews[0] or "completed_at" in parsed_reviews[0])),
+        )
         validate_record(rcpt_rec, body, require_receipt_evidence=True)
         validate_receipt_against_context(
             rcpt_rec,
@@ -540,7 +579,7 @@ def validate_ruling_markdown(
         "stage": eff_unit,
         "attempt": 1,
         "refs": [f"brief:{eff_unit}#1"],
-        "at": "2026-01-01T00:00:00+00:00",
+        "at": now_iso(),
         **meta,
     }
     try:
@@ -591,7 +630,7 @@ def validate_plan_input(raw_text: str) -> list[str]:
         "by": "搭档",
         "stage": "",
         "refs": effective_meta.get("refs") if isinstance(effective_meta.get("refs"), list) else [],
-        "at": "2026-01-01T00:00:00+00:00",
+        "at": now_iso(),
         **effective_meta,
     }
     try:
@@ -618,7 +657,7 @@ def validate_confirm_input(raw_text: str) -> list[str]:
         "by": "用户",
         "stage": meta.get("stage") if isinstance(meta.get("stage"), str) else "",
         "refs": meta.get("refs") if isinstance(meta.get("refs"), list) else [],
-        "at": "2026-01-01T00:00:00+00:00",
+        "at": now_iso(),
         **meta,
     }
     try:

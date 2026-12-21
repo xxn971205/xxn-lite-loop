@@ -9,6 +9,7 @@ from typing import Any, Literal
 from .config_schema import normalize_repo_groups
 from .schema import ValidationError
 from .session_context import classify_path_context
+from .telemetry_metrics import sanitize_session_telemetry, session_repos
 
 
 @dataclass(frozen=True)
@@ -58,11 +59,13 @@ class RepoScope:
             return "repos:" + ",".join(sorted(r.casefold() for r in self.repos))
         return "global"
 
-    def includes_session(self, session: Mapping[str, Any]) -> bool:
-        refs = session.get("issue_scope")
-        if not isinstance(refs, (str, list)) or not refs or refs == "*":
-            return True
-        return any(isinstance(ref, str) and self.contains(ref) for ref in ([refs] if isinstance(refs, str) else refs))
+    def includes_session(
+        self, session: Mapping[str, Any], repo_groups: Mapping[str, Iterable[str]] | None = None,
+    ) -> bool:
+        if self.group and repo_groups is None:
+            repo_groups = {self.group: self.repos}
+        repos = session_repos(sanitize_session_telemetry(session), repo_groups)
+        return repos is not None and (not repos or any(self.contains(repo) for repo in repos))
 
 
 def resolve_repo_scope(args: argparse.Namespace, config: Mapping[str, Any]) -> RepoScope:
@@ -91,6 +94,7 @@ def resolve_repo_scope(args: argparse.Namespace, config: Mapping[str, Any]) -> R
         scope = RepoScope(tuple(dict.fromkeys(selected)))
     else:
         return RepoScope()
-    if args.issue and not scope.contains(args.issue):
+    issues = getattr(args, "issue", None) or ()
+    if any(not scope.contains(ref.strip()) for ref in ([issues] if isinstance(issues, str) else issues)):
         raise ValidationError("--issue 不在指定仓库范围内")
     return scope

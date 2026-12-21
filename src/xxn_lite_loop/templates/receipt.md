@@ -16,6 +16,8 @@ checks:
 # - trigger_surface 仅允许：public_cli_or_api / external_untrusted_payload / normal_repo_workflow（排除面禁入 blocking）
 # - scope_origin：R1 允许 r1_initial / r1_unfixed / r1_fix_regression / normal_entry_contract_miss；
 #   round >= 2 或沿用原分支返工（attempt >= 2）启动限域锁，仅允许后三者（禁填 r1_initial）
+# 每轮可填 at 或 completed_at 记录真实完成时间，须带时区，二者同时填写时须一致。省略时使用本次交回时间。
+# 时间须从简报到各轮评审再到回执依次不早于前一项。多轮显式填写首轮时间时，首轮须早于第二轮和回执。
 # reviews:
 #   - round: 1
 #     pass: false
