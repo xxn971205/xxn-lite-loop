@@ -366,7 +366,7 @@ class TestConflictRepair(unittest.TestCase):
                 else:
                     self.assertEqual(self.one("开会话")["unit"], "5")
 
-    def confirm_repair(self, repo, source, target, attempt=1):
+    def repair_action(self, repo, source, target, attempt=1):
         h = self.h
         action = self.one("记待您确认并敲搭档")
         self.assertEqual(action["topic"], "主干合并冲突")
@@ -395,7 +395,11 @@ class TestConflictRepair(unittest.TestCase):
         fix = self.one("开会话")
         self.assertEqual(fix["repos"], [repo])
         self.assertEqual(fix["session"], "修复")
-        brief = h.execute_action(fix)
+        return fix
+
+    def confirm_repair(self, repo, source, target, attempt=1):
+        h = self.h
+        brief = h.execute_action(self.repair_action(repo, source, target, attempt))
         record = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).by_key[brief["key"]]
         self.assertEqual((record["repo"], record["repos"]), (repo, [repo]))
         self.assertEqual(brief["repos"], [repo])
@@ -523,10 +527,24 @@ class TestConflictRepair(unittest.TestCase):
                 h.check_final()
 
     def test_te2_plan_only_participant(self):
-        self.prepare(multi=True, plan_only=True)
+        h = self.prepare(multi=True, plan_only=True)
         self.stage("4")
         self.conflict("o/lib")
-        self.land_fix("o/lib", self.confirm_repair("o/lib", "4", "4"))
+        action = self.repair_action("o/lib", "4", "4")
+        before = h.issue_data(self.ref)["comments"]
+        for slug in ("org+app", "o+lib"):
+            path = h.loop_home / "work" / "org+app-1" / "3.修-B1#1" / slug
+            result = h.cli("brief", "--issue", self.ref, "--stage", "3.修-B1", "--attempt", "1",
+                           "--workdir", str(path), cwd_role=ROLE_SCHED, expect_ok=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(before, h.issue_data(self.ref)["comments"])
+            if slug == "o+lib":
+                self.assertIn("--action", result.stderr)
+        brief = h.execute_action(action)
+        record = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).by_key[brief["key"]]
+        self.assertEqual((record["repo"], record["repos"]), ("o/lib", ["o/lib"]))
+        self.assertEqual(brief["repos"], ["o/lib"])
+        self.land_fix("o/lib", brief)
         self.stage("4", 2)
         self.stage("5")
         self.finish()
@@ -673,6 +691,46 @@ class TestConflictRepair(unittest.TestCase):
                 action = self.one("记收尾")
                 self.assertEqual(action["result"], "暂停")
                 h.execute_action(action)
+                h.check_final()
+
+    def test_te2_replan_consumes_report_without_live_conflict(self):
+        for source, state in (("5", None), ("5", "behind"), ("5", "unknown"), ("4", None)):
+            with self.subTest(source=source, state=state):
+                h = self.prepare(source)
+                if state:
+                    self.conflict(merge_state=state, conflict=False)
+                else:
+                    h.forge.reload()
+                    h.forge.data["repos"][REPO]["extra_prs"].clear()
+                    h.forge.save()
+                brief = h.execute_action(self.one("开会话"))
+                md = _receipt_stuck_md("卡住") if source == "5" else _receipt_done_md("通过")
+                h.submit_receipt(brief["fq_key"], md.replace("checks:", "mainline_conflict: true\nchecks:"),
+                                 workdir=brief["workdir"])
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.change_route(stages=("5",) if source == "5" else ("4", "5"), refs=[ask])
+                self.stage("5", 2 if source == "5" else 1)
+                self.assertEqual(self.one("记待您确认并敲搭档")["topic"], "合并主分支")
+                h.check_final()
+
+    def test_te2_repair_with_added_delivery(self):
+        for running in (False, True):
+            with self.subTest(running=running):
+                h = self.prepare("5")
+                self.stage("5", stuck=True)
+                action = self.repair_action(REPO, "5", "5")
+                if running:
+                    h.execute_action(action)
+                self.change_route(stages=("3.2", "4", "5"))
+                if running:
+                    h.execute_action(self.one("结束会话"))
+                action = self.one("开会话")
+                self.assertEqual((action["unit"], action["attempt"]), ("3.修-B1", 2 if running else 1))
+                fix = h.execute_action(action)
+                self.assertFalse(h.next(self.ref)["actions"])
+                self.land_fix(REPO, fix)
+                self.assertEqual(self.one("开会话")["unit"], "3.2")
                 h.check_final()
 
     def test_te2_replan_adds_four(self):
