@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from .body_hash import issue_body_sha256
+from .config_schema import normalize_repo_groups
 from .engine import (
     FoldedIssue,
     _is_retro_ended,
@@ -271,6 +272,7 @@ def _collect_unverified_session_stale_reminders(
     thresholds: Mapping[str, int],
     rt_all: Mapping[str, Any],
     now_dt: datetime,
+    cooling_reminders: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Fallback when H6 `host_sessions is None`: never emit unverified `失联`, remind on stale running briefs."""
     stale_sec = int(thresholds["stale_minutes"]) * 60
@@ -291,6 +293,8 @@ def _collect_unverified_session_stale_reminders(
         fq_brief = f"{folded.ref}:{bkey}"
         rkey = f"unverified-stale:{folded.ref}:{bkey}"
         if cooldown_sec > 0 and _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < cooldown_sec:
+            if cooling_reminders is not None:
+                cooling_reminders.append({"issue": folded.ref, "unit": unit_id, "attempt": att.attempt})
             continue
         elapsed_min = _finite_minutes(elapsed)
         out.append(
@@ -534,6 +538,7 @@ def _collect_management_context_reminders(
     rt_all: Mapping[str, Any] | None = None,
     now_dt: datetime | None = None,
     cooldown_seconds: int = 0,
+    cooling_reminders: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     if not isinstance(host_sessions, Mapping):
         return [], {}
@@ -578,8 +583,6 @@ def _collect_management_context_reminders(
         if pct_hit or turns_hit:
             sid = str(sess.get("session_id") or sess.get("started_at") or "").strip()
             rkey = f"mgmt_context:{skey}:{sid}" if sid else f"mgmt_context:{skey}"
-            if cooldown_seconds > 0 and _elapsed_seconds_since(prev_bells.get(rkey), now_dt=eff_now) < cooldown_seconds:
-                continue
             reasons: list[str] = []
             if pct_hit:
                 reasons.append(f"上下文已达 {pct}%（阈值 {context_pct_threshold}%）")
@@ -593,6 +596,12 @@ def _collect_management_context_reminders(
                 "threshold": context_pct_threshold,
                 "message": f"管理会话 {skey} {'且'.join(reasons)}，提醒搭档换新会话",
             }
+            if sid:
+                item["session_id"] = sid
+            if cooldown_seconds > 0 and _elapsed_seconds_since(prev_bells.get(rkey), now_dt=eff_now) < cooldown_seconds:
+                if cooling_reminders is not None:
+                    cooling_reminders.append(item)
+                continue
             if eff_max_turns is not None:
                 item["turns"] = turns
                 item["max_turns_threshold"] = eff_max_turns
@@ -681,6 +690,37 @@ def _is_healthy_mainline_wait_issue(folded: FoldedIssue) -> bool:
     return True
 
 
+def _has_active_or_indeterminate_scheduler_for_issue(
+    iref: str,
+    management_sessions: Mapping[str, Mapping[str, Any]],
+    *,
+    repo_groups: Mapping[str, Sequence[str]] | None = None,
+) -> bool:
+    issue = iref.casefold()
+    repo = issue.partition("#")[0]
+    for entry in management_sessions.values():
+        if entry.get("role") != "scheduler":
+            continue
+        if entry.get("_scope_invalid"):
+            return True
+        repos = entry.get("repos", ())
+        group = entry.get("group")
+        if group:
+            members = next((v for k, v in (repo_groups or {}).items() if k.casefold() == group.casefold()), ())
+            repos = (*repos, *members)
+        if (group or repos) and not any(r.casefold() == repo for r in repos):
+            continue
+        scope = entry.get("issue_scope", "*")
+        if scope != "*":
+            refs = [scope] if isinstance(scope, str) else scope
+            if not any(ref.casefold() == issue for ref in refs):
+                continue
+        if (entry.get("_state_unknown") or entry.get("state") != "exited"
+                or entry.get("background_active") is True or _safe_nonneg_int(entry.get("active_background_tasks"))):
+            return True
+    return False
+
+
 def _collect_time_based_reminders_and_handoff(
     *,
     hydrated_issues: list[dict[str, Any]],
@@ -692,10 +732,14 @@ def _collect_time_based_reminders_and_handoff(
     now_dt: datetime,
     scope: str,
     has_active_findings_or_suspects: bool,
+    management_trusted: bool = False,
+    management_sessions: Mapping[str, Mapping[str, Any]] | None = None,
+    grace_by_issue: Mapping[str, int] | None = None,
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     selection: RepoScope = RepoScope(),
     issue_filter: str | None = None,
     incomplete_repos: set[str] | None = None,
+    cooling_reminders: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, str], dict[str, str], bool | None, list[dict[str, Any]]]:
     """Compute 15m bell reminders, 24h user-wait reminders, and global `patrol_should_stop` + partner handoff."""
     next_out = loop_next(
@@ -731,16 +775,26 @@ def _collect_time_based_reminders_and_handoff(
             healthy_mainline_cache[iref] = _is_healthy_mainline_wait_issue(folded)
         return healthy_mainline_cache[iref]
 
+    repo_groups = normalize_repo_groups(config)
     for act in actions_list:
         iref = str(act.get("issue") or "")
         folded = folded_by_ref.get(iref)
         if folded is None:
             continue
         elapsed = _elapsed_seconds_since(_action_waiting_since(folded, act), now_dt=now_dt)
-        if elapsed < bell_sec:
+        first_wait = bell_sec
+        if management_trusted and not _has_active_or_indeterminate_scheduler_for_issue(
+            iref, management_sessions or {}, repo_groups=repo_groups,
+        ):
+            first_wait = (grace_by_issue or {}).get(iref, 120)
+        if elapsed < first_wait:
             continue
         rkey = f"action:{iref}:{act.get('key') or act.get('type')}"
         if _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < bell_sec:
+            if cooling_reminders is not None:
+                cooling_reminders.append({
+                    "type": "bell_reminder", "issue": iref, "to": "调度", "action_key": act.get("key") or act.get("type"),
+                })
             continue
         elapsed_min = _finite_minutes(elapsed)
         reminders.append(
@@ -778,6 +832,8 @@ def _collect_time_based_reminders_and_handoff(
             continue
         rkey = f"partner:{iref}:{wref}"
         if _elapsed_seconds_since(prev_bells.get(rkey), now_dt=now_dt) < bell_sec:
+            if cooling_reminders is not None:
+                cooling_reminders.append({"type": "bell_reminder", "issue": iref, "to": "搭档", "ref": wref})
             continue
         elapsed_min = _finite_minutes(elapsed)
         reminders.append(

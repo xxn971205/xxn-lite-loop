@@ -15,7 +15,9 @@ from . import forge_factory
 from .action_recheck import fold_issue_for_command
 from .claim_auth import normalize_claim_arg, resolve_unit_caller_context, verify_active_claim_for_attempt
 from .claim_store import parse_local_claim_key
+from .config_schema import normalize_repo_groups
 from .engine import issue_lifecycle
+from .repo_scope import resolve_repo_scope
 from .host_sessions import FileHostSessionStore
 from .retro_apply import _atomic_write_text, apply_retro_plan
 from .retro_domains import forge_private_hosts
@@ -309,11 +311,15 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
         host_store = FileHostSessionStore(explicit_hs.strip())
     owner = str(config["owner"])
 
+    scope = resolve_repo_scope(args, config)
+    repos = scope.repos or config.get("repos", [])
     target_refs: list[str] = list(dict.fromkeys(raw_issues))
     with _readonly_forge_guard(forge):
         if all_ended:
             rows = []
-            for iss in forge.list_loop_issues(config.get("repos", []), owner, include_ended=True):
+            for iss in forge.list_loop_issues(repos, owner, include_ended=True):
+                if not scope.contains(iss.get("ref") or iss["repo"]):
+                    continue
                 folded = fold_issue_for_command(iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
                 rows.append((str(iss.get("ref") or folded.ref), issue_lifecycle(folded) == "已结束"))
             selected, previous, suggested = select_ended(rows, since, use_watermark)
@@ -327,13 +333,17 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
             for ref in target_refs
         ]
 
-    if len(collected) == 1 and not all_ended:
+    if len(collected) == 1 and not all_ended and not scope.repos:
         payload: dict[str, Any] = collected[0]
     else:
         payload = {
             "schema_version": 1,
             "issues": collected,
-            "summary": aggregate_retro_metrics(collected, host_sessions=resolved_snapshot),
+            "summary": aggregate_retro_metrics(
+                collected, host_sessions=resolved_snapshot, repo_groups=normalize_repo_groups(config),
+                allowed_repos=repos if all_ended or scope.repos else None,
+                allow_global=all_ended and not scope.repos,
+            ),
         }
         if since or use_watermark:
             payload.update(watermark=previous, suggested_watermark=suggested)

@@ -17,7 +17,7 @@ from .engine import (
     is_merge_unit,
     review_limit_exceeded,
 )
-from .forge import now_iso
+from .messages import receipt_bundle_now, review_timestamp, validate_review_timestamps
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
 from .pr_ownership import verify_pr_ownership
 from .remote_path_guard import normalize_design_origin
@@ -42,10 +42,30 @@ class _PlannedBundle:
     target_body_sha256: str | None
     planned_keys: list[str]
     planned_semantic_hashes: dict[str, str]
+    explicit_review_timestamps: dict[str, str]
     is_late: bool
     extra_refs: list[str]
     companion_doc: str | None = None
     oversized_split: dict[str, Any] | None = None
+
+
+def verify_landed_review_timestamps(
+    planned: _PlannedBundle,
+    existing_partials: list[tuple[dict[str, Any], dict[str, Any]]],
+    brief_rec: dict[str, Any],
+    rc_rec: dict[str, Any] | None = None,
+) -> None:
+    landed = {rec["key"]: rec.get("at") for _, rec in existing_partials if rec.get("kind") == "review"}
+    explicit = planned.explicit_review_timestamps
+    for key, stamp in landed.items():
+        if key in explicit and stamp != explicit[key]:
+            raise ValidationError(f"已落盘的 {key} 时间与显式评审时间不一致")
+    reviews = [rec for rec, _ in planned.comments if rec["kind"] == "review"]
+    receipt = rc_rec if rc_rec is not None else planned.comments[-1][0]
+    validate_review_timestamps(
+        [landed.get(rec["key"], rec["at"]) for rec in reviews], receipt.get("at"),
+        first_explicit=bool(reviews and reviews[0]["key"] in explicit), brief_at=brief_rec.get("at"),
+    )
 
 
 def _collect_unit_attempt_comments(
@@ -135,6 +155,7 @@ def _build_planned_bundle(
     observe_delivery: bool = False,
     claim_id: str | None = None,
     require_delivery_review: bool = True,
+    landed_review_timestamps: dict[str, str] | None = None,
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
@@ -169,6 +190,7 @@ def _build_planned_bundle(
     if max_chars is not None and not (detail_link or "").strip():
         raise ValidationError("指定 --max-chars 时必须同时提供非空 --detail-link（5.8）")
 
+    bundle_now = receipt_bundle_now(reviews_raw)
     pre_folded = (issue, base_folded)
     design_content: str | None = None
     design_fields: dict[str, Any] | None = None
@@ -222,10 +244,11 @@ def _build_planned_bundle(
                 cwd=cwd, claim_id=claim_id, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
             )
         else:
-            validate_record({"v": 1, "kind": "design", "by": ctx.role, "at": now_iso(), **design_fields}, design_body_msg)
+            validate_record({"v": 1, "kind": "design", "by": ctx.role, "at": bundle_now, **design_fields}, design_body_msg)
 
     eff_limit = int(base_folded.plan["review_limit"]) if (base_folded.plan and base_folded.plan.get("review_limit")) else None
     carry_over_locked = is_carry_over_rework_attempt(base_folded, unit_id, attempt)
+    explicit: dict[str, str] = {}
     review_items: list[tuple[dict[str, Any], str]] = []
     if reviews_raw is not None:
         if not isinstance(reviews_raw, list):
@@ -237,11 +260,15 @@ def _build_planned_bundle(
             if not isinstance(rnd, int) or isinstance(rnd, bool) or rnd != idx_r:
                 raise ValidationError(f"回执 reviews[{idx_r - 1}].round={rnd!r} 非法：轮次必须从 1 起连续递增（期望 {idx_r}）（R5-S1）")
             r_summary = str(item.get("summary") or f"第 {rnd} 轮代码评审")
+            review_key = f"review:{unit_id}#{attempt}-r{rnd}"
+            default_at = (landed_review_timestamps or {}).get(review_key, bundle_now)
             r_fields: dict[str, Any] = {
-                "v": 1, "kind": "review", "key": f"review:{unit_id}#{attempt}-r{rnd}", "by": ctx.role,
+                "v": 1, "kind": "review", "key": review_key, "by": ctx.role,
                 "stage": unit_id, "attempt": attempt, "refs": [bkey], "round": rnd,
-                "pass": item.get("pass"), "blocking": item.get("blocking"), "at": now_iso(),
+                "pass": item.get("pass"), "blocking": item.get("blocking"), "at": review_timestamp(item, default_at),
             }
+            if "at" in item or "completed_at" in item:
+                explicit[review_key] = r_fields["at"]
             if "blocking_items" in item:
                 r_fields["blocking_items"] = item["blocking_items"]
             if validate_live:
@@ -270,7 +297,7 @@ def _build_planned_bundle(
             p_fields: dict[str, Any] = {
                 "v": 1, "kind": "problem", "key": f"problem:{pid}:{prev_cnt + 1}", "by": ctx.role,
                 "stage": unit_id, "attempt": attempt, "refs": [bkey], "pid": pid,
-                "triage": item.get("triage"), "state": item.get("state"), "baseline": item.get("baseline"), "at": now_iso(),
+                "triage": item.get("triage"), "state": item.get("state"), "baseline": item.get("baseline"), "at": bundle_now,
             }
             if item.get("repro") is not None:
                 p_fields["repro"] = str(item["repro"])
@@ -312,7 +339,11 @@ def _build_planned_bundle(
     meta.setdefault("key", f"receipt:{unit_id}#{attempt}")
 
     receipt_rec = {**meta, "v": 1, "kind": "receipt", "by": ctx.role}
-    receipt_rec.setdefault("at", now_iso())
+    receipt_rec.setdefault("at", bundle_now)
+    validate_review_timestamps(
+        [rec["at"] for rec, _ in review_items], receipt_rec["at"],
+        first_explicit=bool(review_items and review_items[0][0]["key"] in explicit), brief_at=brief_rec.get("at"),
+    )
     validate_record(receipt_rec, body, require_receipt_evidence=validate_live)
 
     att_obj = (base_folded.unit_attempts.get(unit_id) or {}).get(attempt)
@@ -342,7 +373,7 @@ def _build_planned_bundle(
     comments: list[tuple[dict[str, Any], str]] = []
     if not is_late:
         if design_fields is not None and design_content is not None:
-            comments.append(({"v": 1, "kind": "design", "by": ctx.role, "at": now_iso(), **design_fields}, design_body_msg))
+            comments.append(({"v": 1, "kind": "design", "by": ctx.role, "at": bundle_now, **design_fields}, design_body_msg))
         comments.extend(review_items)
         comments.extend(problem_items)
     comments.append((receipt_rec, body))
@@ -363,6 +394,7 @@ def _build_planned_bundle(
         design_short_hash=None if is_late else design_short_hash,
         target_body_sha256=target_body_sha256,
         planned_keys=planned_keys,
+        explicit_review_timestamps=explicit,
         planned_semantic_hashes=planned_sem_hashes,
         is_late=is_late,
         extra_refs=extra_refs,

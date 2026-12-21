@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import io
 import json
 import os
@@ -284,7 +285,7 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def _seed_running_issue(self) -> str:
+    def _seed_running_issue(self, *, with_brief: bool = True) -> str:
         iss = self.forge.create_issue(REPO, "TE3-巡检护栏测试", "正文", OWNER, labels=["loop", "loop:阶段交付"])
         ref = iss["ref"]
         t0 = (self.now - timedelta(minutes=10)).isoformat()
@@ -302,6 +303,11 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
             },
             write_log_home=self.home,
         )
+        if not with_brief:
+            _seed_record(self.forge, ref, OWNER, {
+                "v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": [],
+                "at": t0, "version": 1, "origin": "用户", "hash": hashlib.sha256("正文".encode()).hexdigest()[:12],
+            }, write_log_home=self.home)
         _seed_record(
             self.forge,
             ref,
@@ -310,7 +316,8 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
                 "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
                 "at": t1, "version": 1, "tier": "直行",
                 "stages": [{"id": "3.1", "name": "交付", "task": "实现", "done_when": ["通过"]}],
-                "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+                "gates": {"进入阶段交付": "自动"} if not with_brief else {},
+                "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
                 "retro": False,
             },
             write_log_home=self.home,
@@ -322,6 +329,12 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
             {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "at": t2, "state": "on"},
             write_log_home=self.home,
         )
+        if not with_brief:
+            _seed_record(self.forge, ref, OWNER, {
+                "v": 1, "kind": "confirm", "key": "confirm:自动:确认开工:ask:入口:3.1:p0:r1", "by": "偏好",
+                "stage": "3.1", "attempt": 1, "refs": ["plan:v1"], "decision": "同意", "at": t3,
+            }, write_log_home=self.home)
+            return ref
         _seed_record(
             self.forge,
             ref,
@@ -335,15 +348,19 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
         return ref
 
     def _run_patrol_with_store(
-        self, hstore: FileHostSessionStore, *, dry_run: bool = False, issue: str | None = None
+        self, hstore: FileHostSessionStore, *, dry_run: bool = False, issue: str | None = None,
+        ignore_grace: bool = False, group: str | None = None,
     ) -> dict[str, Any]:
         out_buf = io.StringIO()
         prev_cwd = os.getcwd()
         try:
             os.chdir(self.patrol_dir)
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}), redirect_stdout(out_buf):
+                args = _patrol_args(issue=issue, dry_run=dry_run, host_sessions=str(hstore.snapshot_path),
+                                    ignore_grace=ignore_grace)
+                args.group = group
                 rc = cmd_patrol(
-                    _patrol_args(issue=issue, dry_run=dry_run, host_sessions=str(hstore.snapshot_path)),
+                    args,
                     self.forge,
                     self.config,
                     write_log=self.wl,
@@ -353,6 +370,87 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
             os.chdir(prev_cwd)
         self.assertEqual(rc, 0)
         return json.loads(out_buf.getvalue())
+
+    def test_stop_first_bell_grace_and_repeat_cooldown(self) -> None:
+        ref = self.issue_ref
+        _seed_record(self.forge, ref, OWNER, {
+            "v": 1, "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+            "refs": ["brief:3.1#1"], "at": self.now.isoformat(), "status": "完成",
+            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+            "delivery_pr": {"pr": f"{REPO}#10", "head": "a" * 40},
+        }, write_log_home=self.home)
+        path = self.root / "sessions.json"
+        _write_snapshot(path, {
+            "v": 1, "trusted": True, "updated_at": self.now.isoformat(), "max_age_seconds": 300,
+            "sessions": {f"{ref}:brief:3.1#1": {"state": "running"}},
+        })
+
+        def bells(seconds, *, ignore=False, dry=True):
+            with mock.patch("xxn_lite_loop.patrol.datetime", wraps=datetime) as clock:
+                clock.now.return_value = self.now + timedelta(seconds=seconds)
+                report = self._run_patrol_with_store(FileHostSessionStore(path), dry_run=dry, ignore_grace=ignore)
+            return [r["action_key"] for r in report["reminders"] if r["type"] == "bell_reminder" and r["to"] == "调度"]
+
+        self.assertEqual(bells(119), [])
+        self.assertEqual(bells(0, ignore=True), [f"stop:{ref}:3.1#1"])
+        self.config["patrol"] = {"grace_seconds": 180}
+        self.assertEqual(bells(120), [])
+        self.config.pop("patrol")
+        self.assertEqual(bells(120, dry=False), [f"stop:{ref}:3.1#1"])
+        self.assertEqual(bells(1019), [])
+        self.assertEqual(bells(1020), [f"stop:{ref}:3.1#1"])
+
+    def test_open_bell_respects_snapshot_trust_scheduler_scope_and_background(self) -> None:
+        ref = self._seed_running_issue(with_brief=False)
+        self.config.update(repos=[REPO, "org/other"], groups={"here": [REPO], "away": ["org/other"]})
+        path = self.root / "sessions.json"
+        payload = {"v": 1, "trusted": True, "updated_at": self.now.isoformat(), "max_age_seconds": 300,
+                   "sessions": {f"{self.issue_ref}:brief:3.1#1": {"state": "running"}}}
+
+        def bells():
+            report = self._run_patrol_with_store(FileHostSessionStore(path), dry_run=True, group="here")
+            return [r["action_key"] for r in report["reminders"] if r.get("issue") == ref and r.get("to") == "调度"]
+
+        self.assertEqual(bells(), [])
+        with mock.patch("xxn_lite_loop.patrol.datetime", wraps=datetime) as clock:
+            clock.now.return_value = self.now + timedelta(minutes=15)
+            self.assertEqual(bells(), [f"open:{ref}:3.1#1"])
+        _write_snapshot(path, dict(payload, updated_at=(self.now - timedelta(hours=1)).isoformat()))
+        self.assertEqual(bells(), [])
+        for entry, early in (
+            ({"state": "running", "group": "away"}, True),
+            ({"state": "running", "group": "unknown"}, True),
+            ({"state": "invalid", "group": "away"}, True),
+            ({"state": "running", "group": "away", "group_scope": "here"}, False),
+            ({"state": "running", "repos": ["org/other"], "repo_scope": [REPO]}, False),
+            ({"state": "running", "group": "away", "repos": 42}, False),
+            ({"state": "running", "group": "away", "issue_scope": 42}, False),
+            ({"state": "running", "repos": ["org/other"], "issue_scope": ref}, True),
+            ({"state": "running", "group": "here", "issue_scope": [self.issue_ref]}, True),
+            ({"state": "exited"}, True),
+            ({"state": "running", "group": "HERE", "issue_scope": [ref.upper()]}, False),
+            ({"state": "running", "repos": [REPO.upper()]}, False),
+            ({"state": "exited", "background_active": True}, False),
+            ({"state": "exited", "active_background_tasks": 1}, False),
+            ({"state": "invalid"}, False),
+            ({"state": "running", "issue_scope": 42}, False),
+            ({"state": "exited", "group": 42}, False),
+            ({}, False),
+        ):
+            with self.subTest(entry=entry):
+                _write_snapshot(path, dict(payload, management_sessions={"调度:a": entry}))
+                self.assertEqual(bells(), [f"open:{ref}:3.1#1"] if early else [])
+        live = {**payload["sessions"], "scheduler:a": {"state": "running"}}
+        _write_snapshot(path, dict(payload, sessions=live))
+        self.assertEqual(bells(), [])
+        _write_snapshot(path, dict(payload, sessions=live, management_sessions={"scheduler:a": {"group": "away"}}))
+        self.assertEqual(bells(), [f"open:{ref}:3.1#1"])
+        for live_group, telemetry_group in ((42, "away"), ("away", 42)):
+            with self.subTest(live_group=live_group, telemetry_group=telemetry_group):
+                live["scheduler:a"]["group"] = live_group
+                _write_snapshot(path, dict(payload, sessions=live,
+                                           management_sessions={"scheduler:a": {"group": telemetry_group}}))
+                self.assertEqual(bells(), [])
 
     def test_guardrail1_untrusted_probe_meta_and_invalid_extensions_fail_closed_without_fallback_to_forge(self) -> None:
         fq_brief = f"{self.issue_ref}:brief:3.1#1"

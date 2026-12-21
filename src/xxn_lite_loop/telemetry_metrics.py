@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -34,12 +34,12 @@ __all__ = [
     "parse_iso_dt_tz",
     "sanitize_management_sessions",
     "sanitize_session_telemetry",
+    "session_repos",
 ]
 
 NOT_PROVIDED = "未提供"
 
 MANAGEMENT_ROLES: tuple[str, ...] = ("partner", "scheduler", "patrol")
-MANAGEMENT_ROLE_SET: frozenset[str] = frozenset(MANAGEMENT_ROLES)
 
 COST_BUCKETS: tuple[str, ...] = ("有效交付", "审稿返工", "控制面")
 DURATION_SEGMENTS: tuple[str, ...] = ("有效施工", "审稿返工", "控制面调度", "外部 CI 与人工等待")
@@ -63,7 +63,8 @@ _TOKEN_COMPONENT_FIELDS: tuple[str, ...] = (
     "reasoning_tokens",
 )
 _GLOBAL_SCOPE_TOKENS: frozenset[str] = frozenset({"*", "global", "all"})
-_ISSUE_REF_RE = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+#[1-9]\d*$")
+_REPO_PATTERN = r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+"
+_ISSUE_REF_RE = re.compile(_REPO_PATTERN + r"#[1-9]\d*$")
 _VALID_MGMT_STATES: frozenset[str] = frozenset({"running", "exited"})
 _CI_MERGE_FAILURE_REASONS: frozenset[str] = frozenset({"CI 不过", "缺必需的 CI 结果", "CI 运行中"})
 
@@ -150,7 +151,7 @@ def _sanitize_issue_scope(raw: Any) -> str | list[str] | None:
             if not t:
                 return None
             if t.lower() in _GLOBAL_SCOPE_TOKENS:
-                return "*"
+                return "*" if len(raw) == 1 else None
             if not _ISSUE_REF_RE.match(t):
                 return None
             low = t.lower()
@@ -167,34 +168,64 @@ def clone_session_entry(entry: Mapping[str, Any]) -> dict[str, Any]:
     for key in ("active_spans", "round_usage", "usage_windows"):
         if isinstance(out.get(key), list):
             out[key] = [dict(s) if isinstance(s, Mapping) else s for s in out[key]]
-    if isinstance(out.get("issue_scope"), list):
-        out["issue_scope"] = list(out["issue_scope"])
+    for key in ("issue_scope", "repos"):
+        if isinstance(out.get(key), list):
+            out[key] = list(out[key])
     return out
 
 
-def sanitize_session_telemetry(entry: Mapping[str, Any], *, require_management_role: bool = False) -> dict[str, Any] | None:
-    """Sanitize optional telemetry fields on one session entry, stripping invalid fields without failing.
+_ROLE_NAMES = dict(zip(("搭档", "调度", "巡检"), MANAGEMENT_ROLES))
+_ROLE_NAMES.update({role: role for role in MANAGEMENT_ROLES})
 
-    When `require_management_role=True`, returns `None` if `role` is missing or not in
-    `partner | scheduler | patrol`.
-    """
+
+def _normalize_repos(raw: Any) -> list[str] | None:
+    values = [raw] if isinstance(raw, str) else raw
+    if not isinstance(values, list) or not values:
+        return None
+    if any(not isinstance(r, str) or not re.fullmatch(_REPO_PATTERN, r.strip()) for r in values):
+        return None
+    return list(dict.fromkeys(r.strip() for r in values))
+
+
+def sanitize_session_telemetry(
+    entry: Mapping[str, Any], *, session_key: str | None = None, require_management_role: bool = False,
+) -> dict[str, Any] | None:
+    """Normalize optional fields while preserving evidence of invalid scope or state."""
     out = clone_session_entry(entry)
-
-    if "role" in out:
-        raw_role = out.get("role")
-        if isinstance(raw_role, str) and raw_role.strip().lower() in MANAGEMENT_ROLE_SET:
-            out["role"] = raw_role.strip().lower()
-        else:
-            out.pop("role", None)
-    if require_management_role and out.get("role") not in MANAGEMENT_ROLE_SET:
+    role = _ROLE_NAMES.get(str(out.pop("role", "")).strip().lower())
+    key = (session_key or "").lower()
+    if not role and ":" in key:
+        role = _ROLE_NAMES.get(key.removeprefix("role:").partition(":")[0])
+    if role:
+        out["role"] = role
+        state = out.get("state")
+        if "state" in out and (not isinstance(state, str) or state not in _VALID_MGMT_STATES):
+            out.pop("state")
+            out["_state_unknown"] = True
+    elif require_management_role:
         return None
 
-    if "issue_scope" in out:
-        norm_scope = _sanitize_issue_scope(out.get("issue_scope"))
-        if norm_scope is None:
-            out.pop("issue_scope", None)
+    raw_scope = out.pop("issue_scope", None)
+    if raw_scope is not None:
+        scope = _sanitize_issue_scope(raw_scope)
+        if scope is None:
+            out["_scope_invalid"] = True
         else:
-            out["issue_scope"] = norm_scope
+            out["issue_scope"] = scope
+
+    for field, aliases in (("group", ("group", "group_scope")), ("repos", ("repos", "repo", "repo_scope"))):
+        values = [out.pop(alias) for alias in aliases if alias in out]
+        for value in values:
+            if value is None:
+                continue
+            if field == "group":
+                norm = value.strip() if isinstance(value, str) else None
+            else:
+                norm = _normalize_repos(value)
+            if not norm or (field in out and out[field] != norm):
+                out["_scope_invalid"] = True
+            else:
+                out[field] = norm
 
     for key in TELEMETRY_INT_FIELDS:
         if key in out:
@@ -238,12 +269,9 @@ def sanitize_management_sessions(raw: Any) -> dict[str, dict[str, Any]]:
     for key, val in items:
         if not isinstance(val, Mapping):
             continue
-        sanitized = sanitize_session_telemetry(val, require_management_role=True)
+        sanitized = sanitize_session_telemetry(val, session_key=key, require_management_role=True)
         if sanitized is None:
             continue
-        raw_state = sanitized.get("state")
-        if "state" in sanitized and (not isinstance(raw_state, str) or raw_state not in _VALID_MGMT_STATES):
-            sanitized.pop("state", None)
         cleaned[key] = sanitized
     return cleaned
 
@@ -372,6 +400,7 @@ def _resolve_r1_split_dt(
     att: Any,
     b_dt: datetime | None,
     att_end_dt: datetime | None,
+    usage_windows: Any = None,
 ) -> datetime | None:
     """Return a provable R1 review boundary timestamp for splitting a single mixed attempt, or None."""
     r1_dts: list[datetime] = []
@@ -400,22 +429,23 @@ def _resolve_r1_split_dt(
         later_bounds.append(rcpt_dt)
     if att_end_dt is not None:
         later_bounds.append(att_end_dt)
-    if not later_bounds or any(split_dt >= bound for bound in later_bounds):
+    split_dt = _align_ledger_split(split_dt, usage_windows)
+    if split_dt is None or not later_bounds or any(split_dt >= bound for bound in later_bounds):
         return None
     return split_dt
 
 
-def _snapshot_r1_split(entry: Mapping[str, Any]) -> datetime | None:
-    explicit = parse_iso_dt_tz(entry.get("r1_split_at"))
-    if explicit is not None:
-        return explicit
-    rows = entry.get("round_usage")
+def _round_boundary(rows: Any, *, windows: bool = False) -> datetime | None:
     if not isinstance(rows, list):
         return None
     ends, starts = [], []
     for row in rows:
         if not isinstance(row, Mapping) or not _is_nonneg_strict_int(row.get("round")) or not row["round"]:
             return None
+        if windows:
+            start, end = parse_iso_dt_tz(row.get("start")), parse_iso_dt_tz(row.get("end"))
+            if start is None or end is None or end < start:
+                return None
         first = row["round"] == 1
         field = "end" if first else "start"
         if field in row:
@@ -423,9 +453,54 @@ def _snapshot_r1_split(entry: Mapping[str, Any]) -> datetime | None:
             if stamp is None:
                 return None
             (ends if first else starts).append(stamp)
-    if ends and (not starts or max(ends) <= min(starts)):
-        return max(ends)
-    return None
+    if not ends or (windows and not starts):
+        return None
+    return max(ends) if not starts or max(ends) <= min(starts) else None
+
+
+def _tagged_windows(rows: Any) -> bool:
+    return isinstance(rows, list) and any(isinstance(row, Mapping) and "round" in row for row in rows)
+
+
+def _snapshot_r1_split(entry: Mapping[str, Any]) -> datetime | None:
+    return (
+        parse_iso_dt_tz(entry.get("r1_split_at"))
+        or _round_boundary(entry.get("round_usage"))
+        or _round_boundary(entry.get("usage_windows"), windows=True)
+    )
+
+
+def _align_ledger_split(split: datetime | None, rows: Any) -> datetime | None:
+    if split is None or not isinstance(rows, list) or not rows:
+        return split
+    if _tagged_windows(rows):
+        return None
+    intervals = []
+    for row in rows:
+        if not isinstance(row, Mapping):
+            return None
+        start, end = parse_iso_dt_tz(row.get("start")), parse_iso_dt_tz(row.get("end"))
+        if start is None or end is None or end < start:
+            return None
+        intervals.append((start, end))
+    if split.microsecond or not any(0 <= (end - split).total_seconds() < 1 for _, end in intervals):
+        return split
+
+    intervals.sort()
+    last_end = intervals[0][1]
+    candidates = set()
+    gap_at_split = False
+    for start, end in intervals[1:]:
+        if last_end < split <= start and end > split:
+            gap_at_split = True
+        if last_end <= start and last_end < end and 0 <= (last_end - split).total_seconds() < 1:
+            candidates.add(last_end)
+            if (start - split).total_seconds() >= 1:
+                gap_at_split = False
+        last_end = max(last_end, end)
+    if gap_at_split:
+        candidates.add(split)
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def _split_mixed_usage(
@@ -438,6 +513,10 @@ def _split_mixed_usage(
     )
     if not by_round:
         rows = entry.get("usage_windows")
+        if _tagged_windows(rows):
+            if _round_boundary(rows, windows=True) is None:
+                return None
+            by_round = True
     if not isinstance(rows, list):
         return None
 
@@ -470,6 +549,8 @@ def _split_mixed_usage(
         else:
             total = entry.get(field)
             values = [row.get(field) for row in ordered]
+        if field == "child_sessions_count" and any(v is None for v in values):
+            continue
         if total is None or all(v is None for v in values):
             continue
         if not all(_is_nonneg_strict_int(v) for v in values) or sum(values) != total:
@@ -575,33 +656,64 @@ def _summarize_role_cost(
     }
 
 
+def session_repos(
+    session: Mapping[str, Any], repo_groups: Mapping[str, Iterable[str]] | None = None,
+) -> set[str] | None:
+    """Return all declared repositories, an empty set for global scope, or None for unknown scope."""
+    if session.get("_scope_invalid"):
+        return None
+    repos = {repo.casefold() for repo in session.get("repos", ())}
+    refs = session.get("issue_scope")
+    if refs and refs != "*":
+        repos.update(ref.partition("#")[0].casefold() for ref in ([refs] if isinstance(refs, str) else refs))
+    if group := session.get("group"):
+        members = next((v for k, v in (repo_groups or {}).items() if k.casefold() == group.casefold()), None)
+        if not members:
+            return None
+        repos.update(repo.casefold() for repo in members)
+    return repos
+
+
 def _collect_matching_management_map(
     host_snapshot: HostSessionSnapshot | None,
     target_issues: Sequence[str],
+    *,
+    repo_groups: Mapping[str, Sequence[str]] | None = None,
+    allowed_repos: Sequence[str] | None = None,
+    allow_global: bool = False,
 ) -> dict[str, dict[str, Any]]:
-    """Collect deduplicated management sessions matching any ref in `target_issues`, keyed by session id."""
     if host_snapshot is None or not host_snapshot.trusted:
         return {}
-    target_low = {ref.strip().lower() for ref in target_issues if isinstance(ref, str) and ref.strip()}
-    if not target_low:
+    targets = {ref.strip().casefold() for ref in target_issues if ref.strip()}
+    if not targets:
         return {}
+    target_repos = {ref.partition("#")[0] for ref in targets}
+    allowed = None if allowed_repos is None else {r.casefold() for r in allowed_repos}
+    if allowed is None and len(targets) > 1:
+        allowed = target_repos
 
-    by_key: dict[str, dict[str, Any]] = {}
-    raw_mgmt = getattr(host_snapshot, "management_sessions", None)
-    for key, entry in sanitize_management_sessions(raw_mgmt).items():
-        if _scope_matches_any_issue(entry.get("issue_scope"), target_low):
-            by_key[key] = entry
-
-    raw_sessions = getattr(host_snapshot, "sessions", None)
-    if isinstance(raw_sessions, Mapping):
-        for key, val in raw_sessions.items():
-            if not isinstance(key, str) or key in by_key or not isinstance(val, Mapping):
+    entries: dict[str, dict[str, Any]] = {}
+    live = sanitize_management_sessions(host_snapshot.sessions)
+    management = sanitize_management_sessions(host_snapshot.management_sessions)
+    for source, other in ((live, management), (management, live)):
+        for key, entry in source.items():
+            sid = entry.get("session_id") or other.get(key, {}).get("session_id")
+            identity = sid.strip() if isinstance(sid, str) and sid.strip() else key
+            entries.setdefault(identity, {}).update(entry)
+    matched = {}
+    for key, entry in entries.items():
+        scope = entry.get("issue_scope")
+        if entry.get("_scope_invalid") or (scope and not _scope_matches_any_issue(scope, targets)):
+            continue
+        if allowed is None:
+            if not scope or (entry.get("repos") and target_repos.isdisjoint(r.casefold() for r in entry["repos"])):
                 continue
-            sanitized = sanitize_session_telemetry(val, require_management_role=True)
-            if sanitized is not None and _scope_matches_any_issue(sanitized.get("issue_scope"), target_low):
-                by_key[key] = sanitized
-
-    return {k: by_key[k] for k in sorted(by_key)}
+        else:
+            repos = session_repos(entry, repo_groups)
+            if repos is None or not repos <= allowed or (not repos and not (allow_global and scope == "*")):
+                continue
+        matched[key] = entry
+    return matched
 
 
 def _is_strict_int(val: Any) -> bool:
@@ -767,7 +879,10 @@ def compute_issue_telemetry(
                     effective_ledger_iv.append((b_dt, att_end_dt))
             else:
                 mixed_unit_brief_count += 1
-                split_dt = _snapshot_r1_split(sess_entry or {}) or _resolve_r1_split_dt(att, b_dt, att_end_dt)
+                entry = sess_entry or {}
+                split_dt = _snapshot_r1_split(entry) or _resolve_r1_split_dt(
+                    att, b_dt, att_end_dt, entry.get("usage_windows"),
+                )
                 if sess_entry is not None:
                     mixed_entries.append(sess_entry)
                     split = _split_mixed_usage(sess_entry, split_dt)
@@ -1036,6 +1151,9 @@ def aggregate_cost_breakdowns(
     host_snapshot: HostSessionSnapshot | None = None,
     issue_refs: Sequence[str] | None = None,
     unit_totals: Sequence[Mapping[str, Any] | None] | None = None,
+    repo_groups: Mapping[str, Sequence[str]] | None = None,
+    allowed_repos: Sequence[str] | None = None,
+    allow_global: bool = False,
 ) -> dict[str, Any]:
     """Pool 3-bucket `cost_breakdown` dicts across multiple issues with management-session deduplication."""
     valid_pairs: list[tuple[Mapping[str, Any], Mapping[str, Any] | None]] = []
@@ -1052,8 +1170,11 @@ def aggregate_cost_breakdowns(
 
     if host_snapshot is not None and host_snapshot.trusted and issue_refs:
         target_low = {r.strip().lower() for r in issue_refs if isinstance(r, str) and r.strip()}
-        dedup_mgmt = list(_collect_matching_management_map(host_snapshot, issue_refs).values())
-        mgmt_overflow = any(
+        dedup_mgmt = list(_collect_matching_management_map(
+            host_snapshot, issue_refs, repo_groups=repo_groups, allowed_repos=allowed_repos, allow_global=allow_global,
+        ).values())
+        strict = allowed_repos is None and len(target_low) == 1
+        mgmt_overflow = strict and any(
             not _scope_contained_in_issues(e.get("issue_scope"), target_low)
             for e in dedup_mgmt
         )
@@ -1061,7 +1182,7 @@ def aggregate_cost_breakdowns(
         by_role: dict[str, dict[str, Any]] = {}
         for role in MANAGEMENT_ROLES:
             r_entries = [e for e in dedup_mgmt if e.get("role") == role]
-            r_overflow = any(
+            r_overflow = strict and any(
                 not _scope_contained_in_issues(e.get("issue_scope"), target_low)
                 for e in r_entries
             )
@@ -1104,6 +1225,9 @@ def aggregate_duration_breakdowns(
     *,
     host_snapshot: HostSessionSnapshot | None = None,
     issue_refs: Sequence[str] | None = None,
+    repo_groups: Mapping[str, Sequence[str]] | None = None,
+    allowed_repos: Sequence[str] | None = None,
+    allow_global: bool = False,
 ) -> dict[str, Any]:
     """Pool 4-segment `duration_breakdown` dicts across multiple issues with management-session deduplication."""
     valid = [b for b in breakdowns if isinstance(b, Mapping)]
@@ -1115,8 +1239,11 @@ def aggregate_duration_breakdowns(
     ctrl_window_s = _sum_strict_floats([x.get("window_seconds") for x in ctrl_list], digits=3)
     if host_snapshot is not None and host_snapshot.trusted and issue_refs:
         target_low = {r.strip().lower() for r in issue_refs if isinstance(r, str) and r.strip()}
-        dedup_mgmt = list(_collect_matching_management_map(host_snapshot, issue_refs).values())
-        mgmt_overflow = any(
+        dedup_mgmt = list(_collect_matching_management_map(
+            host_snapshot, issue_refs, repo_groups=repo_groups, allowed_repos=allowed_repos, allow_global=allow_global,
+        ).values())
+        strict = allowed_repos is None and len(target_low) == 1
+        mgmt_overflow = strict and any(
             not _scope_contained_in_issues(e.get("issue_scope"), target_low)
             for e in dedup_mgmt
         )
@@ -1132,8 +1259,8 @@ def aggregate_duration_breakdowns(
         else:
             ctrl_active_s = NOT_PROVIDED
         has_any_multi_issue_mgmt = any(
-            isinstance(e.get("issue_scope"), list) and len(e["issue_scope"]) > 1
-            or e.get("issue_scope") == "*"
+            not e.get("issue_scope") or e["issue_scope"] == "*"
+            or (isinstance(e["issue_scope"], list) and len(e["issue_scope"]) > 1)
             for e in dedup_mgmt
         )
         ctrl_silent_s: float | str = (
