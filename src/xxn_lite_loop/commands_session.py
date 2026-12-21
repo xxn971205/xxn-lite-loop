@@ -28,7 +28,7 @@ from .config_schema import discover_mapped_repo_dirs
 from .engine import (
     _batch_problems_for_unit, check_d1_completion_conditions,
     compute_branch_lineage, current_stage_obj, default_work_branch,
-    is_merge_unit, render_brief_body,
+    is_merge_unit, render_brief_body, resolve_issue_participating_repos,
 )
 from .engine.actions import _batch_target_repo
 from .engine.state import is_valid_issue_baseline_branch, resolve_brief_repos
@@ -192,7 +192,7 @@ def cmd_brief(
         batch_problems = _batch_problems_for_unit(folded, unit_id, problems_override) if is_fix_batch_unit(unit_id) else None
         batch_repo = _batch_target_repo(folded, batch_problems)
         if batch_repo:
-            if batch_repo not in brief_repos:
+            if batch_repo not in resolve_issue_participating_repos(folded):
                 raise ValidationError(f"修复目标仓 {batch_repo} 不在参与仓中")
             brief_repos = [batch_repo]
         if workdir and not args.action:

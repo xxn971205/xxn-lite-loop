@@ -100,6 +100,7 @@ def _seed_mainline_ready_issue(
     route: str | None = None,
     owner: str = OWNER,
     participants: list[str] | None = None,
+    plan_only: bool = False,
 ) -> tuple[str, str, str, str]:
     """Seed an issue ready for controlled mainline merge; returns `(issue_ref, baseline_branch, ask_key, ml_pr_id)`."""
     repos = participants or [REPO]
@@ -113,7 +114,8 @@ def _seed_mainline_ready_issue(
         wl.append(ref, c, rec)
         return int(c["id"])
 
-    _rec("intake", "intake:1", "搭档", {"owner": owner, "source": "用户", "repos": repos, "brought": {}, "baseline_anchors": {r: anchor for r in repos}}, "2026-01-01T00:00:00Z")
+    intake_repos = [REPO] if plan_only else repos
+    _rec("intake", "intake:1", "搭档", {"owner": owner, "source": "用户", "repos": intake_repos, "brought": {}, "baseline_anchors": {r: anchor for r in intake_repos}}, "2026-01-01T00:00:00Z")
     _rec(
         "plan",
         "plan:v1",
@@ -307,7 +309,7 @@ class TestConflictRepair(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "0"}))
 
-    def prepare(self, route="45", *, multi=False):
+    def prepare(self, route="45", *, multi=False, plan_only=False):
         h = Harness(Path(self.enterContext(tempfile.TemporaryDirectory())).resolve())
         repos = [REPO, "o/lib"] if multi else [REPO]
         h.update_config(repos=repos, repos_config={r: {"allow_mainline_merge": True} for r in repos})
@@ -315,7 +317,7 @@ class TestConflictRepair(unittest.TestCase):
         wl = JsonlWriteLogStore(h.loop_home / "write-log.jsonl")
         self.ref, self.base, _, _ = _seed_mainline_ready_issue(
             h.forge, wl, h.loop_home, anchor=_sha("anchor"), stage_landed=_sha("delivery"),
-            default_head=_sha("main"), route=route, owner=HARNESS_OWNER, participants=repos,
+            default_head=_sha("main"), route=route, owner=HARNESS_OWNER, participants=repos, plan_only=plan_only,
         )
         self.h = h
         self.repos = repos
@@ -500,6 +502,43 @@ class TestConflictRepair(unittest.TestCase):
         att.review_limit_locked = False
         att.late_delivery = True
         self.assertFalse(any(a.get("topic") == "主干合并冲突" for a in evaluate_issue(folded, {})[0]))
+        h.check_final()
+
+    def test_te1_stuck_four_requires_ruling(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                h = self.prepare()
+                brief = h.execute_action(self.one("开会话"))
+                self.conflict()
+                md = _receipt_stuck_md("卡住")
+                if explicit:
+                    md = md.replace("checks:", "mainline_conflict: true\nchecks:")
+                h.submit_receipt(brief["fq_key"], md, workdir=brief["workdir"])
+                self.assertEqual(self.one("开会话")["unit"], "裁决:receipt:4#1")
+                status = json.loads(h.cli("status", "--issue", self.ref, "--json").stdout)["issues"][0]
+                self.assertTrue(status["blocked"], status)
+                self.assertIn("loop:卡住", h.issue_data(self.ref)["labels"])
+                h.check_final()
+
+    def test_te2_plan_only_participant(self):
+        self.prepare(multi=True, plan_only=True)
+        self.stage("4")
+        self.conflict("o/lib")
+        self.land_fix("o/lib", self.confirm_repair("o/lib", "4", "4"))
+        self.stage("4", 2)
+        self.stage("5")
+        self.finish()
+
+    def test_te2_replan_adds_four(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        plan = _plan_md(2, [("3.1", "交付"), ("4", "验证"), ("5", "上线准备")],
+                        gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},
+                        confirm={"确认开工": "关"}, retro=False)
+        h.record("plan", self.ref, plan, refs=[ask], cwd_role=ROLE_PARTNER)
+        self.stage("4")
         h.check_final()
 
     def test_te2_serial_repos(self):

@@ -1023,6 +1023,7 @@ def _hydrate_mainline_landing(
     from .engine import (
         _completion_basis_info,
         current_stage_obj,
+        is_unit_done,
         latest_valid_mainline_ask,
         plan_has_stage3_or_later,
     )
@@ -1043,12 +1044,12 @@ def _hydrate_mainline_landing(
         and plan_has_stage3_or_later(folded.plan)
         and current_stage_obj(folded) is None
     )
-    att4 = folded.effective_latest_attempt("4")
+    four_ready = "4" in plan_stage_ids and is_unit_done(folded, "4")
     awaiting_answer = mainline_ask and mainline_ask["key"] not in folded.confirms_by_ask
     probe_ready = not awaiting_answer and not folded.close and not folded.pending_problems() and (
-        ("5" in plan_stage_ids and att5 is not None and att5.receipt is not None)
-        or ("4" in plan_stage_ids and att4 is not None and att4.receipt is not None
-            and (att5 is None or att5.stopped is not None))
+        ("5" in plan_stage_ids and att5 is not None and att5.receipt is not None
+         and ("4" not in plan_stage_ids or four_ready))
+        or (four_ready and (att5 is None or att5.stopped is not None))
     )
     if not (probe_ready or force_mainline_check or has_close_complete or has_confirm or stage5_needs_ask or no_stage5_ready):
         return issue

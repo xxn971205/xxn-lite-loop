@@ -489,7 +489,7 @@ def _evaluate_unit(
         )
         return actions, waiting
 
-    if unit_id in {"4", "5"} and mainline_conflict(folded):
+    if unit_id == "5" and mainline_conflict(folded):
         return actions, waiting
 
     # B1: Handover (换新: 旧会话还在跑 -> 结束会话；旧会话已结束 -> 开 attempt+1)
@@ -779,8 +779,6 @@ def _evaluate_unit(
     # B5: 交回·卡住；或评审记录已到上限仍未通过（不论回执怎么写）；且还没有它的裁决单元
     # 会话还在跑（跑中到评审上限）-> 先按 I4 结束会话记 stopped，再开裁决单元
     is_stuck = att.receipt is not None and not att.late_delivery and att.receipt["status"] == "卡住"
-    if unit_id == "4" and _conflict_repair_confirm(folded, att):
-        return actions, waiting
     if (is_stuck or rev_exceeded) and ruling_info is None:
         trigger_key = att.receipt["key"] if (att.receipt is not None and not att.late_delivery) else _review_limit_trigger_key(folded.plan, att)
         if unstopped_now:

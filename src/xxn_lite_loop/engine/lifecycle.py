@@ -10,7 +10,6 @@ from ..paths import encode_repo_path
 from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit
 from .policies import (
     _completion_basis_info,
-    _conflict_repair_confirm,
     _consecutive_lost_streak,
     review_limit_exceeded,
     _has_fix_batch_done_after,
@@ -264,6 +263,8 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
     if not requires_mainline_landing(folded) or folded.pending_problems():
         return None
     stages = {s["id"] for s in folded.plan["stages"]}
+    if "4" in stages and not is_unit_done(folded, "4"):
+        return None
     att4 = folded.effective_latest_attempt("4") if "4" in stages else None
     att5 = folded.effective_latest_attempt("5") if "5" in stages else None
     stage, att = ("5", att5) if att5 and (not att4 or att5.first_idx > att4.first_idx) else ("4", att4)
@@ -277,7 +278,7 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
             or sum(p["finding"] in {"偏离", "轮数过多"} for p in _valid_patrols_for_attempt(stage, att)) >= 2
             or _has_fix_batch_done_after(folded, folded.record_order(rec["key"]))):
         return None
-    if rec.get("status") != "卡住" and not _completion_basis_info(folded, stage, att):
+    if stage == "5" and rec.get("status") != "卡住" and not _completion_basis_info(folded, stage, att):
         return None
     targets = folded.issue.get("mainline_targets") or {}
     conflicts = {repo for repo, probe in (folded.issue.get("mainline_merge_probe") or {}).items()
@@ -305,8 +306,6 @@ def _stage4_needs_fix_or_retest(folded: FoldedIssue, att: UnitAttempt | None) ->
     if att is None or att.receipt is None or att.late_delivery:
         return False
     rec = att.receipt
-    if _conflict_repair_confirm(folded, att):
-        return True
     if rec.get("result") != "通过":
         return False
     st = rec.get("status")

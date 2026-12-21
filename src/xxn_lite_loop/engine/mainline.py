@@ -172,7 +172,7 @@ def _evaluate_mainline(
 
     st_obj = current_stage_obj(folded)
 
-    if st_obj is None or st_obj["id"] in {"4", "5"}:
+    if st_obj is None or st_obj["id"] == "5":
         conflict = mainline_conflict(folded)
         if conflict:
             stage, source, repo, key = conflict
