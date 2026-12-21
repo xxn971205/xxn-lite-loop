@@ -283,7 +283,7 @@ def pending_conflict_repair(folded: FoldedIssue) -> bool:
         and folded.confirms_by_ask.get(key, {}).get("choice") == "转入3.修解冲突"
         for index, rec in enumerate(folded.records)
         if index > cutoff and rec["kind"] == "problem" and rec["pid"] in pending
-        for key in rec["refs"]
+        for key in rec.get("refs") or []
     )
 
 
