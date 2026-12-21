@@ -530,27 +530,28 @@ def cmd_ruling(
             verified_brief_rec=brief_rec,
             write_log=wl_store,
         )
-        wakeup_fields = handoff_wakeup(
-            event="ruling", issue_ref=issue_ref, brief_key=brief_rec["key"], record_key=res["key"],
-            url=res["url"], late=bool(meta.get("late")), config=config,
-        )
-        if getattr(args, "json", False):
-            out_rul: dict[str, Any] = {
-                **wakeup_fields,
-                "url": res["url"],
-                "status": res["status"],
-                "key": res["key"],
-                "fq_key": f"{issue_ref}:{res['key']}",
-                "brief": args.brief,
-                "dedup": bool(res.get("dedup", False)),
-                "late": bool(meta.get("late", False)),
-            }
-            if res.get("sync_warning"):
-                out_rul["sync_warning"] = res["sync_warning"]
-            print(json.dumps(out_rul, ensure_ascii=False))
-        else:
-            print(f"{res['url']}\t{res['status']}")
-        return 0
+
+    wakeup_fields = handoff_wakeup(
+        event="ruling", issue_ref=issue_ref, brief_key=brief_rec["key"], record_key=res["key"],
+        url=res["url"], late=bool(meta.get("late")), config=config,
+    )
+    if getattr(args, "json", False):
+        out_rul: dict[str, Any] = {
+            **wakeup_fields,
+            "url": res["url"],
+            "status": res["status"],
+            "key": res["key"],
+            "fq_key": f"{issue_ref}:{res['key']}",
+            "brief": args.brief,
+            "dedup": bool(res.get("dedup", False)),
+            "late": bool(meta.get("late", False)),
+        }
+        if res.get("sync_warning"):
+            out_rul["sync_warning"] = res["sync_warning"]
+        print(json.dumps(out_rul, ensure_ascii=False))
+    else:
+        print(f"{res['url']}\t{res['status']}")
+    return 0
 
 
 def cmd_forbidden_session_cmd(cmd_name: str) -> int:

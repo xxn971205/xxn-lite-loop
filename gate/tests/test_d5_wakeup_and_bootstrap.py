@@ -335,6 +335,10 @@ class TestWakeupHelpers(unittest.TestCase):
                 cfg = {"_repos_source": "explicit", "repos": [REPO], "repo_dirs": {REPO: str(registered)}}
                 chosen = resolve_wakeup_run_dir("scheduler", cwd=linked_wt, config=cfg)
                 self.assertEqual(Path(chosen).resolve(), registered.resolve())
+                _git(registered, "remote", "add", "origin", f"https://github.com/{REPO}.git")
+                del cfg["repo_dirs"]
+                chosen = resolve_wakeup_run_dir("scheduler", cwd=linked_wt, repo_dir=registered, config=cfg)
+                self.assertEqual(Path(chosen).resolve(), registered.resolve())
 
             with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(legacy_home)}):
                 for role, expected in (("scheduler", sched_dir), ("patrol", patrol_dir)):

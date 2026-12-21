@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shlex
+from contextlib import ExitStack
 from typing import Any, NoReturn
 
 from .body_hash import issue_body_matches_hash, issue_body_matches_sha256
@@ -265,7 +266,8 @@ def cmd_receipt(
     fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
     retry_cmd = _format_receipt_retry_cmd(args)
 
-    with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+    with ExitStack() as issue_lock:
+        issue_lock.enter_context(_issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge))
         require_no_residual_receipt_intents(fallback_dir=fb_dir, issue_ref=lock_issue_ref, write_log=wl_store)
         all_entries = wl_store.load_all_entries()
 
@@ -473,6 +475,10 @@ def cmd_receipt(
                     recovery=rec_msg,
                 )
 
+        landed_review_timestamps = {
+            rec["key"]: rec["at"] for _, rec in existing_partials if rec["kind"] == "review"
+        }
+
         # Case 1: Terminal receipt comment already exists on platform.
         # - Already logged -> R5-H1 freeze (rc=1, zero writes).
         # - Unlogged -> strict single-layer pure log backfill (0 remote comments, 0 body changes).
@@ -538,6 +544,7 @@ def cmd_receipt(
                 observe_delivery=False,
                 claim_id=eff_claim_id,
                 require_delivery_review=False,
+                landed_review_timestamps=landed_review_timestamps,
             )
 
             verify_landed_review_timestamps(planned_bf, existing_partials, brief_rec, rc_rec)
@@ -608,6 +615,7 @@ def cmd_receipt(
                 ) from exc
 
             _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+            issue_lock.close()
             _print_receipt_output(
                 str(rc_comment.get("url", "")),
                 status_label="已恢复",
@@ -668,6 +676,7 @@ def cmd_receipt(
             cwd=cwd,
             wl_store=wl_store,
             is_late=is_late,
+            landed_review_timestamps=landed_review_timestamps,
             delivery_fields=None if is_late else saved_delivery_fields,
             observe_delivery=(not is_late and saved_delivery_fields is None),
             claim_id=eff_claim_id,
@@ -1153,15 +1162,16 @@ def cmd_receipt(
 
         # Step C: Non-fatal derived sync (labels + ledger view).
         _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
-        _print_receipt_output(
-            str(terminal_comment.get("url", "")),
-            status_label="新记",
-            planned=planned,
-            written_comp=written_comp,
-            as_json=bool(getattr(args, "json", False)),
-            issue_ref=issue_ref,
-            receipt_key=receipt_key,
-            brief_key=bkey,
-            config=config,
-        )
-        return 0
+
+    _print_receipt_output(
+        str(terminal_comment.get("url", "")),
+        status_label="新记",
+        planned=planned,
+        written_comp=written_comp,
+        as_json=bool(getattr(args, "json", False)),
+        issue_ref=issue_ref,
+        receipt_key=receipt_key,
+        brief_key=bkey,
+        config=config,
+    )
+    return 0

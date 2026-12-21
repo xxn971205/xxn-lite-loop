@@ -146,11 +146,15 @@ def resolve_wakeup_run_dir(
 
     insp = inspect_linked_worktree(raw_cwd)
     if insp.state in {"unclaimed_linked_worktree", "claimed_worktree", "corrupt_claim_marker"}:
-        if insp.main_checkout:
+        if insp.main_checkout and _is_registered_main_checkout(insp.main_checkout, config):
             return insp.main_checkout
-        return _find_registered_main_checkout(config, preferred=repo_dir) or str(
-            Path(active_loop_home()) / "roles" / (target_role_name or role)
-        )
+        registered = _find_registered_main_checkout(config, preferred=repo_dir)
+        if registered:
+            return registered
+        role_dir = Path(active_loop_home()) / "roles" / (target_role_name or role)
+        if role_dir.is_dir() or not insp.main_checkout:
+            return str(role_dir)
+        return insp.main_checkout
 
     if isinstance(config, Mapping):
         if _is_registered_main_checkout(raw_cwd, config):
