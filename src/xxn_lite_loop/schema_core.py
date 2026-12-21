@@ -139,7 +139,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "brief": {
         "required": {"title", "session", "done_when"},
-        "optional": {"workdir", "problems", "branch", "repos"},
+        "optional": {"workdir", "problems", "branch", "repos", "repo"},
     },
     "receipt": {
         "required": {"status"},
@@ -154,6 +154,9 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
             "after_confirm",
             "late",
             "delivery_pr",
+            "mainline_conflict",
+            "conflict_repo",
+            "conflict_files",
         },
     },
     "review": {
@@ -162,7 +165,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "problem": {
         "required": {"pid", "triage", "state", "baseline"},
-        "optional": {"repro"},
+        "optional": {"repro", "smoke_repro", "repo"},
     },
     "ruling": {
         "required": {"outcome", "instructions"},
@@ -170,7 +173,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "ask": {
         "required": {"topic"},
-        "optional": {"options", "recommendation", "pr", "head", "targets"},
+        "optional": {"options", "recommendation", "pr", "head", "targets", "repo"},
     },
     "confirm": {
         "required": set(),
@@ -533,6 +536,29 @@ def validate_review_blocking_items(
     return None
 
 
+def validate_repair_fields(record: Mapping[str, Any]) -> str | None:
+    kind = record.get("kind")
+    if kind in ("brief", "problem", "ask") and "repo" in record:
+        if not isinstance(record["repo"], str) or not record["repo"].strip():
+            return f"{kind}.repo 必须为非空字符串"
+    if kind == "problem" and "smoke_repro" in record and not isinstance(record["smoke_repro"], str):
+        return "problem.smoke_repro 必须为字符串"
+    if kind != "receipt" or not any(k in record for k in ("mainline_conflict", "conflict_repo", "conflict_files")):
+        return None
+    if record.get("stage") not in ("4", "5"):
+        return "仅阶段 4/5 回执允许填写 mainline_conflict、conflict_repo 或 conflict_files"
+    if "mainline_conflict" in record and not isinstance(record["mainline_conflict"], bool):
+        return "receipt.mainline_conflict 必须为布尔值"
+    if record.get("stage") == "5" and record.get("mainline_conflict") is True:
+        if record.get("status") != "卡住" or record.get("reason") != "卡住":
+            return "阶段 5 声明 mainline_conflict 必须同时填写 status=卡住 和 reason=卡住"
+    if "conflict_repo" in record and not isinstance(record["conflict_repo"], str):
+        return "receipt.conflict_repo 必须为字符串"
+    if "conflict_files" in record and not _is_str_list(record["conflict_files"]):
+        return "receipt.conflict_files 必须为字符串列表"
+    return None
+
+
 def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = False) -> str | None:
     """Validate structural load-bearing fields and types without raising on any JSON input.
 
@@ -565,6 +591,9 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
     refs = record.get("refs")
     if refs is not None and not _is_str_list(refs):
         return "refs 必须为字符串列表"
+
+    if error := validate_repair_fields(record):
+        return error
 
     if kind == "intake":
         repos = record.get("repos")

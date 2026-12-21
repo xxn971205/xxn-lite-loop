@@ -4,6 +4,7 @@
 # 交付（3.x）与修复（3.修-B<k>）推干活分支、执行 loop pr create 并完成本地快检与非作者独立实证后即可交回（不等远端 PR CI，由调度合并时守 CI 门禁）；
 # 无独立审稿子命令，逐轮非作者独立实证验收（及高危按需深审）结论统一填下方 reviews。
 status: 完成
+# checks 的 id 与简报完成判定逐项对应（默认 C1..Ck），不可为空、重复、缺项或多填。
 # 完成或待确认后完成须覆盖全部判定，evidence 写真实命令或产物证据，不得留空或使用占位符。
 # 仅阶段 4 报 result: 有问题 且存在未结问题时允许 ok: false，其余完成态要求全部 ok: true。
 checks:
@@ -49,7 +50,13 @@ checks:
 #     triage: 修
 #     state: 待修
 #     baseline: rel-1
-#     repro: "复现步骤与现象"
+#     repro: "完整复现步骤与现象"
+#     smoke_repro: "修复时最小冒烟步骤（可选）"
+#     repo: "owner/repo"
+# 仅阶段 4/5 可报告已确认的主干合并冲突。阶段 5 标记 true 时，status 和 reason 都必须是卡住。
+# mainline_conflict: true
+# conflict_repo: "owner/repo"
+# conflict_files: ["src/example.py"]
 # 阶段 5 只读，不解冲突。附上线与回滚清单及目标分支、候选版本、改动范围、检查结果、合并方式。
 # 阶段 6 先运行 loop retro validate，拟出仓草案另跑 loop retro redact --check，禁止执行 loop retro apply。
 # 修复批次（3.修-B<k>）必填 fixes（清单内每个问题逐题标 修好 / 没修好）：

@@ -366,6 +366,38 @@ class _InMemWriteLog:
 
 
 class TestRecordSchemaHardening(unittest.TestCase):
+    def test_conflict_fields_and_confirm_exception(self):
+        from xxn_lite_loop.schema import ValidationError, validate_record, validate_confirm_against_ask
+
+        records = dict(make_mutation_base_records(Path("home")))
+        for kind in ("brief", "ask", "problem"):
+            record = dict(records[kind], repo="o/lib")
+            record.pop("problems", None)
+            if kind == "problem":
+                record["smoke_repro"] = "run smoke"
+            validate_record(record, "说明")
+            for field in ("repo", "smoke_repro") if kind == "problem" else ("repo",):
+                with self.assertRaises(ValidationError):
+                    validate_record({**record, field: []}, "说明")
+        conflict = dict(mainline_conflict=True, conflict_files=["a.py"], conflict_repo="o/lib")
+        fourth = dict(records["receipt_4"], **conflict)
+        fifth = dict(fourth, stage="5", key="receipt:5#1", refs=["brief:5#1"], status="卡住", reason="卡住")
+        del fifth["result"]
+        for valid in (fourth, fifth):
+            validate_record(valid, "已尝试合并")
+        for bad in (dict(records["receipt"], **conflict), dict(fifth, reason="争议"), dict(fifth, reason="失败"),
+                    dict(fourth, conflict_files=[1]), dict(fourth, conflict_repo=1), dict(fourth, mainline_conflict=1)):
+            self.assertIsNotNone(validate_record_core_schema(bad))
+            with self.assertRaises(ValidationError):
+                validate_record(bad, "已尝试合并")
+        ask = dict(topic="主干合并冲突", key="ask:主干合并冲突:5:lib:abcd1234", options=["转入3.修解冲突", "改计划"])
+        answer = dict(choice=ask["options"][0], decision="拒绝")
+        validate_confirm_against_ask(answer, ask)
+        for reply, target in ((dict(answer, choice="改计划"), ask), (dict(answer, decision="同意"), ask),
+                              (answer, dict(ask, topic="普通")), (answer, dict(ask, key="ask:普通"))):
+            with self.assertRaises(ValidationError):
+                validate_confirm_against_ask(reply, target)
+
     def test_plan_gates_and_confirm_truth_table_both_strict_modes(self) -> None:
         base_plan: dict[str, Any] = {
             "v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],

@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import stat
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -161,6 +162,13 @@ def _resolve_allowed_brief_workdirs(
     raise ValidationError(f"简报工作目录在本地不存在或不可访问，无法安全读取 --body-file（cwd={cwd!r}）")
 
 
+def _body_path_error(root: Path, path: str | Path) -> ValidationError:
+    return ValidationError(
+        f"--body-file 越出当前简报工作目录边界，拒绝访问：{path}。允许目录为 {root}，"
+        "也可用 --body-file - 从标准输入读取或用 --body=<正文> 直接传入"
+    )
+
+
 def _validate_lexical_walk_no_symlinks(
     raw_input: str,
     *,
@@ -182,11 +190,11 @@ def _validate_lexical_walk_no_symlinks(
             except ValueError:
                 continue
         if matched_base is None or lex_rel is None or not lex_rel.parts:
-            raise ValidationError(f"--body-file 路径必须位于当前简报工作目录内，拒绝访问：{raw_input!r}")
+            raise _body_path_error(resolved_base, raw_input)
         cur = matched_base
         for seg in lex_rel.parts[:-1]:
             if seg in {".", ".."}:
-                raise ValidationError(f"--body-file 绝对路径不允许包含相对穿越段：{raw_input!r}")
+                raise _body_path_error(resolved_base, raw_input)
             cur = cur / seg
             _assert_safe_dir(cur, seg)
         return cur / lex_rel.parts[-1]
@@ -202,7 +210,7 @@ def _validate_lexical_walk_no_symlinks(
             cur = cur.parent
             resolved_cur = Path(os.path.realpath(cur))
             if resolved_cur != resolved_base and not resolved_cur.is_relative_to(resolved_base):
-                raise ValidationError(f"--body-file 越出当前简报工作目录边界，拒绝访问：{raw_input!r}")
+                raise _body_path_error(resolved_base, raw_input)
             continue
         cur = cur / seg
         if idx < len(parts) - 1:
@@ -254,7 +262,7 @@ def _read_safe_body_file(
 
     resolved_target = Path(os.path.realpath(target))
     if resolved_target == resolved_base or not resolved_target.is_relative_to(resolved_base):
-        raise ValidationError(f"--body-file 越出当前简报工作目录边界，拒绝访问：{target}")
+        raise _body_path_error(resolved_base, target)
 
     rel_parts = resolved_target.relative_to(resolved_base).parts
     walk_dir = allowed_dir
@@ -292,7 +300,12 @@ def _read_safe_body_file(
     finally:
         os.close(fd)
 
-    raw_bytes = b"".join(chunks)
+    return _decode_pr_body(b"".join(chunks))
+
+
+def _decode_pr_body(raw_bytes: bytes) -> str:
+    if len(raw_bytes) > MAX_PR_BODY_BYTES:
+        raise ValidationError("--body-file 大小超过上限 256 KiB")
     if b"\x00" in raw_bytes:
         raise ValidationError("--body-file 包含 NUL 字节，仅允许 UTF-8 文本文件")
     try:
@@ -303,8 +316,10 @@ def _read_safe_body_file(
 
 def _assemble_pr_body(raw_body: str | None, issue_ref: str) -> str:
     prov = _provenance_line(issue_ref)
-    if raw_body is None or not raw_body.strip():
+    if raw_body is None:
         return prov
+    if not raw_body.strip():
+        raise ValidationError("--body 或 --body-file 正文不能为空或纯空白")
     if _body_has_provenance(raw_body, issue_ref):
         return raw_body
     return f"{raw_body.rstrip()}\n\n{prov}"
@@ -385,11 +400,13 @@ def _format_pr_recovery_cmd(
     body_file: str | None = None,
 ) -> str:
     parts = ["loop", "pr", "create", "--brief", fq_brief, "--title", title]
+    if body is not None and (body_file == "-" or (body_file is None and body.startswith("-"))):
+        return f"{shlex.join(parts)} --body={shlex.quote(body)}"
     if body_file is not None:
         parts.extend(["--body-file", body_file])
     elif body is not None:
         parts.extend(["--body", body])
-    return " ".join(shlex.quote(p) for p in parts)
+    return shlex.join(parts)
 
 
 def _summarize_candidates(prs: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -608,7 +625,10 @@ def cmd_pr_create(
         ):
             raise ValidationError(f"需求基线分支非法（须以 loop/ 开头且非默认分支）：{base_branch!r}")
 
-        if raw_body_file is not None:
+        if raw_body_file == "-":
+            data = getattr(sys.stdin, "buffer", sys.stdin).read(MAX_PR_BODY_BYTES + 1)
+            body_text = _decode_pr_body(data.encode("utf-8") if isinstance(data, str) else data)
+        elif raw_body_file is not None:
             if using_claim_ctx and sess_ctx.worktree and sess_ctx.worktree.worktree_root:
                 wt_root_p = Path(sess_ctx.worktree.worktree_root)
                 wt_real_p = Path(os.path.realpath(wt_root_p))
@@ -618,13 +638,15 @@ def cmd_pr_create(
                 allowed_dir, allowed_aliases = _resolve_allowed_brief_workdirs(
                     cwd, brief_legacy_workdir(issue, brief_rec)
                 )
-            body_text: str | None = _read_safe_body_file(
+            body_text = _read_safe_body_file(
                 raw_body_file, cwd=cwd, allowed_dir=allowed_dir, allowed_aliases=allowed_aliases
             )
         else:
             body_text = raw_body_arg
 
         final_body = _assemble_pr_body(body_text, issue_ref)
+        if len(final_body.encode("utf-8")) > MAX_PR_BODY_BYTES:
+            raise ValidationError("PR 正文含 Loop: 关联行后超过上限 256 KiB")
         try:
             validate_create_pr_args(
                 head_branch=head_branch,
@@ -643,7 +665,7 @@ def cmd_pr_create(
         recovery_cmd = _format_pr_recovery_cmd(
             fq_brief,
             clean_title,
-            body=raw_body_arg,
+            body=body_text,
             body_file=raw_body_file,
         )
 

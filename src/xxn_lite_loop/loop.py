@@ -34,12 +34,33 @@ class _TrackExplicitAction(argparse.Action):
         setattr(namespace, self._flag_attr, True)
 
 
+class _PrCreateParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        tokens = list(sys.argv[1:] if args is None else args)
+        for i, token in enumerate(tokens[:-1]):
+            if token == "--body":
+                value = tokens[i + 1]
+                if value.startswith("-") and value not in self._option_string_actions:
+                    tokens[i:i + 2] = ["--body=" + value]
+                break
+        return super().parse_known_args(tokens, namespace)
+
+
 def _path_defaults() -> tuple[str, str]:
     return os.environ.get("LOOP_STORE", ".fake-forge.json"), os.environ.get("LOOP_CONFIG", ".loop-config.json")
 
 
 def build_parser() -> argparse.ArgumentParser:
     return _build_parser(*_path_defaults())
+
+
+def _add_receipt_design_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--design-file", help="阶段 1、2 随回执附设计时优先传文件，避免 YAML 多行缩进错误",
+    )
+    parser.add_argument("--max-chars", type=int, help="超长设计正文分拆上限，须同时提供 --detail-link")
+    parser.add_argument("--detail-link", help="分拆后指向详细设计的链接")
+    parser.add_argument("--companion-out", help="伴随文档输出路径，离线校验仅检查路径，不写文件")
 
 
 def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
@@ -165,12 +186,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     )
     p_rcpt.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
     p_rcpt.add_argument("--file", required=True, help="回执 Markdown 文件路径（YAML frontmatter + 正文）")
-    p_rcpt.add_argument(
-        "--design-file", help="阶段 1、2 随回执附设计时优先传文件，避免 YAML 多行缩进错误",
-    )
-    p_rcpt.add_argument("--max-chars", dest="max_chars", type=int)
-    p_rcpt.add_argument("--detail-link", dest="detail_link")
-    p_rcpt.add_argument("--companion-out", dest="companion_out")
+    _add_receipt_design_args(p_rcpt)
     p_rcpt.add_argument("--refs")
     p_rcpt.add_argument("--claim")
     p_rcpt.add_argument("--json", action="store_true", help="Output structured JSON")
@@ -317,7 +333,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_mg.add_argument("--json", action="store_true")
 
     p_pr = _add_sub(sub, "pr", description="交付/修复会话受控 PR 管理（仅支持 create）")
-    pr_sub = p_pr.add_subparsers(dest="pr_action", required=True)
+    pr_sub = p_pr.add_subparsers(dest="pr_action", required=True, parser_class=_PrCreateParser)
     p_prc = _add_sub(
         pr_sub,
         "create",
@@ -326,8 +342,10 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_prc.add_argument("--brief", required=True, help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att>")
     p_prc.add_argument("--title", required=True)
     pr_body_grp = p_prc.add_mutually_exclusive_group()
-    pr_body_grp.add_argument("--body")
-    pr_body_grp.add_argument("--body-file", dest="body_file")
+    pr_body_grp.add_argument("--body", help="非空 Markdown 正文，含 Loop: 行最多 256 KiB。与选项同名时用 --body=<正文>")
+    pr_body_grp.add_argument(
+        "--body-file", help="工作目录内 UTF-8 正文文件，- 表示标准输入。禁止 NUL 和空白正文，含 Loop: 行最多 256 KiB",
+    )
     p_prc.add_argument("--claim")
     p_prc.add_argument("--json", action="store_true")
 
@@ -520,6 +538,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_tpl.add_argument("--brief", help="Fully-qualified brief key <repo>#<num>:brief:<unit>#<att> for offline validation")
     p_tpl.add_argument("--session")
     p_tpl.add_argument("--unit")
+    _add_receipt_design_args(p_tpl)
     p_tpl.add_argument("--json", action="store_true")
 
     p_hlp = _add_sub(

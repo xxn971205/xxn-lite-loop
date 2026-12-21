@@ -90,6 +90,7 @@ def _seed_unit_brief(
     unit_id: str,
     review_limit: int | None = 2,
     mark_late_patrol: bool = False,
+    planned_stage: str = "3.1",
 ) -> tuple[FakeForge, JsonlWriteLogStore, Path, Path, str, str, Path]:
     home = root / "home"
     (home / "roles" / "搭档").mkdir(parents=True, exist_ok=True)
@@ -122,7 +123,7 @@ def _seed_unit_brief(
     plan_rec: dict[str, Any] = {
         "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
         "version": 1, "tier": "定型",
-        "stages": [{"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"], "repo": REPO}],
+        "stages": [{"id": planned_stage, "name": "交付", "task": "t", "done_when": ["C1"], "repo": REPO}],
         "gates": {"进入阶段交付": "自动"},
         "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
         "retro": False,
@@ -190,6 +191,82 @@ GOOD_EVIDENCE = ("- OK", "1. pass", "- 2.0 passed", "2.0", "- TODO\n- 实跑 12 
 
 
 class TestTE4ReceiptReviewsParityAndBackfill(unittest.TestCase):
+    def test_preflight_combines_errors_and_closes_checks(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        forge, _, store, cfg, ref, brief, wd = _seed_unit_brief(root, unit_id="3.1")
+        before = forge.get_issue(ref)["comments"]
+        file = wd / "receipt.md"
+        for ids, fields, expected in [
+            (["C1"], {"by": "阶段"}, "by"), (["C1"], {"delivery_pr": None}, "delivery_pr"),
+            (["C1"], {"unit": "4"}, "unit"), (["C1", "C2"], {}, "C2"), (["C2"], {}, "C1"),
+            (["C1", "C1"], {}, "重复"), ([" "], {}, "非空"),
+        ]:
+            checks = [dict(id=cid, ok=True, evidence="实跑通过") for cid in ids]
+            meta = dict(status="完成", checks=checks, reviews=[{"round": 1, "pass": True, "blocking": 0}], **fields)
+            file.write_text("---\n" + json.dumps(meta, ensure_ascii=False) + "\n---\n/tmp/private", encoding="utf-8")
+            for prefix in (["template", "receipt", "--validate"], ["receipt"]):
+                rc, out, err = _run_cli(wd, store, cfg, [*prefix, "--brief", brief, "--file", str(file)],
+                                        env_home=str(root / "home"))
+                self.assertEqual(rc, 1, (out, err))
+                self.assertIn(expected, out + err)
+                self.assertIn("远端零写入", out + err)
+        forge.reload()
+        self.assertEqual(forge.get_issue(ref)["comments"], before)
+
+    def test_stage4_problem_smoke_and_repo_round_trip(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        forge, _, store, cfg, ref, brief, wd = _seed_unit_brief(root, unit_id="4", planned_stage="4")
+        file = wd / "receipt.md"
+        problem = dict(pid="P1", triage="修", state="待修", baseline="v1", repro="full", repo=REPO)
+        for smoke in (123, "quick"):
+            payload = json.dumps([{**problem, "smoke_repro": smoke}], ensure_ascii=False)
+            text = _receipt_md(unit_id="4").replace("checks:", f"result: 有问题\nproblems: {payload}\nchecks:")
+            file.write_text(text, encoding="utf-8")
+            for prefix in (["template", "receipt", "--validate"], ["receipt"]):
+                rc, out, err = _run_cli(wd, store, cfg, [*prefix, "--brief", brief, "--file", str(file)],
+                                        env_home=str(root / "home"))
+                self.assertEqual(rc, 0 if smoke == "quick" else 1, (out, err))
+        forge.reload()
+        records = [parse_comment_record(c) for c in forge.get_issue(ref)["comments"]]
+        self.assertEqual([(r["smoke_repro"], r["repo"]) for r in records if r and r["kind"] == "problem"],
+                         [("quick", REPO)])
+
+    def test_claim_snapshot_closes_fixes_without_store(self):
+        from gate.tests.claim_git_helpers import init_offline_repo, run_git
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        unit = "3.修-B1"
+        _, _, store, cfg, _, brief, _ = _seed_unit_brief(root, unit_id=unit)
+        main, _ = init_offline_repo(root, "repo", remote_url="https://github.com/org/app.git",
+                                    baseline_branch="loop/org+app-1-main")
+        wd = root / "wt"
+        run_git(main, "worktree", "add", "-b", "work", str(wd))
+        home = str(root / "home")
+        rc, out, err = _run_cli(wd, store, cfg, ["claim", "--brief", brief, "--json"], env_home=home)
+        self.assertEqual(rc, 0, err)
+        claim = json.loads(out)
+        for key in ("index_path", "marker_path"):
+            snapshot = json.loads(Path(claim[key]).read_text(encoding="utf-8"))["brief_snapshot"]
+            self.assertEqual(snapshot["problems"], ["P1"])
+            self.assertEqual(len(snapshot["done_when"]), 2)
+        file = wd / "receipt.md"
+        text = _receipt_md(unit_id=unit, reviews=[{"round": 1, "pass": True, "blocking": 0}], fixes={"P2": "修好"})
+        file.write_text(text, encoding="utf-8")
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": home}), contextlib.chdir(wd):
+            args = ["template", "receipt", "--validate", "--brief", brief, "--file", str(file)]
+            with contextlib.redirect_stdout(io.StringIO()) as capture:
+                self.assertEqual(loop_mod.main(args), 1)
+            self.assertIn("P1", capture.getvalue())
+            Path(claim["index_path"]).unlink()
+            file.write_text(text.replace("id: C2", "id: C3"), encoding="utf-8")
+            with contextlib.redirect_stdout(io.StringIO()) as capture:
+                self.assertEqual(loop_mod.main(["--forge", "fake", *args]), 1)
+            self.assertIn("C2", capture.getvalue())
+            Path(claim["marker_path"]).unlink()
+            with contextlib.redirect_stdout(io.StringIO()) as capture:
+                self.assertEqual(loop_mod.main(["--forge", "fake", *args]), 0)
+            self.assertIn("未验", json.loads(capture.getvalue())["note"])
+
     def test_direct_receipt_evidence(self):
         for unit in ("2", "3.1", "4"):
             with self.subTest(unit=unit), tempfile.TemporaryDirectory() as td, mock.patch.dict(

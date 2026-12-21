@@ -38,6 +38,7 @@ from .schema_core import (
     is_valid_pid,
     is_valid_stage_id,
     validate_record_core_schema,
+    validate_repair_fields,
     validate_review_blocking_items,
 )
 
@@ -264,6 +265,9 @@ def validate_record(
                     f"kind={kind} 字段 {efield}={record[efield]!r} 非法，允许值：{sorted(valid_vals)}"
                 )
 
+    if error := validate_repair_fields(record):
+        raise ValidationError(error)
+
     # Kind-specific deep checks
     if kind == "confirm":
         if by not in {"用户", "模拟用户", "偏好"}:
@@ -440,6 +444,7 @@ def validate_record(
         if checks is not None:
             if not isinstance(checks, list):
                 raise ValidationError("receipt.checks 必须为列表")
+            seen_ids: set[str | int] = set()
             for idx, chk in enumerate(checks):
                 if not isinstance(chk, dict):
                     raise ValidationError(f"receipt.checks[{idx}] 必须为对象")
@@ -447,6 +452,13 @@ def validate_record(
                     raise ValidationError(f"receipt.checks[{idx}] 包含未知字段")
                 if "id" not in chk or "ok" not in chk or "evidence" not in chk:
                     raise ValidationError(f"receipt.checks[{idx}] 缺少 id/ok/evidence")
+                cid = chk["id"]
+                archived_number = record.get("late") is True and type(cid) is int
+                if not archived_number and (not isinstance(cid, str) or not cid.strip()):
+                    raise ValidationError(f"receipt.checks[{idx}].id 必须为非空字符串")
+                if cid in seen_ids:
+                    raise ValidationError(f"receipt.checks[{idx}].id 重复：{cid!r}")
+                seen_ids.add(cid)
                 if not isinstance(chk["ok"], bool):
                     raise ValidationError(f"receipt.checks[{idx}].ok 必须为布尔值")
 
@@ -474,8 +486,6 @@ def validate_record(
             if reports_problems or require_receipt_evidence:
                 for idx, check in enumerate(checks):
                     cid = check["id"]
-                    if reports_problems and (not isinstance(cid, str) or not cid.strip()):
-                        raise ValidationError(f"receipt.checks[{idx}].id 必须为非空字符串")
                     evidence = check["evidence"]
                     missing = (
                         _is_placeholder_receipt_evidence(evidence) if require_receipt_evidence
@@ -663,7 +673,13 @@ def validate_confirm_against_ask(record: dict[str, Any], target_ask: dict[str, A
             raise ValidationError(f"ask({target_ask['key']}) 有 options={opts}，confirm 必须填写 choice")
         if choice not in opts:
             raise ValidationError(f"confirm.choice={choice!r} 不在 ask({target_ask['key']}) 的 options={opts} 中")
-        if record.get("decision") is not None:
+        conflict_repair = (
+            target_ask.get("topic") == "主干合并冲突"
+            and target_ask["key"].startswith("ask:主干合并冲突:")
+            and choice == "转入3.修解冲突"
+            and record.get("decision") == "拒绝"
+        )
+        if record.get("decision") is not None and not conflict_repair:
             raise ValidationError(f"ask({target_ask['key']}) 有 options，confirm 应填 choice 而非 decision")
     else:
         decision = record.get("decision")
@@ -705,6 +721,29 @@ def evaluate_reviews_against_limit(
     return False, None
 
 
+def validate_receipt_coverage(record: dict[str, Any], brief: dict[str, Any] | None) -> None:
+    if brief is not None:
+        expected_ids = expected_done_when_ids(brief)
+        if expected_ids:
+            checks = record.get("checks") or []
+            present = {c["id"] for c in checks if isinstance(c, dict) and "id" in c}
+            missing = [cid for cid in expected_ids if cid not in present]
+            extra = sorted(present.difference(expected_ids), key=str)
+            if missing or extra:
+                raise ValidationError(f"receipt.checks 缺少简报完成判定：{missing}，多余项：{extra}（简报要求 {expected_ids}）")
+
+        if is_fix_batch_unit(record.get("stage") or ""):
+            batch_probs = brief.get("problems") or []
+            if batch_probs:
+                fixes = record.get("fixes") or {}
+                missing_pids = [p for p in batch_probs if p not in fixes]
+                extra_pids = [p for p in fixes if p not in batch_probs]
+                if missing_pids:
+                    raise ValidationError(f"修复批次 receipt.fixes 缺少本批清单中的问题：{missing_pids}（清单：{batch_probs}）")
+                if extra_pids:
+                    raise ValidationError(f"修复批次 receipt.fixes 包含不在本批清单中的问题：{extra_pids}（清单：{batch_probs}）")
+
+
 def validate_receipt_against_context(
     record: dict[str, Any],
     brief: dict[str, Any] | None,
@@ -720,25 +759,7 @@ def validate_receipt_against_context(
     - 修复批次回执 fixes 必须覆盖简报 problems 清单中的全部问题（R4-S2）。
     - 这次 attempt 最新一轮评审还有阻塞项（或已达评审上限未通过）时，拒收“完成”（R4-N5）。
     """
-    if brief is not None:
-        expected_ids = expected_done_when_ids(brief)
-        if expected_ids:
-            checks = record.get("checks") or []
-            present = {c["id"] for c in checks if isinstance(c, dict) and "id" in c}
-            missing = [cid for cid in expected_ids if cid not in present]
-            if missing:
-                raise ValidationError(f"receipt.checks 缺少简报完成判定：{missing}（简报要求 {expected_ids}）")
-
-        if is_fix_batch_unit(record.get("stage") or ""):
-            batch_probs = brief.get("problems") or []
-            if batch_probs:
-                fixes = record.get("fixes") or {}
-                missing_pids = [p for p in batch_probs if p not in fixes]
-                extra_pids = [p for p in fixes if p not in batch_probs]
-                if missing_pids:
-                    raise ValidationError(f"修复批次 receipt.fixes 缺少本批清单中的问题：{missing_pids}（清单：{batch_probs}）")
-                if extra_pids:
-                    raise ValidationError(f"修复批次 receipt.fixes 包含不在本批清单中的问题：{extra_pids}（清单：{batch_probs}）")
+    validate_receipt_coverage(record, brief)
 
     is_completing = record.get("status") == "完成" or (
         record.get("status") == "待确认" and record.get("after_confirm") == "完成"

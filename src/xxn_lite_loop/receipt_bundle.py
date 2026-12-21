@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,15 +18,13 @@ from .engine import (
     is_merge_unit,
     review_limit_exceeded,
 )
-from .messages import receipt_bundle_now, review_timestamp, validate_review_timestamps
+from .messages import preflight_receipt_input, receipt_bundle_now, validate_review_timestamps
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
 from .pr_ownership import verify_pr_ownership
-from .remote_path_guard import normalize_design_origin
+from .remote_path_guard import assert_rendered_records_no_local_path_leaks
 from .schema import (
     ValidationError,
-    is_valid_pid,
     parse_comment_record,
-    parse_markdown_frontmatter,
     render_record_comment,
     validate_receipt_against_context,
     validate_record,
@@ -159,63 +158,30 @@ def _build_planned_bundle(
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
-    raw_file_text = Path(args.file).read_text(encoding="utf-8")
-    meta, body = parse_markdown_frontmatter(raw_file_text)
-    if "by" in meta:
-        raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
-    if "delivery_pr" in meta:
-        raise ValidationError("receipt.delivery_pr 由 Loop 读取平台 PR 填写")
-    if "unit" in meta:
-        raw_unit = str(meta.pop("unit") or "").strip()
-        if raw_unit and raw_unit != unit_id:
-            raise ValidationError(f"回执文件 unit={raw_unit!r} 与目标简报单元 {unit_id!r} 不一致")
-
-    design_obj = meta.pop("design", None)
-    design_file_fm = meta.pop("design_file", None)
-    design_file_cli = getattr(args, "design_file", None)
-    reviews_raw = meta.pop("reviews", None)
-    problems_raw = meta.pop("problems", None)
-
-    has_design = design_obj is not None or design_file_fm is not None or design_file_cli is not None
-    if has_design and unit_id not in {"1", "2"}:
-        raise ValidationError(f"只有阶段 1/2 的回执允许携带 design / --design-file，当前单元为 {unit_id!r}（R5-S1）")
-    if reviews_raw is not None and not is_merge_unit(unit_id):
-        raise ValidationError(f"只有交付小阶段（3.x）和修复批次（3.修-B<k>）允许携带 reviews，当前单元为 {unit_id!r}（R5-S1）")
-    if problems_raw is not None and unit_id != "4":
-        raise ValidationError(f"只有阶段 4 的回执允许携带 problems，当前单元为 {unit_id!r}（R5-S1）")
-
     max_chars = getattr(args, "max_chars", None)
     detail_link = getattr(args, "detail_link", None)
     companion_out = getattr(args, "companion_out", None)
-    if max_chars is not None and not (detail_link or "").strip():
-        raise ValidationError("指定 --max-chars 时必须同时提供非空 --detail-link（5.8）")
+    parsed = preflight_receipt_input(
+        Path(args.file).read_text(encoding="utf-8"), brief_rec=brief_rec, cwd=cwd, file_path=args.file,
+        design_file=getattr(args, "design_file", None), is_late=is_late, require_evidence=validate_live,
+        carry_over_rework=is_carry_over_rework_attempt(base_folded, unit_id, attempt),
+        landed_review_timestamps=landed_review_timestamps, bundle_clock=receipt_bundle_now,
+        max_chars=max_chars, detail_link=detail_link,
+        problem_counts=Counter(r["pid"] for r in base_folded.records if r["kind"] == "problem"),
+    )
+    meta, body = parsed.receipt, parsed.body
+    review_items, problem_items = parsed.reviews, parsed.problems
+    explicit = parsed.explicit_review_timestamps
 
-    bundle_now = receipt_bundle_now(reviews_raw)
+    bundle_now = parsed.bundle_now
     pre_folded = (issue, base_folded)
-    design_content: str | None = None
+    design_content = parsed.design_content
     design_fields: dict[str, Any] | None = None
     design_short_hash: str | None = None
     design_body_msg = ""
     companion_doc: str | None = None
     oversized_split: dict[str, Any] | None = None
-    if has_design:
-        if design_file_cli or design_file_fm:
-            raw_df = str(design_file_cli or design_file_fm)
-            p_df = Path(raw_df) if Path(raw_df).is_absolute() else Path(cwd) / raw_df
-            design_content = p_df.read_text(encoding="utf-8")
-            origin_val = normalize_design_origin(None, file_path=raw_df, cwd=cwd)
-        elif isinstance(design_obj, dict):
-            if not isinstance(design_obj.get("body"), str) or not design_obj["body"].strip():
-                raise ValidationError("回执 design 字段必须为含非空 body 字符串的对象（R5-S1）")
-            design_content = design_obj["body"]
-            origin_val = normalize_design_origin(
-                str(design_obj.get("origin")) if design_obj.get("origin") is not None else None,
-                file_path=args.file,
-                cwd=cwd,
-            )
-        else:
-            raise ValidationError("回执 design 字段格式非法，需为 {body, origin?} 对象或使用 --design-file（R5-S1）")
-
+    if design_content is not None:
         next_ver = (base_folded.design["version"] + 1) if base_folded.design else 1
         prep = prepare_design_submission(
             design_content,
@@ -235,7 +201,7 @@ def _build_planned_bundle(
         design_fields = {
             "key": f"design:v{next_ver}", "stage": unit_id, "attempt": attempt, "refs": [bkey],
             "version": next_ver, "hash": full_hash, "design_hash": d_hash, "te_hash": t_hash,
-            "origin": origin_val or normalize_design_origin(None, file_path=args.file, cwd=cwd), "missing": missing,
+            "origin": parsed.design_origin, "missing": missing,
         }
         design_body_msg = f"随阶段 {unit_id} 回执更新设计文档 v{next_ver}（hash={full_hash}，missing={missing}）"
         if validate_live:
@@ -247,80 +213,21 @@ def _build_planned_bundle(
             validate_record({"v": 1, "kind": "design", "by": ctx.role, "at": bundle_now, **design_fields}, design_body_msg)
 
     eff_limit = int(base_folded.plan["review_limit"]) if (base_folded.plan and base_folded.plan.get("review_limit")) else None
-    carry_over_locked = is_carry_over_rework_attempt(base_folded, unit_id, attempt)
-    explicit: dict[str, str] = {}
-    review_items: list[tuple[dict[str, Any], str]] = []
-    if reviews_raw is not None:
-        if not isinstance(reviews_raw, list):
-            raise ValidationError("回执 reviews 必须为列表（R5-S1）")
-        for idx_r, item in enumerate(reviews_raw, start=1):
-            if not isinstance(item, dict):
-                raise ValidationError(f"回执 reviews[{idx_r - 1}] 必须为对象（R5-S1）")
-            rnd = item.get("round")
-            if not isinstance(rnd, int) or isinstance(rnd, bool) or rnd != idx_r:
-                raise ValidationError(f"回执 reviews[{idx_r - 1}].round={rnd!r} 非法：轮次必须从 1 起连续递增（期望 {idx_r}）（R5-S1）")
-            r_summary = str(item.get("summary") or f"第 {rnd} 轮代码评审")
-            review_key = f"review:{unit_id}#{attempt}-r{rnd}"
-            default_at = (landed_review_timestamps or {}).get(review_key, bundle_now)
-            r_fields: dict[str, Any] = {
-                "v": 1, "kind": "review", "key": review_key, "by": ctx.role,
-                "stage": unit_id, "attempt": attempt, "refs": [bkey], "round": rnd,
-                "pass": item.get("pass"), "blocking": item.get("blocking"), "at": review_timestamp(item, default_at),
-            }
-            if "at" in item or "completed_at" in item:
-                explicit[review_key] = r_fields["at"]
-            if "blocking_items" in item:
-                r_fields["blocking_items"] = item["blocking_items"]
-            if validate_live:
-                record_entry(
-                    forge, config, issue_ref, "review",
-                    {k: v for k, v in r_fields.items() if k not in {"v", "kind", "by", "at"}},
-                    r_summary, cwd=cwd, claim_id=claim_id, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
-                )
-            else:
-                validate_record(r_fields, r_summary, carry_over_rework=carry_over_locked)
-            review_items.append((r_fields, r_summary))
-
-    problem_items: list[tuple[dict[str, Any], str]] = []
-    if problems_raw is not None:
-        if not isinstance(problems_raw, list):
-            raise ValidationError("回执 problems 必须为列表（R5-S1）")
-        seq_counts: dict[str, int] = {}
-        for idx_p, item in enumerate(problems_raw):
-            if not isinstance(item, dict):
-                raise ValidationError(f"回执 problems[{idx_p}] 必须为对象（R5-S1）")
-            pid = item.get("pid")
-            if not is_valid_pid(pid):
-                raise ValidationError(f"回执 problems[{idx_p}].pid={pid!r} 非法（5.1/R5-S1）")
-            prev_cnt = seq_counts.get(pid, sum(1 for r in base_folded.records if r["kind"] == "problem" and r.get("pid") == pid))
-            seq_counts[pid] = prev_cnt + 1
-            p_fields: dict[str, Any] = {
-                "v": 1, "kind": "problem", "key": f"problem:{pid}:{prev_cnt + 1}", "by": ctx.role,
-                "stage": unit_id, "attempt": attempt, "refs": [bkey], "pid": pid,
-                "triage": item.get("triage"), "state": item.get("state"), "baseline": item.get("baseline"), "at": bundle_now,
-            }
-            if item.get("repro") is not None:
-                p_fields["repro"] = str(item["repro"])
-            p_body = str(item.get("body") or item.get("repro") or f"阶段 4 登记/更新问题 {pid}")
-            if validate_live:
-                record_entry(
-                    forge, config, issue_ref, "problem",
-                    {k: v for k, v in p_fields.items() if k not in {"v", "kind", "by", "at"}},
-                    p_body, cwd=cwd, claim_id=claim_id, verified_brief_rec=brief_rec, dry_run=True, write_log=wl_store, pre_folded=pre_folded,
-                )
-            else:
-                validate_record(p_fields, p_body)
-            problem_items.append((p_fields, p_body))
+    if validate_live:
+        for fields, summary in [*review_items, *problem_items]:
+            record_entry(
+                forge, config, issue_ref, fields["kind"],
+                {k: v for k, v in fields.items() if k not in {"v", "kind", "by", "at"}},
+                summary, cwd=cwd, claim_id=claim_id, verified_brief_rec=brief_rec, dry_run=True,
+                write_log=wl_store, pre_folded=pre_folded,
+            )
 
     extra_refs = [r for r in (getattr(args, "refs", None) or "").split(",") if r]
     base_refs = [bkey] + [er for er in extra_refs if er != bkey]
     if design_fields is not None and not is_late and design_fields["key"] not in base_refs:
         base_refs.append(design_fields["key"])
 
-    meta.pop("late", None)
-    if is_late:
-        meta["late"] = True
-    elif observe_delivery:
+    if not is_late and observe_delivery:
         status = meta.get("status")
         completing = status == "完成" or (status == "待确认" and meta.get("after_confirm") == "完成")
         meta.update(
@@ -333,13 +240,9 @@ def _build_planned_bundle(
                 issue_ref=issue_ref,
             )
         )
-    elif delivery_fields is not None:
+    elif not is_late and delivery_fields is not None:
         meta.update(delivery_fields)
-    meta.update({"stage": unit_id, "attempt": attempt, "refs": base_refs})
-    meta.setdefault("key", f"receipt:{unit_id}#{attempt}")
-
-    receipt_rec = {**meta, "v": 1, "kind": "receipt", "by": ctx.role}
-    receipt_rec.setdefault("at", bundle_now)
+    receipt_rec = {**meta, "by": ctx.role, "refs": base_refs}
     validate_review_timestamps(
         [rec["at"] for rec, _ in review_items], receipt_rec["at"],
         first_explicit=bool(review_items and review_items[0][0]["key"] in explicit), brief_at=brief_rec.get("at"),
@@ -380,6 +283,10 @@ def _build_planned_bundle(
 
     planned_keys = [rec["key"] for rec, _ in comments]
     title_for_render = render_title if render_title is not None else str(issue.get("title") or "")
+    assert_rendered_records_no_local_path_leaks(
+        comments, render_title=title_for_render, design_content=None if is_late else design_content,
+        context=f"提交回执 {issue_ref}",
+    )
     planned_sem_hashes: dict[str, str] = {}
     for rec_obj, rec_body in comments:
         sh = comment_semantic_hash({"body": render_record_comment(title_for_render, rec_obj, rec_body)})
