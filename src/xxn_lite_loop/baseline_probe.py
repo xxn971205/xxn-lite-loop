@@ -17,7 +17,7 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 from .forge import ForgeError, ForgeNotFoundError, extract_pr_repo, is_full_commit_sha, is_valid_git_branch_name
-from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, run_readonly_bounded, validate_repo_slug
+from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, read_branch_head, run_readonly_bounded, validate_repo_slug
 
 __all__ = [
     "GITHUB_COMPARE_MAX_COMMITS",
@@ -963,6 +963,28 @@ def _find_pr_ancestor_witnesses(
     return witness_by_u
 
 
+def _verify_sync_upstream(
+    head: str, parent: str, base_branch: str | None, release_branch: str,
+    on_base: Callable[[str, str], tuple[bool, bool, bool]],
+    verify_release: Callable[[str, str], tuple[bool, bool, str, str]],
+) -> tuple[bool, bool, str, str]:
+    if not base_branch or base_branch == release_branch:
+        return verify_release(head, parent)
+
+    on_source, valid, truncated = on_base(parent, base_branch)
+    if valid and on_source:
+        self_ref, valid, truncated = on_base(head, base_branch)
+        if valid and not self_ref:
+            return True, False, "", ""
+
+    release = verify_release(head, parent)
+    if valid or release[0]:
+        return release
+    if truncated:
+        return False, True, f"校验同步提交 {head[:12]} 与起点分支 {base_branch} 的祖先关系发生截断", ""
+    return False, False, "", f"无法核实同步提交 {head[:12]} 与起点分支 {base_branch} 的祖先关系"
+
+
 def _resolve_github_forward_sync(
     client: CliHttpClient,
     repo: str,
@@ -1199,15 +1221,14 @@ def _resolve_github_forward_sync(
         ]
         return mainline_prs_cache, ""
 
-    def _verify_gh_p2_on_protected_default(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
-        """Verify P2 is an ancestor of pre-merge D_ref. Returns `(ok, truncated, reject_reason, unavail_err)`."""
-        if base_branch and base_branch != default_branch:
-            on_base, valid, truncated = _github_is_ancestor(client, repo, p2_sha, base_branch, cache=None)
-            if valid and on_base:
-                self_ref, valid, truncated = _github_is_ancestor(client, repo, h_sha, base_branch, cache=None)
-                if valid and not self_ref:
-                    return True, False, "", ""
+    def _verify_upstream(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
+        return _verify_sync_upstream(
+            h_sha, p2_sha, base_branch, default_branch,
+            lambda sha, ref: _github_is_ancestor(client, repo, sha, ref, cache=None),
+            _verify_release,
+        )
 
+    def _verify_release(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
         h_on_def, h_valid, h_trunc = _github_is_ancestor(client, repo, h_sha, default_branch, cache=None)
         if not h_valid:
             if h_trunc:
@@ -1316,7 +1337,7 @@ def _resolve_github_forward_sync(
         if p1_sha.lower() == p2_sha.lower() or h_sha.lower() in {p1_sha.lower(), p2_sha.lower()}:
             return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 父提交非法")
 
-        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_gh_p2_on_protected_default(h_sha, p2_sha)
+        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_upstream(h_sha, p2_sha)
         if p2_unavail:
             return _SyncVerifyOutcome(ok=False, unavailable_error=p2_unavail)
         if not p2_ok:
@@ -1558,7 +1579,7 @@ def _resolve_github_forward_sync(
         witness_v = fix_pr_witnesses.get(sha_low)
         if not witness_v:
             continue
-        ok_up, up_trunc, up_rej, up_unavail = _verify_gh_p2_on_protected_default(witness_v, sha)
+        ok_up, up_trunc, up_rej, up_unavail = _verify_upstream(witness_v, sha)
         if up_unavail:
             return [], sync_truncated, sync_merges, default_branch, up_unavail
         if up_trunc:
@@ -1768,14 +1789,14 @@ def _resolve_gitlab_forward_sync(
         ]
         return mainline_mrs_cache, ""
 
-    def _verify_gl_p2_on_protected_default(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
-        if base_branch and base_branch != default_branch:
-            on_base, valid, truncated = _gitlab_is_ancestor(client, enc, p2_sha, base_branch, cache=None)
-            if valid and on_base:
-                self_ref, valid, truncated = _gitlab_is_ancestor(client, enc, h_sha, base_branch, cache=None)
-                if valid and not self_ref:
-                    return True, False, "", ""
+    def _verify_upstream(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
+        return _verify_sync_upstream(
+            h_sha, p2_sha, base_branch, default_branch,
+            lambda sha, ref: _gitlab_is_ancestor(client, enc, sha, ref, cache=None),
+            _verify_release,
+        )
 
+    def _verify_release(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
         h_on_def, h_valid, h_trunc = _gitlab_is_ancestor(client, enc, h_sha, default_branch, cache=None)
         if not h_valid:
             if h_trunc:
@@ -1888,7 +1909,7 @@ def _resolve_gitlab_forward_sync(
         if p1_sha.lower() == p2_sha.lower() or h_sha.lower() in {p1_sha.lower(), p2_sha.lower()}:
             return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 父提交非法")
 
-        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_gl_p2_on_protected_default(h_sha, p2_sha)
+        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_upstream(h_sha, p2_sha)
         if p2_unavail:
             return _SyncVerifyOutcome(ok=False, unavailable_error=p2_unavail)
         if not p2_ok:
@@ -2090,7 +2111,7 @@ def _resolve_gitlab_forward_sync(
         witness_v = fix_pr_witnesses.get(sha_low)
         if not witness_v:
             continue
-        ok_up, up_trunc, up_rej, up_unavail = _verify_gl_p2_on_protected_default(witness_v, sha)
+        ok_up, up_trunc, up_rej, up_unavail = _verify_upstream(witness_v, sha)
         if up_unavail:
             return [], sync_truncated, sync_merges, default_branch, up_unavail
         if up_trunc:
@@ -2200,6 +2221,31 @@ def inspect_remote_default_ancestor(
             raise ValueError("unknown commit")
         return True
 
+    def missing_release(branch: str, branches: Sequence[str]) -> bool:
+        # Only a distinct release may be missing before stage 5. A compare 404 alone is ambiguous.
+        if len(branches) != 2 or branch != branches[0] or branch == branches[1]:
+            return False
+        path = "repository/branches" if gitlab else "branches"
+        return read_branch_head(client, f"{project}/{path}/{_encode_ref(branch)}", "id" if gitlab else "sha") is None
+
+    def accepted(sha: str) -> bool:
+        if in_base(sha):
+            return True
+        uncertain = False
+        branches = accepted_branches or ()
+        for branch in reversed(branches):
+            try:
+                if in_base(sha, branch):
+                    return True
+            except ForgeNotFoundError:
+                if not missing_release(branch, branches):
+                    uncertain = True
+            except (ForgeError, ValueError, TypeError, OSError):
+                uncertain = True
+        if uncertain:
+            raise ValueError("incomplete upstream evidence")
+        return False
+
     if not is_full_commit_sha(head_sha) or not is_valid_git_branch_name(base_branch):
         return unknown
     try:
@@ -2210,15 +2256,20 @@ def inspect_remote_default_ancestor(
         for source in dict.fromkeys(sources):
             if not is_valid_git_branch_name(source):
                 return unknown
-            if gitlab:
-                mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(source)}&refs[]={head_sha}")
-                ancestor = mb.get("id")
-            else:
-                mb = github_compare(source, head_sha).get("merge_base_commit")
-                ancestor = mb.get("sha") if isinstance(mb, Mapping) else None
+            try:
+                if gitlab:
+                    mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(source)}&refs[]={head_sha}")
+                    ancestor = mb.get("id")
+                else:
+                    mb = github_compare(source, head_sha).get("merge_base_commit")
+                    ancestor = mb.get("sha") if isinstance(mb, Mapping) else None
+            except ForgeNotFoundError:
+                if missing_release(source, sources):
+                    continue
+                return unknown
             if not is_full_commit_sha(ancestor):
                 return unknown
-            if not any(in_base(ancestor, branch) for branch in (base_branch, *(accepted_branches or ()))):
+            if not accepted(ancestor):
                 return {"status": "confirmed", "ancestor_sha": ancestor}
         return {"status": "absent", "ancestor_sha": ""}
     except (ForgeError, ValueError, TypeError, OSError):
@@ -2245,6 +2296,8 @@ def inspect_fake_default_ancestor(
     default = mainline.get("default_branch_head") or project.get("default_branch_head") or heads.get(default_name)
     sources = [heads.get(ref) for ref in upstream_branches] if upstream_branches else [default]
     accepted = [base, *(heads.get(ref) for ref in accepted_branches or ())]
+    if len(sources) > 1 and sources[0] is None:
+        sources = sources[1:]
     for source in sources:
         common = _fake_unique_merge_base(graph, head_sha, source) if source else None
         if not common or not base:
@@ -2761,7 +2814,7 @@ def inspect_github_baseline_integrity(
                     status="unavailable",
                     truncated=truncated or sync_trunc,
                     commits_checked=len(compare_shas),
-                    unlinked_commits=unlinked,
+                    unlinked_commits=rem_unlinked,
                     pr_commits_verified=verified,
                     sync_merges=sync_merges,
                     default_branch=resolved_default_branch,
@@ -3114,7 +3167,7 @@ def inspect_gitlab_baseline_integrity(
                     status="unavailable",
                     truncated=truncated or sync_trunc,
                     commits_checked=len(compare_shas),
-                    unlinked_commits=unlinked,
+                    unlinked_commits=rem_unlinked,
                     pr_commits_verified=verified,
                     sync_merges=sync_merges,
                     default_branch=resolved_default_branch,
