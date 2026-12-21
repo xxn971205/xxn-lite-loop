@@ -477,7 +477,7 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
         self.assertEqual(self.store_path.read_bytes(), before)
         rc, _, err = self._run_cli([*args, "--body-file", str(self.root / "outside")], cwd=wd)
         self.assertEqual(rc, 1)
-        for hint in ("--body-file -", "--body=", str(wd)):
+        for hint in ("--body-file -", "--body=", str(wd.resolve())):
             self.assertIn(hint, err)
         for value in ("---\n- item", "-item"):
             self.assertEqual(loop_mod.build_parser().parse_args([*args, "--body", value]).body, value)
