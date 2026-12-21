@@ -14,6 +14,8 @@ from typing import Any
 from .action_recheck import _untrusted_void_cids_if_logged, collect_eval_inputs_with_faults
 from .repo_scope import RepoScope, resolve_repo_scope
 from .config_layers import resolve_patrol_grace_seconds_map
+from .config_schema import normalize_repo_groups
+from .telemetry_metrics import sanitize_session_telemetry
 from .engine import (
     BRIEF_KEY_RE,
     FoldedIssue,
@@ -400,6 +402,10 @@ def _run_step2_record_finding(
     return 0
 
 
+PRESCREEN_STATIC_COOLDOWN_SECONDS = 3600
+PRESCREEN_ACTIVE_COOLDOWN_SECONDS = 900
+
+
 def _prescreen_keys(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     keys: dict[str, dict[str, Any]] = {}
 
@@ -422,7 +428,8 @@ def _prescreen_keys(report: Mapping[str, Any]) -> list[dict[str, Any]]:
             elif bucket in {"findings", "would_record"} and item.get("finding"):
                 add("issue_finding", issue=issue, finding=item["finding"], target=item.get("target"))
             elif item.get("session_key"):
-                add("mgmt_reminder", session_key=item["session_key"], type=item.get("type"))
+                identity = {"session_id": item["session_id"]} if item.get("session_id") else {}
+                add("mgmt_reminder", session_key=item["session_key"], type=item.get("type"), **identity)
             elif action := item.get("action_key") or item.get("action_type"):
                 add("action_reminder", issue=issue, type=item.get("type"), to=item.get("to"), action=action)
             elif ref := item.get("fq_key") or item.get("ref"):
@@ -450,12 +457,20 @@ def _prescreen_keys(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [keys[k] for k in sorted(keys)]
 
 
-def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool, now: datetime | None = None) -> int:
+def _prescreen(
+    report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool,
+    now: datetime | None = None, cooling_reminders: list[dict[str, Any]] | None = None,
+) -> int:
     path = store.path.with_name("patrol-prescreen-state.json")
     if path.parent.is_symlink() or path.is_symlink():
         raise ValidationError("预筛状态文件或 state 目录不可为符号链接")
     keys = _prescreen_keys(report)
-    cooldown = max(900, report["interval_minutes"] * 60)
+    active = any(report.get(bucket) for bucket in ("findings", "would_record", "suspects")) or any(
+        k["group"] == "view_sync" or (k["group"] == "action_reminder" and k["to"] == "调度") for k in keys
+    )
+    cooling_keys = _prescreen_keys({"reminders": cooling_reminders}) if cooling_reminders else []
+    minimum = PRESCREEN_ACTIVE_COOLDOWN_SECONDS if active else PRESCREEN_STATIC_COOLDOWN_SECONDS
+    cooldown = max(minimum, report["interval_minutes"] * 60)
     with file_lock(path.with_name(f".{path.name}.lock")):
         now = now or datetime.now(timezone.utc)
         try:
@@ -474,6 +489,7 @@ def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool
             raise ValidationError(invalid)
         scope_key = report.get("scope_key", "global")
         wake = bool(keys)
+        shrunk = False
         for name, bucket in scopes.items():
             last = _parse_iso_dt(bucket.get("last_wake_at")) if isinstance(bucket, dict) else None
             if (last is None or last > now or not isinstance(bucket.get("keys"), list)
@@ -481,12 +497,20 @@ def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool
                 raise ValidationError(invalid)
             if name == scope_key:
                 previous = {json.dumps(k, sort_keys=True) for k in bucket["keys"]}
-                wake = bool(keys) and ((now - last).total_seconds() >= cooldown or
-                                       any(json.dumps(k, sort_keys=True) not in previous for k in keys))
+                current = {json.dumps(k, sort_keys=True) for k in keys}
+                wake = bool(keys) and ((now - last).total_seconds() >= cooldown or bool(current - previous))
+                for key in cooling_keys:
+                    encoded = json.dumps(key, sort_keys=True)
+                    if encoded in previous and encoded not in current:
+                        keys.append(key)
+                        current.add(encoded)
+                shrunk = current < previous
         wake = force or wake
         if wake:
             scopes[scope_key] = {"last_wake_at": now.isoformat(), "keys": keys}
-        if wake or migrate:
+        elif shrunk:
+            scopes[scope_key]["keys"] = keys
+        if wake or shrunk or migrate:
             atomic_write_json(path, {"v": 2, "scopes": scopes})
     report["prescreen"] = {"wake": wake, "keys": keys, "cooldown_seconds": cooldown}
     return 0 if wake else 10
@@ -601,6 +625,7 @@ def _cmd_patrol_scan(
         )
     takeover_pending_issues: list[dict[str, Any]] = []
     rt_issue_updates: dict[str, dict[str, Any]] = {}
+    cooling_reminders = [] if prescreen else None
     unverified_stale_reminders: list[dict[str, Any]] = []
     new_unverified_stale_bells: dict[str, str] = {}
     has_running_cached_session = False
@@ -1040,6 +1065,7 @@ def _cmd_patrol_scan(
                 folded_before_patrol_write=folded_before_patrol_write,
                 pending_stop_fn=_session_already_pending_stop,
                 thresholds=thresholds,
+                cooling_reminders=cooling_reminders,
                 rt_all=rt_all,
                 now_dt=now_dt,
             )
@@ -1273,17 +1299,22 @@ def _cmd_patrol_scan(
         latest_snapshot, latest_host_sessions, _, _ = _capture_host_snapshot_for_patrol(hstore)
         host_sessions_queried = True
 
-    management = latest_host_sessions
+    management: dict[str, dict[str, Any]] = {}
     if latest_snapshot and latest_snapshot.trusted:
-        management = dict(latest_snapshot.sessions)
-        for key, telemetry in latest_snapshot.management_sessions.items():
-            management[key] = {**telemetry, **management.get(key, {})}
-        if selection.repos:
-            management = {key: sess for key, sess in management.items() if selection.includes_session(sess)}
+        for source in (latest_snapshot.management_sessions, latest_snapshot.sessions):
+            for key, raw in source.items():
+                entry = sanitize_session_telemetry(raw, session_key=key)
+                if entry:
+                    management.setdefault(key, {}).update(entry)
+    visible_management = management
+    if selection.repos:
+        groups = normalize_repo_groups(config)
+        visible_management = {k: v for k, v in management.items() if selection.includes_session(v, groups)}
     reminders, new_mgmt_bells = _collect_management_context_reminders(
-        management,
+        visible_management,
         context_pct_threshold=thresholds["context_pct"],
         max_turns_threshold=thresholds["max_turns"],
+        cooling_reminders=cooling_reminders,
         rt_all=rt_all,
         now_dt=now_dt,
         cooldown_seconds=int(thresholds["bell_reminder_minutes"]) * 60,
@@ -1306,7 +1337,11 @@ def _cmd_patrol_scan(
             folded_by_ref=folded_by_ref,
             config=config,
             host_sessions=latest_host_sessions,
+            management_trusted=latest_host_sessions is not None,
+            management_sessions=management,
+            grace_by_issue=grace_by_issue,
             thresholds=thresholds,
+            cooling_reminders=cooling_reminders,
             rt_all=rt_all,
             now_dt=now_dt,
             scope=scope,
@@ -1372,6 +1407,6 @@ def _cmd_patrol_scan(
             raise ValidationError("巡检台账损坏，请降级常规巡检")
         if not eff_captured.trusted and not isinstance(hstore, UnavailableHostSessionStore):
             raise ValidationError(eff_captured.error or "会话快照不可用，请降级常规巡检")
-        rc = _prescreen(out_patrol, runtime_store, force=args.force)
+        rc = _prescreen(out_patrol, runtime_store, force=args.force, cooling_reminders=cooling_reminders)
     print(json.dumps(out_patrol, ensure_ascii=False))
     return rc

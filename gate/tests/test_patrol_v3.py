@@ -96,7 +96,10 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         self.forge.set_session(f"{ref}:brief:3.1#1", state="running", turns=1, context_pct=20, last_activity_at=ts)
         return ref, self.forge.get_issue(ref)
 
-    def _run_patrol(self, cli_args: list[str], *, forge: Any | None = None, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _run_patrol(
+        self, cli_args: list[str], *, forge: Any | None = None, config: dict[str, Any] | None = None,
+        expected_rc: int = 0,
+    ) -> dict[str, Any]:
         args = loop_cli.build_parser().parse_args(["patrol", *cli_args])
         out = io.StringIO()
         prev = os.getcwd()
@@ -107,7 +110,7 @@ class TestPatrolV3AndD2A(unittest.TestCase):
                     rc = cmd_patrol(args, forge or self.forge, config or self.config, write_log=self.wl, host_store=forge or self.forge)
         finally:
             os.chdir(prev)
-        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(rc, expected_rc, out.getvalue())
         return json.loads(out.getvalue())
 
     def test_prescreen_keys(self):
@@ -146,6 +149,69 @@ class TestPatrolV3AndD2A(unittest.TestCase):
             damaged = resolve_host_session_store(args, self.config, env={}, home_dir=self.home)
             with self.assertRaises(ValidationError):
                 cmd_patrol(args, self.forge, self.config, write_log=self.wl, host_store=damaged)
+
+    def test_prescreen_static_cooldown_and_session_replacement(self):
+        from xxn_lite_loop.patrol import _prescreen
+
+        now = datetime.now(timezone.utc)
+        store = PatrolRuntimeStore(path=self.home / "state/patrol-runtime.json")
+        for minute, sid, expected in ((0, "partner-s1", 0), (15, "partner-s1", 10), (30, "partner-s1", 10),
+                                      (45, "partner-s1", 10), (60, "partner-s1", 0), (75, "partner-s2", 0)):
+            session = dict(state="running", session_id=sid, context_pct=80 if minute else 72, turns=minute)
+            reminders, _ = _collect_management_context_reminders({"partner:a": session}, context_pct_threshold=70)
+            report = dict(interval_minutes=15, reminders=reminders)
+            self.assertEqual(_prescreen(report, store, force=False, now=now + timedelta(minutes=minute)), expected)
+            self.assertEqual(report["prescreen"]["cooldown_seconds"], 3600)
+            self.assertEqual(report["prescreen"]["keys"][0]["session_id"], sid)
+
+    def test_prescreen_retains_high_context_during_live_patrol_cooldown(self):
+        start = datetime.now(timezone.utc)
+        flags = ["--dry-run", "--prescreen", "--json"]
+        self.forge.set_session("partner:a", state="running", session_id="partner-s1", context_pct=72)
+
+        def run(seconds, expected, *, live=False):
+            with mock.patch("xxn_lite_loop.patrol.datetime", wraps=datetime) as clock:
+                clock.now.return_value = start + timedelta(seconds=seconds)
+                return self._run_patrol([] if live else flags, expected_rc=expected)
+
+        run(0, 0)
+        self.assertEqual(run(5, 0, live=True)["reminders"][0]["session_id"], "partner-s1")
+        self.forge.set_session("partner:a", context_pct=80)
+        self.assertEqual(run(900, 10)["reminders"], [])
+        run(1800, 10)
+        run(2700, 10)
+        run(3600, 0)
+        self.forge.set_session("partner:a", context_pct=30)
+        run(3610, 10)
+        self.forge.set_session("partner:a", context_pct=80)
+        run(3620, 0)
+
+    def test_prescreen_active_repeats_prunes_and_wakes_on_recurrence(self):
+        from xxn_lite_loop.patrol import _prescreen
+
+        now = datetime.now(timezone.utc)
+        store = PatrolRuntimeStore(path=self.home / "state/patrol-runtime.json")
+        path = store.path.with_name("patrol-prescreen-state.json")
+        static = dict(type="management_context_high", session_key="partner:a")
+        active = dict(type="bell_reminder", to="调度", issue="org/app#1", action_key="open:org/app#1:3.1#1")
+        report = dict(interval_minutes=15, reminders=[static, active])
+
+        def run(minute):
+            return _prescreen(report, store, force=False, now=now + timedelta(minutes=minute))
+
+        self.assertEqual(run(0), 0)
+        self.assertEqual(run(15), 0)
+        report["reminders"] = [static]
+        self.assertEqual(run(16), 10)
+        saved = json.loads(path.read_text(encoding="utf-8"))["scopes"]["global"]
+        self.assertEqual(saved["last_wake_at"], (now + timedelta(minutes=15)).isoformat())
+        self.assertEqual([k["group"] for k in saved["keys"]], ["mgmt_reminder"])
+        report["reminders"].append(active)
+        self.assertEqual(run(17), 0)
+        report["reminders"] = []
+        self.assertEqual(run(18), 10)
+        report["reminders"] = [static]
+        self.assertEqual(run(19), 0)
 
     def test_prescreen_diagnostics_cooldown(self):
         from xxn_lite_loop.patrol import _prescreen
