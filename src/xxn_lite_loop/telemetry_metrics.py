@@ -205,8 +205,9 @@ def sanitize_session_telemetry(
     elif require_management_role:
         return None
 
-    if "issue_scope" in out:
-        scope = _sanitize_issue_scope(out.pop("issue_scope"))
+    raw_scope = out.pop("issue_scope", None)
+    if raw_scope is not None:
+        scope = _sanitize_issue_scope(raw_scope)
         if scope is None:
             out["_scope_invalid"] = True
         else:
@@ -215,6 +216,8 @@ def sanitize_session_telemetry(
     for field, aliases in (("group", ("group", "group_scope")), ("repos", ("repos", "repo", "repo_scope"))):
         values = [out.pop(alias) for alias in aliases if alias in out]
         for value in values:
+            if value is None:
+                continue
             if field == "group":
                 norm = value.strip() if isinstance(value, str) else None
             else:
@@ -397,6 +400,7 @@ def _resolve_r1_split_dt(
     att: Any,
     b_dt: datetime | None,
     att_end_dt: datetime | None,
+    usage_windows: Any = None,
 ) -> datetime | None:
     """Return a provable R1 review boundary timestamp for splitting a single mixed attempt, or None."""
     r1_dts: list[datetime] = []
@@ -425,7 +429,8 @@ def _resolve_r1_split_dt(
         later_bounds.append(rcpt_dt)
     if att_end_dt is not None:
         later_bounds.append(att_end_dt)
-    if not later_bounds or any(split_dt >= bound for bound in later_bounds):
+    split_dt = _align_ledger_split(split_dt, usage_windows)
+    if split_dt is None or not later_bounds or any(split_dt >= bound for bound in later_bounds):
         return None
     return split_dt
 
@@ -484,10 +489,17 @@ def _align_ledger_split(split: datetime | None, rows: Any) -> datetime | None:
     intervals.sort()
     last_end = intervals[0][1]
     candidates = set()
+    gap_at_split = False
     for start, end in intervals[1:]:
+        if last_end < split <= start and end > split:
+            gap_at_split = True
         if last_end <= start and last_end < end and 0 <= (last_end - split).total_seconds() < 1:
             candidates.add(last_end)
+            if (start - split).total_seconds() >= 1:
+                gap_at_split = False
         last_end = max(last_end, end)
+    if gap_at_split:
+        candidates.add(split)
     return candidates.pop() if len(candidates) == 1 else None
 
 
@@ -675,27 +687,32 @@ def _collect_matching_management_map(
     targets = {ref.strip().casefold() for ref in target_issues if ref.strip()}
     if not targets:
         return {}
+    target_repos = {ref.partition("#")[0] for ref in targets}
     allowed = None if allowed_repos is None else {r.casefold() for r in allowed_repos}
     if allowed is None and len(targets) > 1:
-        allowed = {ref.partition("#")[0] for ref in targets}
+        allowed = target_repos
 
-    entries = sanitize_management_sessions(host_snapshot.sessions)
-    for key, entry in sanitize_management_sessions(host_snapshot.management_sessions).items():
-        entries[key] = {**entries.get(key, {}), **entry}
+    entries: dict[str, dict[str, Any]] = {}
+    live = sanitize_management_sessions(host_snapshot.sessions)
+    management = sanitize_management_sessions(host_snapshot.management_sessions)
+    for source, other in ((live, management), (management, live)):
+        for key, entry in source.items():
+            sid = entry.get("session_id") or other.get(key, {}).get("session_id")
+            identity = sid.strip() if isinstance(sid, str) and sid.strip() else key
+            entries.setdefault(identity, {}).update(entry)
     matched = {}
     for key, entry in entries.items():
         scope = entry.get("issue_scope")
         if entry.get("_scope_invalid") or (scope and not _scope_matches_any_issue(scope, targets)):
             continue
         if allowed is None:
-            if not scope:
+            if not scope or (entry.get("repos") and target_repos.isdisjoint(r.casefold() for r in entry["repos"])):
                 continue
         else:
             repos = session_repos(entry, repo_groups)
             if repos is None or not repos <= allowed or (not repos and not (allow_global and scope == "*")):
                 continue
-        sid = entry.get("session_id")
-        matched.setdefault(sid.strip() if isinstance(sid, str) and sid.strip() else key, entry)
+        matched[key] = entry
     return matched
 
 
@@ -863,8 +880,8 @@ def compute_issue_telemetry(
             else:
                 mixed_unit_brief_count += 1
                 entry = sess_entry or {}
-                split_dt = _snapshot_r1_split(entry) or _align_ledger_split(
-                    _resolve_r1_split_dt(att, b_dt, att_end_dt), entry.get("usage_windows"),
+                split_dt = _snapshot_r1_split(entry) or _resolve_r1_split_dt(
+                    att, b_dt, att_end_dt, entry.get("usage_windows"),
                 )
                 if sess_entry is not None:
                     mixed_entries.append(sess_entry)
@@ -1242,8 +1259,8 @@ def aggregate_duration_breakdowns(
         else:
             ctrl_active_s = NOT_PROVIDED
         has_any_multi_issue_mgmt = any(
-            isinstance(e.get("issue_scope"), list) and len(e["issue_scope"]) > 1
-            or e.get("issue_scope") == "*"
+            not e.get("issue_scope") or e["issue_scope"] == "*"
+            or (isinstance(e["issue_scope"], list) and len(e["issue_scope"]) > 1)
             for e in dedup_mgmt
         )
         ctrl_silent_s: float | str = (

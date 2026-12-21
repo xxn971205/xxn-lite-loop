@@ -58,7 +58,11 @@ from xxn_lite_loop.skills_catalog import (  # noqa: E402
     validate_bundled_skills_and_methods,
 )
 from xxn_lite_loop.repo_scope import RepoScope
-from xxn_lite_loop.telemetry_metrics import aggregate_cost_breakdowns, sanitize_management_sessions
+from xxn_lite_loop.telemetry_metrics import (
+    aggregate_cost_breakdowns,
+    aggregate_duration_breakdowns,
+    sanitize_management_sessions,
+)
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 
 OWNER = "alice"
@@ -1065,7 +1069,10 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         entry.update(child_sessions_count=4, tokens=100)
         a = dict(start=start, end=point, tokens=30, cost_usd=1)
         b = dict(start=later, end=end, tokens=70, cost_usd=3)
+        previous = dict(a, end="2026-12-01T14:09:59.999Z")
         for windows, seconds in (
+            ([previous, dict(start=split, end=point, tokens=0, cost_usd=0), b], NOT_PROVIDED),
+            ([previous, dict(b, start=point, end=later)], 600),
             ([a, b], 600.25),
             ([dict(a, end=split), b], 600),
             ([dict(a, end=start), b], 600),
@@ -1090,13 +1097,29 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
                     self.assertEqual(costs[name]["total_tokens"], tokens if seconds != NOT_PROVIDED else NOT_PROVIDED)
                     self.assertEqual(costs[name]["cost_usd"], usd if seconds != NOT_PROVIDED else NOT_PROVIDED)
 
+    def test_te7_subsecond_alignment_must_precede_next_review(self):
+        start, split, end = ("2026-12-01T14:" + t + ":00Z" for t in ("00", "10", "40"))
+        ref, path = self._make_mixed_issue(
+            "同秒评审上界", r1_at=split, r2_at="2026-12-01T14:10:00.100Z",
+            rcpt_at=end, stopped_at=end, span_start=start, span_end=end,
+        )
+        snapshot = json.loads(path.read_text(encoding="utf-8"))
+        snapshot["sessions"][f"{ref}:brief:3.2#1"]["usage_windows"] = [
+            dict(start=start, end="2026-12-01T14:10:00.250Z", cost_usd=1),
+            dict(start="2026-12-01T14:10:00.750Z", end=end, cost_usd=3),
+        ]
+        path.write_text(json.dumps(snapshot), encoding="utf-8")
+        metrics = collect_issue_retro_metrics(self.forge, self.config, ref, host_store=FileHostSessionStore(path))
+        self.assertEqual(metrics["cost_efficiency"]["cost_breakdown"]["有效交付"]["cost_usd"], NOT_PROVIDED)
+        self.assertEqual(metrics["duration_bottlenecks"]["duration_breakdown"]["有效施工"]["seconds"], NOT_PROVIDED)
+
     def test_te8_management_roles_and_invalid_fields(self):
         entries = sanitize_management_sessions({
             "role:调度": {"state": ["bad"], "repo": REPO, "cost_usd": 2},
             "scheduler:a": {"issue_scope": ["*", "broken"]},
             "partner:a": {"repos": [REPO, 5]},
             "role:patrol": {"group_scope": ["bad"]},
-            "a": {"role": "巡检", "group_scope": "Apps"},
+            "a": {"role": "巡检", "group_scope": "Apps", "group": None, "issue_scope": None, "repos": None},
             "b": {"role": "搭档", "repos": ["other/api"]},
         })
         sched = entries["role:调度"]
@@ -1110,6 +1133,36 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         for key in ("scheduler:a", "partner:a", "role:patrol"):
             self.assertTrue(entries[key]["_scope_invalid"])
             self.assertFalse(scope.includes_session(entries[key]))
+
+    def test_te8_merge_management_identity_before_scoping(self):
+        ref = REPO + "#1"
+        group = {"group": "Apps", "session_id": "shared"}
+        spans = [{"start": "2026-12-01T00:00:00Z", "end": "2026-12-01T00:00:05Z"}]
+        snapshot = HostSessionSnapshot(
+            trusted=True,
+            sessions={"role:调度": dict(group, state="running", tokens=17)},
+            management_sessions={"shared": dict(group, role="scheduler", cost_usd=5, active_spans=spans)},
+        )
+        args = dict(host_snapshot=snapshot, issue_refs=[ref], allowed_repos=[REPO], repo_groups={"Apps": [REPO]})
+        control = aggregate_cost_breakdowns([], **args)["控制面"]
+        self.assertEqual((control["sessions"], control["cost_usd"], control["total_tokens"]), (1, 5, 17))
+        self.assertEqual(aggregate_duration_breakdowns([], **args)["控制面调度"]["active_seconds"], 5)
+        snapshot.sessions["role:调度"]["issue_scope"] = "broken"
+        self.assertEqual(aggregate_cost_breakdowns([], **args)["控制面"]["sessions"], 0)
+
+    def test_te8_group_activity_cannot_reuse_single_issue_idle_time(self):
+        ref = REPO + "#1"
+        start, mid, end = ("2026-12-01T00:00:" + t + "Z" for t in ("00", "05", "10"))
+        snapshot = HostSessionSnapshot(trusted=True, sessions={}, management_sessions={
+            "partner:a": dict(issue_scope=ref, active_spans=[dict(start=start, end=mid)]),
+            "scheduler:a": dict(repo=REPO, active_spans=[dict(start=mid, end=end)]),
+        })
+        single = {"控制面调度": dict(window_seconds=10, active_seconds=5, silent_idle_seconds=5)}
+        summary = aggregate_duration_breakdowns(
+            [single], host_snapshot=snapshot, issue_refs=[ref], allowed_repos=[REPO],
+        )["控制面调度"]
+        self.assertEqual(summary["active_seconds"], 10)
+        self.assertEqual(summary["silent_idle_seconds"], NOT_PROVIDED)
 
     def test_te8_scoped_metrics_cli(self):
         other = "org/beta"
@@ -1176,6 +1229,18 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.assertNotIn("summary", single)
         self.assertEqual(single["cost_efficiency"]["cost_breakdown"]["控制面"]["cost_usd"], NOT_PROVIDED)
         assert_valid_status_v1(run("status", "--issue", a, "--include-ended"))
+
+        management = {
+            "partner:a": dict(issue_scope=a, cost_usd=5),
+            "scheduler:b": dict(issue_scope="*", repos=[other], cost_usd=8),
+        }
+        path.write_text(json.dumps(dict(v=1, trusted=True, updated_at=datetime.now(timezone.utc).isoformat(),
+                                        sessions=sessions, management_sessions=management)), encoding="utf-8")
+        single = run("retro", "metrics", "--issue", a)["cost_efficiency"]["cost_breakdown"]
+        status = run("status", "--issue", a, "--include-ended")
+        assert_valid_status_v1(status)
+        self.assertEqual(single, status["issues"][0]["cost_breakdown"])
+        self.assertEqual((single["控制面"]["sessions"], single["控制面"]["cost_usd"], single["total"]["cost_usd"]), (1, 5, 9))
 
     def test_te4_same_second_mixed_r2_does_not_fabricate_split_and_preserves_provable_r1_split(self) -> None:
         base_cli = [

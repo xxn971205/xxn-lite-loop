@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -321,6 +322,14 @@ def infer_receipt_unit_from_context(
     )
 
 
+def receipt_bundle_now(reviews: Any) -> str:
+    if isinstance(reviews, list) and any(
+        isinstance(item, dict) and ("at" in item or "completed_at" in item) for item in reviews
+    ):
+        return datetime.now(timezone.utc).astimezone().isoformat()
+    return now_iso()
+
+
 def review_timestamp(item: dict[str, Any], bundle_now: str) -> str:
     if "at" in item and "completed_at" in item and item["at"] != item["completed_at"]:
         raise ValidationError("评审 at 与 completed_at 不一致")
@@ -382,13 +391,13 @@ def validate_receipt_markdown(
     eff_brief_key = inferred_bkey or f"brief:{eff_unit}#{eff_attempt}"
     eff_role = str((brief_rec or {}).get("session") or unit_to_session_role(eff_unit))
 
-    bundle_now = now_iso()
     core = dict(meta)
     core.pop("unit", None)
     core.pop("late", None)
     design_obj = core.pop("design", None)
     design_file_fm = core.pop("design_file", None)
     reviews_raw = core.pop("reviews", None)
+    bundle_now = receipt_bundle_now(reviews_raw)
     problems_raw = core.pop("problems", None)
 
     comments: list[tuple[dict[str, Any], str]] = []

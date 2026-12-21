@@ -17,6 +17,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -1024,6 +1025,31 @@ class TestReviewBlockingItemsHardValidation(unittest.TestCase):
                     self.assertEqual((len(comments), _write_log_count(home)), initial)
             records = [parse_comment_record(c) for c in comments]
             self.assertEqual([r["at"] for r in records if r and r["kind"] == "review"], [first, second])
+
+    def test_te7_review_and_receipt_within_one_second(self):
+        instant = datetime.fromisoformat("2026-02-01T00:00:02.750+00:00")
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch(__name__ + ".now_iso", return_value="2026-02-01T00:00:01Z"):
+                forge, home, store, config, _, ref, brief, wd, _ = _seed_stage31_env(Path(td))
+            path = wd / "receipt.md"
+            args = ["--brief", brief, "--file", str(path)]
+            with mock.patch("xxn_lite_loop.forge.datetime") as clock, mock.patch("xxn_lite_loop.messages.datetime", clock, create=True):
+                clock.now.return_value = instant
+                for millis, expected in (("800", 1), ("500", 0)):
+                    reviews = [
+                        {"round": 1, "pass": False, "blocking": 1, "blocking_items": [_valid_item()],
+                         "completed_at": f"2026-02-01T00:00:02.{millis}Z"},
+                        {"round": 2, "pass": True, "blocking": 0},
+                    ]
+                    path.write_text(_receipt_md(reviews=reviews), encoding="utf-8")
+                    rc, out, err = _run_cli(["template", "receipt", "--validate", *args], cwd=wd, home=home)
+                    self.assertEqual(rc, expected, (out, err))
+                    rc, out, err = _run_cli(["receipt", *args], cwd=wd, home=home, store_path=store, config_path=config)
+                    self.assertEqual(rc, expected, (out, err))
+            forge.reload()
+            records = [parse_comment_record(c) for c in forge.get_issue(ref)["comments"]]
+            times = [datetime.fromisoformat(r["at"]) for r in records if r and r["kind"] in {"review", "receipt"}]
+            self.assertEqual(times, [instant.replace(microsecond=500000), instant, instant])
 
     def test_te7_landed_review_sequence(self):
         start, first, second, retry = ("2026-02-01T00:00:0" + str(n) + "Z" for n in range(4))

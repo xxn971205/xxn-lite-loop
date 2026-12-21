@@ -17,8 +17,7 @@ from .engine import (
     is_merge_unit,
     review_limit_exceeded,
 )
-from .forge import now_iso
-from .messages import review_timestamp, validate_review_timestamps
+from .messages import receipt_bundle_now, review_timestamp, validate_review_timestamps
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
 from .pr_ownership import verify_pr_ownership
 from .remote_path_guard import normalize_design_origin
@@ -190,7 +189,7 @@ def _build_planned_bundle(
     if max_chars is not None and not (detail_link or "").strip():
         raise ValidationError("指定 --max-chars 时必须同时提供非空 --detail-link（5.8）")
 
-    bundle_now = now_iso()
+    bundle_now = receipt_bundle_now(reviews_raw)
     pre_folded = (issue, base_folded)
     design_content: str | None = None
     design_fields: dict[str, Any] | None = None
