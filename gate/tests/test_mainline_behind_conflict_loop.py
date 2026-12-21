@@ -714,6 +714,33 @@ class TestConflictRepair(unittest.TestCase):
                 self.assertEqual(self.one("记待您确认并敲搭档")["topic"], "合并主分支")
                 h.check_final()
 
+    def land_added_delivery(self):
+        h = self.h
+        h.ensure_pr(self.ref, "3.2#1", pr=f"{REPO}#22", head=_sha("followup"))
+        self.stage("3.2")
+        h.drain_merge_auto_confirm(self.ref, "3.2", ensure_pr=False)
+        h.forge.reload()
+        project = h.forge.data["repos"][REPO]
+        tip = project["branch_heads"][self.base]
+        base = project["baselines"][self.base]
+        base["commits"].append({"sha": tip, "parents": [base["tip"]], "via_pr": True,
+                                "merged_pr": f"{REPO}#22", "base_branch": self.base})
+        base.update(head=tip, tip=tip)
+        h.forge.save()
+        return tip
+
+    def test_te2_replan_advances_tip(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.change_route(stages=("3.2", "5"), refs=[ask])
+        tip = self.land_added_delivery()
+        self.assertNotEqual(tip, _sha("delivery"))
+        self.stage("5", 2)
+        self.assertEqual(self.one("记待您确认并敲搭档")["targets"][REPO]["head"], tip)
+        h.check_final()
+
     def test_te2_repair_with_added_delivery(self):
         for running in (False, True):
             with self.subTest(running=running):
@@ -730,8 +757,12 @@ class TestConflictRepair(unittest.TestCase):
                 fix = h.execute_action(action)
                 self.assertFalse(h.next(self.ref)["actions"])
                 self.land_fix(REPO, fix)
-                self.assertEqual(self.one("开会话")["unit"], "3.2")
-                h.check_final()
+                tip = self.land_added_delivery()
+                h.forge.data["repos"][REPO]["extra_prs"][0].update(head=tip)
+                h.forge.save()
+                self.stage("4")
+                self.stage("5", 2)
+                self.finish()
 
     def test_te2_replan_adds_four(self):
         for conflict, unrelated_first in ((False, False), (True, False), (False, True)):

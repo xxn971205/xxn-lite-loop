@@ -315,10 +315,9 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
                  if probe.get("merge_state") == "conflict" and repo in targets}
     if rec.get("mainline_conflict") is True:
         repo = rec.get("conflict_repo")
-        if not repo and not conflicts:
+        if not repo and not conflicts and not replans:
             repo = next(iter(targets)) if len(targets) == 1 else folded.issue["repo"]
-        replanned = any(att.asks[key]["repo"] == repo for key in replans)
-        if repo in targets and not (replanned and probes.get(repo, {}).get("merge_state") == "clean"):
+        if repo in targets and not any(att.asks[key]["repo"] == repo for key in replans):
             conflicts.add(repo)
     if not conflicts:
         return None
@@ -452,7 +451,14 @@ def _non_current_running_stop_reason(
         return None
 
     if is_fix_batch_unit(unit_id):
-        if is_unit_done(folded, unit_id) or ("4" in plan_stage_ids and cur_st_id != "4"):
+        displaced = "4" in plan_stage_ids and cur_st_id != "4"
+        if pending_conflict_repair(folded):
+            opening_plan = folded.plan_effective_at(b_idx)
+            displaced = cur_st_id not in {None, "4", "5"} and (
+                folded.cutoff_for(cur_st_id) > b_idx
+                or not any(st["id"] == cur_st_id for st in opening_plan["stages"])
+            )
+        if is_unit_done(folded, unit_id) or displaced:
             return f"noncurrent-fix:{unit_id}", "修复批次不再是当前单元，结束旧会话", []
         return None
 

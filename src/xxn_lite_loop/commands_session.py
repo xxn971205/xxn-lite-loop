@@ -203,6 +203,10 @@ def cmd_brief(
                 raise ValidationError(
                     f"--workdir 的工作目录单元/尝试、需求或参与仓与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
                 )
+            if batch_repo and batch_repo not in resolve_brief_repos(folded):
+                raise ValidationError(
+                    f"旧式 --workdir 仅支持接单时登记的仓库。请用 loop brief --action 创建 {batch_repo} 的修复简报"
+                )
 
         # R5-R5 & R5-R8: Branch lineage & open PR carry-over
         lineage_round, should_carry_over, prev_att_num = compute_branch_lineage(folded, unit_id, attempt)

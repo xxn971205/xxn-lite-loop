@@ -441,9 +441,7 @@ def _evaluate_unit(
             return _evaluate_standalone_ruling_outcome(folded, unit_id, att_ru, in_retro=in_retro)
 
     stage = parent[0] if parent else unit_id
-    if is_stage_unit(stage) and pending_conflict_choice(folded):
-        return actions, waiting
-    if stage in {"4", "5"} and pending_conflict_repair(folded):
+    if is_stage_unit(stage) and (pending_conflict_choice(folded) or pending_conflict_repair(folded)):
         return actions, waiting
 
     # B12: Done
