@@ -38,7 +38,9 @@ from xxn_lite_loop.config_template import render_config_template
 from xxn_lite_loop.design_validate import check_no_host_call_table
 from xxn_lite_loop.file_locks import file_lock
 from xxn_lite_loop.forge_factory import build_cli_runtime
+from xxn_lite_loop.forge import ForgeAuthError
 from xxn_lite_loop.forge_github import GitHubForge
+from xxn_lite_loop.forge_http import CliHttpClient
 from xxn_lite_loop.init_wizard import (
     _format_init_text,
     parse_git_remote_url,
@@ -170,6 +172,101 @@ class TestLoopInitWizard(unittest.TestCase):
             wf = repo_dir / ".github" / "workflows" / "ci.yml"
             wf.parent.mkdir(parents=True, exist_ok=True)
             wf.write_text("name: CI\n", encoding="utf-8")
+
+    def test_cross_owner_preview_and_confirm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(Path(tmp) / "home")}):
+            root = Path(tmp)
+            repo = root / "repo"
+            self._init_git_repo(repo, remote_url="https://gitlab.example.test/grp/sub.git", with_ci=True)
+            cfg = root / "other config.json"
+            initial = {"repos": ["org/main"], "owner": "alice"}
+            cfg.write_text(json.dumps(initial), encoding="utf-8")
+            opts = dict(repo_dir=repo, config_path=cfg, config_explicit=True, interactive=False, cwd=repo)
+            answers = dict(mode="single", verify_cmd="", allow_mainline_merge="no")
+            with self.assertRaisesRegex(ValidationError, "既有仓库平台未知"):
+                run_init(**opts, dry_run=True)
+            initial["forge"] = "github"
+            cfg.write_text(json.dumps(initial), encoding="utf-8")
+            with mock.patch.object(CliHttpClient, "resolve_pinned_token", return_value=None), \
+                    mock.patch.object(CliHttpClient, "get_json") as network:
+                _, offline = run_init(**opts, **answers, dry_run=True)
+                self.assertEqual(offline["needs_answers"], ["owner"])
+                self.assertIsNone(offline["confirm_argv"])
+                self.assertIn("--owner", _format_init_text(offline))
+                network.assert_not_called()
+
+            def response(endpoint, **kwargs):
+                if endpoint == "user":
+                    return {"username": "alice.smith"}
+                return {"projects/grp%2Fsub/pipelines?per_page=1": [], "projects/grp%2Fsub/runners": []}[endpoint]
+
+            with mock.patch.object(CliHttpClient, "resolve_pinned_token", return_value="stub"), \
+                    mock.patch.object(CliHttpClient, "get_json", side_effect=response):
+                _, preview = run_init(**opts, dry_run=True)
+                self.assertEqual(preview["detected_owner"], "alice.smith")
+                self.assertIn("alice.smith", _format_init_text(preview))
+                self.assertIn("grp/sub.owner", str(preview["registration"]["changes"]))
+                self.assertEqual(preview["planned_config"]["repos_config"]["grp/sub"]["owner"], "alice.smith")
+                self.assertEqual(json.loads(cfg.read_text(encoding="utf-8")), initial)
+                _, ready = run_init(**opts, **answers, dry_run=True)
+                self.assertEqual(ready["needs_answers"], [])
+                self.assertIn("缺必需的 CI 结果", str(ready["remote_ci"]))
+                self.assertIn("allow_no_ci_without_pipeline", _format_init_text(ready))
+                argv = ready["confirm_argv"]
+                self.assertIn("--owner=alice.smith", argv)
+                self.assertIn(f"--config={cfg}", argv)
+                prompts = []
+                def answer(prompt):
+                    prompts.append(prompt)
+                    return "override" if "alice.smith" in prompt else "n"
+
+                _, edited = run_init(**{**opts, "interactive": True}, **answers,
+                                     merge_method="merge", input_fn=answer)
+                self.assertTrue(any("alice.smith" in prompt for prompt in prompts))
+                self.assertEqual(edited["planned_config"]["repos_config"]["grp/sub"]["owner"], "override")
+                rc, confirmed = run_init(**opts, **answers, confirm=True)
+                self.assertEqual((rc, confirmed["needs_answers"]), (0, []))
+                self.assertEqual(confirmed["planned_config"]["repos_config"]["grp/sub"]["owner"], "alice.smith")
+            cfg.write_text(json.dumps(initial), encoding="utf-8")
+            result = self.worker.run([*argv[1:], "--json"], cwd=repo, env=dict(os.environ))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            saved = json.loads(cfg.read_text(encoding="utf-8"))
+            self.assertEqual(saved["owner"], "alice")
+            self.assertEqual(saved["repos_config"]["grp/sub"]["owner"], "alice.smith")
+            self.assertFalse((root / "home" / ".loop-config.json").exists())
+            checks = json.loads(result.stdout)["doctor"]["checks"]
+            config_check = next(c for c in checks if c["name"] == "config")
+            self.assertEqual(config_check["repo_owners"], {"org/main": "alice", "grp/sub": "alice.smith"})
+
+    def test_remote_ci_advice_is_optional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(Path(tmp) / "home")}), \
+                mock.patch.object(CliHttpClient, "resolve_pinned_token", return_value="stub"):
+            repo = Path(tmp) / "repo"
+            self._init_git_repo(repo, remote_url="https://github.com/org/main.git", with_ci=True)
+            opts = dict(repo_dir=repo, mode="single", allow_mainline_merge="no", verify_cmd="", dry_run=True)
+            for enabled, runs, reason in ((False, [{}], "禁用"), (True, [], "近期"), (True, [{}], None)):
+                replies = {"repos/org/main/actions/permissions": {"enabled": enabled},
+                           "repos/org/main/actions/runs?per_page=1": {"workflow_runs": runs}}
+                with mock.patch.object(CliHttpClient, "get_json", side_effect=replies.__getitem__):
+                    rc, preview = run_init(**opts)
+                    self.assertEqual(rc, 0)
+                    self.assertTrue(preview["confirm_argv"])
+                    if reason:
+                        self.assertIn(reason, str(preview["remote_ci"]))
+                        self.assertIn("--allow-no-ci=yes", _format_init_text(preview))
+                    else:
+                        self.assertNotIn("缺必需的 CI 结果", _format_init_text(preview))
+            replies["repos/org/main/actions/runners?per_page=1"] = {
+                "total_count": 1, "runners": [{"status": "offline"}],
+            }
+            with mock.patch.object(CliHttpClient, "get_json", side_effect=replies.__getitem__):
+                _, preview = run_init(**opts, host_override="github.example.test")
+                self.assertIn("执行器", _format_init_text(preview))
+            with mock.patch.object(CliHttpClient, "get_json", side_effect=ForgeAuthError("403")):
+                rc, preview = run_init(**opts)
+                self.assertEqual(rc, 0)
+                self.assertNotIn("403", _format_init_text(preview))
+                self.assertFalse(preview["remote_ci"])
 
     def test_optional_guidance_only_after_onboarding(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

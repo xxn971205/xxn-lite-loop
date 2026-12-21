@@ -10,11 +10,17 @@ import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse, urlunparse
+from urllib.parse import quote, urlparse, urlunparse
 
 from .doctor import run_doctor
-from .forge_factory import _default_host_for, _normalize_real_forge_kind, _repo_config_map, _repo_names
-from .forge_http import validate_repo_slug
+from .forge import ForgeError
+from .forge_factory import (
+    _default_host_for, _normalize_host_key, _normalize_real_forge_kind, _repo_config_map, _repo_names,
+    _scope_env_for_host,
+)
+from .forge_github import GitHubForge
+from .forge_gitlab import GitLabForge
+from .forge_http import CliHttpClient, validate_repo_slug
 from .forge_merge import normalize_merge_method
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url as _parse_remote_url
 from .hook_assets import sync_guard_hooks
@@ -24,6 +30,7 @@ from .init_merge import (
     build_confirm_argv,
     compute_needs_answers,
     compute_registration_summary,
+    existing_targets,
     extract_known_repo_state,
     format_argv_for_platform,
 )
@@ -53,11 +60,84 @@ __all__ = [
 
 _ROLE_SUBDIRS: tuple[str, ...] = ("搭档", "调度", "巡检")
 _ANSWER_LABELS: Mapping[str, str] = {
+    "owner": "请先登录目标平台 CLI，或传 --owner=<账号> 指定该仓库的登录账号",
     "mode": "单仓还是多仓（--mode single|multi）",
     "allow_no_ci": "无 CI 时是否放行合并（--allow-no-ci yes|no）",
     "allow_mainline_merge": "是否允许经确认后代合主干（--allow-mainline-merge yes|no）",
     "verify_cmd": "本地验证命令（--verify-cmd <命令>，不设置传空串）",
 }
+
+
+_CI_GUIDANCE = (
+    "allow_no_ci 默认 false，合并要求有效 CI 结果。缺失时先等待宽限期，随后以“缺必需的 CI 结果”阻止合并，"
+    "单仓直行的基线合并快速通道除外。--allow-no-ci=yes 仅在目标分支无保护和规则集、required_ci 为空且"
+    "远端确实没有检查或流水线记录时放行。主干代合另需 allow_mainline_merge: true，"
+    "复盘记为 allow_no_ci_without_pipeline。"
+)
+_PROBE_TIMEOUT = 2.0
+_PROBE_ERRORS = (ForgeError, OSError, subprocess.SubprocessError, ValueError)
+
+
+def _remote_ci_advice(client: CliHttpClient, repo: str) -> dict[str, Any] | None:
+    def read(endpoint: str) -> Any:
+        try:
+            return client.get_json(endpoint)
+        except _PROBE_ERRORS:
+            return None
+
+    reasons = []
+    if client.platform == "github":
+        prefix = f"repos/{repo}/actions"
+        permissions = read(f"{prefix}/permissions")
+        if isinstance(permissions, Mapping) and permissions.get("enabled") is False:
+            reasons.append("远端已禁用 Actions")
+        runs = read(f"{prefix}/runs?per_page=1")
+        if isinstance(runs, Mapping) and (runs.get("total_count") == 0 or runs.get("workflow_runs") == []):
+            reasons.append("未发现近期工作流运行记录")
+        if _normalize_host_key(client.host) != "github.com" and not client.host.endswith(".ghe.com"):
+            result = read(f"{prefix}/runners?per_page=1")
+            if isinstance(result, Mapping):
+                runners = result.get("runners")
+                if result.get("total_count") == 0 or runners == []:
+                    reasons.append("未发现已登记的执行器")
+                elif (result.get("total_count") == 1 and isinstance(runners, list) and len(runners) == 1
+                      and isinstance(runners[0], Mapping) and runners[0].get("status") == "offline"):
+                    reasons.append("唯一的执行器离线")
+    else:
+        prefix = f"projects/{quote(repo, safe='')}"
+        if read(f"{prefix}/pipelines?per_page=1") == []:
+            reasons.append("未发现近期流水线")
+        runners = read(f"{prefix}/runners")
+        if isinstance(runners, list) and all(
+            isinstance(r, Mapping) and (r.get("paused") or r.get("active") is False or r.get("online") is False
+                                       or r.get("status") in ("offline", "stale", "never_contacted"))
+            for r in runners
+        ):
+            reasons.append("未发现可用执行器")
+    return {"reasons": reasons, "guidance": _CI_GUIDANCE} if reasons else None
+
+
+def _probe_target(
+    *, forge: RealForgeKind, host: str, scheme: str, repo: str, multi_gitlab_hosts: bool,
+    detect_owner: bool, has_ci: bool,
+) -> tuple[str | None, dict[str, Any] | None]:
+    env = _scope_env_for_host(None, kind=forge, host=host, multi_gitlab_hosts=multi_gitlab_hosts)
+    try:
+        token = CliHttpClient.resolve_pinned_token(forge, host, env=env, timeout=_PROBE_TIMEOUT)
+        if not token:
+            return None, None
+        adapter = (GitHubForge if forge == "github" else GitLabForge)(
+            host=host, scheme=scheme, pinned_token=token, base_env=env, timeout=_PROBE_TIMEOUT,
+        )
+    except _PROBE_ERRORS:
+        return None, None
+    detected = None
+    if detect_owner:
+        try:
+            detected = adapter.authenticated_user()
+        except _PROBE_ERRORS:
+            pass
+    return detected, _remote_ci_advice(adapter._client, repo) if has_ci else None
 
 
 def sanitize_remote_url(raw_url: str | None) -> str | None:
@@ -444,10 +524,31 @@ def run_init(
     initial_known = extract_known_repo_state(
         existing_cfg, repo=repo_slug, status=initial_status, known_verify_cmd=known_verify_cmd
     )
+    has_ci = bool(scan and scan.get("has_ci"))
+    detect_owner = False
+    detected_owner = None
+    remote_ci = None
+    if will_write_repo and repo_slug:
+        _, prior = existing_targets(existing_cfg, repo=repo_slug, forge=forge_kind, origin_remote=origin_remote)
+        main = next(iter(prior.values()), None)
+        is_cross_target = main is not None and (
+            main.forge != forge_kind or _normalize_host_key(main.host) != _normalize_host_key(host_name)
+        )
+        entry = _lookup_repo_entry(_repo_config_map(existing_cfg), repo_slug) or {}
+        detect_owner = is_cross_target and not explicit_owner and not entry.get("owner")
+        if detect_owner or has_ci:
+            gitlab_hosts = {_normalize_host_key(t.host) for t in prior.values() if t.forge == "gitlab"}
+            detected_owner, remote_ci = _probe_target(
+                forge=forge_kind, host=host_name, scheme=scheme, repo=repo_slug,
+                multi_gitlab_hosts=bool(gitlab_hosts - {_normalize_host_key(host_name)}),
+                detect_owner=detect_owner, has_ci=has_ci,
+            )
+            explicit_owner = explicit_owner or detected_owner
+
     initial_needs = compute_needs_answers(
         will_write_repo=will_write_repo,
         status=initial_status,
-        has_ci=bool(scan and scan.get("has_ci")),
+        has_ci=has_ci, needs_owner=detect_owner and not explicit_owner,
         mode=mode,
         extra_repos=resolved_extras,
         allow_no_ci=allow_no_ci,
@@ -463,6 +564,13 @@ def run_init(
     prompt = (will_write_repo and scan and scan["is_git_repo"] and is_tty
               and not dry_run and not (confirm and not initial_needs))
     if prompt:
+        if detect_owner:
+            hint = f"回车使用探测到的 {detected_owner}" if detected_owner else _ANSWER_LABELS["owner"]
+            explicit_owner = input_fn(f"{host_name} 的登录账号（{hint}）: ").strip() or detected_owner
+        if remote_ci:
+            print("，".join(remote_ci["reasons"]) + "。" + _CI_GUIDANCE, file=stream)
+        elif not has_ci and allow_no_ci is None:
+            print(_CI_GUIDANCE, file=stream)
         (resolved_mode, resolved_extras, allow_no_ci_opt, allow_no_ci_explicit,
          mainline_opt, merge_method, resolved_verify) = _prompt_onboarding(
             scan,
@@ -494,7 +602,7 @@ def run_init(
     if prompt and not confirm:
         print(
             f"即将接入仓库 {repo_slug}（模式={resolved_mode}, forge={forge_kind}, host={host_name}, "
-            f"allow_no_ci={effective_allow_no_ci}, allow_mainline_merge={effective_mainline}, "
+            f"owner={explicit_owner or '沿用配置'}, allow_no_ci={effective_allow_no_ci}, allow_mainline_merge={effective_mainline}, "
             f"merge_method={effective_method or '平台默认'}, 目标配置={target_cfg_path}）",
             file=stream,
         )
@@ -535,6 +643,7 @@ def run_init(
                 "needs_answers": [],
                 "confirm_argv": build_confirm_argv(
                     env_only=env_only, will_write_repo=False, needs_answers=[],
+                    config_path=target_cfg_path if config_explicit else None,
                     repo_dir=str(target_repo_dir), status="not_applicable", repos_before=[],
                     repo_override=repo_override, forge_override=forge_override,
                     host_override=host_override, owner_override=explicit_owner,
@@ -553,12 +662,14 @@ def run_init(
             current_cfg, repo=repo_slug, status=reg["status"], known_verify_cmd=known_verify_cmd
         )
         needs = compute_needs_answers(
-            will_write_repo=True, status=reg["status"], has_ci=bool(scan and scan.get("has_ci")),
+            will_write_repo=True, status=reg["status"], has_ci=has_ci,
+            needs_owner=detect_owner and not explicit_owner,
             mode=mode, extra_repos=resolved_extras, allow_no_ci=allow_no_ci, verify_cmd=verify_cmd,
             known=known_now, allow_mainline_merge=allow_mainline_merge,
         )
         confirm_cmd = build_confirm_argv(
             env_only=False, will_write_repo=True, needs_answers=needs,
+            config_path=target_cfg_path if config_explicit else None,
             repo_dir=(repo_root_str or str(target_repo_dir)), status=reg["status"],
             repos_before=reg["repos_before"], repo_override=repo_override,
             forge_override=forge_override, host_override=host_override, owner_override=explicit_owner,
@@ -567,7 +678,12 @@ def run_init(
             merge_method_arg=normalized_merge_method, allow_mainline_merge=mainline_opt,
             verify_cmd_arg=verify_cmd, resolved_verify=resolved_verify, known=known_now,
         )
-        return {"registration": reg, "known": known_now, "needs_answers": needs, "confirm_argv": confirm_cmd}
+        return {
+            "registration": reg, "known": known_now, "needs_answers": needs, "confirm_argv": confirm_cmd,
+            "detected_owner": detected_owner, "remote_ci": remote_ci,
+            "owner_hint": _ANSWER_LABELS["owner"] if "owner" in needs else None,
+            "ci_guidance": _CI_GUIDANCE if not has_ci and "allow_no_ci" in needs else None,
+        }
 
     def _success(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         payload["optional_guidance"] = (
@@ -771,7 +887,7 @@ def run_init(
         "planned_config": planned_config,
         "hints_target": str(hints_target) if hints_target else None,
         **final_meta,
-        "needs_answers": [],
+        "needs_answers": ["owner"] if final_meta.get("owner_hint") else [],
         "doctor_ok": True,
         "doctor": doc_report,
         "wrote_files": wrote_files,
@@ -822,8 +938,17 @@ def _format_init_text(payload: Mapping[str, Any]) -> str:
         f"merge_method={ans.get('merge_method') or '平台默认'} | verify_cmd={verify_disp}"
     )
     needs = list(payload.get("needs_answers") or [])
-    if needs and payload.get("dry_run"):
-        lines.append("还需回答：" + "；".join(_ANSWER_LABELS.get(k, k) for k in needs))
+    if payload.get("detected_owner"):
+        lines.append(f"探测到目标平台登录账号 {payload['detected_owner']}，请核对登记账号。")
+    if payload.get("owner_hint"):
+        lines.append("该仓库尚缺 owner，写入将被阻止。" + payload["owner_hint"])
+    if remote_ci := payload.get("remote_ci"):
+        lines.append("，".join(remote_ci["reasons"]) + "。" + remote_ci["guidance"])
+    elif payload.get("ci_guidance"):
+        lines.append(payload["ci_guidance"])
+    remaining = [key for key in needs if key != "owner"]
+    if remaining and payload.get("dry_run"):
+        lines.append("还需回答：" + "；".join(_ANSWER_LABELS.get(k, k) for k in remaining))
     if payload.get("error"):
         lines.append(f"提示：{payload['error']}")
     wrote = payload.get("wrote_files") or []

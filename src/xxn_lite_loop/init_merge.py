@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import shlex
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from .config_schema import normalize_repo_groups
 from .forge_factory import (
+    RepoTargetConfig,
     _dedupe_slugs_ci,
     _normalize_host_key,
     _normalize_real_forge_kind,
@@ -86,42 +88,16 @@ def extract_known_repo_state(
     }
 
 
-def _merge_loop_config(
-    existing: Mapping[str, Any],
-    *,
-    repo: str,
-    extra_repos: Sequence[str],
-    forge: RealForgeKind,
-    host: str,
-    scheme: str,
-    explicit_owner: str | None,
-    allow_no_ci: bool | None,
-    allow_no_ci_explicit: bool | None = None,
-    allow_mainline_merge: bool | None = None,
-    merge_method: str | None = None,
-    repo_root: str | None,
-    origin_remote: RemoteRepoInfo | None,
-) -> dict[str, Any]:
-    eff_allow_explicit = (allow_no_ci is not None) if allow_no_ci_explicit is None else allow_no_ci_explicit
-    normalized_merge_method = (
-        normalize_merge_method(merge_method, platform=forge, field_desc="--merge-method")
-        if merge_method is not None
-        else None
-    )
-
-    prior_by_lower: dict[str, str] = {}
-    for name in _repo_names(existing):
-        prior_by_lower.setdefault(name.lower(), name)
+def existing_targets(
+    existing: Mapping[str, Any], *, repo: str, forge: RealForgeKind, origin_remote: RemoteRepoInfo | None,
+) -> tuple[RealForgeKind, dict[str, RepoTargetConfig]]:
+    main = next(iter(_repo_names(existing)), None)
     eff_origin = origin_remote
-    if origin_remote and origin_remote.repo:
-        mapped_origin = prior_by_lower.get(origin_remote.repo.lower())
-        if mapped_origin and mapped_origin != origin_remote.repo:
-            eff_origin = RemoteRepoInfo(
-                forge=origin_remote.forge,
-                host=origin_remote.host,
-                scheme=origin_remote.scheme,
-                repo=mapped_origin,
-            )
+    if main and origin_remote:
+        if main.casefold() == repo.casefold() == (origin_remote.repo or "").casefold():
+            eff_origin = replace(origin_remote, repo=main)
+        else:
+            eff_origin = None
 
     top_forge = str(existing.get("forge") or "").strip().lower()
     default_forge = (
@@ -145,6 +121,36 @@ def _merge_loop_config(
     )
     main_target = next(iter(targets.values()), None)
     prior = bind_repo_owners(targets, configured_main_owner(existing, main_target))
+    return default_forge, prior
+
+
+def _merge_loop_config(
+    existing: Mapping[str, Any],
+    *,
+    repo: str,
+    extra_repos: Sequence[str],
+    forge: RealForgeKind,
+    host: str,
+    scheme: str,
+    explicit_owner: str | None,
+    allow_no_ci: bool | None,
+    allow_no_ci_explicit: bool | None = None,
+    allow_mainline_merge: bool | None = None,
+    merge_method: str | None = None,
+    repo_root: str | None,
+    origin_remote: RemoteRepoInfo | None,
+) -> dict[str, Any]:
+    eff_allow_explicit = (allow_no_ci is not None) if allow_no_ci_explicit is None else allow_no_ci_explicit
+    normalized_merge_method = (
+        normalize_merge_method(merge_method, platform=forge, field_desc="--merge-method")
+        if merge_method is not None
+        else None
+    )
+
+    top_forge = str(existing.get("forge") or "").strip().lower()
+    default_forge, prior = existing_targets(existing, repo=repo, forge=forge, origin_remote=origin_remote)
+    main_target = next(iter(prior.values()), None)
+    prior_by_lower = {name.lower(): name for name in prior}
     canonical_repo = prior_by_lower.get(repo.lower(), repo)
     requested = tuple(_dedupe_slugs_ci([prior_by_lower.get(r.lower(), r) for r in (repo, *extra_repos)]))
     for name in requested:
@@ -303,10 +309,11 @@ def compute_needs_answers(
     allow_mainline_merge: str | None,
     verify_cmd: str | None,
     known: Mapping[str, Any],
+    needs_owner: bool = False,
 ) -> list[str]:
     if not will_write_repo:
         return []
-    missing: list[str] = []
+    missing: list[str] = ["owner"] if needs_owner else []
     if status == "unregistered" and mode is None and not extra_repos:
         missing.append("mode")
     if (not has_ci) and (known.get("allow_no_ci") is None) and (allow_no_ci is None):
@@ -340,16 +347,20 @@ def build_confirm_argv(
     verify_cmd_arg: str | None,
     resolved_verify: str,
     known: Mapping[str, Any],
+    config_path: Path | None = None,
 ) -> list[str] | None:
     """Build minimal executable argv starting with `['loop', 'init', ...]` when `needs_answers` is empty."""
     if needs_answers:
         return None
+    argv = ["loop"]
+    if config_path is not None:
+        argv.append(f"--config={config_path}")
+    argv.append("init")
     if env_only:
-        return ["loop", "init", "--env-only", "--confirm"]
+        return [*argv, "--env-only", "--confirm"]
+    argv.extend(["--repo-dir", repo_dir])
     if not will_write_repo:
-        return ["loop", "init", "--repo-dir", repo_dir, "--confirm"]
-
-    argv: list[str] = ["loop", "init", "--repo-dir", repo_dir]
+        return [*argv, "--confirm"]
     if repo_override:
         argv.extend(["--repo", repo_override])
     if forge_override:

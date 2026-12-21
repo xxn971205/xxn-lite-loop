@@ -38,7 +38,7 @@ from .forge_merge import (
     validate_mainline_merge_local_invariants,
     validate_merge_local_invariants,
 )
-from .forge import format_issue_ref, issue_visible_to_owner, parse_issue_ref
+from .forge import format_issue_ref, issue_visible_to_owner, merge_issue_owner, parse_issue_ref
 
 _CHECKING_MERGE_STATUSES: frozenset[str] = frozenset({"checking", "unchecked", "cannot_be_merged_recheck"})
 _CHECKING_DETAILED_STATUSES: frozenset[str] = frozenset({"checking", "unchecked"})
@@ -365,6 +365,7 @@ class GitLabForge:
         retry_sleep: Callable[[float], None] | None = None,
         issue_fetcher: Callable[[str], Mapping[str, Any]] | None = None,
         issue_owner: str | None = None,
+        issue_owner_resolver: Callable[[str], str | None] | None = None,
     ) -> None:
         clean_scheme = scheme.strip().lower()
         if clean_scheme not in _VALID_SCHEMES:
@@ -386,6 +387,7 @@ class GitLabForge:
         self._max_pages, self._checking_retries = int(max_pages), int(checking_retries)
         self._retry_sleep = retry_sleep if retry_sleep is not None else time.sleep
         self._issue_fetcher = issue_fetcher
+        self._issue_owner_resolver = issue_owner_resolver
         self._auth_lock = threading.RLock()
         self._refresh_gen: int = 0
         self._auth_user: str | None = None
@@ -1176,7 +1178,7 @@ class GitLabForge:
         max_critical_sec, exists = prepare_merge_server_date_window(
             issue_ref=issue_ref,
             unit_attempt_key=unit_attempt_key,
-            issue_owner=self._issue_owner or owner,
+            issue_owner=merge_issue_owner(issue_ref, self._issue_owner_resolver, self._issue_owner or owner),
             forge=self,
             fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
             probe_target=lambda: self._probe_server_date_for_mr(repo, iid),
@@ -1358,7 +1360,7 @@ class GitLabForge:
         max_critical_sec, exists = prepare_mainline_merge_server_date_window(
             issue_ref=issue_ref,
             confirm_cid=confirm_cid,
-            issue_owner=self._issue_owner or owner,
+            issue_owner=merge_issue_owner(issue_ref, self._issue_owner_resolver, self._issue_owner or owner),
             forge=self,
             fetch_issue=self._issue_fetcher if self._issue_fetcher is not None else self.get_issue,
             probe_target=lambda: self._probe_server_date_for_mr(repo, iid),

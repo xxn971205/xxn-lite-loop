@@ -9,11 +9,12 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
+from .config_schema import resolve_repo_owner
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
-    extract_pr_repo, find_pr_auto_close_match, format_fq_key, format_issue_ref, issue_assignees,
+    extract_pr_repo, find_pr_auto_close_match, format_fq_key, format_issue_ref, is_owned_loop_issue,
     issue_visible_to_owner, now_iso, parse_fq_key, parse_issue_ref, pr_identity,
     validate_baseline_branch, validate_create_mainline_pr_args, validate_create_pr_args,
 )
@@ -210,6 +211,7 @@ class FakeForge:
         repos_config: Mapping[str, Mapping[str, Any]] | None = None,
     ) -> None:
         self.repos_config = repos_config or {}
+        self.owner_config: Mapping[str, Any] | None = None
         self.path = Path(path)
         self.default_author = default_author
         self.read_only = bool(read_only)
@@ -366,10 +368,15 @@ class FakeForge:
         include_comments: bool = True,
     ) -> list[dict[str, Any]]:
         self._raise_if_fault("list_loop_issues", target=",".join(repos))
-        if include_ended:
-            matched = [iss for iss in self.list_all_issues(repos) if owner in issue_assignees(iss) and "loop" in set(iss.get("labels", []))]
-        else:
-            matched = [iss for iss in self.list_all_issues(repos) if issue_visible_to_owner(iss, owner)]
+        config = self.owner_config or {"owner": owner, "repos_config": self.repos_config}
+        matches = is_owned_loop_issue if include_ended else issue_visible_to_owner
+        stored = {name.casefold(): name for name in self.data["repos"]}
+        matched = []
+        for repo in repos:
+            target_owner = resolve_repo_owner(config, repo)
+            if target_owner:
+                issues = self.list_all_issues([stored.get(repo.casefold(), repo)])
+                matched.extend(issue for issue in issues if matches(issue, target_owner))
         if include_comments:
             return matched
         out: list[dict[str, Any]] = []

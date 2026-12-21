@@ -487,7 +487,11 @@ class TestMultiRepoForgeDelegation(unittest.TestCase):
         self.assertEqual(router.get_issue(f"{main_repo}#1")["adapter"], "gh-main")
         exercised.add("get_issue")
 
-        listed = router.list_loop_issues([main_repo, sub_repo], "alice", include_ended=True, include_comments=False)
+        listed = router.list_loop_issues([main_repo, sub_repo.upper(), unowned_repo.upper()], "alice", include_ended=True, include_comments=False)
+        self.assertEqual(gl_sub.calls[-1][1], ([sub_repo], "bob"))
+        self.assertFalse(any(call[0] == "list_loop_issues" for call in gl_unowned.calls))
+        with self.assertRaises(ForgeAuthError):
+            router.add_comment(f"{unowned_repo.upper()}#1", "blocked")
         exercised.add("list_loop_issues")
         self.assertEqual([(item["adapter"], item["repo"]) for item in listed], [("gh-main", main_repo), ("gl-sub", sub_repo)])
 
