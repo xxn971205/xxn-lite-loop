@@ -401,7 +401,7 @@ class TestConflictRepair(unittest.TestCase):
         self.assertEqual(brief["repos"], [repo])
         return brief
 
-    def land_fix(self, repo, brief):
+    def land_fix(self, repo, brief, *, add_four_before_merge=False):
         h = self.h
         fq = brief["fq_key"]
         ua = brief["key"].removeprefix("brief:")
@@ -426,6 +426,8 @@ class TestConflictRepair(unittest.TestCase):
         project["ancestry"][pr["head"]] = [old_tip, project["default_branch_head"]]
         h.forge.save()
         h.submit_receipt(fq, _receipt_fix_md({pid: "修好" for pid in brief["problems"]}), real_cwd=wt, prepare_pr=False)
+        if add_four_before_merge:
+            self.change_route()
         confirm = self.one("记确认（自动通过）")
         h.execute_action(confirm)
         merge = self.one("合进基线")
@@ -529,24 +531,97 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5")
         self.finish()
 
+    def change_route(self, version=2, stages=("4", "5"), *, refs=None):
+        plan = _plan_md(version, [("3.1", "交付"), *((uid, "阶段" + uid) for uid in stages)],
+                        gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},
+                        confirm={"确认开工": "关"}, retro=False)
+        if "5" not in stages:
+            plan = plan.replace("retro: false", "retro: false\nmainline_merge: true")
+        self.h.record("plan", self.ref, plan, refs=refs, cwd_role=ROLE_PARTNER)
+
     def replan_conflict(self, *, unrelated_first=False):
         h = self.h
         ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
         h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
         self.assertEqual(h.next(self.ref)["waiting"][0]["on"], "搭档")
 
-        def plan(version):
-            return _plan_md(version, [("3.1", "交付"), ("4", "验证"), ("5", "上线准备")],
-                            gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},
-                            confirm={"确认开工": "关"}, retro=False)
-
         if unrelated_first:
-            h.record("plan", self.ref, plan(2), cwd_role=ROLE_PARTNER)
+            self.change_route()
             out = h.next(self.ref)
             self.assertFalse(out["actions"])
             self.assertEqual(out["waiting"][0]["on"], "搭档")
-        h.record("plan", self.ref, plan(3 if unrelated_first else 2), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.change_route(3 if unrelated_first else 2, refs=[ask])
         self.assertIn(ask, fold_issue(h.issue_data(self.ref), HARNESS_OWNER).plan["refs"])
+
+    def test_te2_replan_wait_survives_unrelated_route(self):
+        for source, stages in (("5", ("4",)), ("5", ("3.2", "4", "5")), ("4", ("5",)), ("5", ())):
+            with self.subTest(source=source, stages=stages):
+                h = self.prepare(source)
+                self.stage(source, stuck=source == "5")
+                self.conflict()
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.change_route(stages=stages)
+                out = h.next(self.ref)
+                self.assertFalse(out["actions"], out)
+                self.assertEqual(out["waiting"][0]["on"], "搭档")
+                h.check_final()
+
+    def test_te2_replan_new_wait_precedes_earlier_restart(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        self.replan_conflict()
+        self.stage("4")
+        self.conflict()
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.conflict(merge_state="clean", conflict=False)
+        self.change_route(3, ("5",))
+        out = h.next(self.ref)
+        self.assertFalse(out["actions"], out)
+        self.assertEqual(out["waiting"][0]["on"], "搭档")
+        self.change_route(4, ("5",), refs=[ask])
+        self.stage("5", 2)
+        self.finish()
+
+    def test_te2_replan_add_four_during_repair(self):
+        for before_merge in (False, True):
+            with self.subTest(before_merge=before_merge):
+                h = self.prepare("5")
+                self.stage("5", stuck=True)
+                if before_merge:
+                    brief = self.confirm_repair(REPO, "5", "5")
+                else:
+                    ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                    h.record("confirm", self.ref, _confirm_md(choice="转入3.修解冲突"), refs=[ask], cwd_role=ROLE_PARTNER)
+                    self.change_route()
+                    action = self.one("开会话")
+                    self.assertEqual(action["unit"], "3.修-B1")
+                    brief = h.execute_action(action)
+                self.land_fix(REPO, brief, add_four_before_merge=before_merge)
+                self.stage("4")
+                self.stage("5", 2)
+                self.finish()
+
+    def test_te2_replan_close_survives_clean_probe(self):
+        for source in ("4", "5"):
+            with self.subTest(source=source):
+                h = self.prepare(source)
+                if source == "4":
+                    self.stage("4")
+                    self.conflict()
+                    self.replan_conflict()
+                else:
+                    brief = h.execute_action(self.one("开会话"))
+                    self.conflict()
+                    h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice="收尾（暂停）"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.conflict(merge_state="clean", conflict=False)
+                action = self.one("记收尾")
+                self.assertEqual(action["result"], "暂停")
+                h.execute_action(action)
+                h.check_final()
 
     def test_te2_replan_adds_four(self):
         for conflict, unrelated_first in ((False, False), (True, False), (False, True)):
