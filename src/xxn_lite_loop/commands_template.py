@@ -12,6 +12,7 @@ from typing import Any
 
 from .design_convert import (
     convert_existing_design_doc,
+    expected_repos_for_issue,
     prepare_design_submission,
     split_oversized_design_doc,
     validate_converted_design,
@@ -30,14 +31,16 @@ from .messages import (
     infer_receipt_unit_from_context,
     load_template,
     parse_brief_unit_and_attempt,
+    preflight_receipt_input,
     validate_bell_message,
     validate_brief_text,
     validate_confirm_input,
+    validate_offline_receipt,
     validate_plan_input,
-    validate_receipt_markdown,
     validate_retro_input,
     validate_ruling_markdown,
 )
+from .remote_path_guard import assert_rendered_records_no_local_path_leaks
 from .schema import parse_markdown_frontmatter
 from .session_context import format_worktree_refusal, resolve_session_context
 
@@ -232,6 +235,99 @@ def _follow_errors(text: str, args: argparse.Namespace) -> list[str]:
     )["errors"]
 
 
+def _receipt_context(args: argparse.Namespace) -> tuple[dict[str, Any] | None, Any, str]:
+    from .action_recheck import hydrate_and_fold_issue
+    from .claim_store import find_brief_snapshot
+    from .forge import parse_fq_key
+    from .forge_factory import build_cli_runtime
+    from .store import FakeForge
+
+    unavailable = (None, None, "无简报上下文，未验 done_when 和 fixes 清单")
+    raw = (args.brief or "").strip()
+    parsed = parse_brief_unit_and_attempt(raw)
+    if not parsed or (args.unit and args.unit.strip() != parsed[0]) or raw.startswith("brief:"):
+        return unavailable
+    try:
+        ref, key = parse_fq_key(raw)
+    except ValueError:
+        return unavailable
+
+    def from_issue(forge: Any, source: str, owner: str | None = None):
+        issue = forge.get_issue(ref)
+        _, folded = hydrate_and_fold_issue(forge, issue, owner or issue.get("assignee"))
+        brief = folded.by_key.get(key)
+        if brief and brief.get("kind") == "brief":
+            return brief, folded, source
+        return None
+
+    if args._store_explicit:
+        try:
+            found = from_issue(FakeForge(args.store, read_only=True), "--store")
+            if found:
+                return found
+        except (OSError, ValueError, KeyError, RuntimeError):
+            pass
+
+    if snapshot := find_brief_snapshot(ref, key):
+        return snapshot, None, "本地认领 brief_snapshot"
+
+    if not args._store_explicit:
+        try:
+            runtime = build_cli_runtime(args, fake_forge_cls=lambda path: FakeForge(path, read_only=True))
+            return from_issue(runtime.forge, "只读 Forge", runtime.config["owner"]) or unavailable
+        except (OSError, ValueError, KeyError, RuntimeError):
+            pass
+    return unavailable
+
+
+def _validate_receipt_file(text: str, args: argparse.Namespace, meta: dict[str, Any]) -> list[str]:
+    brief, folded, source = _receipt_context(args)
+    meta["note"] = (
+        f"{source}。检查 blocking_items 和轮次限域。review_limit、沿用原分支返工和迟到判定以在线 loop receipt 为准"
+    )
+    try:
+        fields, _ = parse_markdown_frontmatter(text)
+    except ValidationError:
+        fields = {}
+    unit, attempt, _, _ = infer_receipt_unit_from_context(
+        fields, brief_rec=brief, unit_id=args.unit, brief_key=args.brief,
+    )
+    if unit:
+        meta["unit"] = unit
+    if unit in ("1", "2"):
+        meta["note"] += "。附设计时优先用 loop receipt --design-file <设计文件>，避免 YAML 多行缩进错误"
+    try:
+        parsed = preflight_receipt_input(
+            text, brief_rec=brief, unit_id=args.unit, brief_key=args.brief, file_path=args.file,
+            design_file=args.design_file, max_chars=args.max_chars, detail_link=args.detail_link,
+        )
+        if parsed.design_content is not None:
+            prep = prepare_design_submission(
+                parsed.design_content, prev_design=folded.design if folded else None,
+                expected_repos=expected_repos_for_issue(folded, folded.issue) if folded else None,
+                max_chars=args.max_chars, detail_link=args.detail_link,
+                companion_out=args.companion_out, cwd=os.getcwd(),
+            )
+            if prep.oversized_split:
+                assert_rendered_records_no_local_path_leaks([], design_content=prep.content, context="回执")
+                if args.companion_out:
+                    path = Path(args.companion_out)
+                    if path.is_dir():
+                        raise ValidationError(f"伴随文档输出路径指向已有目录，无法写入：{path}")
+                    if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+                        raise ValidationError(f"伴随文档输出路径的父路径不是目录：{path}")
+        prior = folded.unit_attempts.get(unit, {}).get(attempt) if folded else None
+        validate_offline_receipt(
+            parsed, brief_rec=brief,
+            pending_problems=[{"pid": pid, "triage": p.triage, "state": p.state}
+                              for pid, p in folded.problems.items()] if folded else None,
+            latest_review=prior.reviews[-1] if prior and prior.reviews else None,
+        )
+    except (ValidationError, OSError) as exc:
+        return str(exc).splitlines()
+    return []
+
+
 def cmd_template(args: argparse.Namespace) -> int:
     """Offline zero-config template resolver & validator (`loop template <name>`)."""
     name = args.name
@@ -261,31 +357,7 @@ def cmd_template(args: argparse.Namespace) -> int:
                     )
                 )
             elif name == "receipt":
-                raw_unit_arg = getattr(args, "unit", None)
-                raw_brief_arg = getattr(args, "brief", None)
-                try:
-                    rcpt_meta, _ = parse_markdown_frontmatter(text)
-                except ValidationError:
-                    rcpt_meta = {}
-                inferred_unit, _, _, _ = infer_receipt_unit_from_context(
-                    rcpt_meta, unit_id=raw_unit_arg, brief_key=raw_brief_arg
-                )
-                if inferred_unit:
-                    meta["unit"] = inferred_unit
-                meta["note"] = (
-                    "离线无台账单文件静态预检（含 blocking_items 3 要素与 round>=2 限域校验）；"
-                    "远端路线 review_limit、沿用原分支返工（attempt>=2）限域锁与迟到判定以在线 loop receipt 校验为准"
-                )
-                if meta.get("unit") in {"1", "2"}:
-                    meta["note"] += "。附设计时优先用 loop receipt --design-file <设计文件>，避免 YAML 多行缩进错误"
-                errors.extend(
-                    validate_receipt_markdown(
-                        text,
-                        unit_id=raw_unit_arg,
-                        brief_key=raw_brief_arg,
-                        cwd=os.getcwd(), file_path=file_arg,
-                    )
-                )
+                errors.extend(_validate_receipt_file(text, args, meta))
             elif name == "ruling":
                 ruling_unit = getattr(args, "unit", None)
                 if not ruling_unit and getattr(args, "brief", None):

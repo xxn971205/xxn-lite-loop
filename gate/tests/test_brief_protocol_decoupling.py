@@ -543,9 +543,7 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         referenced: set[str] = set()
         for fname in EXPECTED_METHOD_FILES:
             text = (METHODS_REPO_DIR / fname).read_text(encoding="utf-8")
-            nlines = len(text.splitlines())
-            if fname != "follow.md":
-                self.assertLessEqual(nlines, 45)
+            self.assertLessEqual(len(text.splitlines()), 45, fname)
             self.assertEqual(check_no_host_or_model_binding(text, label=fname), [])
             referenced.update(extract_method_skill_refs(text))
         self.assertEqual(referenced, set(ALL_BUNDLED_SKILLS))
@@ -767,6 +765,9 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         self.assertEqual(check_no_host_or_model_binding(brief_tpl, label="templates/brief.md"), [])
 
         planning_md = (METHODS_REPO_DIR / "planning.md").read_text(encoding="utf-8")
+        hard = planning_md.partition("## 默认内环实践")[0]
+        self.assertRegex(hard, r"首轮目录检索.*精读第 4 个源码文件前.*并行扇出只读取证")
+        self.assertRegex(hard, r"阶段 2 回执首段.*调查域拆分清单.*单域免扇出依据")
         self.assertLessEqual(len(planning_md.splitlines()), 45)
         self.assertIn("review_limit", planning_md)
         self.assertIn("按需单次", planning_md)

@@ -341,6 +341,8 @@ class FoldedProblem:
     state: str
     baseline: str
     repro: str = ""
+    smoke_repro: str = ""
+    repo: str = ""
     last_marked_todo_idx: int = -1
     last_marked_todo_order: tuple[int, int] = (-1, 0)
     last_triage_change_idx: int = -1

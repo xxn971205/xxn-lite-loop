@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from dataclasses import replace
+from typing import Any, NamedTuple
 
 from ..forge import HostSessionSnapshot
+from ..paths import encode_repo_path
 from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit
 from .policies import (
+    _attempt_done_order,
     _completion_basis_info,
+    _conflict_replans,
+    _consecutive_lost_streak,
+    review_limit_exceeded,
     _has_fix_batch_done_after,
     _host_running_briefs_for_issue,
+    _prefix_cutoff,
     _stage4_has_problems_ready,
     design_reconfirm_needed,
     is_attempt_invalidated_by_design,
@@ -27,6 +34,9 @@ from .state import (
     FoldedIssue,
     UnitAttempt,
     _ruling_unit_parent,
+    _valid_patrols_for_attempt,
+    _pending_ruling_unit_for_parent,
+    _latest_ruling_for_parent,
     all_unstopped_briefs,
     collect_merge_evidence_errors,
     is_mainline_unit,
@@ -246,6 +256,106 @@ def issue_lifecycle(folded: FoldedIssue) -> str:
     return "在跑"
 
 
+class MainlineConflict(NamedTuple):
+    stage: str
+    source: UnitAttempt
+    repo: str
+    ask_key: str
+
+
+def pending_conflict_choice(folded: FoldedIssue) -> dict[str, Any] | None:
+    for key, ask in reversed(folded.asks.items()):
+        if ask.get("stage") not in ("4", "5") or ask.get("topic") != "主干合并冲突" or not ask.get("repo"):
+            continue
+        answer = folded.confirms_by_ask.get(key)
+        if not answer:
+            continue
+        choice = answer.get("choice")
+        if choice in CLOSE_CHOICES or (choice == "改计划" and not folded.plan_referencing_ask(key)):
+            return ask
+    return None
+
+
+def pending_conflict_repair(folded: FoldedIssue) -> bool:
+    pending = {p.pid for p in folded.pending_problems()}
+    if not pending:
+        return False
+    conflicts: dict[str, tuple[int, int]] = {}
+    for rec in folded.records[folded.cutoff_for("4") + 1:]:
+        if rec["kind"] != "problem" or rec["pid"] not in pending:
+            continue
+        pid = rec["pid"]
+        if rec["by"] == "阶段":
+            conflicts.pop(pid, None)
+        elif any(
+            folded.asks.get(key, {}).get("topic") == "主干合并冲突"
+            and folded.confirms_by_ask.get(key, {}).get("choice") == "转入3.修解冲突"
+            for key in rec.get("refs") or []
+        ):
+            conflicts[pid] = folded.record_order(rec["key"])
+
+    for uid in folded.unit_attempts:
+        if not conflicts:
+            break
+        if not is_fix_batch_unit(uid):
+            continue
+        fix = folded.effective_latest_attempt(uid)
+        if not fix or not fix.receipt:
+            continue
+        done = _attempt_done_order(folded, uid, fix)
+        if done is None:
+            continue
+        for pid, result in (fix.receipt.get("fixes") or {}).items():
+            if result == "修好" and pid in conflicts and done > conflicts[pid]:
+                del conflicts[pid]
+    return bool(conflicts)
+
+
+def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
+    if not requires_mainline_landing(folded) or folded.pending_problems():
+        return None
+    stages = {s["id"] for s in folded.plan["stages"]}
+    if "4" in stages and not is_unit_done(folded, "4"):
+        return None
+    att4 = folded.effective_latest_attempt("4") if "4" in stages else None
+    att5 = folded.effective_latest_attempt("5") if "5" in stages else None
+    stage, att = ("5", att5) if att5 and (not att4 or att5.first_idx > att4.first_idx) else ("4", att4)
+    if not att or not att.receipt or att.late_delivery or not att.stopped:
+        return None
+    rec = att.receipt
+    if (rec.get("reason") in {"争议", "失败"} or review_limit_exceeded(folded.plan, att)
+            or _pending_ruling_unit_for_parent(folded, stage, att.attempt)
+            or _latest_ruling_for_parent(folded, stage, att.attempt)
+            or _consecutive_lost_streak(folded, stage) >= 2
+            or sum(p["finding"] in {"偏离", "轮数过多"} for p in _valid_patrols_for_attempt(stage, att)) >= 2
+            or _has_fix_batch_done_after(folded, folded.record_order(rec["key"]))):
+        return None
+    if stage == "5" and rec.get("status") != "卡住" and not _completion_basis_info(folded, stage, att):
+        return None
+    replans = _conflict_replans(folded, att)
+    targets = folded.issue.get("mainline_targets") or {}
+    probes = folded.issue.get("mainline_merge_probe") or {}
+    conflicts = {repo for repo, probe in probes.items()
+                 if probe.get("merge_state") == "conflict" and repo in targets}
+    if rec.get("mainline_conflict") is True:
+        repo = rec.get("conflict_repo")
+        if not repo and not conflicts and not replans:
+            repo = next(iter(targets)) if len(targets) == 1 else folded.issue["repo"]
+        if repo in targets and not any(att.asks[key]["repo"] == repo for key in replans):
+            conflicts.add(repo)
+    if not conflicts:
+        return None
+    repo = min(conflicts)
+    tip = targets[repo]["head"]
+    route = f"{stage}#{att.attempt}"
+    target = f"{encode_repo_path(repo)}:{tip[:8]}"
+    key = f"ask:主干合并冲突:{route}:{target}"
+    for previous, plan in replans.items():
+        if previous == key:
+            key = f"ask:主干合并冲突:{route}:p{plan['version']}:{target}"
+    return MainlineConflict(stage, att, repo, key)
+
+
 def _stage4_needs_fix_or_retest(folded: FoldedIssue, att: UnitAttempt | None) -> bool:
     """R5-R4 & R5-R9: Return True if stage 4 needs fix-batch dispatch or retest (either 4 reported 有问题
     and any 待确认 ask is answered, or user acceptance added pending problems / a fix batch completed
@@ -295,6 +405,34 @@ def _is_obsolete_ruling_unit(folded: FoldedIssue, ru_id: str) -> bool:
             return True
         if "4" not in plan_stage_ids and not folded.pending_problems():
             return True
+    return False
+
+
+def _fix_prerequisites_changed(folded: FoldedIssue, brief_idx: int) -> bool:
+    stages = [st["id"] for st in (folded.plan or {}).get("stages", [])]
+    for anchor in ("4", "5"):
+        if anchor in stages:
+            stages = stages[:stages.index(anchor)]
+            break
+    pending = {uid for uid in stages if not is_unit_done(folded, uid)}
+    if not pending:
+        return False
+
+    plan = folded.plan_effective_up_to(brief_idx)
+    if not plan or pending.difference(st["id"] for st in plan["stages"]):
+        return True
+
+    opening = replace(
+        folded, plan=plan, records=folded.records[:brief_idx + 1],
+        redo_cutoff={uid: _prefix_cutoff(folded, uid, brief_idx) for uid in folded.redo_cutoff},
+    )
+    brief_order = folded.record_order(folded.records[brief_idx]["key"])
+    for uid in pending:
+        previous = next((a for a in reversed(opening.effective_attempts(uid)) if a.first_idx <= brief_idx), None)
+        if previous is not None:
+            done = _attempt_done_order(opening, uid, previous)
+            if done is not None and done <= brief_order:
+                return True
     return False
 
 
@@ -350,11 +488,10 @@ def _non_current_running_stop_reason(
                 [folded.design["key"]],
             )
 
-    plan_stage_ids = {st["id"] for st in (folded.plan.get("stages") or [])} if folded.plan else set()
-    cur_st = current_stage_obj(folded)
-    cur_st_id = cur_st["id"] if cur_st is not None else None
-
     if is_stage_unit(unit_id):
+        plan_stage_ids = {st["id"] for st in (folded.plan.get("stages") or [])} if folded.plan else set()
+        cur_st = current_stage_obj(folded)
+        cur_st_id = cur_st["id"] if cur_st is not None else None
         p_refs = [folded.plan["key"]] if folded.plan else []
         if unit_id not in plan_stage_ids:
             return f"dropped:{folded.plan['key'] if folded.plan else 'plan'}", "该阶段已从有效路线删掉，结束旧会话", p_refs
@@ -365,7 +502,7 @@ def _non_current_running_stop_reason(
         return None
 
     if is_fix_batch_unit(unit_id):
-        if is_unit_done(folded, unit_id) or ("4" in plan_stage_ids and cur_st_id != "4"):
+        if is_unit_done(folded, unit_id) or _fix_prerequisites_changed(folded, b_idx):
             return f"noncurrent-fix:{unit_id}", "修复批次不再是当前单元，结束旧会话", []
         return None
 

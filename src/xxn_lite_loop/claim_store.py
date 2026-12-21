@@ -12,7 +12,7 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .claim_marker import MARKER_FILENAME, parse_claim_marker_file
+from .claim_marker import MARKER_FILENAME, inspect_linked_worktree, parse_claim_marker_file
 from .design_validate import ValidationError
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
 from .forge import now_iso
@@ -34,6 +34,7 @@ __all__ = [
     "claims_dir",
     "compute_claim_high_water_seq",
     "find_claim_indices_for_brief",
+    "find_brief_snapshot",
     "find_claim_indices_for_issue",
     "find_local_light_claims_for_issue_and_dir",
     "format_eperm_guidance",
@@ -223,11 +224,16 @@ def is_claim_logged_in_entries(
     return False
 
 
+def _brief_snapshot(brief: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: brief.get(k) for k in ("key", "stage", "attempt", "done_when", "problems")}
+
+
 def build_claim_marker_payload(
     *,
     issue_ref: str,
     local_claim_id: str,
     local_brief_key: str,
+    brief: Mapping[str, Any] | None = None,
     unit_id: str,
     attempt: int,
     seq: int,
@@ -252,6 +258,8 @@ def build_claim_marker_payload(
     }
     if parent_claim is not None:
         payload["parent_claim"] = parent_claim
+    if brief is not None:
+        payload["brief_snapshot"] = _brief_snapshot(brief)
     return payload
 
 
@@ -260,6 +268,7 @@ def build_claim_index_payload(
     issue_ref: str,
     local_claim_id: str,
     local_brief_key: str,
+    brief: Mapping[str, Any] | None = None,
     unit_id: str,
     attempt: int,
     seq: int,
@@ -299,6 +308,8 @@ def build_claim_index_payload(
         "claimed_at": claimed_at or now_iso(),
         "released_at": released_at,
     }
+    if brief is not None:
+        payload["brief_snapshot"] = _brief_snapshot(brief)
     return payload
 
 
@@ -381,6 +392,26 @@ def find_claim_indices_for_brief(
             found.append((p, data))
     found.sort(key=lambda item: int(item[1].get("seq") or 0))
     return found
+
+
+def find_brief_snapshot(issue_ref: str, key: str) -> dict[str, Any] | None:
+    def snapshot(claim: dict[str, Any]) -> dict[str, Any] | None:
+        brief = claim.get("brief_snapshot")
+        if not claim.get("released_at") and isinstance(brief, dict) and brief.get("key") == key:
+            if f"brief:{brief.get('stage')}#{brief.get('attempt')}" == key:
+                return brief
+        return None
+
+    for _, claim in reversed(find_claim_indices_for_brief(issue_ref, key)):
+        if brief := snapshot(claim):
+            return brief
+    marker = inspect_linked_worktree(os.getcwd()).marker
+    if marker and marker.issue_ref == issue_ref and marker.brief_key == key:
+        try:
+            return snapshot(json.loads(Path(marker.marker_path).read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            return None
+    return None
 
 
 def is_claim_marker_owned_by(

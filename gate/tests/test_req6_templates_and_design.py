@@ -1036,6 +1036,21 @@ class TestCompanionOutputFailures(unittest.TestCase):
         ]
         return issue_ref, workdir, argv
 
+    def test_validate_split_does_not_write(self):
+        _, wd, args = self._start_receipt("离线预检")
+        out = wd / "new" / "detail.md"
+        argv = ["template", "receipt", "--validate", *args[1:], "--companion-out"]
+        rc, result, err = self._run_cli([*argv, str(out)], cwd=wd)
+        self.assertEqual(rc, 0, (result, err))
+        self.assertFalse(out.parent.exists())
+        self.assertEqual(self._run_cli([*argv, str(wd)], cwd=wd)[0], 1)
+        self.design_file.write_text("触发 /tmp/private spawn_agent", encoding="utf-8")
+        for prefix in (["template", "receipt", "--validate"], ["receipt"]):
+            rc, result, err = self._run_cli([*prefix, *args[1:]], cwd=wd)
+            self.assertEqual(rc, 1)
+            self.assertIn("远端零写入", result + err)
+            self.assertIn("宿主", result + err)
+
     def test_resume_checks_companion_path_before_updating_body_after_logged_design(self) -> None:
         issue_ref, workdir, argv = self._start_receipt("design:v2")
         forge = FakeForge(self.harness.store)
