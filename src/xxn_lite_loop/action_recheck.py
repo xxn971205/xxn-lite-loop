@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Iterable
 
+from .config_schema import _unique_config_repos, resolve_issue_owner, resolve_repo_owner
 from .engine import (
     FoldedIssue,
     evaluate_issue,
@@ -199,6 +200,10 @@ def query_host_sessions_for_eval(host_store: Any) -> dict[str, Any] | None:
     return snap.sessions if snap is not None else None
 
 
+def _bound_owner_forge(forge: Any) -> Any | None:
+    return None if getattr(forge, "_repo_targets", None) == {} else forge
+
+
 def _issue_ref_of(issue: dict[str, Any]) -> str:
     return str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
 
@@ -249,7 +254,6 @@ def collect_eval_inputs_with_faults(
     quota_only: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None, set[str]]:
     """Read-only collection of hydrated issues, trusted in-flight info, H6 host sessions, and faulted repos."""
-    owner = config["owner"]
     hstore = host_store if host_store is not None else forge
     wl_store = resolve_write_log_store(write_log, forge=forge)
     wl_entries = (
@@ -257,14 +261,25 @@ def collect_eval_inputs_with_faults(
         if write_log_entries is not None
         else load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=ignore_corrupt_log)
     )
+    owner_forge = _bound_owner_forge(forge)
     has_session_limit = has_any_session_limit(config)
     concurrent = not getattr(forge, "self_hydrated_prs", False)
 
-    issue_pairs: list[tuple[dict[str, Any], set[int], set[int]]] = []
+    issue_pairs: list[tuple[dict[str, Any], str, set[int], set[int]]] = []
     incomplete_repos: set[str] = set()
 
-    def _hydrate_one(raw_iss: dict[str, Any]) -> tuple[dict[str, Any], set[int], set[int]]:
-        return _hydrate_issue_pair(
+    def _hydrate_one(
+        raw_iss: dict[str, Any], *, explicit: bool = False,
+    ) -> tuple[dict[str, Any], str, set[int], set[int]] | None:
+        owner = resolve_issue_owner(config, raw_iss, forge=owner_forge)
+        if not owner:
+            return None
+        if explicit:
+            if not _is_target_issue_eligible(raw_iss, owner, allow_ended_explicit=allow_ended_explicit):
+                return None
+            if prefetched_issue is not None:
+                return raw_iss, owner, prefetched_issue[1], _untrusted_void_cids_if_logged(raw_iss, owner, wl_entries)
+        hydrated, duplicates, untrusted = _hydrate_issue_pair(
             forge,
             raw_iss,
             owner,
@@ -273,25 +288,20 @@ def collect_eval_inputs_with_faults(
             ignore_corrupt_log=ignore_corrupt_log,
             readonly_skip_merged_prs=readonly_skip_merged_prs,
         )
+        return hydrated, owner, duplicates, untrusted
 
-    def _append_target_issue(raw_iss: dict[str, Any] | None = None) -> None:
-        if prefetched_issue is not None:
-            iss_pref, dup_pref = prefetched_issue
-            if _is_target_issue_eligible(iss_pref, owner, allow_ended_explicit=allow_ended_explicit):
-                untrusted_pref = _untrusted_void_cids_if_logged(iss_pref, owner, wl_entries)
-                issue_pairs.append((iss_pref, dup_pref, untrusted_pref))
-            return
-        if raw_iss is None:
-            assert issue_ref is not None
-            raw_iss = forge.get_issue(issue_ref)
-        if _is_target_issue_eligible(raw_iss, owner, allow_ended_explicit=allow_ended_explicit):
-            issue_pairs.append(_hydrate_one(raw_iss))
+    def _append_target_issue() -> None:
+        assert issue_ref is not None
+        raw = prefetched_issue[0] if prefetched_issue is not None else forge.get_issue(issue_ref)
+        pair = _hydrate_one(raw, explicit=True)
+        if pair is not None:
+            issue_pairs.append(pair)
 
     if issue_ref and not has_session_limit:
         _append_target_issue()
     elif has_session_limit and (issue_ref or target_repos):
         canon_target = canonicalize_issue_ref(issue_ref) if issue_ref else None
-        repos = list(dict.fromkeys(config.get("repos", [])))
+        repos = _unique_config_repos(config)
         targets = {r.strip().casefold() for r in target_repos}
         if quota_only and not issue_ref:
             repos = [r for r in repos if r.strip().casefold() not in targets]
@@ -299,6 +309,9 @@ def collect_eval_inputs_with_faults(
         def _list_repo(repo_slug: str) -> tuple[bool, Any]:
             selected = not issue_ref and repo_slug.strip().casefold() in targets
             try:
+                owner = resolve_repo_owner(config, repo_slug, forge=owner_forge)
+                if not owner:
+                    return True, []
                 ended = include_ended and selected
                 return True, list(forge.list_loop_issues([repo_slug], owner, include_ended=ended))
             except ForgeError:
@@ -322,59 +335,42 @@ def collect_eval_inputs_with_faults(
                     target_seen = True
                 listed_items.append((str(repo), raw_i, is_target))
 
-        remote_indices: list[int] = []
-        remote_tasks: list[tuple[str, dict[str, Any], bool]] = []
-        for idx, (repo, raw_i, is_target) in enumerate(listed_items):
-            if is_target:
-                if prefetched_issue is not None:
-                    continue
-                if issue_ref and not _is_target_issue_eligible(raw_i, owner, allow_ended_explicit=allow_ended_explicit):
-                    continue
-            remote_indices.append(idx)
-            remote_tasks.append((repo, raw_i, is_target))
-
         def _hydrate_listed_item(task: tuple[str, dict[str, Any], bool]) -> tuple[str, Any]:
             repo_slug, raw_i, is_target = task
             if is_target:
-                return "ok", _hydrate_one(raw_i)
+                if issue_ref and prefetched_issue is not None:
+                    raw_i = prefetched_issue[0]
+                return "ok", _hydrate_one(raw_i, explicit=bool(issue_ref))
             try:
                 return "ok", _hydrate_one(raw_i)
             except (ForgeError, ValidationError):
                 return "fault", str(raw_i.get("repo") or repo_slug)
 
-        remote_results = run_readonly_bounded(remote_tasks, _hydrate_listed_item, enabled=concurrent)
-        result_by_idx = {idx: res for idx, res in zip(remote_indices, remote_results)}
-
-        for idx, (_, raw_i, is_target) in enumerate(listed_items):
-            if is_target and prefetched_issue is not None:
-                _append_target_issue(raw_i)
-                continue
-            outcome = result_by_idx.get(idx)
-            if outcome is None:
-                continue
-            kind, value = outcome
-            if kind == "ok":
-                issue_pairs.append(value)
-            else:
+        for kind, value in run_readonly_bounded(listed_items, _hydrate_listed_item, enabled=concurrent):
+            if kind == "fault":
                 incomplete_repos.add(str(value))
+            elif value is not None:
+                issue_pairs.append(value)
         if issue_ref and not target_seen and not quota_only:
             _append_target_issue()
     else:
         raw_issues = list(
             forge.list_loop_issues(
-                list(target_repos) or config.get("repos", []),
-                owner,
+                list(target_repos) or _unique_config_repos(config),
+                config["owner"],
                 include_ended=include_ended,
             )
         )
-        issue_pairs.extend(run_readonly_bounded(raw_issues, _hydrate_one, enabled=concurrent))
+        pairs = run_readonly_bounded(raw_issues, _hydrate_one, enabled=concurrent)
+        issue_pairs.extend(pair for pair in pairs if pair is not None)
 
-    issues = [i for i, _, _ in issue_pairs]
+    issues = [i for i, _, _, _ in issue_pairs]
     inflight_by_issue: dict[str, dict[str, Any]] = {}
-    for iss_item, dup_item, untrusted_voids in issue_pairs:
+    for iss_item, owner, dup_item, untrusted_voids in issue_pairs:
         ref_item = _issue_ref_of(iss_item)
         wl_inflight = derive_write_log_inflight(iss_item, owner, wl_entries)
         inflight_by_issue[ref_item] = {
+            "owner": owner,
             "exclude_cids": wl_inflight.partial_cids | set(dup_item) | untrusted_voids,
             "inflight_briefs": set(),
             "tampered_cids": set(),
@@ -505,7 +501,7 @@ def _resolve_fq_record(
     iss = pre_issue if pre_issue is not None else forge.get_issue(issue_ref)
     folded = fold_issue_for_command(
         iss,
-        config["owner"],
+        resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge), require_configured=True),
         write_log=write_log,
         forge=forge,
         write_log_entries=write_log_entries,
@@ -590,7 +586,6 @@ def _recheck_action(
     if hstore is not forge and hasattr(hstore, "refresh"):
         hstore.refresh()
 
-    owner = config["owner"]
     issue_ref = _resolve_action_or_issue_ref(action_key, issue_hint)
 
     wl_store = resolve_write_log_store(write_log, forge=forge)
@@ -598,6 +593,7 @@ def _recheck_action(
     # Read write-log once at recheck boundary (fail-closed on interior corruption) so PR hydration,
     # inflight evaluation, and command fold share one consistent duplicate-exclusion snapshot.
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+    owner = resolve_issue_owner(config, issue_ref, forge=_bound_owner_forge(forge), require_configured=True)
     raw_issue = forge.get_issue(issue_ref)
     dup_cids = find_verified_duplicate_cids(raw_issue, owner, wl_entries)
     untrusted_voids = _untrusted_void_cids_if_logged(raw_issue, owner, wl_entries)
@@ -727,9 +723,9 @@ def recheck_close_all_steps_state(
     hstore = host_store if host_store is not None else forge
     if hstore is not forge and hasattr(hstore, "refresh"):
         hstore.refresh()
-    owner = config["owner"]
     wl_store = resolve_write_log_store(write_log, forge=forge)
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+    owner = resolve_issue_owner(config, issue_ref, forge=_bound_owner_forge(forge), require_configured=True)
     raw_issue = forge.get_issue(issue_ref)
     hydrated_issue, folded = hydrate_and_fold_issue(
         forge,

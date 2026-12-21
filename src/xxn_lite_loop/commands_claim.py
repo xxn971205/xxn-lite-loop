@@ -53,6 +53,7 @@ from .write_ops import (
     hydrate_and_fold_issue,
     raise_stage_b_author_mismatch_error,
     require_issue_has_intake,
+    require_issue_owner,
     require_issue_not_takeover_pending,
 )
 
@@ -375,7 +376,7 @@ def _handle_release(
         lock_cm = _acquire_issue_lock_with_eperm(issue_ref, write_log=wl_store, forge=forge)
         with lock_cm:
             forge.refresh()
-            owner = str(config["owner"])
+            owner = require_issue_owner(config, issue_ref, forge)
             all_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
             raw_issue = forge.get_issue(issue_ref)
             _, folded = hydrate_and_fold_issue(
@@ -500,7 +501,7 @@ def _handle_resume(
         lock_cm = _acquire_issue_lock_with_eperm(issue_ref, write_log=wl_store, forge=forge)
         with lock_cm:
             forge.refresh()
-            owner = str(config["owner"])
+            owner = require_issue_owner(config, issue_ref, forge)
             all_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
             raw_issue = forge.get_issue(issue_ref)
             require_issue_not_takeover_pending(
@@ -782,7 +783,7 @@ def cmd_claim(
         with lock_cm:
             wl_store.verify_writable()
             forge.refresh()
-            owner = str(config["owner"])
+            owner = require_issue_owner(config, issue_ref, forge)
             all_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
             raw_issue = forge.get_issue(issue_ref)
             require_issue_not_takeover_pending(

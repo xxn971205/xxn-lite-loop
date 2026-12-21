@@ -73,6 +73,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_external_first_order": 1.393,
     "test_scaffold_and_boundary": 2.348,
     "test_installer_and_update_check": 1.944,
+    "test_per_repo_owner_e2e": 1.934,
     "test_packaging_and_installers": 1.923,
     "test_pr_hydration_edges_and_contract": 1.781,
     "test_receipt_resume": 1.719,

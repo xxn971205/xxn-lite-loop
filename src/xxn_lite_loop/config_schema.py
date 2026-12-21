@@ -10,7 +10,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
+from urllib.parse import urlparse
 
+from .forge import ForgeAuthError, parse_issue_ref
+from .forge_remote import _infer_forge_from_host
 from .paths import (
     ILLEGAL_FS_SEGMENT_CHARS,
     WINDOWS_RESERVED_NAMES,
@@ -65,6 +68,8 @@ __all__ = [
     "serialize_model_slot_value",
     "validate_asset_rel_paths",
     "normalize_repo_groups",
+    "resolve_repo_owner",
+    "resolve_issue_owner",
     "validate_repos_config_flags",
     "validate_loop_home_layout",
     "validate_preferences_for_doctor",
@@ -565,6 +570,9 @@ def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
         if key in seen:
             raise ValidationError(f"repos_config 中仓库名重复（忽略大小写）：{repo}")
         seen.add(key)
+        owner = entry.get("owner")
+        if owner is not None and (not isinstance(owner, str) or not owner.strip()):
+            raise ValidationError(f"repos_config.{repo}.owner 必须是非空字符串")
         for flag in ("allow_mainline_merge", "allow_no_ci"):
             resolve_repo_bool_flag(entry, flag, repo=repo)
 
@@ -944,16 +952,75 @@ def _lookup_repo_dir_in_config(config: Mapping[str, Any], repo_name: str) -> Pat
 def _unique_config_repos(config: Mapping[str, Any] | None) -> list[str]:
     if not isinstance(config, Mapping):
         return []
-    raw_repos = config.get("repos")
-    if not isinstance(raw_repos, list):
-        return []
-    seen: list[str] = []
-    for r in raw_repos:
-        if isinstance(r, str) and r.strip():
-            name = r.strip()
-            if name not in seen:
-                seen.append(name)
-    return seen
+    listed = config.get("repos")
+    entries = config.get("repos_config")
+    names: dict[str, str] = {}
+    for source in (listed if isinstance(listed, list) else (), entries if isinstance(entries, Mapping) else ()):
+        for name in source:
+            if isinstance(name, str) and name.strip():
+                names.setdefault(name.strip().casefold(), name.strip())
+    return list(names.values())
+
+
+def _normalize_host_key(raw_host: str) -> str:
+    text = raw_host.strip().lower()
+    if "://" in text:
+        parsed = urlparse(text)
+        if parsed.hostname:
+            return parsed.hostname.lower() if parsed.port is None else f"{parsed.hostname.lower()}:{parsed.port}"
+    return text.rstrip("/")
+
+
+def resolve_repo_owner(
+    config: Mapping[str, Any], repo: str, *, forge: Any = None, require_configured: bool = False,
+) -> str | None:
+    """Use the bound target when available. A login is local to one platform and host."""
+    bound = getattr(forge, "repo_owner_for", None)
+    if callable(bound):
+        return bound(repo, require_configured=require_configured)
+
+    entries = {k.strip().casefold(): v for k, v in config.get("repos_config", {}).items()}
+    main_name = next(iter(_unique_config_repos(config)), "")
+    main = entries.get(main_name.casefold(), {})
+    entry = entries.get(repo.strip().casefold(), {})
+    owner = _owner_for_entry(config, main, entry)
+    if not owner and require_configured:
+        raise ForgeAuthError(f"仓库 {repo!r} 未配置预期 owner，拒绝写入（B7）")
+    return owner
+
+
+def _owner_for_entry(
+    config: Mapping[str, Any], main: Mapping[str, Any], entry: Mapping[str, Any],
+) -> str | None:
+    owner = (entry.get("owner") or "").strip()
+    if owner:
+        return owner
+
+    top_host = str(config.get("host") or "").strip()
+    default = str(config.get("forge") or "").strip().lower()
+    if default in ("", "auto", "fake"):
+        main_forge = str(main.get("forge") or "").strip().lower()
+        default = main_forge or _infer_forge_from_host(top_host or main.get("host") or "") or "github"
+
+    def identity(target: Mapping[str, Any]) -> tuple[str, str]:
+        kind = str(target.get("forge") or default).strip().lower()
+        host = target.get("host") or (top_host if kind == default else "") or f"{kind}.com"
+        return kind, _normalize_host_key(str(host))
+
+    if identity(entry) != identity(main):
+        return None
+    return str(main.get("owner") or config.get("owner") or "").strip() or None
+
+
+def resolve_issue_owner(
+    config: Mapping[str, Any], issue_or_ref: Mapping[str, Any] | str, *,
+    forge: Any = None, require_configured: bool = False,
+) -> str | None:
+    if isinstance(issue_or_ref, str):
+        repo, _ = parse_issue_ref(issue_or_ref)
+    else:
+        repo = issue_or_ref.get("repo") or parse_issue_ref(issue_or_ref["ref"])[0]
+    return resolve_repo_owner(config, repo, forge=forge, require_configured=require_configured)
 
 
 def _norm_path(path: Path) -> Path:

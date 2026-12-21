@@ -55,6 +55,7 @@ from .write_ops import (
     format_void_recovery,
     raise_stage_b_author_mismatch_error,
     require_issue_has_intake,
+    require_issue_owner,
     require_issue_not_takeover_pending,
     require_no_residual_receipt_intents,
 )
@@ -279,7 +280,7 @@ def cmd_receipt(
         )
         if brief_rec["kind"] != "brief":
             raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
-        owner, raw_issue = config["owner"], forge.get_issue(issue_ref)
+        owner, raw_issue = require_issue_owner(config, issue_ref, forge), forge.get_issue(issue_ref)
         if legacy_ctx is not None:
             if legacy_ctx.issue_ref and (
                 legacy_ctx.issue_ref.lower() != issue_ref.lower()

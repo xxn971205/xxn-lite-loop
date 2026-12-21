@@ -69,6 +69,7 @@ from .write_ops import (
     raise_stage_b_write_log_error,
     record_entry,
     require_issue_has_intake,
+    require_issue_owner,
     require_issue_not_takeover_pending,
 )
 
@@ -237,10 +238,11 @@ def cmd_record(
         forge.refresh()
         issue_ref = lock_issue_ref
         allow_auto_pref = False
+        owner = require_issue_owner(config, issue_ref, forge)
         pre_issue_gate = forge.get_issue(issue_ref)
         require_issue_not_takeover_pending(
             pre_issue_gate,
-            config["owner"],
+            owner,
             issue_ref=issue_ref,
             write_log=wl_store,
             forge=forge,
@@ -304,7 +306,7 @@ def cmd_record(
             exp_action_rec_key = _expected_record_key_for_action(args.action)
             if exp_action_rec_key is not None:
                 pre_act_folded = fold_issue_for_command(
-                    pre_issue_gate, config["owner"], write_log=wl_store, forge=forge
+                    pre_issue_gate, owner, write_log=wl_store, forge=forge
                 )
                 if exp_action_rec_key in pre_act_folded.by_key:
                     existing_pre_act = pre_act_folded.by_key[exp_action_rec_key]
@@ -335,7 +337,7 @@ def cmd_record(
             if st == "已存在":
                 if isinstance(act, dict) and isinstance(act.get("record"), dict):
                     pre_act_folded_fb = fold_issue_for_command(
-                        pre_issue_gate, config["owner"], write_log=wl_store, forge=forge
+                        pre_issue_gate, owner, write_log=wl_store, forge=forge
                     )
                     _validate_action_existing_confirm(act["record"], pre_act_folded_fb)
                 if as_json:
@@ -425,9 +427,9 @@ def cmd_record(
         # Align `loop record intake` defaults with `loop new` so recovery with the original intake file succeeds
         if caller_role == "搭档" and args.kind == "intake":
             meta.setdefault("key", "intake")
-            meta.setdefault("owner", config["owner"])
+            meta["owner"] = owner
             meta.setdefault("source", "用户")
-            repo_from_ref = issue_ref.rsplit("#", 1)[0] if "#" in issue_ref else (config.get("repos") or [""])[0]
+            repo_from_ref = issue_ref.rsplit("#", 1)[0]
             meta.setdefault("repos", [repo_from_ref])
             meta.setdefault(
                 "brought",
@@ -439,7 +441,7 @@ def cmd_record(
         if caller_role == "搭档" and args.kind == "plan":
             from .config_layers import maybe_apply_plan_preferences
             pre_plan_folded = fold_issue_for_command(
-                pre_issue_gate, config["owner"], write_log=wl_store, forge=forge
+                pre_issue_gate, owner, write_log=wl_store, forge=forge
             )
             inherited_tier = (
                 pre_plan_folded.effective_plan_tier
@@ -462,7 +464,7 @@ def cmd_record(
             hydrated_iss, folded_close = hydrate_and_fold_issue(
                 forge,
                 forge.get_issue(issue_ref),
-                config["owner"],
+                owner,
                 write_log=wl_store,
                 force_mainline_check=True,
             )
@@ -507,10 +509,10 @@ def cmd_record(
         if caller_role == "搭档" and args.kind == "confirm" and ("problems" in meta or repair):
             confirm_had_problems = True
             if repair:
-                _, owner_folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store)
+                _, owner_folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
                 _prepare_conflict_repair(meta, owner_folded)
             else:
-                owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
+                owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), owner, write_log=wl_store, forge=forge)
             raw_probs = meta.pop("problems", None)
             require_issue_has_intake(issue_ref, owner_folded, action_label="记确认")
             target_confirm_key = meta.get("key")
@@ -669,7 +671,7 @@ def cmd_record(
                     if landed_cids:
                         raise_stage_b_partial_remote_error(issue_ref, landed_cids, exc)
                     raise
-            _try_nonfatal_sync(forge, issue_ref, config["owner"])
+            _try_nonfatal_sync(forge, issue_ref, owner)
         else:
             res = record_entry(
                 forge,
@@ -739,10 +741,11 @@ def cmd_reask(
                 f"loop reask 仅适用于入口卡点（ask:入口:<阶段>:p<版本>:r<轮次>）或主干合并确认（ask:合并主分支:...），收到 {old_ask['key']!r}"
             )
 
+        owner = require_issue_owner(config, issue_ref, forge)
         reask_issue = forge.get_issue(issue_ref)
         require_issue_not_takeover_pending(
             reask_issue,
-            config["owner"],
+            owner,
             issue_ref=issue_ref,
             write_log=wl_store,
             forge=forge,
@@ -752,7 +755,7 @@ def cmd_reask(
             hyd_issue, owner_folded = hydrate_and_fold_issue(
                 forge,
                 reask_issue,
-                config["owner"],
+                owner,
                 write_log=wl_store,
                 force_mainline_check=True,
             )
@@ -810,7 +813,7 @@ def cmd_reask(
             wakeup_reason = "已重问主干合并确认"
         else:
             assert m_entry is not None
-            owner_folded = fold_issue_for_command(reask_issue, config["owner"], write_log=wl_store, forge=forge)
+            owner_folded = fold_issue_for_command(reask_issue, owner, write_log=wl_store, forge=forge)
             require_issue_has_intake(issue_ref, owner_folded, action_label="重问入口卡点")
             conf = owner_folded.confirms_by_ask.get(old_ask["key"])
             if conf is None or conf.get("decision") != "拒绝":
@@ -881,16 +884,17 @@ def cmd_ask_downgrade(
     wl_store = _resolve_write_log(write_log, forge=forge)
     with _issue_lock_for(args.issue, write_log=wl_store, forge=forge):
         forge.refresh()
+        owner = require_issue_owner(config, args.issue, forge)
         issue = forge.get_issue(args.issue)
         require_issue_not_takeover_pending(
             issue,
-            config["owner"],
+            owner,
             issue_ref=args.issue,
             write_log=wl_store,
             forge=forge,
             action_label="发起降档确认",
         )
-        folded = fold_issue_for_command(issue, config["owner"], write_log=wl_store, forge=forge)
+        folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
         require_issue_has_intake(args.issue, folded, action_label="发起降档确认")
         existing_seq = sum(
             1 for k in folded.asks.keys() if k.startswith(f"ask:降档:{to_tier}:")
@@ -1005,7 +1009,6 @@ def cmd_design(
     write_log: WriteLogStore | None = None,
 ) -> int:
     """R5-S1, R5-R11 & B4: `loop design` is ONLY for 搭档; validates atomically BEFORE mutating issue body."""
-    owner = config["owner"]
     cwd = os.getcwd()
     ctx, _ = _require_management_ctx(cwd, config=config, command="design", action_label="loop design")
     if ctx.role != "搭档":
@@ -1021,6 +1024,7 @@ def cmd_design(
 
     with _issue_lock_for(args.issue, write_log=wl_store, forge=forge):
         forge.refresh()
+        owner = require_issue_owner(config, args.issue, forge)
         issue = forge.get_issue(args.issue)
         require_issue_not_takeover_pending(
             issue,

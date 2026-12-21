@@ -64,6 +64,7 @@ from .write_ops import (
     _try_nonfatal_sync,
     hydrate_and_fold_issue,
     require_issue_has_intake,
+    require_issue_owner,
     require_issue_not_takeover_pending,
 )
 
@@ -470,7 +471,7 @@ def cmd_merge_mainline(
         raise ValidationError("loop merge --mainline 必须指定 --issue <仓#号>")
 
     validate_repos_config_flags(config)
-    owner = config["owner"]
+    owner = require_issue_owner(config, issue_ref, forge)
     cwd = os.getcwd()
     ctx, _ = _require_management_ctx(
         cwd,

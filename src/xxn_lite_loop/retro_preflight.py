@@ -12,13 +12,14 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .action_recheck import fold_issue_for_command
-from .config_schema import parse_preferences_yaml
+from .config_schema import _unique_config_repos, parse_preferences_yaml, resolve_repo_owner
 from .design_validate import check_no_host_call_table
-from .forge import now_iso, readonly_forge_guard
+from .forge import ForgeAuthError, now_iso, readonly_forge_guard
 from .forge_factory import MultiRepoForge, _scope_env_for_host, parse_git_remote_url
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .forge_http import _normalize_github_cli_host
+from .forge_merge import lookup_repo_config
 from .retro_domains import forge_private_hosts
 from .remote_path_guard import assert_no_remote_local_path_leaks
 from .session_context import require_partner_or_outside_session
@@ -38,7 +39,7 @@ from .retro_report import ALLOWED_PERSONAL_TARGET_FILES
 from .schema import ValidationError, parse_markdown_frontmatter, validate_record
 from .store import FakeForge
 from .write_log import WriteLogStore, resolve_write_log_store
-from .write_ops import _require_management_ctx, _require_workdir_ctx
+from .write_ops import _require_management_ctx, _require_workdir_ctx, require_issue_owner
 
 PROTECTED_BRANCH_NAMES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
 PROTECTED_BRANCH_PREFIXES: tuple[str, ...] = ("release/", "hotfix/")
@@ -137,7 +138,7 @@ def _is_protected_branch(branch: str, config: Mapping[str, Any] | None = None, r
     if low in PROTECTED_BRANCH_NAMES or any(low.startswith(p) for p in PROTECTED_BRANCH_PREFIXES):
         return True
     if isinstance(config, Mapping):
-        rcfg = (config.get("repos_config") or {}).get(repo) if isinstance(config.get("repos_config"), Mapping) else None
+        rcfg = lookup_repo_config(config.get("repos_config"), repo)
         if isinstance(rcfg, Mapping):
             prot = rcfg.get("protected_branches")
             if isinstance(prot, list) and b in {str(x) for x in prot}:
@@ -148,29 +149,11 @@ def _is_protected_branch(branch: str, config: Mapping[str, Any] | None = None, r
     return False
 
 
-def _config_repos(config: Mapping[str, Any]) -> list[Any]:
+def _config_repos(config: Mapping[str, Any]) -> list[str]:
     repos = config.get("repos")
-    if repos is None:
-        return []
-    if not isinstance(repos, list):
+    if repos is not None and not isinstance(repos, list):
         raise ValidationError("配置字段 repos 必须为列表")
-    return repos
-
-
-def _allowed_business_repos(config: Mapping[str, Any], source_issues: Sequence[str]) -> set[str]:
-    allowed: set[str] = set()
-    for r in _config_repos(config):
-        if isinstance(r, str) and r.strip():
-            allowed.add(r.strip())
-    rcfg = config.get("repos_config")
-    if isinstance(rcfg, Mapping):
-        for r in rcfg.keys():
-            if isinstance(r, str) and r.strip():
-                allowed.add(r.strip())
-    for ref in source_issues:
-        if "#" in ref:
-            allowed.add(ref.rsplit("#", 1)[0].strip())
-    return allowed
+    return _unique_config_repos(config)
 
 
 def _normalized_forge_host(kind: str, host: str) -> str:
@@ -189,11 +172,16 @@ def _verify_engineering_forge_routing(
     host = _normalized_forge_host(fk, str(target.get("host") or ""))
     repo = str(target.get("repo") or "").strip()
 
-    allowed_repos = _allowed_business_repos(config, source_issues)
-    if not allowed_repos or repo not in allowed_repos:
+    allowed_repos = {r.casefold(): r for r in _config_repos(config)}
+    for ref in source_issues:
+        if "#" in ref:
+            name = ref.rsplit("#", 1)[0].strip()
+            allowed_repos.setdefault(name.casefold(), name)
+    if repo.casefold() not in allowed_repos:
         raise ValidationError(
-            f"工程去向目标仓 {repo!r} 不在已绑定的业务仓库集合 {sorted(allowed_repos)} 内，禁止越权写入其他仓（如公开 Loop 仓）"
+            f"工程去向目标仓 {repo!r} 不在已绑定的业务仓库集合 {sorted(allowed_repos.values())} 内，禁止越权写入其他仓（如公开 Loop 仓）"
         )
+    repo = allowed_repos[repo.casefold()]
     if not host:
         raise ValidationError(f"工程去向目标仓 {repo!r} 缺少 target.host")
 
@@ -205,10 +193,12 @@ def _verify_engineering_forge_routing(
         raise ValidationError("审批目标为 fake 平台，但当前未使用模拟账本，拒绝写入")
 
     if isinstance(forge, MultiRepoForge):
-        if repo not in forge._repo_adapters:
+        try:
+            repo = forge.resolve_configured_repo(repo)
+        except ForgeAuthError as exc:
             raise ValidationError(
                 f"工程去向目标仓 {repo!r} 未在 MultiRepoForge 业务仓路由表中注册，拒绝回退到默认适配器"
-            )
+            ) from exc
         forge._assert_write_owner_configured(repo, "create_issue")
         adapter = forge.adapter_for_repo(repo)
     else:
@@ -232,11 +222,9 @@ def _verify_engineering_forge_routing(
 
 def _resolve_repo_owner(forge: Any, repo: str, config: Mapping[str, Any]) -> str:
     """Resolve effective write owner for `repo` (honoring MultiRepoForge cross-repo target owner overrides)."""
-    if isinstance(forge, MultiRepoForge):
-        rt = forge._repo_targets.get(repo)
-        if rt is not None and rt.owner:
-            return str(rt.owner).strip()
-    return str(config.get("owner") or "").strip()
+    owner = resolve_repo_owner(config, repo, forge=forge, require_configured=True)
+    assert owner is not None
+    return owner
 
 
 def _validate_loop_platform_target(target: Mapping[str, Any], *, business_forge: Any) -> tuple[str, str]:
@@ -333,7 +321,7 @@ def _validate_new_loop_demand_intake(body: str, repo: str, owner: str) -> None:
         {
             "v": 1, "kind": "intake", "key": meta.get("key") or "intake",
             "by": "搭档", "stage": "", "refs": [], "at": now_iso(),
-            "owner": meta.get("owner", owner), "source": meta.get("source", "用户"),
+            "owner": owner, "source": meta.get("source", "用户"),
             "repos": meta.get("repos", [repo]),
             "brought": meta.get(
                 "brought", {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
@@ -410,13 +398,7 @@ def _preflight_engineering_item(
             raise ValidationError(f"工程 new_loop_demand 项 {iid!r} 的工作目录 {eff_cwd!r} 不存在或不是目录")
         _, _, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         effective_owner = _resolve_repo_owner(forge, repo, config)
-        main_owner = str(config.get("owner") or "").strip()
-        if effective_owner != main_owner:
-            raise ValidationError(
-                f"新 Loop 需求台账单须建在与主配置 owner={main_owner!r} 一致的仓库，"
-                f"请将跨 owner 子仓 {repo!r} 写入正文 frontmatter 的 repos 列表"
-            )
-        _validate_new_loop_demand_intake(body, repo, main_owner)
+        _validate_new_loop_demand_intake(body, repo, effective_owner)
         with _new_loop_demand_workdir(cwd, env):
             cwd_ctx, _ = _require_management_ctx(
                 os.getcwd(),
@@ -429,7 +411,7 @@ def _preflight_engineering_item(
                     f"工程 new_loop_demand 项 {iid!r} 要求当前工作目录位于搭档角色目录或已登记主检出内（I5），收到：{cwd_ctx.role!r}"
                 )
             resolve_write_log_store(write_log, forge=forge).verify_writable()
-        return {"repo": repo, "title": title, "body": body, "effective_config": {**config, "owner": main_owner}}
+        return {"repo": repo, "title": title, "body": body}
 
     if mode == "branch_pr":
         stem = _safe_bundle_stem(iid)
@@ -671,7 +653,6 @@ def _load_loop_vocab_for_sources(
             raise ValidationError("Loop 去向的 repo_dirs 仓名必须为非空字符串")
         if not isinstance(path, (str, Path)) or not str(path).strip():
             raise ValidationError(f"来源仓 {repo!r} 的本地目录映射必须为非空字符串或 Path")
-    owner = str(config.get("owner") or "")
     folded_issues = []
     involved_repos: set[str] = set()
     with readonly_forge_guard(forge):
@@ -680,6 +661,7 @@ def _load_loop_vocab_for_sources(
                 raw_iss = forge.get_issue(ref)
             except Exception as exc:
                 raise ValidationError(f"无法读取来源需求 {ref!r}，fail-closed 阻断出仓：{exc}") from exc
+            owner = require_issue_owner(config, ref, forge)
             folded = fold_issue_for_command(raw_iss, owner, forge=forge, ignore_corrupt_log=True)
             folded_issues.append(folded)
             if raw_iss.get("repo"):

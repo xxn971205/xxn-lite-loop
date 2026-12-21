@@ -38,6 +38,7 @@ from .telemetry_metrics import (
 from .write_log import (
     WriteLogStore, find_verified_duplicate_cids, load_write_log_entries, resolve_write_log_store,
 )
+from .write_ops import require_issue_owner
 
 NOT_PROVIDED = "未提供"
 CI_FIRST_PASS_SCOPE = "按第 1 轮最终 head 判定"
@@ -1116,8 +1117,8 @@ def collect_issue_retro_metrics(
     hydrate: bool = True,
 ) -> dict[str, Any]:
     """Collect 4-dimension objective retrospective metrics for a single issue (read-only)."""
-    owner = str(config["owner"])
     with _readonly_forge_guard(forge):
+        owner = require_issue_owner(config, issue_or_ref, forge)
         if isinstance(issue_or_ref, str):
             if forge is None:
                 raise ValueError("issue_or_ref 为字符串时必须提供 forge")
