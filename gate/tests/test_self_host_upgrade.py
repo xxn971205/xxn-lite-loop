@@ -833,6 +833,21 @@ class TestSelfHostUpgrade(unittest.TestCase):
             fake_win_exe.write_bytes(b"MZ\x90\x00" + f"#!{fake_win_py}\r\n".encode("utf-8") + b"PK\x05\x06")
             self.assertEqual(shu._parse_windows_embedded_python(fake_win_exe), fake_win_py)
 
+    def test_os_home_ignores_profile_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp).resolve()
+            with mock.patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp):
+                actual = shu._resolve_real_os_home()
+                self.assertTrue(actual.is_absolute())
+                self.assertFalse(actual.samefile(fake))
+                if os.name != "nt":
+                    import pwd
+
+                    self.assertTrue(actual.samefile(pwd.getpwuid(os.getuid()).pw_dir))
+                    with mock.patch.object(pwd, "getpwuid", side_effect=KeyError):
+                        with self.assertRaises(RuntimeError):
+                            shu._resolve_real_os_home()
+
     def test_host_probe_removes_path_overrides_case_insensitively(self) -> None:
         keys = (
             "XXN_LOOP_HOME", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "HOME", "USERPROFILE", "HOMEDRIVE",
@@ -858,7 +873,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
         launcher = bins / ("loop.exe" if os.name == "nt" else "loop")
         launcher.touch()
         self.enterContext(mock.patch.object(shu, "REPO_ROOT", repo))
-        os_home = self.enterContext(mock.patch.object(shu, "_resolve_real_os_home", return_value=host, create=True))
+        os_home = self.enterContext(mock.patch.object(shu, "_resolve_real_os_home", return_value=host))
         installed = self.enterContext(mock.patch.object(shu, "resolve_installed_package_dir",
                                                          return_value=(None, package)))
         install = self.enterContext(mock.patch.object(shu, "reinstall_from_commit",
@@ -907,6 +922,14 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 with self.subTest(key=key, path=path):
                     upgrade(redirects | mixed | isolated | {key: str(path)})
                     install.assert_not_called()
+
+        if (host / ".LOCAL").exists() or os.name == "nt":
+            for path in (bins.with_name("BIN"), bins.with_name("BIN") / "sub"):
+                upgrade(redirects | isolated | {"UV_TOOL_BIN_DIR": str(path)})
+                install.assert_not_called()
+        for key, target in (("XDG_DATA_HOME", "uv/tools"), ("XDG_BIN_HOME", "")):
+            upgrade(redirects | isolated | {key: str(root / "custom"), "UV_TOOL_DIR": str(root / "custom" / target)})
+            install.assert_not_called()
 
         self.assertEqual(upgrade(redirects | mixed | isolated), "fixture stop")
         self.assertEqual(install.call_args.kwargs["env"]["UV_TOOL_DIR"], isolated["UV_TOOL_DIR"])
