@@ -27,7 +27,6 @@ from .pr_hydration import hydrate_issue_prs
 from .receipt_bundle import (
     _PlannedBundle, _build_planned_bundle, _collect_unit_attempt_comments, verify_landed_review_timestamps,
 )
-from .remote_path_guard import assert_rendered_records_no_local_path_leaks
 from .schema import (
     ValidationError,
     parse_comment_record,
@@ -753,15 +752,6 @@ def cmd_receipt(
 
         render_title = str(issue.get("title") or "")
 
-        def _assert_planned_no_leaks(bundle: _PlannedBundle) -> None:
-            assert_rendered_records_no_local_path_leaks(
-                bundle.comments, render_title=render_title,
-                design_content=None if bundle.is_late else bundle.design_content,
-                context=f"提交回执 {issue_ref}",
-            )
-
-        _assert_planned_no_leaks(planned)
-
         written_comp = (
             write_companion_file(planned.companion_doc, getattr(args, "companion_out", None), cwd=cwd)
             if (not planned.is_late and planned.oversized_split is not None)
@@ -1123,7 +1113,6 @@ def cmd_receipt(
                     is_late=True,
                     render_title=render_title,
                 )
-                _assert_planned_no_leaks(planned)
                 return
             rec_msg = format_void_recovery(issue_ref, landed_cids) if landed_cids else f"需求 {issue_ref} 封口前发生叫停，请由搭档介入处理"
             raise CommitStageError(

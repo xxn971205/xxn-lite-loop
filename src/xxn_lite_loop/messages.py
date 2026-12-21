@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ from .design_validate import (
 from .forge import now_iso
 from .telemetry_metrics import parse_iso_dt_tz
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
-from .record_validate import evaluate_reviews_against_limit
+from .record_validate import evaluate_reviews_against_limit, validate_receipt_coverage
 from .remote_path_guard import assert_rendered_records_no_local_path_leaks, normalize_design_origin
 from .retro_report import parse_retro_report_text, validate_retro_report
 from .schema import (
@@ -357,6 +358,205 @@ def validate_review_timestamps(
         raise ValidationError("显式首轮评审时间必须早于第二轮和回执")
 
 
+@dataclass
+class ReceiptInput:
+    receipt: dict[str, Any]
+    body: str
+    reviews: list[tuple[dict[str, Any], str]]
+    problems: list[tuple[dict[str, Any], str]]
+    explicit_review_timestamps: dict[str, str]
+    bundle_now: str
+    design_content: str | None
+    design_origin: str | None
+
+
+def preflight_receipt_input(
+    md_text: str,
+    *,
+    brief_rec: dict[str, Any] | None = None,
+    unit_id: str | None = None,
+    brief_key: str | None = None,
+    cwd: str | None = None,
+    file_path: str | None = None,
+    design_file: str | None = None,
+    max_chars: int | None = None,
+    detail_link: str | None = None,
+    carry_over_rework: bool = False,
+    require_evidence: bool = True,
+    bundle_clock: Callable[[Any], str] = receipt_bundle_now,
+    landed_review_timestamps: dict[str, str] | None = None,
+    problem_counts: dict[str, int] | None = None,
+    is_late: bool = False,
+) -> ReceiptInput:
+    """Parse once and check the user-supplied records before attaching online state."""
+    errors = check_no_host_call_table(md_text)
+    try:
+        meta, body = parse_markdown_frontmatter(md_text)
+    except ValidationError as exc:
+        errors.append(str(exc))
+        meta, body = {}, md_text
+
+    if "by" in meta:
+        errors.append("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
+    if "delivery_pr" in meta:
+        errors.append("receipt.delivery_pr 由 Loop 读取平台 PR 填写，不允许手动填写")
+    unit, attempt, bkey, error = infer_receipt_unit_from_context(
+        meta, brief_rec=brief_rec, unit_id=unit_id, brief_key=brief_key,
+    )
+    if error:
+        errors.append(error)
+    if "unit" in meta and str(meta.pop("unit")).strip() != unit:
+        errors.append(f"回执文件 unit 与目标简报单元 {unit!r} 不一致")
+    role = (brief_rec or {}).get("session") or unit_to_session_role(unit or "")
+    design = meta.pop("design", None)
+    fm_path = meta.pop("design_file", None)
+    reviews_raw = meta.pop("reviews", None)
+    problems_raw = meta.pop("problems", None)
+    meta.pop("late", None)
+    meta.pop("delivery_pr", None)
+    now = bundle_clock(reviews_raw)
+    common = dict(v=1, by=role, stage=unit, attempt=attempt, refs=[bkey], at=now)
+    receipt = {**meta, **common, "kind": "receipt", "key": meta.get("key", f"receipt:{unit}#{attempt}"),
+               "at": meta.get("at", now)}
+    if is_late:
+        receipt["late"] = True
+
+    cwd = cwd or os.getcwd()
+    if max_chars is not None:
+        if not (detail_link or "").strip():
+            errors.append("指定 --max-chars 时必须同时提供非空 --detail-link（5.8）")
+        elif isinstance(detail_link, str):
+            errors.extend(check_no_host_call_table(detail_link))
+    design_content = origin = None
+    comments: list[tuple[dict[str, Any], str]] = []
+    if design is not None or fm_path is not None or design_file is not None:
+        if unit not in ("1", "2"):
+            errors.append(f"只有阶段 1/2 的回执允许携带 design / --design-file，当前单元为 {unit!r}（R5-S1）")
+        if design_file or fm_path:
+            raw = str(design_file or fm_path)
+            try:
+                design_content = (Path(cwd) / raw).read_text(encoding="utf-8")
+                origin = normalize_design_origin(None, file_path=raw, cwd=cwd)
+            except (OSError, UnicodeError, ValueError) as exc:
+                errors.append(f"无法读取 design_file {raw!r}：{exc}")
+        elif isinstance(design, dict) and isinstance(design.get("body"), str) and design["body"].strip():
+            design_content = design["body"]
+            origin = normalize_design_origin(design.get("origin"), file_path=file_path, cwd=cwd)
+        else:
+            errors.append("回执 design 字段必须为含非空 body 字符串的对象（R5-S1）")
+        if design_content is not None:
+            errors.extend(check_no_host_call_table(design_content))
+            comments.append(({"kind": "design", "key": "design:v1", "stage": unit, "origin": origin}, ""))
+
+    reviews: list[tuple[dict[str, Any], str]] = []
+    explicit: dict[str, str] = {}
+    if reviews_raw is not None:
+        if not (is_delivery_substage(unit or "") or is_fix_batch_unit(unit or "")):
+            errors.append(f"只有交付小阶段（3.x）和修复批次（3.修-B<k>）允许携带 reviews，当前单元为 {unit!r}（R5-S1）")
+        if not isinstance(reviews_raw, list):
+            errors.append("回执 reviews 必须为列表")
+        else:
+            for rnd, item in enumerate(reviews_raw, 1):
+                if not isinstance(item, dict):
+                    errors.append(f"回执 reviews[{rnd - 1}] 必须为对象")
+                    continue
+                if type(item.get("round")) is not int or item["round"] != rnd:
+                    errors.append(f"回执 reviews[{rnd - 1}].round 必须从 1 起连续递增（期望 {rnd}）")
+                key = f"review:{unit}#{attempt}-r{rnd}"
+                review = {**common, "kind": "review", "key": key, "round": rnd,
+                          "pass": item.get("pass"), "blocking": item.get("blocking")}
+                if "blocking_items" in item:
+                    review["blocking_items"] = item["blocking_items"]
+                summary = str(item.get("summary") or f"第 {rnd} 轮代码评审")
+                reviews.append((review, summary))
+                try:
+                    review["at"] = review_timestamp(item, (landed_review_timestamps or {}).get(key, now))
+                    if "at" in item or "completed_at" in item:
+                        explicit[key] = review["at"]
+                    validate_record(review, summary, carry_over_rework=carry_over_rework)
+                except ValidationError as exc:
+                    errors.append(str(exc))
+
+    problems: list[tuple[dict[str, Any], str]] = []
+    if problems_raw is not None:
+        if unit != "4":
+            errors.append(f"只有阶段 4 的回执允许携带 problems，当前单元为 {unit!r}（R5-S1）")
+        if not isinstance(problems_raw, list):
+            errors.append("回执 problems 必须为列表")
+        else:
+            counts = dict(problem_counts or {})
+            for i, item in enumerate(problems_raw):
+                if not isinstance(item, dict):
+                    errors.append(f"回执 problems[{i}] 必须为对象")
+                    continue
+                pid = item.get("pid")
+                if not is_valid_pid(pid):
+                    errors.append(f"回执 problems[{i}].pid={pid!r} 非法（5.1/R5-S1）")
+                    continue
+                counts[pid] = counts.get(pid, 0) + 1
+                problem = {**common, "kind": "problem", "key": f"problem:{pid}:{counts[pid]}", "pid": pid,
+                           "triage": item.get("triage"), "state": item.get("state"), "baseline": item.get("baseline")}
+                if item.get("repro") is not None:
+                    problem["repro"] = str(item["repro"])
+                for field in ("smoke_repro", "repo"):
+                    if field in item:
+                        problem[field] = item[field]
+                summary = str(item.get("body") or item.get("repro") or f"阶段 4 登记/更新问题 {pid}")
+                problems.append((problem, summary))
+                try:
+                    validate_record(problem, summary)
+                except ValidationError as exc:
+                    errors.append(str(exc))
+
+    if unit:
+        try:
+            validate_record(receipt, body, require_receipt_evidence=require_evidence)
+            if not is_late:
+                validate_receipt_coverage(receipt, brief_rec)
+        except ValidationError as exc:
+            errors.append(str(exc))
+
+    rendered = {**receipt, "stage": unit or "", "status": str(receipt.get("status", ""))}
+    try:
+        assert_rendered_records_no_local_path_leaks(
+            [*comments, *reviews, *problems, (rendered, body)], design_content=design_content, context="回执",
+        )
+    except ValidationError as exc:
+        errors.append(str(exc))
+    if errors:
+        raise ValidationError("\n".join(dict.fromkeys(errors)))
+    return ReceiptInput(receipt, body, reviews, problems, explicit, now, design_content, origin)
+
+
+def validate_offline_receipt(
+    parsed: ReceiptInput,
+    *,
+    brief_rec: dict[str, Any] | None = None,
+    pending_problems: list[dict[str, Any]] | None = None,
+    latest_review: dict[str, Any] | None = None,
+    review_limit_hit: bool = False,
+    review_limit: int | None = None,
+) -> None:
+    reviews = [r for r, _ in parsed.reviews]
+    validate_review_timestamps(
+        [r["at"] for r in reviews], parsed.receipt["at"],
+        first_explicit=bool(reviews and reviews[0]["key"] in parsed.explicit_review_timestamps),
+        brief_at=(brief_rec or {}).get("at"),
+    )
+    problems = {p["pid"]: p for p in pending_problems or [] if p.get("pid")}
+    problems.update({p["pid"]: p for p, _ in parsed.problems})
+    pending = [
+        p for p in problems.values()
+        if p.get("state") != "关闭" and (
+            (p.get("triage") == "修" and p.get("state") == "待修") or p.get("triage") in {"有争议", "改设计"}
+        )
+    ]
+    validate_receipt_against_context(
+        parsed.receipt, brief_rec, pending, latest_review=reviews[-1] if reviews else latest_review,
+        review_limit_hit=review_limit_hit or evaluate_reviews_against_limit(reviews, review_limit)[0],
+    )
+
+
 def validate_receipt_markdown(
     md_text: str,
     *,
@@ -371,193 +571,18 @@ def validate_receipt_markdown(
     cwd: str | None = None,
     file_path: str | None = None,
 ) -> list[str]:
-    """Validate a receipt markdown file offline reusing schema.py single-source validation."""
-    errors = check_no_host_call_table(md_text)
     try:
-        meta, body = parse_markdown_frontmatter(md_text)
-    except ValidationError as exc:
-        return errors + [str(exc)]
-
-    if "by" in meta:
-        errors.append("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
-        return errors
-
-    eff_unit, eff_attempt, inferred_bkey, infer_err = infer_receipt_unit_from_context(
-        meta, brief_rec=brief_rec, unit_id=unit_id, brief_key=brief_key
-    )
-    if infer_err is not None or not eff_unit:
-        errors.append(infer_err or "无法识别回执所属阶段/单元")
-        return errors
-    eff_brief_key = inferred_bkey or f"brief:{eff_unit}#{eff_attempt}"
-    eff_role = str((brief_rec or {}).get("session") or unit_to_session_role(eff_unit))
-
-    core = dict(meta)
-    core.pop("unit", None)
-    core.pop("late", None)
-    design_obj = core.pop("design", None)
-    design_file_fm = core.pop("design_file", None)
-    reviews_raw = core.pop("reviews", None)
-    bundle_now = receipt_bundle_now(reviews_raw)
-    problems_raw = core.pop("problems", None)
-
-    comments: list[tuple[dict[str, Any], str]] = []
-    design_content = None
-    cwd = cwd or os.getcwd()
-    has_design = design_obj is not None or design_file_fm is not None
-    if has_design and eff_unit not in {"1", "2"}:
-        errors.append(f"只有阶段 1/2 的回执允许携带 design / design_file，当前单元为 {eff_unit!r}")
-    elif has_design:
-        if design_file_fm:
-            raw = str(design_file_fm)
-            try:
-                design_content = (Path(cwd) / raw).read_text(encoding="utf-8")
-            except (OSError, UnicodeError, ValueError) as exc:
-                errors.append(f"无法读取 design_file {raw!r}：{exc}")
-            origin = normalize_design_origin(None, file_path=raw, cwd=cwd)
-        elif isinstance(design_obj, dict) and isinstance(design_obj.get("body"), str) and design_obj["body"].strip():
-            design_content = design_obj["body"]
-            origin = normalize_design_origin(design_obj.get("origin"), file_path=file_path, cwd=cwd)
-        else:
-            errors.append("回执 design 字段必须为含非空 body 字符串的对象")
-        if design_content is not None:
-            comments.append(({"kind": "design", "key": "design:v1", "stage": eff_unit, "origin": origin}, ""))
-
-    eff_latest_review = latest_review
-    parsed_reviews: list[dict[str, Any]] = []
-    if reviews_raw is not None:
-        if not (is_delivery_substage(eff_unit) or is_fix_batch_unit(eff_unit)):
-            errors.append(f"只有交付小阶段（3.x）和修复批次允许携带 reviews，当前单元为 {eff_unit!r}")
-        elif not isinstance(reviews_raw, list):
-            errors.append("回执 reviews 必须为列表")
-        else:
-            for idx_r, item in enumerate(reviews_raw, start=1):
-                if not isinstance(item, dict):
-                    errors.append(f"回执 reviews[{idx_r - 1}] 必须为对象")
-                    continue
-                if item.get("round") != idx_r or isinstance(item.get("round"), bool):
-                    errors.append(f"回执 reviews[{idx_r - 1}].round 必须从 1 起连续递增（期望 {idx_r}）")
-                try:
-                    stamp = review_timestamp(item, bundle_now)
-                except ValidationError as exc:
-                    errors.append(str(exc))
-                    continue
-                r_rec: dict[str, Any] = {
-                    "v": 1,
-                    "kind": "review",
-                    "key": f"review:{eff_unit}#{eff_attempt}-r{idx_r}",
-                    "by": eff_role,
-                    "stage": eff_unit,
-                    "attempt": eff_attempt,
-                    "refs": [eff_brief_key],
-                    "round": item.get("round"),
-                    "pass": item.get("pass"),
-                    "blocking": item.get("blocking"),
-                    "at": stamp,
-                }
-                if "blocking_items" in item:
-                    r_rec["blocking_items"] = item["blocking_items"]
-                summary = str(item.get("summary") or f"第 {idx_r} 轮代码评审")
-                comments.append((r_rec, summary))
-                try:
-                    validate_record(r_rec, summary, carry_over_rework=carry_over_rework)
-                except ValidationError as exc:
-                    errors.append(str(exc))
-                parsed_reviews.append(item)
-            if parsed_reviews:
-                last_rev = parsed_reviews[-1]
-                if isinstance(last_rev.get("blocking"), int) and not isinstance(last_rev.get("blocking"), bool):
-                    eff_latest_review = last_rev
-    eff_review_limit_hit = bool(review_limit_hit)
-    if review_limit is not None and parsed_reviews:
-        valid_limit_reviews = [
-            r for r in parsed_reviews
-            if isinstance(r.get("round"), int)
-            and not isinstance(r.get("round"), bool)
-            and isinstance(r.get("blocking"), int)
-            and not isinstance(r.get("blocking"), bool)
-        ]
-        lim_hit, _ = evaluate_reviews_against_limit(valid_limit_reviews, review_limit)
-        if lim_hit:
-            eff_review_limit_hit = True
-
-    eff_probs: dict[str, tuple[Any, Any]] = {}
-    for p in pending_problems or []:
-        if isinstance(p, dict) and p.get("pid"):
-            eff_probs[str(p["pid"])] = (p.get("triage"), p.get("state"))
-    if problems_raw is not None:
-        if eff_unit != "4":
-            errors.append(f"只有阶段 4 的回执允许携带 problems，当前单元为 {eff_unit!r}")
-        elif not isinstance(problems_raw, list):
-            errors.append("回执 problems 必须为列表")
-        else:
-            for idx_p, item in enumerate(problems_raw):
-                if not isinstance(item, dict):
-                    errors.append(f"回执 problems[{idx_p}] 必须为对象")
-                    continue
-                pid = item.get("pid")
-                if not is_valid_pid(pid):
-                    errors.append(f"回执 problems[{idx_p}].pid={pid!r} 非法")
-                    continue
-                p_rec: dict[str, Any] = {
-                    "v": 1,
-                    "kind": "problem",
-                    "key": f"problem:{pid}:{idx_p + 1}",
-                    "by": eff_role,
-                    "stage": "4",
-                    "attempt": eff_attempt,
-                    "refs": [eff_brief_key],
-                    "pid": pid,
-                    "triage": item.get("triage"),
-                    "state": item.get("state"),
-                    "baseline": item.get("baseline"),
-                    "at": bundle_now,
-                }
-                if item.get("repro") is not None:
-                    p_rec["repro"] = str(item["repro"])
-                problem_body = str(item.get("body") or item.get("repro") or f"阶段 4 登记/更新问题 {pid}")
-                comments.append((p_rec, problem_body))
-                try:
-                    validate_record(p_rec, problem_body)
-                except ValidationError as exc:
-                    errors.append(str(exc))
-                eff_probs[str(pid)] = (item.get("triage"), item.get("state"))
-    eff_pending: list[dict[str, Any]] = [
-        {"pid": pid, "triage": tr, "state": st}
-        for pid, (tr, st) in sorted(eff_probs.items())
-        if st != "关闭" and ((tr == "修" and st == "待修") or tr in {"有争议", "改设计"})
-    ]
-
-    rcpt_rec: dict[str, Any] = {
-        **core,
-        "v": 1,
-        "kind": "receipt",
-        "key": f"receipt:{eff_unit}#{eff_attempt}",
-        "by": eff_role,
-        "stage": eff_unit,
-        "attempt": eff_attempt,
-        "refs": [eff_brief_key],
-        "at": core.get("at") or bundle_now,
-    }
-    try:
-        validate_review_timestamps(
-            [rec["at"] for rec, _ in comments if rec["kind"] == "review"], rcpt_rec["at"],
-            first_explicit=bool(parsed_reviews and ("at" in parsed_reviews[0] or "completed_at" in parsed_reviews[0])),
+        parsed = preflight_receipt_input(
+            md_text, brief_rec=brief_rec, unit_id=unit_id, brief_key=brief_key,
+            carry_over_rework=carry_over_rework, cwd=cwd, file_path=file_path,
         )
-        validate_record(rcpt_rec, body, require_receipt_evidence=True)
-        validate_receipt_against_context(
-            rcpt_rec,
-            brief_rec,
-            eff_pending,
-            latest_review=eff_latest_review,
-            review_limit_hit=eff_review_limit_hit,
+        validate_offline_receipt(
+            parsed, brief_rec=brief_rec, pending_problems=pending_problems, latest_review=latest_review,
+            review_limit_hit=review_limit_hit, review_limit=review_limit,
         )
-        if not errors:
-            comments.append((rcpt_rec, body))
-            assert_rendered_records_no_local_path_leaks(comments, design_content=design_content, context="回执")
     except ValidationError as exc:
-        errors.append(str(exc))
-
-    return errors
+        return str(exc).splitlines()
+    return []
 
 
 def validate_ruling_markdown(

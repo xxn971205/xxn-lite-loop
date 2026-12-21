@@ -460,10 +460,39 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
 
         # 5. sent=False pre-send network failure -> rc=3 without extra reread
 
+    def test_pr_body_boundaries(self):
+        _, brief, wd, _, _ = self._seed_issue_with_unit(unit_id="3.1", session="阶段")
+        args = ["pr", "create", "--brief", brief, "--title", "t"]
+        for option in ("--title", "--brief", "--claim", "--body-file", "--json", "--help", "-h", "--body"):
+            with self.subTest(option=option), self.assertRaises(SystemExit) as error:
+                self._run_cli([*args, "--body", option], cwd=wd)
+            self.assertEqual(error.exception.code, 2)
+        (wd / "empty.md").write_bytes(b" \n")
+        before = self.store_path.read_bytes()
+        for flags, data in [(["--body", ""], b""), (["--body", " "], b""),
+                            (["--body", "a" * MAX_PR_BODY_BYTES], b""), (["--body-file", "empty.md"], b""),
+                            *((["--body-file", "-"], b) for b in (b"", b"\x00", b"\xff", b"a" * (MAX_PR_BODY_BYTES + 1)))]:
+            with mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(data))):
+                self.assertEqual(self._run_cli([*args, *flags], cwd=wd)[0], 1)
+        self.assertEqual(self.store_path.read_bytes(), before)
+        rc, _, err = self._run_cli([*args, "--body-file", str(self.root / "outside")], cwd=wd)
+        self.assertEqual(rc, 1)
+        for hint in ("--body-file -", "--body=", str(wd)):
+            self.assertIn(hint, err)
+        for value in ("---\n- item", "-item"):
+            self.assertEqual(loop_mod.build_parser().parse_args([*args, "--body", value]).body, value)
+
+    def test_rc4_stdin_recovery(self):
+        self._recover_body("中文 'stdin'\n下一行", stdin=True)
+
+    def test_rc4_dash_recovery(self):
+        self._recover_body("---\n- item")
+
     def test_rc4_recovery_command_preserves_inline_body_argument(self) -> None:
-        """Regression: Stage B rc=4 recovery command must preserve `--body` so rerunning it keeps the PR summary."""
+        self._recover_body("Notes required for the reviewer")
+
+    def _recover_body(self, inline_body, stdin=False):
         issue_ref, fq_brief, work_dir, head_br, base_br = self._seed_issue_with_unit(unit_id="3.1", session="阶段")
-        inline_body = "Notes required for the reviewer"
 
         def _race_conflict_draft(path: str) -> FakeForge:
             live = FakeForge(path)
@@ -485,8 +514,10 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
             live.create_pr = _race_create  # type: ignore[method-assign]
             return live
 
+        flags = ["--body-file", "-"] if stdin else ["--body", inline_body]
+        self.enterContext(mock.patch("sys.stdin", io.TextIOWrapper(io.BytesIO(inline_body.encode()))))
         rc4, out4, err4 = self._run_cli(
-            ["pr", "create", "--brief", fq_brief, "--title", "Recover body", "--body", inline_body, "--json"],
+            ["pr", "create", "--brief", fq_brief, "--title", "Recover body", *flags, "--json"],
             cwd=work_dir,
             forge_factory=_race_conflict_draft,
         )
@@ -498,8 +529,10 @@ class TestLoopPrCreateContractAndSecurity(_PrCreateFixtureMixin):
         assert m_cmd is not None
         recovery_argv = shlex.split(m_cmd.group(1))
         self.assertEqual(recovery_argv[:3], ["loop", "pr", "create"])
-        self.assertIn("--body", recovery_argv)
-        self.assertIn(inline_body, recovery_argv)
+        if stdin or inline_body.startswith("-"):
+            self.assertIn("--body=" + inline_body, recovery_argv)
+        else:
+            self.assertEqual(recovery_argv[-2:], ["--body", inline_body])
 
         # Close the offending draft PR, then run the emitted recovery command verbatim
         FakeForge(self.store_path).close_pr(issue_ref, "3.1#1", repo="team/api", pr_id="team/api#95", reason="cleanup")

@@ -178,6 +178,14 @@ def _chdir(target: str | Path) -> Iterator[None]:
 
 
 class TestOfflineReceiptAndRuling(unittest.TestCase):
+    def test_mixed_problem_and_body_errors(self):
+        from xxn_lite_loop.messages import validate_receipt_markdown
+
+        md = "---\nstatus: 完成\nproblems: [{pid: P1, smoke_repro: /tmp/probe}]\n---\n验证"
+        errors = str(validate_receipt_markdown(md, unit_id="4"))
+        self.assertIn("checks", errors)
+        self.assertIn("远端零写入", errors)
+
     def test_rendered_payloads_only(self) -> None:
         from xxn_lite_loop.messages import validate_receipt_markdown, validate_ruling_markdown
 
