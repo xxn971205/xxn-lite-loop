@@ -48,7 +48,7 @@ from .schema import (
     parse_markdown_frontmatter,
     unit_to_session_role,
 )
-from .wakeup import build_wakeup_signals
+from .wakeup import build_wakeup_signals, handoff_wakeup
 from .forge import parse_fq_key
 from .worktree_gc import reclaim_worktrees
 from .write_log import WriteLogStore, canonicalize_issue_ref, content_digest
@@ -530,8 +530,13 @@ def cmd_ruling(
             verified_brief_rec=brief_rec,
             write_log=wl_store,
         )
+        wakeup_fields = handoff_wakeup(
+            event="ruling", issue_ref=issue_ref, brief_key=brief_rec["key"], record_key=res["key"],
+            url=res["url"], late=bool(meta.get("late")), config=config,
+        )
         if getattr(args, "json", False):
             out_rul: dict[str, Any] = {
+                **wakeup_fields,
                 "url": res["url"],
                 "status": res["status"],
                 "key": res["key"],

@@ -262,6 +262,34 @@ class TestWakeupHelpers(unittest.TestCase):
             self.assertEqual(d_run["wakeup"]["scheduler"]["model"], "sched-pool-1")
             self.assertEqual(d_run["wakeup"]["scheduler"]["model_candidates"][0]["use"], "调度首选")
 
+    def test_hook_priority_timeout_and_redacted_errors(self) -> None:
+        from xxn_lite_loop.wakeup import trigger_host_wakeup_hook
+
+        runner = mock.Mock(return_value=subprocess.CompletedProcess([], 0))
+        kwargs = dict(event="receipt", issue_ref="o/r#1", brief_key="brief:1#1", record_key="receipt:1#1",
+                      url="https://example.org", wakeup=build_wakeup_signals(patrol_needed=False),
+                      config={"host_wakeup_cmd": ["fallback"]}, runner=runner)
+        env = {"XXN_LOOP_HOST_WAKEUP_CMD": 'private-command "two words"'}
+        self.assertIsNone(trigger_host_wakeup_hook(**kwargs, env=env))
+        args, opts = runner.call_args
+        self.assertEqual(args[0], ["private-command", "two words"])
+        self.assertFalse(opts["shell"])
+        self.assertEqual(opts["timeout"], 5.0)
+        self.assertEqual(len(opts["input"].splitlines()), 1)
+        for result in (subprocess.TimeoutExpired("private-command", 5), OSError("private-command"),
+                       subprocess.CompletedProcess([], 7, stderr="private-command")):
+            runner.side_effect = [result]
+            warning = trigger_host_wakeup_hook(**kwargs, env=env)
+            self.assertTrue(warning)
+            self.assertNotIn("private-command", warning)
+        runner.reset_mock()
+        for cmd in ('"private-command', ["private-command", 1], [], [""]):
+            kwargs["config"] = {"host_wakeup_cmd": cmd}
+            warning = trigger_host_wakeup_hook(**kwargs, env={})
+            self.assertTrue(warning)
+            self.assertNotIn("private-command", warning)
+        runner.assert_not_called()
+
     def test_resolve_wakeup_run_dir_handles_legacy_partner_and_linked_worktree(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -281,6 +309,12 @@ class TestWakeupHelpers(unittest.TestCase):
                 patrol_dir.resolve(),
             )
 
+            unit = legacy_home / "work" / "o+r-1" / "3.1#1" / "o+r" / "subdir"
+            unit.mkdir(parents=True)
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(legacy_home)}):
+                self.assertEqual(Path(resolve_wakeup_run_dir("scheduler", cwd=unit, config={})).resolve(), sched_dir.resolve())
+                self.assertEqual(Path(resolve_wakeup_run_dir("patrol", cwd=unit, config={})).resolve(), patrol_dir.resolve())
+
             # 2) Linked worktree falls back to main_checkout (never the linked worktree itself)
             main_repo = root / "repo-main"
             main_repo.mkdir()
@@ -295,6 +329,8 @@ class TestWakeupHelpers(unittest.TestCase):
                 Path(resolve_wakeup_run_dir("scheduler", cwd=linked_wt)).resolve(),
                 main_repo.resolve(),
             )
+            self.assertEqual(Path(resolve_wakeup_run_dir("scheduler", cwd=linked_wt, config={})).resolve(),
+                             main_repo.resolve())
             self.assertEqual(
                 Path(resolve_wakeup_run_dir("patrol", cwd=main_repo)).resolve(),
                 main_repo.resolve(),
