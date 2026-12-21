@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from .action_recheck import (
     _bound_owner_forge,
@@ -18,6 +19,7 @@ from .action_recheck import (
     fold_issue_for_command,
     hydrate_and_fold_issue,
 )
+from .baseline_integrity import collect_issue_anchors
 from .commit_errors import (
     CommitStageError,
     format_takeover_recovery_guidance,
@@ -35,7 +37,7 @@ from .engine import (
     ruling_policy_for_unit,
 )
 from .engine.policies import validate_live_mainline_targets_match
-from .engine.state import resolve_brief_repos
+from .engine.state import FoldedIssue, resolve_brief_repos
 from .follow import find_voided_follow_commitment_dedup
 from .follow_state import resolve_follow_owner
 from .forge import (
@@ -45,6 +47,7 @@ from .forge import (
     now_iso,
     parse_issue_ref,
 )
+from .forge_http import read_branch_head, validate_repo_slug
 from .ledger_sync import (
     _persist_synced_view_digest,
     _resolve_safe_ledger_comment_id,
@@ -55,12 +58,14 @@ from .ledger_sync import (
     canonical_ledger_view_digest,
     issue_anomaly_view_freeze_reason,
 )
-from .pr_hydration import MergePendingStore, MergeWitnessStore
+from .pr_hydration import MergePendingStore, MergeWitnessStore, resolve_expected_base_branch, resolve_target_repo
+from .record_validate import resolve_plan_tracks
 from .paths import (
     WorkdirContext,
     brief_legacy_workdir,
     is_cwd_within_brief_workdir,
     is_cwd_within_exact_loop_home,
+    is_merge_unit,
     resolve_ctx_unit_against_briefs,
 )
 from .remote_path_guard import (
@@ -489,6 +494,58 @@ def _fake_follow_owner(forge: FakeForge, config: Mapping[str, Any], ref: str) ->
     return require_issue_owner(config, ref, forge)
 
 
+def _remote_baseline_exists(forge: Any, repo: str, branch: str) -> bool:
+    adapter = forge.adapter_for_repo(repo) if hasattr(forge, "adapter_for_repo") else forge
+    client = getattr(adapter, "_client", None)
+    if client is None:
+        raise ValidationError(f"无法核验 {repo} 远端基线 {branch}，拒绝修改 base_branch")
+    try:
+        validate_repo_slug(client.platform, repo)
+        if client.platform == "gitlab":
+            project = f"projects/{quote(repo, safe='')}"
+            branches = f"{project}/repository/branches"
+            sha_key = "id"
+        else:
+            project = f"repos/{repo}"
+            branches = f"{project}/branches"
+            sha_key = "sha"
+        if read_branch_head(client, f"{branches}/{quote(branch, safe='')}", sha_key) is not None:
+            return True
+        client.get_json(project)  # A branch 404 can also mean the repository is inaccessible.
+        return False
+    except (ForgeError, ValueError) as exc:
+        raise ValidationError(f"无法核验 {repo} 远端基线 {branch}，拒绝修改 base_branch：{exc}") from exc
+
+
+def _check_plan_starts(
+    forge: Any, folded: FoldedIssue, plan: dict[str, Any], write_log: WriteLogStore,
+) -> None:
+    if folded.plan is None:
+        return
+    old = folded.plan.get("repo_tracks", {})
+    new = plan.get("repo_tracks", {})
+    changed = {
+        repo for repo in old.keys() | new.keys()
+        if old.get(repo, {}).get("base_branch") != new.get(repo, {}).get("base_branch")
+    }
+    if not changed:
+        return
+    locked = set(collect_issue_anchors(
+        folded.issue, folded, fallback_dir=_resolve_fallback_dir(write_log, forge=forge)
+    ))
+    for unit, attempts in folded.unit_attempts.items():
+        if not is_merge_unit(unit):
+            continue
+        for att in attempts.values():
+            if att.brief:
+                locked.update(resolve_brief_repos(folded, att.brief))
+                locked.add(resolve_target_repo(folded, unit, att))
+    baseline = resolve_expected_base_branch(folded.issue)
+    for repo in sorted(changed):
+        if repo in locked or _remote_baseline_exists(forge, repo, baseline):
+            raise ValidationError(f"plan.repo_tracks[{repo!r}] 已切基线或发出交付、修复简报，不能修改 base_branch")
+
+
 def record_entry(
     forge: Any,
     config: dict[str, Any],
@@ -906,6 +963,11 @@ def record_entry(
                 )
 
     elif kind == "plan":
+        if rec["key"] not in owner_folded.by_key:
+            tracks = resolve_plan_tracks(rec, owner_folded.plan_repos(rec), config.get("repos_config", {}))
+            if tracks:
+                rec["repo_tracks"] = tracks
+            _check_plan_starts(forge, owner_folded, rec, wl_store)
         approved_downgrade_tiers: set[str] = set()
         for rkey in rec.get("refs") or []:
             m_dg = DOWNGRADE_ASK_KEY_RE.match(rkey)
@@ -1013,6 +1075,8 @@ def record_entry(
                 "record": fresh_folded.by_key[rec["key"]],
                 "comment_id": fresh_folded.comment_id_by_key.get(rec["key"]),
             }
+        if kind == "plan" and fresh_folded.records != owner_folded.records:
+            _check_plan_starts(forge, fresh_folded, rec, wl_store)
         if kind == "confirm" and rec.get("delegate_merge") is True:
             fresh_issue, fresh_folded = hydrate_and_fold_issue(
                 forge,

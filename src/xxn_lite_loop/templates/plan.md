@@ -7,6 +7,17 @@
 # - 叠加优先级：档位预设 < 个人 YAML 显式键 < 工程 YAML 显式键 < plan 显式键；
 # - `mainline_merge: true` 用于不含阶段 "5" 的直行路线，阶段全部完成后由调度自动发起主干合并确认并校验真实落盘；
 # - 当路线不含阶段 "4" 时，交付简报会自动附带测试期望（TE）全文，`done_when` 必须逐条对应 TE 防止漏验。
+# 仅为配置了 tracks 的参与仓填写 repo_tracks。未配置的仓库沿用平台默认分支。
+# repo_tracks:
+#   org/service:
+#     track: stable
+#     base_branch: source/v1
+#     test_branch: qa/v1
+#     release_branch: publish/v1
+# 多轨道且无 default_track 时必填 track。没有默认起点时必填 base_branch。
+# 省略 test_branch 沿用 default_test，显式填 null 关闭测试合入。
+# 省略 release_branch 依次取 default_release、base_branch。测试分支不能与起点或发布分支同名。
+# 基线切出或交付、修复简报发出后，重规划须保持该仓起点不变。
 version: 1
 tier: 直行
 # 示例 1（直行快车道：单干活单元 3.1 + mainline_merge: true，按需可追加阶段 4）：

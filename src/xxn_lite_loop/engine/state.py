@@ -430,6 +430,14 @@ class FoldedIssue:
     def record_order(self, key: str) -> tuple[int, int]:
         return (self.comment_id_by_key.get(key, -1), 0)
 
+    def plan_repos(self, plan: dict[str, Any]) -> set[str]:
+        repos = {self.issue["repo"], *resolve_brief_repos(self)}
+        for stage in plan["stages"]:
+            repo = stage.get("repo")
+            if isinstance(repo, str) and repo.strip():
+                repos.add(repo.strip())
+        return repos
+
     def plan_effective_up_to(self, at_idx: int) -> dict[str, Any] | None:
         """Return the latest effective plan with `eff_idx <= at_idx` without falling back to future plans."""
         chosen: dict[str, Any] | None = None

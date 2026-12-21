@@ -16,6 +16,7 @@ from .paths import (
     is_merge_unit,
     unit_to_session_role,
 )
+from .track_rules import matches_branch, parse_repo_tracks
 from .schema_core import (
     AUTO_CLOSE_RE,
     CLAIM_KEY_RE,
@@ -37,6 +38,7 @@ from .schema_core import (
     is_valid_mainline_targets,
     is_valid_pid,
     is_valid_stage_id,
+    plan_tracks_error,
     validate_record_core_schema,
     validate_repair_fields,
     validate_review_blocking_items,
@@ -206,6 +208,44 @@ def _is_placeholder_receipt_evidence(evidence: Any) -> bool:
     return all(_is_placeholder(_EVIDENCE_PREFIX.sub("", line.strip())) for line in evidence.splitlines())
 
 
+def resolve_plan_tracks(
+    plan: Mapping[str, Any], repos: set[str], entries: Mapping[str, Any],
+) -> dict[str, dict[str, str | None]]:
+    requested = plan.get("repo_tracks", {})
+    if unknown := requested.keys() - repos:
+        raise ValidationError(f"plan.repo_tracks 含非参与仓 {sorted(unknown)}")
+    configs = {name.strip().casefold(): entry for name, entry in entries.items()}
+    resolved = {}
+    for repo in sorted(repos):
+        path = f"plan.repo_tracks[{repo!r}]"
+        rules = parse_repo_tracks(configs.get(repo.casefold(), {}), repo=repo)
+        if not rules.tracks:
+            if repo in requested:
+                raise ValidationError(f"{path} 未配置 tracks，请省略该仓并沿用平台默认分支")
+            continue
+        binding = requested.get(repo, {})
+        track = binding.get("track", rules.default_track)
+        if track not in rules.tracks:
+            raise ValidationError(f"{path}.track 必须指定该仓已声明的轨道")
+        spec = rules.tracks[track]
+        base = binding.get("base_branch", spec.default_base)
+        test = binding.get("test_branch", spec.default_test)
+        release = binding.get("release_branch", spec.default_release or base)
+        for key, branch, patterns in (
+            ("base_branch", base, spec.base),
+            ("test_branch", test, spec.test),
+            ("release_branch", release, spec.release),
+        ):
+            if key == "test_branch" and branch is None:
+                continue
+            if not branch or not matches_branch(patterns, branch):
+                raise ValidationError(f"{path}.{key} 必须指定命中轨道 {track!r} 规则的分支，收到 {branch!r}")
+        resolved[repo] = {"track": track, "base_branch": base, "test_branch": test, "release_branch": release}
+    if error := plan_tracks_error(resolved, snapshot=True):
+        raise ValidationError(error)
+    return resolved
+
+
 def validate_record(
     record: dict[str, Any],
     body: str = "",
@@ -301,6 +341,8 @@ def validate_record(
                     raise ValidationError("confirm.delegate_merge=true 必须绑定完整有效的 confirm.targets 快照")
 
     elif kind == "plan":
+        if error := plan_tracks_error(record.get("repo_tracks", {})):
+            raise ValidationError(error)
         stages = record["stages"]
         if not isinstance(stages, list) or not stages:
             raise ValidationError("plan.stages 必须为非空列表")

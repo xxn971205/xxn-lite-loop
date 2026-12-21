@@ -9,6 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from .forge import is_valid_git_branch_name
 from .paths import (
     _is_windows_reserved_name,
     is_delivery_substage,
@@ -131,6 +132,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
             "redo",
             "tier",
             "mainline_merge",
+            "repo_tracks",
         },
     },
     "run": {
@@ -559,6 +561,32 @@ def validate_repair_fields(record: Mapping[str, Any]) -> str | None:
     return None
 
 
+def plan_tracks_error(bindings: Any, *, snapshot: bool = False) -> str | None:
+    if not isinstance(bindings, dict):
+        return "plan.repo_tracks 必须为按参与仓绑定的对象"
+    fields = {"track", "base_branch", "test_branch", "release_branch"}
+    for repo, binding in bindings.items():
+        path = f"plan.repo_tracks[{repo!r}]"
+        if not isinstance(repo, str) or not repo.strip() or not isinstance(binding, dict):
+            return f"{path} 必须使用非空仓库名和轨道绑定对象"
+        if unknown := binding.keys() - fields:
+            return f"{path} 包含未知字段 {unknown}"
+        if snapshot and binding.keys() != fields:
+            return f"{path} 缺少完整轨道快照"
+        for key, value in binding.items():
+            if key == "track":
+                if not isinstance(value, str) or not value.strip():
+                    return f"{path}.track 必须为非空字符串"
+            elif key == "test_branch" and value is None:
+                continue
+            elif not is_valid_git_branch_name(value) or value.lower().startswith(("loop/", "loopwork/")):
+                return f"{path}.{key} 必须为非保留的确定分支名"
+        test = binding.get("test_branch")
+        if test and test in (binding.get("base_branch"), binding.get("release_branch")):
+            return f"{path}.test_branch 不能与 base_branch 或 release_branch 同名"
+    return None
+
+
 def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = False) -> str | None:
     """Validate structural load-bearing fields and types without raising on any JSON input.
 
@@ -606,6 +634,8 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
         if not isinstance(st_val, str):
             return f"run.state 必须为字符串，收到 {st_val!r}"
     elif kind == "plan":
+        if error := plan_tracks_error(record.get("repo_tracks", {}), snapshot=True):
+            return error
         if not _is_strict_int(record.get("version")):
             return f"plan.version 必须为整数，收到 {record.get('version')!r}"
         stages = record.get("stages")

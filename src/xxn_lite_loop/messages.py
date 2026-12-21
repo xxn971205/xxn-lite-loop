@@ -640,7 +640,7 @@ def validate_ruling_markdown(
 
 
 def validate_plan_input(raw_text: str) -> list[str]:
-    """Validate a `plan` record file (YAML frontmatter or pure JSON object) offline."""
+    """Check plan input offline. Track defaults and membership require the issue at write time."""
     errors = check_no_host_call_table(raw_text)
     try:
         meta, body = parse_record_file_content(raw_text)
