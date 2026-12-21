@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import ntpath
 import os
+import re
 import subprocess
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -467,16 +468,19 @@ def _source_refs(sub: str, args: Sequence[str]) -> list[str]:
     refs = []
     tokens = iter(args)
     skip_remote = sub == "pull"
+    options = True
     for token in tokens:
-        if token == "--":
-            break
-        if sub == "rebase" and token.startswith("--onto="):
-            refs.append(token.split("=", 1)[1])
-        elif token in _VALUE_OPTIONS[sub]:
-            next(tokens, None)
-        elif token.startswith("-"):
+        if options and token.startswith("-") and token != "-":
+            if token == "--":
+                if sub == "reset":
+                    break
+                options = False
+            elif sub == "rebase" and token.startswith("--onto="):
+                refs.append(token.split("=", 1)[1])
+            elif token in _VALUE_OPTIONS[sub]:
+                next(tokens, None)
             continue
-        elif skip_remote:
+        if skip_remote:
             skip_remote = False
         elif sub == "pull":
             refs.append(token.removeprefix("+").split(":", 1)[0])
@@ -507,14 +511,30 @@ def _reset_path(
     return rc == 0
 
 
-def _is_test_ref(ref: str, tracks: RepoTracks, remotes: tuple[str, ...]) -> bool:
+def _is_test_branch(ref: str, tracks: RepoTracks, remotes: tuple[str, ...]) -> bool:
     if ref.startswith("refs/heads/"):
         return tracks.is_test(_strip_refs_heads(ref))
     if ref.startswith("refs/remotes/"):
         return tracks.is_test(ref.removeprefix("refs/remotes/").partition("/")[2])
-    return tracks.is_test(ref) or any(
+    if tracks.is_test(ref):
+        return True
+    if ref.startswith("heads/"):
+        return tracks.is_test(ref.removeprefix("heads/"))
+    if ref.startswith("remotes/"):
+        return tracks.is_test(ref.removeprefix("remotes/").partition("/")[2])
+    return any(
         ref.startswith(remote + "/") and tracks.is_test(ref[len(remote) + 1:])
         for remote in ("origin", *remotes)
+    )
+
+
+def _is_test_ref(ref: str, tracks: RepoTracks, remotes: tuple[str, ...]) -> bool:
+    if ref.startswith("^"):
+        return False
+    included = ref.split("...", 1) if "..." in ref else [ref.rpartition("..")[2]]
+    return any(
+        _is_test_branch(re.split(r"[~^]|@\{", endpoint, maxsplit=1)[0], tracks, remotes)
+        for endpoint in included
     )
 
 

@@ -416,6 +416,20 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
                     "cherry-pick -m 1 refs/heads/test/one", "reset --hard test/one",
                     "merge -X ours main origin/test/one"):
             check(2, "git", "-C", str(b), *cmd.split())
+        for cmd in ("merge -- origin/test/one", "pull -- origin test/one", "rebase -- test/one",
+                    "cherry-pick -- test/one", "pull origin -- test/one"):
+            check(2, "git", "-C", str(b), *cmd.split())
+        check(0, "git", "-C", str(b), "merge", "--", "b/dev/one")
+        for cmd in ("cherry-pick main..origin/test/one", "cherry-pick test/one...main",
+                    "cherry-pick main...test/one", "cherry-pick origin/test/one~1",
+                    "merge origin/test/one^0", "merge test/one@{0}", "merge test/one^{commit}",
+                    "merge remotes/origin/test/one", "merge heads/test/one", "pull origin heads/test/one",
+                    "reset --hard origin/test/one~1", "rebase --onto=origin/test/one~1 main",
+                    "merge -- remotes/origin/test/one^0"):
+            check(2, "git", "-C", str(b), *cmd.split())
+        for cmd in ("cherry-pick origin/test/one..main", "cherry-pick ^test/one main",
+                    "merge heads/b/dev/one", "reset -- test/one~1", "merge -- qa/one^0"):
+            check(0, "git", "-C", str(b), *cmd.split())
         (b / "test").mkdir()
         (b / "test" / "file").touch()
         for cmd in ("merge -m test/msg -X test/option b/dev/one", "reset -- test/file",
