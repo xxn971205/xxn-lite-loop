@@ -4157,10 +4157,10 @@ def inspect_gitlab_mainline_landing(
     target_ref = default_branch
     operation = "发布目标"
     try:
-        if target_branch is not None:
-            tip = read_branch_head(client, f"projects/{enc}/repository/branches/{_encode_ref(target_branch)}", "id")
+        if default_branch != platform_default:
+            tip = read_branch_head(client, f"projects/{enc}/repository/branches/{_encode_ref(default_branch)}", "id")
             if tip is None:
-                raise ForgeNotFoundError(f"发布分支 {target_branch} 不存在")
+                raise ForgeNotFoundError(f"发布分支 {default_branch} 不存在")
             target_ref = tip
         operation = "主干 MR"
         raw_mrs = client.paginate_list(mrs_ep, max_pages=max_pages)
