@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -30,6 +31,32 @@ def _recorded_head(folded: FoldedIssue, data: dict[str, Any]) -> str | None:
         return None
     repo = bound.get("repo") or extract_pr_repo(bound["pr"]) or folded.issue["repo"]
     return bound.get("head") if repo == data["repo"] else None
+
+
+def _delete_unused_branch(main: Path, full_ref: str, head_sha: str) -> None:
+    if not full_ref.startswith("refs/heads/loopwork/"):
+        return
+    _git(main, "check-ref-format", full_ref)
+    listing = _git(main, "worktree", "list", "--porcelain", "-z")
+    if not listing.startswith(b"worktree ") or not listing.endswith(b"\0\0"):
+        raise ValueError("工作树列表不完整")
+    ignore_case = os.name == "nt" or sys.platform == "darwin"
+    for field in listing.split(b"\0"):
+        if not field.startswith(b"branch "):
+            continue
+        branch = field.removeprefix(b"branch ").decode()
+        if branch == full_ref or (ignore_case and branch.casefold() == full_ref.casefold()):
+            return
+    try:
+        _git(main, "update-ref", "--no-deref", "-d", full_ref, head_sha)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            _git(main, "show-ref", "--verify", "--quiet", full_ref)
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode == 1:
+                return
+            raise
+        raise
 
 
 def _remove_if_safe(data: dict[str, Any], recorded_head: str | None) -> tuple[str, str] | None:
@@ -66,10 +93,22 @@ def _remove_if_safe(data: dict[str, Any], recorded_head: str | None) -> tuple[st
     probe_worktree_git_origin_and_baseline(root, expected_repo=data["repo"], case_insensitive=(os.name == "nt"))
     if _git(root, "status", "--porcelain", "--untracked-files=all"):
         return "dirty_worktree", "存在未提交或未跟踪文件"
-    if _git(root, "rev-list", "-1", "HEAD", "--not", "--remotes"):
-        if not recorded_head or _git(root, "rev-parse", "HEAD").decode().strip() != recorded_head:
-            return "unpushed_commits", "本地提交未推送且与交回或合入的提交不符"
+    try:
+        full_ref = _git(root, "symbolic-ref", "--quiet", "--no-recurse", "HEAD").decode().rstrip("\n")
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            raise
+        full_ref = ""
+    head_sha = _git(root, "rev-parse", "--verify", "HEAD").decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40,64}", head_sha):
+        return "invalid_worktree", "无法确认工作树提交"
+    if head_sha != recorded_head and _git(root, "rev-list", "-1", head_sha, "--not", "--remotes"):
+        return "unpushed_commits", "本地提交未推送且与交回或合入的提交不符"
     _git(main, "worktree", "remove", str(root))
+    try:
+        _delete_unused_branch(main, full_ref, head_sha)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return "branch_delete_failed", f"工作树已回收，无法安全删除本地分支 {full_ref}（{type(exc).__name__}）"
     return None
 
 
@@ -100,11 +139,12 @@ def reclaim_worktrees(
                     or path.is_symlink() or path != claim_index_path(issue_ref, claim, write_log=write_log)):
                 raise ValueError("认领索引归属不符")
             head = _recorded_head(folded, data) if folded else merged_head
-            refusal = _remove_if_safe(data, head)
-            if refusal is None:
+            warning = _remove_if_safe(data, head)
+            if warning is None or warning[0] == "branch_delete_failed":
                 write_claim_index(path, dict(data, worktree_reclaimed_at=now_iso()))
+            if warning is None:
                 continue
-            code, reason = refusal
+            code, reason = warning
         except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
             code, reason = "worktree_gc_failed", f"无法核验或回收工作树（{type(exc).__name__}）"
         warnings.append(dict(category="worktree_warning", code=code, reason=reason, claim_id=claim,
