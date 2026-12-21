@@ -234,6 +234,7 @@ def _collect_blockers(
                 att.receipt is not None
                 and not att.late_delivery
                 and att.receipt.get("status") == "卡住"
+                and not (uid == "5" and att.receipt.get("mainline_conflict") is True)
                 and _latest_ruling_for_parent(folded, uid, att.attempt) is None
             ):
                 reason = str(att.receipt.get("reason") or "单元卡住")
@@ -433,6 +434,7 @@ def _compute_unit_status(
             att.receipt is not None
             and not att.late_delivery
             and att.receipt.get("status") == "卡住"
+            and not (unit_id == "5" and att.receipt.get("mainline_conflict") is True)
             and _latest_ruling_for_parent(folded, unit_id, att.attempt) is None
         ):
             return "blocked"

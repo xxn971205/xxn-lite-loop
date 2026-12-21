@@ -35,6 +35,9 @@ from .policies import (
     _ask_matches_confirm_node,
     _brief_checks_all_ok,
     _completion_basis_info,
+    _conflict_repair_confirm,
+    _conflict_replans,
+    _has_fix_batch_done_after,
     _consecutive_lost_streak,
     _formal_node_rejection,
     _is_formal_rejection,
@@ -61,6 +64,9 @@ from .lifecycle import (
     _stage4_needs_fix_or_retest,
     _unresolved_reconcile_bell,
     is_unit_pending_open,
+    mainline_conflict,
+    pending_conflict_choice,
+    pending_conflict_repair,
 )
 from .actions import (
     _ask_action,
@@ -156,6 +162,14 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
                     new_plan = folded.plan_referencing_ask(ask_key)
                     if new_plan is not None:
                         return new_plan["key"], "已按用户裁决改计划，重开单元", [new_plan["key"], r_rec["key"], conf["key"]]
+
+    if unit_id == "5":
+        answer = _conflict_repair_confirm(folded, att)
+        if answer and _has_fix_batch_done_after(folded, folded.record_order(answer["key"])):
+            return answer["key"], "主干冲突修复完成，重新准备上线", [answer["key"]]
+        if replans := _conflict_replans(folded, att):
+            key, plan = next(reversed(replans.items()))
+            return plan["key"], "主干冲突已改计划，重新准备上线", [plan["key"], key]
 
     # 4. Unit confirm nodes rejected (works for ALL completion bases including 放行!) or receipt question after_confirm=继续
     if not att.late_delivery:
@@ -407,7 +421,8 @@ def _evaluate_unit(
             return actions, waiting
 
     # Standalone ruling units (problem-triggered / unrecognized) with delivered ruling -> B7/B10/Table C
-    if unit_id.startswith("裁决:") and _ruling_unit_parent(folded, unit_id) is None:
+    parent = _ruling_unit_parent(folded, unit_id)
+    if unit_id.startswith("裁决:") and parent is None:
         att_ru = folded.effective_latest_attempt(unit_id)
         if att_ru is not None and att_ru.ruling is not None and not att_ru.late_delivery:
             if att_ru.stopped is None:
@@ -424,6 +439,10 @@ def _evaluate_unit(
             if paused:
                 return actions, waiting
             return _evaluate_standalone_ruling_outcome(folded, unit_id, att_ru, in_retro=in_retro)
+
+    stage = parent[0] if parent else unit_id
+    if is_stage_unit(stage) and (pending_conflict_choice(folded) or pending_conflict_repair(folded)):
+        return actions, waiting
 
     # B12: Done
     if is_unit_done(folded, unit_id):
@@ -480,6 +499,9 @@ def _evaluate_unit(
             actions=actions,
             waiting=waiting,
         )
+        return actions, waiting
+
+    if unit_id == "5" and mainline_conflict(folded):
         return actions, waiting
 
     # B1: Handover (换新: 旧会话还在跑 -> 结束会话；旧会话已结束 -> 开 attempt+1)

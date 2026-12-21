@@ -24,6 +24,7 @@ from .design_convert import expected_repos_for_issue, prepare_design_submission,
 from .design_validate import build_design_cli_summary
 from .engine import (
     ENTRY_ASK_RE,
+    FoldedIssue,
     check_d1_completion_conditions,
     is_mainline_confirm_valid,
     latest_valid_mainline_ask,
@@ -36,7 +37,8 @@ from .forge import (
     now_iso,
     parse_fq_key,
 )
-from .pr_hydration import record_pre_close_mainline_observations
+from .engine.lifecycle import mainline_conflict
+from .pr_hydration import record_pre_close_mainline_observations, resolve_expected_base_branch
 from .remote_path_guard import assert_no_remote_local_path_leaks, normalize_design_origin
 from .schema import (
     MAINLINE_ASK_KEY_RE,
@@ -113,6 +115,43 @@ def cmd_new(
     )
     print(json.dumps(out, ensure_ascii=False))
     return 0
+
+
+def _prepare_conflict_repair(meta: dict[str, Any], folded: FoldedIssue) -> None:
+    asks = [folded.asks[r] for r in meta.get("refs", []) if r in folded.asks]
+    if len(asks) != 1 or asks[0].get("topic") != "主干合并冲突":
+        raise ValidationError("冲突直修确认必须且只能引用一个主干合并冲突提问")
+    ask = asks[0]
+    key = ask["key"]
+    if not key.startswith("ask:主干合并冲突:") or meta.get("decision", "拒绝") != "拒绝":
+        raise ValidationError("冲突直修需要拒绝当前主干合并")
+    meta["decision"] = "拒绝"
+    meta.setdefault("key", f"confirm:{key}")
+    if meta["key"] in folded.by_key:
+        return
+    current = mainline_conflict(folded)
+    if (not current or current.ask_key != key or current.repo != ask.get("repo")
+            or (ask.get("stage"), ask.get("attempt")) != (current.stage, current.source.attempt)
+            or key in folded.confirms_by_ask):
+        raise ValidationError("冲突提问已失效，请重新查看当前主干合并状态")
+    repo = current.repo
+    att4 = folded.effective_latest_attempt("4") if any(s["id"] == "4" for s in folded.plan["stages"]) else None
+    meta["stage"], meta["attempt"] = ("4", att4.attempt) if att4 else (ask["stage"], ask["attempt"])
+    tip = folded.issue["mainline_targets"][repo]["head"]
+    baseline = f"{resolve_expected_base_branch(folded.issue)}@{tip[:8]}"
+    if "problems" not in meta:
+        number = 1
+        while f"CONFLICT-{number}" in folded.problems:
+            number += 1
+        meta["problems"] = [{"pid": f"CONFLICT-{number}", "repro": f"在 {repo} 修复分支合入主干，解决代码冲突，保留双亲合回需求基线"}]
+    problems = meta["problems"]
+    if not isinstance(problems, list) or not problems:
+        raise ValidationError("冲突直修需提供非空问题列表")
+    for item in problems:
+        if not isinstance(item, dict) or item.get("repo", repo) != repo:
+            raise ValidationError(f"冲突直修批次只能包含仓库 {repo} 的问题")
+        item["repo"] = repo
+        item.setdefault("baseline", baseline)
 
 
 def cmd_record(
@@ -371,6 +410,12 @@ def cmd_record(
         if args.refs is not None:
             meta["refs"] = [r for r in args.refs.split(",") if r]
 
+        if args.action and args.kind == "ask" and act.get("topic") == "主干合并冲突":
+            for field in ("key", "stage", "attempt", "repo", "topic", "options", "recommendation", "refs"):
+                expected = act["local_ask_key"] if field == "key" else act[field]
+                if meta.setdefault(field, expected) != expected:
+                    raise ValidationError(f"冲突提问 {field} 与调度动作不一致")
+
         # R5-R9: Partner logging user-acceptance problems directly via `loop record problem`
         if caller_role == "搭档" and args.kind == "problem":
             meta.setdefault("triage", "修")
@@ -453,10 +498,20 @@ def cmd_record(
         # idempotency FIRST (zero writes on replay!), then atomically validate & split before confirm!
         bundled_problems: list[tuple[dict[str, Any], str]] = []
         confirm_had_problems = False
-        if caller_role == "搭档" and args.kind == "confirm" and "problems" in meta:
+        refs = meta.get("refs", [])
+        if args.kind == "confirm" and (not isinstance(refs, list) or not all(isinstance(r, str) for r in refs)):
+            raise ValidationError("confirm.refs 必须为字符串列表")
+        repair = args.kind == "confirm" and meta.get("choice") == "转入3.修解冲突" and any(
+            r.startswith("ask:主干合并冲突:") for r in refs
+        )
+        if caller_role == "搭档" and args.kind == "confirm" and ("problems" in meta or repair):
             confirm_had_problems = True
-            raw_probs = meta.pop("problems")
-            owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
+            if repair:
+                _, owner_folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), config["owner"], write_log=wl_store)
+                _prepare_conflict_repair(meta, owner_folded)
+            else:
+                owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), config["owner"], write_log=wl_store, forge=forge)
+            raw_probs = meta.pop("problems", None)
             require_issue_has_intake(issue_ref, owner_folded, action_label="记确认")
             target_confirm_key = meta.get("key")
             if not target_confirm_key:
@@ -528,6 +583,9 @@ def cmd_record(
                         "state": "待修",
                         "baseline": baseline_v,
                     }
+                    for field in ("smoke_repro", "repo"):
+                        if field in item:
+                            p_fields[field] = item[field]
                     repro_v = item.get("repro")
                     if repro_v is not None:
                         p_fields["repro"] = str(repro_v)

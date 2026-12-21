@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -24,12 +25,19 @@ for _p in (str(SRC_DIR), str(CHECKER_DIR)):
         sys.path.insert(0, _p)
 
 import indep_checker  # noqa: E402
+from gate.scenarios.run_scenarios import (
+    OWNER as HARNESS_OWNER, ROLE_PARTNER, ROLE_SCHED, Harness, _confirm_md,
+    _receipt_done_md, _receipt_fix_md, _receipt_stuck_md, _plan_md, _run_md,
+)
+from gate.scenarios.v4_scenarios import _git, _init_offline_repo
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.engine import evaluate_issue, fold_issue
 from xxn_lite_loop.baseline_probe import (  # noqa: E402
     inspect_github_baseline_integrity,
     inspect_gitlab_baseline_integrity,
 )
 from xxn_lite_loop.forge import ForgeConflictError, ForgeError  # noqa: E402
+from xxn_lite_loop.forge_merge import classify_mainline_pr_merge_state
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.forge_http import CliHttpClient  # noqa: E402
@@ -89,19 +97,25 @@ def _seed_mainline_ready_issue(
     pr_conflict: bool = False,
     conflict_files: list[str] | None = None,
     list_omits_merge_state: bool = False,
+    route: str | None = None,
+    owner: str = OWNER,
+    participants: list[str] | None = None,
+    plan_only: bool = False,
 ) -> tuple[str, str, str, str]:
     """Seed an issue ready for controlled mainline merge; returns `(issue_ref, baseline_branch, ask_key, ml_pr_id)`."""
-    iss = forge.create_issue(REPO, "Mainline Loop Demo", "需求正文", OWNER, labels=["loop"])
+    repos = participants or [REPO]
+    iss = forge.create_issue(REPO, "Mainline Loop Demo", "需求正文", owner, labels=["loop"])
     ref = iss["ref"]
     baseline = f"loop/org+app-{iss['number']}-main"
 
     def _rec(kind: str, key: str, by: str, extra: dict[str, Any], ts: str, body: str = "ok") -> int:
         rec = {"v": 1, "kind": kind, "key": key, "by": by, "stage": extra.get("stage", ""), "attempt": extra.get("attempt", 0), "refs": extra.get("refs", []), "at": ts, **extra}
-        c = forge.add_comment(ref, render_record_comment("Mainline Loop Demo", rec, body), author=OWNER, created_at=ts)
+        c = forge.add_comment(ref, render_record_comment("Mainline Loop Demo", rec, body), author=owner, created_at=ts)
         wl.append(ref, c, rec)
         return int(c["id"])
 
-    _rec("intake", "intake:1", "搭档", {"owner": OWNER, "source": "用户", "repos": [REPO], "brought": {}, "baseline_anchors": {REPO: anchor}}, "2026-01-01T00:00:00Z")
+    intake_repos = [REPO] if plan_only else repos
+    _rec("intake", "intake:1", "搭档", {"owner": owner, "source": "用户", "repos": intake_repos, "brought": {}, "baseline_anchors": {r: anchor for r in intake_repos}}, "2026-01-01T00:00:00Z")
     _rec(
         "plan",
         "plan:v1",
@@ -111,71 +125,80 @@ def _seed_mainline_ready_issue(
             "tier": "直行",
             "stages": [
                 {"id": "3.1", "name": "交付", "task": "交付任务", "done_when": ["通过"]},
-                {"id": "5", "name": "上线准备", "task": "只读核验五要素", "done_when": ["核验通过"]},
+                *[{"id": "3.2", "name": "协作仓", "repo": r, "task": "交付", "done_when": ["通过"]} for r in repos[1:]],
+                *[{"id": uid, "name": "验证" if uid == "4" else "上线准备", "task": "核验", "done_when": ["通过"]}
+                  for uid in ("5" if route is None else route)],
             ],
-            "gates": {},
-            "confirm": {"合并主分支": "开"},
+            "gates": {"进入环境验证": "自动", "进入上线准备": "自动"},
+            "mainline_merge": True,
+            "confirm": {"合并主分支": "开", "合并进基线": "关"},
             "retro": False,
         },
         "2026-01-01T00:01:00Z",
     )
     _rec("run", "run:1", "搭档", {"state": "on"}, "2026-01-01T00:02:00Z")
-    _rec(
-        "brief",
-        "brief:3.1#1",
-        "调度",
-        {"stage": "3.1", "attempt": 1, "title": "3.1", "session": "阶段", "repos": [REPO], "branch": "loopwork/org+app-1-3.1-r1", "done_when": [{"id": "C1", "check": "通过"}]},
-        "2026-01-01T00:03:00Z",
-    )
-    _rec(
-        "receipt",
-        "receipt:3.1#1",
-        "阶段",
-        {
-            "stage": "3.1",
-            "attempt": 1,
-            "refs": ["brief:3.1#1"],
-            "status": "完成",
-            "delivery_pr": {"repo": REPO, "pr": f"{REPO}#10", "head": stage_landed},
-            "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
-            "reviews": [{"round": 1, "pass": True, "blocking": 0, "summary": "ok"}],
-        },
-        "2026-01-01T00:04:00Z",
-    )
-    _rec("stopped", "stopped:brief:3.1#1", "调度", {"stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "brief": "brief:3.1#1", "reason": "完成"}, "2026-01-01T00:05:00Z")
-    c_mconf = _rec(
-        "confirm",
-        "confirm:自动:合并进基线:3.1#1:1",
-        "偏好",
-        {"stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "decision": "同意", "pr": f"{REPO}#10", "head": stage_landed},
-        "2026-01-01T00:06:00Z",
-    )
-    _rec(
-        "brief",
-        "brief:5#1",
-        "调度",
-        {"stage": "5", "attempt": 1, "title": "上线准备", "session": "阶段", "repos": [REPO], "done_when": [{"id": "C1", "check": "核验通过"}]},
-        "2026-01-01T00:08:00Z",
-    )
-    _rec(
-        "receipt",
-        "receipt:5#1",
-        "阶段",
-        {"stage": "5", "attempt": 1, "refs": ["brief:5#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]},
-        "2026-01-01T00:09:00Z",
-    )
-    _rec("stopped", "stopped:brief:5#1", "调度", {"stage": "5", "attempt": 1, "refs": ["brief:5#1"], "brief": "brief:5#1", "reason": "完成"}, "2026-01-01T00:10:00Z")
+    stage_cids = {}
+    for pos, repo in enumerate(repos, 1):
+        uid = f"3.{pos}"
+        _rec(
+            "brief",
+            f"brief:{uid}#1",
+            "调度",
+            {"stage": uid, "attempt": 1, "title": uid, "session": "阶段", "repos": [repo], "branch": f"loopwork/org+app-1-{uid}-r1", "done_when": [{"id": "C1", "check": "通过"}]},
+            "2026-01-01T00:03:00Z",
+        )
+        _rec(
+            "receipt",
+            f"receipt:{uid}#1",
+            "阶段",
+            {
+                "stage": uid,
+                "attempt": 1,
+                "refs": [f"brief:{uid}#1"],
+                "status": "完成",
+                "delivery_pr": {"repo": repo, "pr": f"{repo}#10", "head": stage_landed},
+                "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                "reviews": [{"round": 1, "pass": True, "blocking": 0, "summary": "ok"}],
+            },
+            "2026-01-01T00:04:00Z",
+        )
+        _rec("stopped", f"stopped:brief:{uid}#1", "调度", {"stage": uid, "attempt": 1, "refs": [f"brief:{uid}#1"], "brief": f"brief:{uid}#1", "reason": "完成"}, "2026-01-01T00:05:00Z")
+        stage_cids[repo] = _rec(
+            "confirm",
+            f"confirm:自动:合并进基线:{uid}#1:1",
+            "偏好",
+            {"stage": uid, "attempt": 1, "refs": [f"brief:{uid}#1"], "decision": "同意", "pr": f"{repo}#10", "head": stage_landed},
+            "2026-01-01T00:06:00Z",
+        )
+    c_mconf = stage_cids[REPO]
+    ask_key = ""
+    if route is None:
+        _rec(
+            "brief",
+            "brief:5#1",
+            "调度",
+            {"stage": "5", "attempt": 1, "title": "上线准备", "session": "阶段", "repos": [REPO], "done_when": [{"id": "C1", "check": "核验通过"}]},
+            "2026-01-01T00:08:00Z",
+        )
+        _rec(
+            "receipt",
+            "receipt:5#1",
+            "阶段",
+            {"stage": "5", "attempt": 1, "refs": ["brief:5#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]},
+            "2026-01-01T00:09:00Z",
+        )
+        _rec("stopped", "stopped:brief:5#1", "调度", {"stage": "5", "attempt": 1, "refs": ["brief:5#1"], "brief": "brief:5#1", "reason": "完成"}, "2026-01-01T00:10:00Z")
 
-    ask_key = "ask:合并主分支:5#1"
-    targets = {REPO: {"base_branch": "main", "head": stage_landed}}
-    _rec("ask", ask_key, "调度", {"stage": "5", "attempt": 1, "topic": "合并主分支", "targets": targets}, "2026-01-01T00:11:00Z")
-    _rec(
-        "confirm",
-        f"confirm:{ask_key}",
-        "用户",
-        {"stage": "5", "attempt": 1, "refs": [ask_key], "decision": "同意", "delegate_merge": True, "targets": targets},
-        "2026-01-01T00:12:00Z",
-    )
+        ask_key = "ask:合并主分支:5#1"
+        targets = {REPO: {"base_branch": "main", "head": stage_landed}}
+        _rec("ask", ask_key, "调度", {"stage": "5", "attempt": 1, "topic": "合并主分支", "targets": targets}, "2026-01-01T00:11:00Z")
+        _rec(
+            "confirm",
+            f"confirm:{ask_key}",
+            "用户",
+            {"stage": "5", "attempt": 1, "refs": [ask_key], "decision": "同意", "delegate_merge": True, "targets": targets},
+            "2026-01-01T00:12:00Z",
+        )
 
     # Seed git graph & stage PR on FakeForge
     repo_obj = forge.data["repos"][REPO]
@@ -252,6 +275,18 @@ def _seed_mainline_ready_issue(
     if conflict_files is not None:
         ml_pr_entry["conflict_files"] = list(conflict_files)
     repo_obj.setdefault("extra_prs", []).append(ml_pr_entry)
+    for repo in repos[1:]:
+        other = copy.deepcopy(repo_obj)
+        other["issues"] = {}
+        other["baselines"][baseline]["commits"][0]["merged_pr"] = f"{repo}#10"
+        other["extra_prs"][0].update(repo=repo, pr=f"{repo}#20")
+        forge.data["repos"][repo] = other
+        iss_raw["baseline_anchors"][repo] = anchor
+        for bucket in ("prs", "merged_prs"):
+            entry = dict(iss_raw[bucket]["3.1#1"], repo=repo, pr=f"{repo}#10", after_comment_id=stage_cids[repo])
+            if bucket == "prs":
+                entry.update(head_branch="loopwork/org+app-1-3.2-r1", body=f"Loop: {ref}\n<!-- loop-pr: {ref}:3.2#1 -->")
+            iss_raw[bucket]["3.2#1"] = entry
     forge.save()
 
     # Record stage merge witness for clean hydration
@@ -268,6 +303,730 @@ def _seed_mainline_ready_issue(
         baseline_tip_sha=stage_landed,
     )
     return ref, baseline, ask_key, ml_pr_id
+
+
+class TestConflictRepair(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(mock.patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "0"}))
+
+    def prepare(self, route="45", *, multi=False, plan_only=False):
+        h = Harness(Path(self.enterContext(tempfile.TemporaryDirectory())).resolve())
+        repos = [REPO, "o/lib"] if multi else [REPO]
+        h.update_config(repos=repos, repos_config={r: {"allow_mainline_merge": True} for r in repos})
+        h.require_mainline_evidence = True
+        wl = JsonlWriteLogStore(h.loop_home / "write-log.jsonl")
+        self.ref, self.base, _, _ = _seed_mainline_ready_issue(
+            h.forge, wl, h.loop_home, anchor=_sha("anchor"), stage_landed=_sha("delivery"),
+            default_head=_sha("main"), route=route, owner=HARNESS_OWNER, participants=repos, plan_only=plan_only,
+        )
+        self.h = h
+        self.repos = repos
+        return h
+
+    def one(self, kind):
+        out = self.h.next(self.ref)
+        self.assertEqual([a["type"] for a in out["actions"]], [kind], out)
+        return out["actions"][0]
+
+    def stage(self, uid, attempt=1, *, stuck=False, stop=True):
+        act = self.one("开会话")
+        self.assertEqual((act["unit"], act["attempt"]), (uid, attempt))
+        brief = self.h.execute_action(act)
+        md = _receipt_done_md("通过" if uid == "4" else None)
+        if stuck:
+            md = _receipt_stuck_md("卡住").replace("checks:", "mainline_conflict: true\nchecks:")
+        workdir = brief["workdir"]
+        self.h.submit_receipt(brief["fq_key"], md, auto_stop=stop,
+                              workdir=workdir[REPO] if isinstance(workdir, dict) else workdir)
+        return brief
+
+    def conflict(self, repo=REPO, **changes):
+        self.h.forge.reload()
+        pr = self.h.forge.data["repos"][repo]["extra_prs"][0]
+        pr.update(merge_state="conflict", conflict_files=["app.py"], list_omits_merge_state=True)
+        pr.update(changes)
+        self.h.forge.save()
+
+    def test_te1_probe(self):
+        h = self.prepare()
+        self.stage("4")
+        for state in ("unknown", "behind", "clean", "conflict"):
+            with self.subTest(state=state):
+                self.conflict(merge_state=state)
+                with h._with_loop_home(h.real_home):
+                    snapshot = hydrate_issue_prs(h.forge, h.forge.get_issue(self.ref), HARNESS_OWNER,
+                                                 write_log=JsonlWriteLogStore(h.loop_home / "write-log.jsonl"))
+                probe = snapshot["mainline_merge_probe"][REPO]
+                detail = h.forge.get_pr(self.ref, f"mainline:{REPO}", repo=REPO, pr_id=f"{REPO}#20")
+                self.assertEqual((probe["merge_state"], probe["conflict_files"]), classify_mainline_pr_merge_state(detail))
+                self.assertEqual(probe["merge_state"], state)
+                if state == "conflict":
+                    self.assertEqual(probe["conflict_files"], ["app.py"])
+                    self.assertEqual(self.one("记待您确认并敲搭档")["topic"], "主干合并冲突")
+                else:
+                    self.assertEqual(self.one("开会话")["unit"], "5")
+
+    def repair_action(self, repo, source, target, attempt=1):
+        h = self.h
+        action = self.one("记待您确认并敲搭档")
+        self.assertEqual(action["topic"], "主干合并冲突")
+        self.assertEqual(action["repo"], repo)
+        ask_key = h.execute_action(action)["ask_key"]
+        ask = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).asks[ask_key]
+        self.assertEqual((ask["stage"], ask["attempt"], ask["repo"]), (source, attempt, repo))
+        self.assertFalse(h.next(self.ref)["actions"])
+        before = h.issue_data(self.ref)["comments"]
+        bad = [{"pid": "bad", "repo": r, "baseline": "old"} for r in (repo, "other/lib")]
+        result = h.record("confirm", self.ref, _confirm_md(choice="转入3.修解冲突", problems=bad),
+                          refs=[ask_key], cwd_role=ROLE_PARTNER, expect_ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(before, h.issue_data(self.ref)["comments"])
+        h.record("confirm", self.ref, _confirm_md(choice="转入3.修解冲突"), refs=[ask_key], cwd_role=ROLE_PARTNER)
+        folded = fold_issue(h.issue_data(self.ref), HARNESS_OWNER)
+        confirm = folded.confirms_by_ask[ask_key]
+        self.assertEqual((confirm["stage"], confirm["attempt"], confirm["decision"]), (target, attempt, "拒绝"))
+        problem, = folded.pending_problems()
+        self.assertEqual((problem.repo, problem.triage, problem.state), (repo, "修", "待修"))
+        self.assertEqual(problem.baseline, f"{self.base}@{_sha('delivery')[:8]}")
+        self.assertTrue(problem.pid.startswith("CONFLICT-"))
+        count = len(h.issue_data(self.ref)["comments"])
+        h.record("confirm", self.ref, _confirm_md(choice="转入3.修解冲突"), refs=[ask_key], cwd_role=ROLE_PARTNER)
+        self.assertEqual(len(h.issue_data(self.ref)["comments"]), count)
+        fix = self.one("开会话")
+        self.assertEqual(fix["repos"], [repo])
+        self.assertEqual(fix["session"], "修复")
+        return fix
+
+    def confirm_repair(self, repo, source, target, attempt=1):
+        h = self.h
+        brief = h.execute_action(self.repair_action(repo, source, target, attempt))
+        record = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).by_key[brief["key"]]
+        self.assertEqual((record["repo"], record["repos"]), (repo, [repo]))
+        self.assertEqual(brief["repos"], [repo])
+        return brief
+
+    def land_fix(self, repo, brief, *, before_merge=None):
+        h = self.h
+        fq = brief["fq_key"]
+        ua = brief["key"].removeprefix("brief:")
+        root = h.dir / repo
+        main, _ = _init_offline_repo(root, "local", remote_url=f"https://github.com/{repo}.git", baseline_branch=self.base)
+        wt = root / "fix"
+        _git(main, "worktree", "add", "--detach", str(wt), "HEAD")
+        claim = json.loads(h.cli("claim", "--brief", fq, "--json", real_cwd=wt).stdout)
+        self.assertEqual(claim["repo"], repo)
+        _git(main, "commit", "--allow-empty", "-m", "advance main")
+        _git(wt, "commit", "--allow-empty", "-m", "delivery")
+        _git(wt, "merge", "--no-ff", "-m", "resolve", "main")
+        self.assertEqual(len(_git(wt, "show", "-s", "--format=%P").stdout.split()), 2)
+        _git(wt, "push", "origin", f"HEAD:refs/heads/{brief['branch']}")
+        pr = json.loads(h.cli("pr", "create", "--brief", fq, "--title", "resolve", "--json", real_cwd=wt).stdout)
+        self.assertEqual(pr["repo"], repo)
+        h.forge.reload()
+        h.forge.set_pr(self.ref, ua, pr_id=pr["pr"], head=pr["head"], repo=repo, head_branch=brief["branch"],
+                       base_branch=self.base, required_ci={"build": "pass"})
+        project = h.forge.data["repos"][repo]
+        old_tip = project["branch_heads"][self.base]
+        project["ancestry"][pr["head"]] = [old_tip, project["default_branch_head"]]
+        h.forge.save()
+        h.submit_receipt(fq, _receipt_fix_md({pid: "修好" for pid in brief["problems"]}), real_cwd=wt, prepare_pr=False)
+        if before_merge:
+            before_merge()
+        confirm = self.one("记确认（自动通过）")
+        h.execute_action(confirm)
+        merge = self.one("合进基线")
+        h.cli("merge", "--action", merge["key"], "--merge-method", "merge", cwd_role=ROLE_SCHED)
+        h.forge.reload()
+        project = h.forge.data["repos"][repo]
+        tip = project["branch_heads"][self.base]
+        self.assertEqual(project["ancestry"][tip], [old_tip, pr["head"]])
+        project["extra_prs"][0].update(head=tip, merge_state="clean", conflict=False)
+        project["baselines"][self.base].update(tip=tip, head=tip)
+        project["baselines"][self.base]["commits"].append(
+            {"sha": tip, "parents": [old_tip, pr["head"]], "via_pr": True, "merged_pr": pr["pr"], "base_branch": self.base}
+        )
+        h.forge.save()
+        return confirm["confirm_key"]
+
+    def finish(self):
+        h = self.h
+        action = self.one("记待您确认并敲搭档")
+        self.assertEqual(action["topic"], "合并主分支")
+        ask = h.execute_action(action)["ask_key"]
+        targets = json.dumps(action["targets"])
+        h.record("confirm", self.ref, f"---\ndecision: 同意\ndelegate_merge: true\ntargets: {targets}\n---\n同意",
+                 refs=[ask], cwd_role=ROLE_PARTNER)
+        for repo in self.repos:
+            h.cli("merge", "--mainline", "--issue", self.ref, "--repo", repo, "--pr", f"{repo}#20", cwd_role=ROLE_PARTNER)
+        self.one("记收尾")
+        h.cli("close", "--issue", self.ref, "--result", "完成", "--reason", "已合入主干", "--all-steps", cwd_role=ROLE_PARTNER)
+        h.check_final()
+
+    def test_te1_reject_untrusted_prs_and_straight_route(self):
+        for changes in ({"same_repo": False}, {"is_fork": True}, {"head": _sha("stale")},
+                        {"base_branch": "test"}, {"head_branch": "fork"}, {"state": "closed"},
+                        {"merge_state": "checking"}, {"merge_state": None}, {"duplicate": True}):
+            with self.subTest(changes=changes):
+                h = self.prepare()
+                self.stage("4")
+                self.conflict(**changes)
+                if "duplicate" in changes:
+                    prs = h.forge.data["repos"][REPO]["extra_prs"]
+                    prs.append(dict(prs[0], pr=f"{REPO}#21"))
+                    h.forge.save()
+                self.assertEqual(self.one("开会话")["unit"], "5")
+                h.check_final()
+        h = self.prepare("")
+        self.conflict()
+        self.assertEqual(self.one("记待您确认并敲搭档")["topic"], "合并主分支")
+        h.check_final()
+
+    def test_te1_stuck_without_pure_conflict(self):
+        for reason in ("争议", "失败", "卡住"):
+            with self.subTest(reason=reason):
+                h = self.prepare("5")
+                brief = h.execute_action(self.one("开会话"))
+                if reason != "卡住":
+                    self.conflict()
+                h.submit_receipt(brief["fq_key"], _receipt_stuck_md(reason) + "主干合并冲突", workdir=brief["workdir"])
+                self.assertEqual(self.one("开会话")["unit"], "裁决:receipt:5#1")
+                h.check_final()
+
+    def test_te1_review_limit_precedes_conflict(self):
+        h = self.prepare("5")
+        brief = h.execute_action(self.one("开会话"))
+        self.conflict()
+        h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+        with h._with_loop_home(h.real_home):
+            issue = hydrate_issue_prs(h.forge, h.forge.get_issue(self.ref), HARNESS_OWNER,
+                                      write_log=JsonlWriteLogStore(h.loop_home / "write-log.jsonl"))
+        folded = fold_issue(issue, HARNESS_OWNER)
+        att = folded.effective_latest_attempt("5")
+        self.assertEqual(evaluate_issue(folded, {})[0][0]["topic"], "主干合并冲突")
+        att.review_limit_locked = True
+        self.assertEqual(evaluate_issue(folded, {})[0][0]["unit"], "裁决:receipt:5#1")
+        att.review_limit_locked = False
+        att.late_delivery = True
+        self.assertFalse(any(a.get("topic") == "主干合并冲突" for a in evaluate_issue(folded, {})[0]))
+        h.check_final()
+
+    def test_te1_stuck_four_requires_ruling(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                h = self.prepare()
+                brief = h.execute_action(self.one("开会话"))
+                self.conflict()
+                md = _receipt_stuck_md("卡住")
+                if explicit:
+                    md = md.replace("checks:", "mainline_conflict: true\nchecks:")
+                h.submit_receipt(brief["fq_key"], md, workdir=brief["workdir"])
+                self.assertEqual(self.one("开会话")["unit"], "裁决:receipt:4#1")
+                status = json.loads(h.cli("status", "--issue", self.ref, "--json").stdout)["issues"][0]
+                self.assertTrue(status["blocked"], status)
+                self.assertIn("loop:卡住", h.issue_data(self.ref)["labels"])
+                h.check_final()
+
+    def test_te2_plan_only_participant(self):
+        h = self.prepare(multi=True, plan_only=True)
+        self.stage("4")
+        self.conflict("o/lib")
+        action = self.repair_action("o/lib", "4", "4")
+        before = h.issue_data(self.ref)["comments"]
+        for slug in ("org+app", "o+lib"):
+            path = h.loop_home / "work" / "org+app-1" / "3.修-B1#1" / slug
+            result = h.cli("brief", "--issue", self.ref, "--stage", "3.修-B1", "--attempt", "1",
+                           "--workdir", str(path), cwd_role=ROLE_SCHED, expect_ok=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(before, h.issue_data(self.ref)["comments"])
+            if slug == "o+lib":
+                self.assertIn("--action", result.stderr)
+        brief = h.execute_action(action)
+        record = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).by_key[brief["key"]]
+        self.assertEqual((record["repo"], record["repos"]), ("o/lib", ["o/lib"]))
+        self.assertEqual(brief["repos"], ["o/lib"])
+        self.land_fix("o/lib", brief)
+        self.stage("4", 2)
+        self.stage("5")
+        self.finish()
+
+    def change_route(self, version=2, stages=("4", "5"), *, refs=None, redo=None):
+        plan = _plan_md(version, [("3.1", "交付"), *((uid, "阶段" + uid) for uid in stages)],
+                        gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},
+                        confirm={"确认开工": "关"}, retro=False, redo=redo)
+        if "5" not in stages:
+            plan = plan.replace("retro: false", "retro: false\nmainline_merge: true")
+        self.h.record("plan", self.ref, plan, refs=refs, cwd_role=ROLE_PARTNER)
+
+    def replan_conflict(self, *, unrelated_first=False):
+        h = self.h
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.assertEqual(h.next(self.ref)["waiting"][0]["on"], "搭档")
+
+        if unrelated_first:
+            self.change_route()
+            out = h.next(self.ref)
+            self.assertFalse(out["actions"])
+            self.assertEqual(out["waiting"][0]["on"], "搭档")
+        self.change_route(3 if unrelated_first else 2, refs=[ask])
+        self.assertIn(ask, fold_issue(h.issue_data(self.ref), HARNESS_OWNER).plan["refs"])
+
+    def test_te2_replan_wait_survives_unrelated_route(self):
+        for source, stages in (("5", ("4",)), ("5", ("3.2", "4", "5")), ("4", ("5",)), ("5", ())):
+            with self.subTest(source=source, stages=stages):
+                h = self.prepare(source)
+                self.stage(source, stuck=source == "5")
+                self.conflict()
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.change_route(stages=stages)
+                out = h.next(self.ref)
+                self.assertFalse(out["actions"], out)
+                self.assertEqual(out["waiting"][0]["on"], "搭档")
+                h.check_final()
+
+    def test_te2_replan_new_wait_precedes_earlier_restart(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        self.replan_conflict()
+        self.stage("4")
+        self.conflict()
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.conflict(merge_state="clean", conflict=False)
+        self.change_route(3, ("5",))
+        out = h.next(self.ref)
+        self.assertFalse(out["actions"], out)
+        self.assertEqual(out["waiting"][0]["on"], "搭档")
+        self.change_route(4, ("5",), refs=[ask])
+        self.stage("5", 2)
+        self.finish()
+
+    def drop_four(self, *, stuck=False):
+        h = self.prepare()
+        brief = h.execute_action(self.one("开会话"))
+        if stuck:
+            h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+        self.change_route(stages=("5",))
+        if not stuck:
+            h.stop_delivered(brief["fq_key"])
+        return h
+
+    def test_te2_wait_before_restored_four(self):
+        for stuck, redo in ((False, []), (True, []), (False, ["5"])):
+            with self.subTest(stuck=stuck, redo=redo):
+                h = self.drop_four(stuck=stuck)
+                self.stage("5", stuck=True)
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.change_route(3, ("4", "5") if redo else ("4",), redo=redo)
+                for scope in (self.ref, None):
+                    out = h.next(scope)
+                    self.assertFalse(out["actions"], out)
+                    self.assertEqual([w["on"] for w in out["waiting"]], ["搭档"], out)
+                self.change_route(4, refs=[ask], redo=["4"] if stuck else [])
+                self.stage("4", 2)
+                self.stage("5", 2)
+                self.finish()
+
+    def test_te2_replan_add_four_during_repair(self):
+        for restored, redo in ((False, []), (False, ["5"]), (True, []), (True, ["5"])):
+            for delivered in (False, True):
+                with self.subTest(restored=restored, redo=redo, delivered=delivered):
+                    h = self.drop_four() if restored else self.prepare("5")
+                    self.stage("5", stuck=True)
+
+                    def add_four():
+                        self.change_route(3 if restored else 2, redo=redo)
+
+                    if delivered:
+                        brief = self.confirm_repair(REPO, "5", "5")
+                    else:
+                        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                        h.record("confirm", self.ref, _confirm_md(choice="转入3.修解冲突"),
+                                 refs=[ask], cwd_role=ROLE_PARTNER)
+                        add_four()
+                        action = self.one("开会话")
+                        self.assertEqual(action["unit"], "3.修-B1")
+                        brief = h.execute_action(action)
+                    self.land_fix(REPO, brief, before_merge=add_four if delivered else None)
+                    self.stage("4", 2 if restored else 1)
+                    self.stage("5", 2)
+                    self.finish()
+
+    def test_te2_repair_survives_updated_problem(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        md = _confirm_md(choice="转入3.修解冲突", problems=[{"pid": "P1"}])
+        h.record("confirm", self.ref, md, refs=[ask], cwd_role=ROLE_PARTNER)
+        problem, = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).pending_problems()
+        h.record("problem", self.ref,
+                 f"---\npid: P1\ntriage: 修\nstate: 待修\nbaseline: {problem.baseline}\nrepro: 补充复现步骤\n---\n补充",
+                 cwd_role=ROLE_PARTNER)
+        self.change_route(redo=["5"])
+        action = self.one("开会话")
+        self.assertEqual(action["unit"], "3.修-B1")
+        self.assertEqual(action["problems"], ["P1"])
+        self.land_fix(REPO, h.execute_action(action))
+        self.stage("4")
+        self.stage("5", 2)
+        self.finish()
+
+    def test_te2_partial_conflict_fix_keeps_unresolved_problem_first(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        md = _confirm_md(choice="转入3.修解冲突", problems=[{"pid": "P1"}, {"pid": "P2"}])
+        h.record("confirm", self.ref, md, refs=[ask], cwd_role=ROLE_PARTNER)
+        self.change_route()
+        fix = h.execute_action(self.one("开会话"))
+        md = _receipt_fix_md({"P1": "没修好", "P2": "修好"})
+        h.submit_receipt(fix["fq_key"], md, workdir=fix["workdir"])
+        h.drain_merge_auto_confirm(self.ref, "3.修-B1")
+        action = self.one("开会话")
+        self.assertEqual(action["unit"], "3.修-B2")
+        self.assertEqual(action["problems"], ["P1"])
+        h.check_final()
+
+    def test_te2_partner_reuses_fixed_pid_before_retest(self):
+        h = self.prepare()
+        self.stage("4")
+        self.stage("5", stuck=True)
+        fix = self.confirm_repair(REPO, "5", "4")
+        pid, = fix["problems"]
+        self.land_fix(REPO, fix)
+        h.record("problem", self.ref,
+                 f"---\npid: {pid}\ntriage: 修\nstate: 待修\nbaseline: s2\nrepro: 新验收问题\n---\n补充",
+                 cwd_role=ROLE_PARTNER)
+        action = self.one("开会话")
+        self.assertEqual((action["unit"], action["attempt"]), ("4", 2))
+        h.check_final()
+
+    def test_te2_retest_reopens_conflict_pid(self):
+        for waiting in (True, False):
+            with self.subTest(waiting=waiting):
+                h = self.prepare()
+                self.stage("4")
+                self.stage("5", stuck=True)
+                fix = self.confirm_repair(REPO, "5", "4")
+                pid, = fix["problems"]
+                self.land_fix(REPO, fix)
+                retest = h.execute_action(self.one("开会话"))
+                self.assertEqual(retest["key"], "brief:4#2")
+                problems = [dict(pid=p, triage="修", state="待修", baseline="s2") for p in (pid, "P2")]
+                md = _receipt_done_md("有问题", problems=problems)
+                if waiting:
+                    md = md.replace("status: 完成", "status: 待确认\nafter_confirm: 完成\nquestion: 范围？\noptions: [确认, 再看]")
+                h.submit_receipt(retest["fq_key"], md, workdir=retest["workdir"])
+                if waiting:
+                    ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                    self.assertEqual(ask, "ask:回执提问:4#2")
+                else:
+                    second = h.execute_action(self.one("开会话"))
+                    self.assertEqual(second["key"], "brief:3.修-B2#1")
+                    md = _receipt_fix_md({pid: "没修好", "P2": "修好"})
+                    h.submit_receipt(second["fq_key"], md, workdir=second["workdir"])
+                    h.drain_merge_auto_confirm(self.ref, "3.修-B2")
+                    action = self.one("开会话")
+                    self.assertEqual((action["unit"], action["attempt"]), ("4", 3))
+                h.check_final()
+
+    def test_te3_partner_mainline_rejection_preserves_problem_fields(self):
+        h = self.prepare()
+        self.stage("4")
+        self.stage("5")
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        item = dict(pid="P1", baseline="s1", repo=REPO, repro="bench --all", smoke_repro="bench --one")
+        h.record("confirm", self.ref, _confirm_md(decision="拒绝", problems=[item]), refs=[ask], cwd_role=ROLE_PARTNER)
+        problem, = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).pending_problems()
+        self.assertEqual((problem.repo, problem.smoke_repro), (REPO, "bench --one"))
+        h.check_final()
+
+    def test_te3_partner_confirm_smoke_repro(self):
+        h = self.prepare()
+        self.stage("4")
+        self.conflict()
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        problems = [
+            {"pid": "P1", "repro": "bench --all", "smoke_repro": "bench --one"},
+            {"pid": "P2", "repro": "check legacy"},
+            {"pid": "P3", "repro": "old full", "smoke_repro": "old quick"},
+        ]
+        md = _confirm_md(choice="转入3.修解冲突", problems=problems)
+        h.record("confirm", self.ref, md, refs=[ask], cwd_role=ROLE_PARTNER)
+        problem = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).problems["P3"]
+        self.assertEqual(problem.smoke_repro, "old quick")
+        h.record("problem", self.ref,
+                 f"---\npid: P3\ntriage: 修\nstate: 待修\nbaseline: {problem.baseline}\nrepro: new full\n---\n更新",
+                 cwd_role=ROLE_PARTNER)
+        brief = h.execute_action(self.one("开会话"))["brief"]
+        task, rest = brief.split("3. 完成判定：")
+        checks, basis = rest.split("4. 依据：")
+        for section in (task, checks):
+            self.assertIn("bench --one", section)
+            self.assertNotIn("bench --all", section)
+            self.assertIn("check legacy", section)
+            self.assertIn("new full", section)
+            self.assertNotIn("old quick", section)
+        self.assertIn("阶段 4#2", basis)
+        self.assertIn("bench --all", basis)
+        h.check_final()
+
+    def test_conflict_refs_must_be_a_list(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        h.execute_action(self.one("记待您确认并敲搭档"))
+        before = h.issue_data(self.ref)["comments"]
+        md = _confirm_md(choice="转入3.修解冲突").replace("choice:", "refs: 7\nchoice:")
+        result = h.record("confirm", self.ref, md, cwd_role=ROLE_PARTNER, expect_ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(h.issue_data(self.ref)["comments"], before)
+
+    def test_te3_partner_rejects_non_string_smoke_before_writing(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        before = h.issue_data(self.ref)["comments"]
+        md = _confirm_md(choice="转入3.修解冲突", problems=[{"pid": "P1"}, {"pid": "P2", "smoke_repro": 1}])
+        result = h.record("confirm", self.ref, md, refs=[ask], cwd_role=ROLE_PARTNER, expect_ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(h.issue_data(self.ref)["comments"], before)
+
+    def test_te2_replan_close_survives_clean_probe(self):
+        for source in ("4", "5"):
+            with self.subTest(source=source):
+                h = self.prepare(source)
+                if source == "4":
+                    self.stage("4")
+                    self.conflict()
+                    self.replan_conflict()
+                else:
+                    brief = h.execute_action(self.one("开会话"))
+                    self.conflict()
+                    h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice="收尾（暂停）"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.conflict(merge_state="clean", conflict=False)
+                action = self.one("记收尾")
+                self.assertEqual(action["result"], "暂停")
+                h.execute_action(action)
+                h.check_final()
+
+    def test_te2_replan_consumes_report_without_live_conflict(self):
+        for source, state in (("5", None), ("5", "behind"), ("5", "unknown"), ("4", None)):
+            with self.subTest(source=source, state=state):
+                h = self.prepare(source)
+                if state:
+                    self.conflict(merge_state=state, conflict=False)
+                else:
+                    h.forge.reload()
+                    h.forge.data["repos"][REPO]["extra_prs"].clear()
+                    h.forge.save()
+                brief = h.execute_action(self.one("开会话"))
+                md = _receipt_stuck_md("卡住") if source == "5" else _receipt_done_md("通过")
+                h.submit_receipt(brief["fq_key"], md.replace("checks:", "mainline_conflict: true\nchecks:"),
+                                 workdir=brief["workdir"])
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.change_route(stages=("5",) if source == "5" else ("4", "5"), refs=[ask])
+                self.stage("5", 2 if source == "5" else 1)
+                self.assertEqual(self.one("记待您确认并敲搭档")["topic"], "合并主分支")
+                h.check_final()
+
+    def land_added_delivery(self):
+        h = self.h
+        h.ensure_pr(self.ref, "3.2#1", pr=f"{REPO}#22", head=_sha("followup"))
+        self.stage("3.2")
+        h.drain_merge_auto_confirm(self.ref, "3.2", ensure_pr=False)
+        h.forge.reload()
+        project = h.forge.data["repos"][REPO]
+        tip = project["branch_heads"][self.base]
+        base = project["baselines"][self.base]
+        base["commits"].append({"sha": tip, "parents": [base["tip"]], "via_pr": True,
+                                "merged_pr": f"{REPO}#22", "base_branch": self.base})
+        base.update(head=tip, tip=tip)
+        h.forge.save()
+        return tip
+
+    def test_te2_replan_advances_tip(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.change_route(stages=("3.2", "5"), refs=[ask])
+        tip = self.land_added_delivery()
+        self.assertNotEqual(tip, _sha("delivery"))
+        self.stage("5", 2)
+        self.assertEqual(self.one("记待您确认并敲搭档")["targets"][REPO]["head"], tip)
+        h.check_final()
+
+    def test_te2_repair_with_added_delivery(self):
+        for running in (False, True):
+            with self.subTest(running=running):
+                h = self.prepare("5")
+                self.stage("5", stuck=True)
+                action = self.repair_action(REPO, "5", "5")
+                if running:
+                    h.execute_action(action)
+                self.change_route(stages=("3.2", "4", "5"))
+                if running:
+                    h.execute_action(self.one("结束会话"))
+                action = self.one("开会话")
+                self.assertEqual((action["unit"], action["attempt"]), ("3.修-B1", 2 if running else 1))
+                fix = h.execute_action(action)
+                self.assertFalse(h.next(self.ref)["actions"])
+                self.land_fix(REPO, fix)
+                tip = self.land_added_delivery()
+                h.forge.data["repos"][REPO]["extra_prs"][0].update(head=tip)
+                h.forge.save()
+                self.stage("4")
+                self.stage("5", 2)
+                self.finish()
+
+    def test_te2_running_repair_route_change(self):
+        for multi, tail, added, stop in (
+            (False, ("4", "5"), (), False),
+            (False, ("5",), (), False),
+            (False, ("4", "5"), ("3.3",), True),
+            (True, ("4", "5"), (), True),
+        ):
+            with self.subTest(multi=multi, tail=tail, added=added):
+                h = self.prepare("5", multi=multi)
+                self.stage("5", stuck=True)
+                self.repair_action(REPO, "5", "5")
+                self.change_route(2, ("3.2", *tail), redo=["3.1"] if multi else [])
+                brief = h.execute_action(self.one("开会话"))
+                self.assertEqual(brief["key"], "brief:3.修-B1#1")
+                self.change_route(3, ("3.2", *added, *tail), redo=[] if added else ["3.2"])
+
+                with self.subTest(entry="next"):
+                    actions = h.next(self.ref)["actions"]
+                    self.assertEqual([a["type"] for a in actions], ["结束会话"] if stop else [])
+                with self.subTest(entry="receipt"):
+                    md = _receipt_fix_md({pid: "修好" for pid in brief["problems"]})
+                    workdir = brief["workdir"][REPO] if multi else brief["workdir"]
+                    h.submit_receipt(brief["fq_key"], md, workdir=workdir, auto_stop=False)
+                    receipt = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).by_key["receipt:3.修-B1#1"]
+                    self.assertEqual(receipt.get("late", False), stop)
+                    h.check_final()
+
+    def test_te2_replan_adds_four(self):
+        for conflict, unrelated_first in ((False, False), (True, False), (False, True)):
+            with self.subTest(conflict=conflict, unrelated_first=unrelated_first):
+                self.prepare("5")
+                self.stage("5", stuck=True)
+                if conflict:
+                    self.conflict()
+                self.replan_conflict(unrelated_first=unrelated_first)
+                self.stage("4")
+                if conflict:
+                    self.land_fix(REPO, self.confirm_repair(REPO, "4", "4"))
+                    self.stage("4", 2)
+                self.stage("5", 2)
+                self.finish()
+
+    def test_te2_replan_adds_five(self):
+        self.prepare("4")
+        self.stage("4")
+        self.conflict()
+        self.replan_conflict()
+        self.land_fix(REPO, self.confirm_repair(REPO, "4", "4"))
+        self.stage("4", 2)
+        self.stage("5")
+        self.finish()
+
+    def test_te2_serial_repos(self):
+        self.prepare(multi=True)
+        self.stage("4")
+        self.conflict(REPO)
+        self.conflict("o/lib")
+        for n, repo in enumerate(("o/lib", REPO), 1):
+            self.land_fix(repo, self.confirm_repair(repo, "4", "4", n))
+            self.stage("4", n + 1)
+        self.stage("5")
+        self.finish()
+
+    def test_te2_without_four(self):
+        self.prepare("5", multi=True)
+        self.stage("5", stuck=True)
+        self.conflict("o/lib")
+        self.land_fix("o/lib", self.confirm_repair("o/lib", "5", "5"))
+        self.stage("5", 2)
+        self.finish()
+
+    def test_te2_choices(self):
+        for choice in ("收尾（暂停）", "收尾（放弃）", "改计划"):
+            with self.subTest(choice=choice):
+                h = self.prepare("4")
+                self.stage("4")
+                self.conflict()
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice=choice), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.assertFalse(fold_issue(h.issue_data(self.ref), HARNESS_OWNER).problems)
+                if choice == "改计划":
+                    self.assertEqual(h.next(self.ref)["waiting"][0]["on"], "搭档")
+                    self.conflict(merge_state="clean", conflict=False)
+                    out = h.next(self.ref)
+                    self.assertFalse(out["actions"])
+                    self.assertEqual(out["waiting"][0]["on"], "搭档")
+                else:
+                    act = self.one("记收尾")
+                    self.assertIn(act["result"], choice)
+                    h.execute_action(act)
+                h.check_final()
+
+    def test_te2_capacity(self):
+        for route, during in (("4", False), ("4", True), ("45", False), ("45", True)):
+            with self.subTest(route=route, during=during):
+                h = self.prepare(route)
+                h.set_preferences(concurrency={"max_mainline_sessions": 1})
+                self.stage("4")
+                if "5" in route:
+                    self.stage("5", stuck=True)
+                else:
+                    self.conflict()
+                brief = self.confirm_repair(REPO, route[-1], "4")
+                other = h.new_issue("第二单", repo=REPO)
+                h.record("plan", other, _plan_md(1, [("2", "规划")], gates={"进入需求规划": "自动"}), cwd_role=ROLE_PARTNER)
+                if during:
+                    h.record("run", other, _run_md("on"), cwd_role=ROLE_PARTNER)
+                self.land_fix(REPO, brief)
+                if not during:
+                    h.record("run", other, _run_md("on"), cwd_role=ROLE_PARTNER)
+                first, second = (other, self.ref) if during else (self.ref, other)
+                for scope in (None, first, second):
+                    out = h.next(scope)
+                    self.assertEqual([a["issue"] for a in out["actions"]], [] if scope == second else [first], out)
+                    if scope != first:
+                        self.assertEqual([w["issue"] for w in out["waiting"] if w.get("why") == "等名额"], [second])
+                if during:
+                    h.record("run", other, _run_md("off"), cwd_role=ROLE_PARTNER)
+                self.stage("4", 2)
+                if "5" in route:
+                    if not during:
+                        h.record("run", other, _run_md("off"), cwd_role=ROLE_PARTNER)
+                    self.stage("5", 2)
+                self.finish()
+
+    def test_te2_stopped(self):
+        h = self.prepare()
+        self.stage("4")
+        brief = self.stage("5", stuck=True, stop=False)
+        self.one("结束会话")
+        h.stop_delivered(brief["fq_key"])
+        status = json.loads(h.cli("status", "--issue", self.ref, "--json").stdout)["issues"][0]
+        self.assertFalse(status["blocked"], status)
+        self.assertNotEqual(status["current_unit"]["status"], "blocked")
+        self.assertNotIn("loop:卡住", h.issue_data(self.ref)["labels"])
+        ask = self.one("记待您确认并敲搭档")
+        self.assertEqual(ask["topic"], "主干合并冲突")
+        confirm = self.land_fix(REPO, self.confirm_repair(REPO, "5", "4"))
+        self.assertIn(confirm, self.one("开会话")["refs"])
+        self.stage("4", 2)
+        self.stage("5", 2)
+        self.finish()
 
 
 class TestMainlineBehindAndConflictLoop(unittest.TestCase):
