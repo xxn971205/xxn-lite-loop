@@ -1026,10 +1026,11 @@ def _hydrate_mainline_landing(
         latest_valid_mainline_ask,
         plan_has_stage3_or_later,
     )
+    mainline_ask = latest_valid_mainline_ask(folded)
     stage5_needs_ask = (
         att5 is not None
         and _completion_basis_info(folded, "5", att5) is not None
-        and latest_valid_mainline_ask(folded) is None
+        and mainline_ask is None
     )
     plan_stage_ids = {
         str(st.get("id"))
@@ -1043,7 +1044,8 @@ def _hydrate_mainline_landing(
         and current_stage_obj(folded) is None
     )
     att4 = folded.effective_latest_attempt("4")
-    probe_ready = not folded.close and not folded.pending_problems() and (
+    awaiting_answer = mainline_ask and mainline_ask["key"] not in folded.confirms_by_ask
+    probe_ready = not awaiting_answer and not folded.close and not folded.pending_problems() and (
         ("5" in plan_stage_ids and att5 is not None and att5.receipt is not None)
         or ("4" in plan_stage_ids and att4 is not None and att4.receipt is not None
             and (att5 is None or att5.stopped is not None))
