@@ -260,23 +260,34 @@ class MainlineConflict(NamedTuple):
     ask_key: str
 
 
-def pending_conflict_choice(folded: FoldedIssue) -> MainlineConflict | None:
+def pending_conflict_choice(folded: FoldedIssue) -> dict[str, Any] | None:
     for key, ask in reversed(folded.asks.items()):
-        stage = ask.get("stage")
-        if stage not in ("4", "5") or ask.get("topic") != "主干合并冲突" or not ask.get("repo"):
+        if ask.get("stage") not in ("4", "5") or ask.get("topic") != "主干合并冲突" or not ask.get("repo"):
             continue
-        att = folded.effective_latest_attempt(stage)
-        if not att or key not in att.asks or folded.is_ask_voided_by_redo(ask):
+        answer = folded.confirms_by_ask.get(key)
+        if not answer:
             continue
-        choice = (folded.confirms_by_ask.get(key) or {}).get("choice")
+        choice = answer.get("choice")
         if choice in CLOSE_CHOICES or (choice == "改计划" and not folded.plan_referencing_ask(key)):
-            return MainlineConflict(stage, att, ask["repo"], key)
+            return ask
     return None
 
 
+def pending_conflict_repair(folded: FoldedIssue) -> bool:
+    pending = {p.pid for p in folded.pending_problems()}
+    if not pending:
+        return False
+    cutoff = folded.cutoff_for("4")
+    return any(
+        folded.asks.get(key, {}).get("topic") == "主干合并冲突"
+        and folded.confirms_by_ask.get(key, {}).get("choice") == "转入3.修解冲突"
+        for index, rec in enumerate(folded.records)
+        if index > cutoff and rec["kind"] == "problem" and rec["pid"] in pending
+        for key in rec["refs"]
+    )
+
+
 def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
-    if pending := pending_conflict_choice(folded):
-        return pending
     if not requires_mainline_landing(folded) or folded.pending_problems():
         return None
     stages = {s["id"] for s in folded.plan["stages"]}

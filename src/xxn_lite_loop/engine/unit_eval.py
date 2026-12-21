@@ -65,6 +65,8 @@ from .lifecycle import (
     _unresolved_reconcile_bell,
     is_unit_pending_open,
     mainline_conflict,
+    pending_conflict_choice,
+    pending_conflict_repair,
 )
 from .actions import (
     _ask_action,
@@ -419,7 +421,8 @@ def _evaluate_unit(
             return actions, waiting
 
     # Standalone ruling units (problem-triggered / unrecognized) with delivered ruling -> B7/B10/Table C
-    if unit_id.startswith("裁决:") and _ruling_unit_parent(folded, unit_id) is None:
+    parent = _ruling_unit_parent(folded, unit_id)
+    if unit_id.startswith("裁决:") and parent is None:
         att_ru = folded.effective_latest_attempt(unit_id)
         if att_ru is not None and att_ru.ruling is not None and not att_ru.late_delivery:
             if att_ru.stopped is None:
@@ -436,6 +439,12 @@ def _evaluate_unit(
             if paused:
                 return actions, waiting
             return _evaluate_standalone_ruling_outcome(folded, unit_id, att_ru, in_retro=in_retro)
+
+    stage = parent[0] if parent else unit_id
+    if is_stage_unit(stage) and pending_conflict_choice(folded):
+        return actions, waiting
+    if stage in {"4", "5"} and pending_conflict_repair(folded):
+        return actions, waiting
 
     # B12: Done
     if is_unit_done(folded, unit_id):
