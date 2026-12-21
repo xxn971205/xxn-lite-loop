@@ -1261,6 +1261,110 @@ def _extract_tar_archive(archive_bytes: bytes, dest_dir: Path) -> None:
             tf.extractall(path=dest_dir)
 
 
+_HOST_OVERRIDES = frozenset({
+    "XXN_LOOP_HOME", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "HOME", "USERPROFILE", "HOMEDRIVE",
+    "HOMEPATH", "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "XDG_BIN_HOME", "XDG_CONFIG_HOME",
+    "XDG_CACHE_HOME", "UV_CONFIG_FILE",
+})
+
+
+def _strip_host_override_env(env: Mapping[str, str]) -> dict[str, str]:
+    return {k: v for k, v in env.items() if k.upper() not in _HOST_OVERRIDES}
+
+
+def _windows_profile() -> Path:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    open_token = ctypes.WinDLL("advapi32", use_last_error=True).OpenProcessToken
+    open_token.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    profile = ctypes.WinDLL("userenv", use_last_error=True).GetUserProfileDirectoryW
+    profile.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    folder = ctypes.WinDLL("shell32").SHGetFolderPathW
+    folder.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR]
+
+    token = wintypes.HANDLE()
+    token_query_impersonate = 0x0008 | 0x0004
+    if not open_token(kernel.GetCurrentProcess(), token_query_impersonate, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        size = wintypes.DWORD()
+        profile(token, None, ctypes.byref(size))
+        if not size.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if not profile(token, buffer, ctypes.byref(size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        known = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+        csidl_profile = 0x0028
+        if folder(None, csidl_profile, token, 0, known) != 0 or not os.path.samefile(buffer.value, known.value):
+            raise RuntimeError("无法核实 Windows 进程令牌的用户主目录")
+        return Path(buffer.value)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _resolve_real_os_home() -> Path:
+    try:
+        if os.name == "nt":
+            home = _windows_profile()
+        else:
+            import pwd
+
+            home = Path(pwd.getpwuid(os.getuid()).pw_dir)
+        if not home.is_absolute() or not home.is_dir():
+            raise RuntimeError("系统账户主目录无效，已中止升级")
+        return home.resolve(strict=True)
+    except (KeyError, OSError) as exc:
+        raise RuntimeError("无法读取系统账户主目录，已中止升级") from exc
+
+
+def _case_insensitive(directory: Path) -> bool:
+    if os.name == "nt":
+        return True
+    for path in (directory, *directory.parents):
+        alternate = path.name.swapcase()
+        if alternate != path.name:
+            try:
+                return os.path.samefile(path, path.with_name(alternate))
+            except FileNotFoundError:
+                return False
+    return True
+
+
+def _paths_overlap_physical(a: Path, b: Path) -> bool:
+    def split(path: Path) -> tuple[Path, tuple[str, ...]]:
+        path = path.resolve(strict=False)
+        for ancestor in (path, *path.parents):
+            try:
+                ancestor.stat()
+            except FileNotFoundError:
+                continue
+            return ancestor, path.relative_to(ancestor).parts
+        raise RuntimeError("无法核验升级目录的物理路径")
+
+    anc_a, rem_a = split(a)
+    anc_b, rem_b = split(b)
+    if not rem_a and any(os.path.samefile(anc_a, p) for p in (anc_b, *anc_b.parents)):
+        return True
+    if not rem_b and any(os.path.samefile(anc_b, p) for p in (anc_a, *anc_a.parents)):
+        return True
+    if not os.path.samefile(anc_a, anc_b):
+        return False
+    if _case_insensitive(anc_a):
+        rem_a = tuple(map(str.casefold, rem_a))
+        rem_b = tuple(map(str.casefold, rem_b))
+    length = min(len(rem_a), len(rem_b))
+    return rem_a[:length] == rem_b[:length]
+
+
+def _same_directory(a: Path, b: Path) -> bool:
+    return a.resolve() == b.resolve() or (a.exists() and b.exists() and os.path.samefile(a, b))
+
+
 def _check_upgrade_target(
     repo_root: Path,
     loop_exe: Path,
@@ -1270,7 +1374,7 @@ def _check_upgrade_target(
     env: Mapping[str, str],
     which_fn: Callable[[str], str | None] | None,
     runner: Callable[..., Any],
-) -> None:
+) -> dict[str, str]:
     uv = which_fn("uv") if which_fn else _default_which("uv", env)
     if not uv:
         raise FileNotFoundError("未找到 uv 可执行文件，无法确认工具目录")
@@ -1284,36 +1388,42 @@ def _check_upgrade_target(
             raise RuntimeError("无法确认 uv 工具目录，已中止升级")
         return Path(proc.stdout.strip()).resolve()
 
-    host = dict(env)
-    tools = host.pop("UV_TOOL_DIR", "")
-    bins = host.pop("UV_TOOL_BIN_DIR", "")
+    real_home = _resolve_real_os_home()
+    host = _strip_host_override_env(env)
     host_tools = tool_dir(host)
     host_bin = tool_dir(host, "--bin")
+    host_home = real_home / ".xxn-loop"
     launcher = "loop.exe" if os.name == "nt" else "loop"
+    tools = env.get("UV_TOOL_DIR", "")
+    bins = env.get("UV_TOOL_BIN_DIR", "")
     if (
-        not tools
-        and not bins
+        not any(k.upper() in {"UV_TOOL_DIR", "UV_TOOL_BIN_DIR"} for k in env)
         and repo_root.resolve() == REPO_ROOT
-        and loop_home.resolve() == resolve_loop_home(env=env).resolve()
+        and _same_directory(loop_home, host_home)
+        and all(
+            _same_directory(_expand_user_with_env(v, env), host_home)
+            for k, v in env.items() if k.upper() == "XXN_LOOP_HOME" and v
+        )
         and loop_exe.resolve() == (host_bin / launcher).resolve()
         and package_dir
         and _is_same_or_subpath(Path(package_dir), host_tools / "xxn-lite-loop")
     ):
-        _, installed = resolve_installed_package_dir(loop_exe, env=env, which_fn=which_fn, runner=runner)
+        _, installed = resolve_installed_package_dir(loop_exe, env=host, which_fn=which_fn, runner=runner)
         if installed == Path(package_dir):
-            return
+            return host
 
     if Path(tools).is_absolute() and Path(bins).is_absolute():
-        protected = {host_tools, host_bin}
-        if "XDG_DATA_HOME" in host or "XDG_BIN_HOME" in host:
-            host.pop("XDG_DATA_HOME", None)
-            host.pop("XDG_BIN_HOME", None)
-            protected.update((tool_dir(host), tool_dir(host, "--bin")))
-        if host.pop("HOME", None) is not None:
-            protected.update((tool_dir(host), tool_dir(host, "--bin")))
-        targets = (Path(tools).resolve(), Path(bins).resolve())
-        if not any(path.is_relative_to(root) for path in targets for root in protected):
-            return
+        protected = {host_tools, host_bin, real_home / ".local/bin", real_home / ".local/share/uv/tools"}
+        for key, value in env.items():
+            if key.upper() not in {"XDG_BIN_HOME", "XDG_DATA_HOME"} or not Path(value).is_absolute():
+                continue
+            if key.upper() == "XDG_BIN_HOME":
+                protected.add(Path(value))
+            else:
+                protected.add(Path(value) / "uv/tools")
+        targets = (Path(tools), Path(bins))
+        if not any(_paths_overlap_physical(path, root) for path in targets for root in protected):
+            return host | {"UV_TOOL_DIR": tools, "UV_TOOL_BIN_DIR": bins}
     raise RuntimeError("非默认升级目标须同时隔离 UV_TOOL_DIR 和 UV_TOOL_BIN_DIR，拒绝修改宿主工具目录")
 
 
@@ -1528,10 +1638,9 @@ def run_upgrade(
         if install_fn is not None:
             install_fn(repo_root, main_sha)
         else:
-            install_env = dict(os.environ if env is None else env)
-            _check_upgrade_target(
+            install_env = _check_upgrade_target(
                 repo_root, loop_exe, resolved_home, before_status.package_dir,
-                env=install_env, which_fn=which_fn, runner=runner or subprocess.run,
+                env=os.environ if env is None else env, which_fn=which_fn, runner=runner or subprocess.run,
             )
             reinstall_from_commit(repo_root, main_sha, env=install_env, which_fn=which_fn, runner=runner)
     except (FileNotFoundError, OSError, RuntimeError) as exc:

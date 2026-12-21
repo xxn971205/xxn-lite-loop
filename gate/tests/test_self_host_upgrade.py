@@ -833,9 +833,140 @@ class TestSelfHostUpgrade(unittest.TestCase):
             fake_win_exe.write_bytes(b"MZ\x90\x00" + f"#!{fake_win_py}\r\n".encode("utf-8") + b"PK\x05\x06")
             self.assertEqual(shu._parse_windows_embedded_python(fake_win_exe), fake_win_py)
 
+    def test_os_home_ignores_profile_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake = Path(tmp).resolve()
+            with mock.patch.dict(os.environ, HOME=tmp, USERPROFILE=tmp):
+                actual = shu._resolve_real_os_home()
+                self.assertTrue(actual.is_absolute())
+                self.assertFalse(actual.samefile(fake))
+                if os.name != "nt":
+                    import pwd
+
+                    self.assertTrue(actual.samefile(pwd.getpwuid(os.getuid()).pw_dir))
+                    with mock.patch.object(pwd, "getpwuid", side_effect=KeyError):
+                        with self.assertRaises(RuntimeError):
+                            shu._resolve_real_os_home()
+
+    def test_host_probe_removes_path_overrides_case_insensitively(self) -> None:
+        keys = (
+            "XXN_LOOP_HOME", "UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "HOME", "USERPROFILE", "HOMEDRIVE",
+            "HOMEPATH", "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME", "XDG_BIN_HOME", "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME", "UV_CONFIG_FILE",
+        )
+        env = {key.title(): "override" for key in keys}
+        self.assertEqual(shu._strip_host_override_env(env | {"PATH": "keep"}), {"PATH": "keep"})
+
+    def test_upgrade_checks_real_home_before_reinstall(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        repo, _, _ = self._copy_fixture_repo(root)
+        host = root / "Host"
+        home = host / ".xxn-loop"
+        fake_home = root / "empty"
+        for directory in (home, fake_home):
+            (directory / "claims").mkdir(parents=True)
+        tools = host / ".local/share/uv/tools"
+        bins = host / ".local/bin"
+        package = tools / "xxn-lite-loop/pkg"
+        package.mkdir(parents=True)
+        bins.mkdir()
+        launcher = bins / ("loop.exe" if os.name == "nt" else "loop")
+        launcher.touch()
+        self.enterContext(mock.patch.object(shu, "REPO_ROOT", repo))
+        os_home = self.enterContext(mock.patch.object(shu, "_resolve_real_os_home", return_value=host))
+        installed = self.enterContext(mock.patch.object(shu, "resolve_installed_package_dir",
+                                                         return_value=(None, package)))
+        install = self.enterContext(mock.patch.object(shu, "reinstall_from_commit",
+                                                      side_effect=RuntimeError("fixture stop")))
+        status = _make_status_runner()
+        probes = []
+
+        def runner(cmd, **kwargs):
+            if cmd[0] != "fixture-uv":
+                return status(cmd, **kwargs)
+            self.assertEqual(cmd[1:3], ["tool", "dir"])
+            settings = kwargs["env"]
+            probes.append(settings)
+            target = bins if "--bin" in cmd else tools
+            if "UserProfile" in settings:
+                target = root / "decoy" / target.name
+            return subprocess.CompletedProcess(cmd, 0, str(target), "")
+
+        def upgrade(env, *args):
+            install.reset_mock()
+            probes.clear()
+            rc, out, _ = _run_main_captured(
+                ["upgrade", "--loop-bin", str(launcher), "--package-dir", str(package), "--json", *args],
+                env=env, which_fn=lambda _: "fixture-uv", runner=runner,
+            )
+            self.assertEqual(rc, 1, out)
+            for directory in (home, fake_home):
+                self.assertFalse(shu.resolve_history_path(directory).exists())
+            return json.loads(out)["error"]
+
+        redirects = {"XXN_LOOP_HOME": str(fake_home)}
+        upgrade(redirects)
+        install.assert_not_called()
+        upgrade(redirects, "--loop-home", str(home))
+        install.assert_not_called()
+        upgrade({"Xxn_Loop_Home": str(fake_home)}, "--loop-home", str(home))
+        install.assert_not_called()
+
+        mixed = {key: str(fake_home) for key in (
+            "Home", "UserProfile", "HomeDrive", "HomePath", "LocalAppData", "AppData",
+            "Xdg_Data_Home", "Xdg_Bin_Home", "Xdg_Config_Home", "Xdg_Cache_Home", "Uv_Config_File",
+        )}
+        isolated = {"UV_TOOL_DIR": str(root / "tools"), "UV_TOOL_BIN_DIR": str(root / "bin")}
+        for key in isolated:
+            for path in (host / ".local", host, Path(host.anchor), tools, bins / "sub", tools.parent):
+                with self.subTest(key=key, path=path):
+                    upgrade(redirects | mixed | isolated | {key: str(path)})
+                    install.assert_not_called()
+
+        if (host / ".LOCAL").exists() or os.name == "nt":
+            for path in (bins.with_name("BIN"), bins.with_name("BIN") / "sub"):
+                upgrade(redirects | isolated | {"UV_TOOL_BIN_DIR": str(path)})
+                install.assert_not_called()
+        for key, target in (("XDG_DATA_HOME", "uv/tools"), ("XDG_BIN_HOME", "")):
+            upgrade(redirects | isolated | {key: str(root / "custom"), "UV_TOOL_DIR": str(root / "custom" / target)})
+            install.assert_not_called()
+
+        self.assertEqual(upgrade(redirects | mixed | isolated), "fixture stop")
+        self.assertEqual(install.call_args.kwargs["env"]["UV_TOOL_DIR"], isolated["UV_TOOL_DIR"])
+        self.assertIn({}, probes)
+        self.assertEqual(upgrade({"XXN_LOOP_HOME": str(home), "HOME": str(host), "PATH": "keep"}), "fixture stop")
+        self.assertEqual(installed.call_args.kwargs["env"], {"PATH": "keep"})
+        self.assertEqual(install.call_args.kwargs["env"], {"PATH": "keep"})
+        os_home.side_effect = RuntimeError("no profile")
+        self.assertIn("no profile", upgrade(redirects | isolated))
+        install.assert_not_called()
+
+    def test_physical_overlap_checks_missing_suffix_and_directory_aliases(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        local = root / ".local"
+        local.mkdir()
+        bins = local / "bin"
+        insensitive = (root / ".LOCAL").exists() or os.name == "nt"
+        for existing in (False, True):
+            if existing:
+                bins.mkdir()
+            for path, expected in (
+                (bins, True), (bins / "sub", True), (local / "binary", False),
+                (local / "BIN", insensitive), (local / "BIN/sub", insensitive),
+            ):
+                with self.subTest(path=path, existing=existing):
+                    self.assertEqual(shu._paths_overlap_physical(bins, path), expected)
+                    self.assertEqual(shu._paths_overlap_physical(path, bins), expected)
+        if os.name != "nt":
+            alias = root / "alias"
+            alias.symlink_to(local, target_is_directory=True)
+            self.assertTrue(shu._paths_overlap_physical(alias, bins))
+            self.assertTrue(shu._paths_overlap_physical(bins, alias / "bin/sub"))
+
     def test_upgrade_refuses_custom_paths_without_both_isolated_uv_dirs(self) -> None:
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         repo, _, _ = self._copy_fixture_repo(root)
+        self.enterContext(mock.patch.object(shu, "_resolve_real_os_home", return_value=root / "host"))
         fake_loop = root / "loop"
         fake_loop.touch()
         status = _make_status_runner(stdout=json.dumps({
