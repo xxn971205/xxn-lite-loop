@@ -96,7 +96,10 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         self.forge.set_session(f"{ref}:brief:3.1#1", state="running", turns=1, context_pct=20, last_activity_at=ts)
         return ref, self.forge.get_issue(ref)
 
-    def _run_patrol(self, cli_args: list[str], *, forge: Any | None = None, config: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _run_patrol(
+        self, cli_args: list[str], *, forge: Any | None = None, config: dict[str, Any] | None = None,
+        expected_rc: int = 0,
+    ) -> dict[str, Any]:
         args = loop_cli.build_parser().parse_args(["patrol", *cli_args])
         out = io.StringIO()
         prev = os.getcwd()
@@ -107,7 +110,7 @@ class TestPatrolV3AndD2A(unittest.TestCase):
                     rc = cmd_patrol(args, forge or self.forge, config or self.config, write_log=self.wl, host_store=forge or self.forge)
         finally:
             os.chdir(prev)
-        self.assertEqual(rc, 0, out.getvalue())
+        self.assertEqual(rc, expected_rc, out.getvalue())
         return json.loads(out.getvalue())
 
     def test_prescreen_keys(self):
@@ -160,6 +163,28 @@ class TestPatrolV3AndD2A(unittest.TestCase):
             self.assertEqual(_prescreen(report, store, force=False, now=now + timedelta(minutes=minute)), expected)
             self.assertEqual(report["prescreen"]["cooldown_seconds"], 3600)
             self.assertEqual(report["prescreen"]["keys"][0]["session_id"], sid)
+
+    def test_prescreen_retains_high_context_during_live_patrol_cooldown(self):
+        start = datetime.now(timezone.utc)
+        flags = ["--dry-run", "--prescreen", "--json"]
+        self.forge.set_session("partner:a", state="running", session_id="partner-s1", context_pct=72)
+
+        def run(seconds, expected, *, live=False):
+            with mock.patch("xxn_lite_loop.patrol.datetime", wraps=datetime) as clock:
+                clock.now.return_value = start + timedelta(seconds=seconds)
+                return self._run_patrol([] if live else flags, expected_rc=expected)
+
+        run(0, 0)
+        self.assertEqual(run(5, 0, live=True)["reminders"][0]["session_id"], "partner-s1")
+        self.forge.set_session("partner:a", context_pct=80)
+        self.assertEqual(run(900, 10)["reminders"], [])
+        run(1800, 10)
+        run(2700, 10)
+        run(3600, 0)
+        self.forge.set_session("partner:a", context_pct=30)
+        run(3610, 10)
+        self.forge.set_session("partner:a", context_pct=80)
+        run(3620, 0)
 
     def test_prescreen_active_repeats_prunes_and_wakes_on_recurrence(self):
         from xxn_lite_loop.patrol import _prescreen

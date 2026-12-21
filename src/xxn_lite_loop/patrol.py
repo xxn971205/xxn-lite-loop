@@ -457,7 +457,10 @@ def _prescreen_keys(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     return [keys[k] for k in sorted(keys)]
 
 
-def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool, now: datetime | None = None) -> int:
+def _prescreen(
+    report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool,
+    now: datetime | None = None, cooling_reminders: list[dict[str, Any]] | None = None,
+) -> int:
     path = store.path.with_name("patrol-prescreen-state.json")
     if path.parent.is_symlink() or path.is_symlink():
         raise ValidationError("预筛状态文件或 state 目录不可为符号链接")
@@ -465,6 +468,7 @@ def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool
     active = any(report.get(bucket) for bucket in ("findings", "would_record", "suspects")) or any(
         k["group"] == "view_sync" or (k["group"] == "action_reminder" and k["to"] == "调度") for k in keys
     )
+    cooling_keys = _prescreen_keys({"reminders": cooling_reminders}) if cooling_reminders else []
     minimum = PRESCREEN_ACTIVE_COOLDOWN_SECONDS if active else PRESCREEN_STATIC_COOLDOWN_SECONDS
     cooldown = max(minimum, report["interval_minutes"] * 60)
     with file_lock(path.with_name(f".{path.name}.lock")):
@@ -495,6 +499,11 @@ def _prescreen(report: dict[str, Any], store: PatrolRuntimeStore, *, force: bool
                 previous = {json.dumps(k, sort_keys=True) for k in bucket["keys"]}
                 current = {json.dumps(k, sort_keys=True) for k in keys}
                 wake = bool(keys) and ((now - last).total_seconds() >= cooldown or bool(current - previous))
+                for key in cooling_keys:
+                    encoded = json.dumps(key, sort_keys=True)
+                    if encoded in previous and encoded not in current:
+                        keys.append(key)
+                        current.add(encoded)
                 shrunk = current < previous
         wake = force or wake
         if wake:
@@ -616,6 +625,7 @@ def _cmd_patrol_scan(
         )
     takeover_pending_issues: list[dict[str, Any]] = []
     rt_issue_updates: dict[str, dict[str, Any]] = {}
+    cooling_reminders = [] if prescreen else None
     unverified_stale_reminders: list[dict[str, Any]] = []
     new_unverified_stale_bells: dict[str, str] = {}
     has_running_cached_session = False
@@ -1055,6 +1065,7 @@ def _cmd_patrol_scan(
                 folded_before_patrol_write=folded_before_patrol_write,
                 pending_stop_fn=_session_already_pending_stop,
                 thresholds=thresholds,
+                cooling_reminders=cooling_reminders,
                 rt_all=rt_all,
                 now_dt=now_dt,
             )
@@ -1303,6 +1314,7 @@ def _cmd_patrol_scan(
         visible_management,
         context_pct_threshold=thresholds["context_pct"],
         max_turns_threshold=thresholds["max_turns"],
+        cooling_reminders=cooling_reminders,
         rt_all=rt_all,
         now_dt=now_dt,
         cooldown_seconds=int(thresholds["bell_reminder_minutes"]) * 60,
@@ -1329,6 +1341,7 @@ def _cmd_patrol_scan(
             management_sessions=management,
             grace_by_issue=grace_by_issue,
             thresholds=thresholds,
+            cooling_reminders=cooling_reminders,
             rt_all=rt_all,
             now_dt=now_dt,
             scope=scope,
@@ -1394,6 +1407,6 @@ def _cmd_patrol_scan(
             raise ValidationError("巡检台账损坏，请降级常规巡检")
         if not eff_captured.trusted and not isinstance(hstore, UnavailableHostSessionStore):
             raise ValidationError(eff_captured.error or "会话快照不可用，请降级常规巡检")
-        rc = _prescreen(out_patrol, runtime_store, force=args.force)
+        rc = _prescreen(out_patrol, runtime_store, force=args.force, cooling_reminders=cooling_reminders)
     print(json.dumps(out_patrol, ensure_ascii=False))
     return rc

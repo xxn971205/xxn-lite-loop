@@ -421,6 +421,10 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
             ({"state": "running", "group": "away"}, True),
             ({"state": "running", "group": "unknown"}, True),
             ({"state": "invalid", "group": "away"}, True),
+            ({"state": "running", "group": "away", "group_scope": "here"}, False),
+            ({"state": "running", "repos": ["org/other"], "repo_scope": [REPO]}, False),
+            ({"state": "running", "group": "away", "repos": 42}, False),
+            ({"state": "running", "group": "away", "issue_scope": 42}, False),
             ({"state": "running", "repos": ["org/other"], "issue_scope": ref}, True),
             ({"state": "running", "group": "here", "issue_scope": [self.issue_ref]}, True),
             ({"state": "exited"}, True),
@@ -441,6 +445,12 @@ class TestTE3PatrolGuardrails1To3(unittest.TestCase):
         self.assertEqual(bells(), [])
         _write_snapshot(path, dict(payload, sessions=live, management_sessions={"scheduler:a": {"group": "away"}}))
         self.assertEqual(bells(), [f"open:{ref}:3.1#1"])
+        for live_group, telemetry_group in ((42, "away"), ("away", 42)):
+            with self.subTest(live_group=live_group, telemetry_group=telemetry_group):
+                live["scheduler:a"]["group"] = live_group
+                _write_snapshot(path, dict(payload, sessions=live,
+                                           management_sessions={"scheduler:a": {"group": telemetry_group}}))
+                self.assertEqual(bells(), [])
 
     def test_guardrail1_untrusted_probe_meta_and_invalid_extensions_fail_closed_without_fallback_to_forge(self) -> None:
         fq_brief = f"{self.issue_ref}:brief:3.1#1"
