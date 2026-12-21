@@ -315,7 +315,6 @@ class TestWakeupHelpers(unittest.TestCase):
                 self.assertEqual(Path(resolve_wakeup_run_dir("scheduler", cwd=unit, config={})).resolve(), sched_dir.resolve())
                 self.assertEqual(Path(resolve_wakeup_run_dir("patrol", cwd=unit, config={})).resolve(), patrol_dir.resolve())
 
-            # 2) Linked worktree falls back to main_checkout (never the linked worktree itself)
             main_repo = root / "repo-main"
             main_repo.mkdir()
             _git(main_repo, "init", "-b", "main")
@@ -325,12 +324,22 @@ class TestWakeupHelpers(unittest.TestCase):
             linked_wt = root / "repo-wt"
             _git(main_repo, "worktree", "add", "--detach", str(linked_wt), "HEAD")
 
-            self.assertEqual(
-                Path(resolve_wakeup_run_dir("scheduler", cwd=linked_wt)).resolve(),
-                main_repo.resolve(),
-            )
-            self.assertEqual(Path(resolve_wakeup_run_dir("scheduler", cwd=linked_wt, config={})).resolve(),
-                             main_repo.resolve())
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(root / "empty")}):
+                for config in (None, {}):
+                    chosen = resolve_wakeup_run_dir("scheduler", cwd=linked_wt, config=config)
+                    self.assertEqual(Path(chosen).resolve(), main_repo.resolve())
+
+                registered = root / "registered"
+                registered.mkdir()
+                _git(registered, "init", "-b", "main")
+                cfg = {"_repos_source": "explicit", "repos": [REPO], "repo_dirs": {REPO: str(registered)}}
+                chosen = resolve_wakeup_run_dir("scheduler", cwd=linked_wt, config=cfg)
+                self.assertEqual(Path(chosen).resolve(), registered.resolve())
+
+            with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(legacy_home)}):
+                for role, expected in (("scheduler", sched_dir), ("patrol", patrol_dir)):
+                    chosen = resolve_wakeup_run_dir(role, cwd=linked_wt, config={})
+                    self.assertEqual(Path(chosen).resolve(), expected.resolve())
             self.assertEqual(
                 Path(resolve_wakeup_run_dir("patrol", cwd=main_repo)).resolve(),
                 main_repo.resolve(),

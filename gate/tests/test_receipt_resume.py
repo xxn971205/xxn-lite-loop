@@ -247,18 +247,27 @@ class TestReceiptResumeD4A(unittest.TestCase):
         )
         self.assertTrue(rep.ok, rep.mismatches)
 
+    def _install_lock_probe(self) -> Path:
+        capture = self.root / "hook input"
+        script = self.root / "hook script.py"
+        script.write_text(
+            "import json, pathlib, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from xxn_lite_loop.write_log import issue_lock\n"
+            "data = sys.stdin.buffer.read()\n"
+            "with issue_lock(json.loads(data)['issue'], timeout_seconds=0.3):\n"
+            "    pathlib.Path(sys.argv[2]).write_bytes(data)\n",
+            encoding="utf-8",
+        )
+        cmd = [sys.executable, str(script), str(SRC_DIR), str(capture)]
+        self.config_path.write_text(json.dumps({**self.config, "host_wakeup_cmd": cmd}), encoding="utf-8")
+        return capture
+
     def test_handoff_hook_receipt_and_ruling(self) -> None:
         for as_json, late in [(False, False), (True, False), (True, True), (False, True)]:
             with self.subTest(as_json=as_json, late=late):
                 ref, brief, wd = self._setup_session(title="Handoff", stages=[("1", "承接")])
-                capture = self.root / "hook input"
-                script = self.root / "hook script.py"
-                script.write_text(
-                    "import pathlib, sys\npathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())\n",
-                    encoding="utf-8",
-                )
-                cmd = [sys.executable, str(script), str(capture)]
-                self.config_path.write_text(json.dumps({**self.config, "host_wakeup_cmd": cmd}), encoding="utf-8")
+                capture = self._install_lock_probe()
                 receipt = wd / "receipt.md"
                 receipt.write_text(
                     "---\nstatus: 卡住\nreason: 卡住\nchecks:\n  - {id: C1, ok: false, evidence: 缺少依据}\n---\n待裁决\n",
@@ -387,6 +396,54 @@ class TestReceiptResumeD4A(unittest.TestCase):
             self.assertEqual(rc, 0, err)
             self.assertEqual(json.loads(out)["status"], "已恢复")
             self.assertTrue(json.loads(out)["wakeup"]["scheduler"]["needed"])
+
+    def test_mixed_review_time_resume_and_backfill(self) -> None:
+        for interrupted in (True, False):
+            with self.subTest(interrupted=interrupted):
+                ref, brief, wd = self._setup_session(title="Mixed", stages=[("3.1", "交付")], with_initial_design=True)
+                start = next(rec["at"] for c in self.forge.get_issue(ref)["comments"]
+                             if (rec := parse_comment_record(c)) and rec["kind"] == "brief")
+                t1, t2, t3, retry = [(datetime.fromisoformat(start) + timedelta(seconds=i)).isoformat()
+                                     for i in range(1, 5)]
+                original = (
+                    f"---\nstatus: 完成\nat: '{t3}'\nreviews:\n  - round: 1\n    pass: false\n    blocking: 1\n"
+                    "    blocking_items:\n      - {anchor: AC-1, trigger_surface: public_cli_or_api, scope_origin: r1_initial}\n"
+                    f"  - round: 2\n    pass: true\n    blocking: 0\n    completed_at: '{t2}'\n"
+                    "checks:\n  - {id: C1, ok: true, evidence: ok}\n---\n完成\n"
+                )
+                rf = wd / "receipt.md"
+                args = ["receipt", "--brief", brief["fq_key"], "--file", str(rf), "--json"]
+                rf.write_text(original, encoding="utf-8")
+                if interrupted:
+                    self.forge.inject_fault("add_comment", error="network", sent=False,
+                                            match_issue=ref, match_key="review:3.1#1-r2")
+                with mock.patch("xxn_lite_loop.receipt_bundle.receipt_bundle_now", return_value=t1):
+                    rc, _, err = self._run_cli(args, cwd=wd)
+                    self.assertEqual(rc, 3 if interrupted else 0, err)
+                self.forge.reload()
+                before = self.forge.get_issue(ref)["comments"]
+                if not interrupted:
+                    self._remove_write_log_entry(ref, before[-1]["id"])
+                log_before = self.wl_path.read_bytes()
+                capture = self._install_lock_probe()
+                capture.unlink(missing_ok=True)
+                with mock.patch("xxn_lite_loop.receipt_bundle.receipt_bundle_now", return_value=retry):
+                    for changed in (original.replace(t2, t3), original.replace(t2, retry),
+                                    original.replace("round: 1", f"round: 1\n    at: '{t1}'")):
+                        rf.write_text(changed, encoding="utf-8")
+                        rc, _, err = self._run_cli(args, cwd=wd)
+                        self.assertEqual(rc, 1, err)
+                    self.assertFalse(capture.exists())
+                    self.assertEqual(self.wl_path.read_bytes(), log_before)
+                    rf.write_text(original, encoding="utf-8")
+                    rc, out, err = self._run_cli(args, cwd=wd)
+                    self.assertEqual(rc, 0, err)
+                self.assertEqual(json.loads(out)["status"], "新记" if interrupted else "已恢复")
+                self.assertTrue(capture.exists(), err)
+                self.forge.reload()
+                after = self.forge.get_issue(ref)["comments"]
+                self.assertEqual(len(after), len(before) + (2 if interrupted else 0))
+                self.assertEqual([parse_comment_record(c)["at"] for c in after[-3:]], [t1, t2, t3])
 
     def test_stage2_every_write_point_interruption_next_patrol_and_verbatim_resume(self) -> None:
         """Stage 2 strict order (design -> body -> receipt): interrupt at every write point and verify
