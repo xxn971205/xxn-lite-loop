@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import dataclasses
 import ntpath
 import os
 import subprocess
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
+from .forge_remote import parse_git_remote_url
 from .guard_hook import GuardTimeoutError, defer_deadline_alarm, get_remaining_deadline_seconds
 from .paths import is_windows_style_path
 from .schema import AUTO_CLOSE_RE
+from .session_context import classify_path_context
+from .track_rules import RepoTracks
 
 _GIT_GLOBAL_VALUE_OPTS = frozenset(
     {"-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
@@ -34,6 +39,11 @@ class GitContext:
     push_default: str | None = None
     resolved_push_target: str | None = None
     config_query_failed: bool = False
+    git_dir: str | None = None
+    origin_url: str | None = None
+    configured_repo: str | None = None
+    remotes: tuple[str, ...] = ()
+    tracks: RepoTracks | None = None
 
 
 def parse_git_bool(raw: str | None) -> bool | None:
@@ -223,6 +233,7 @@ def resolve_git_context(
     *,
     env_override: Mapping[str, str] | None = None,
     ignore_env_git_dir: bool = False,
+    for_push: bool = True,
 ) -> GitContext:
     """Strictly read-only query of local Git repository branch, default branch, and implicit push target."""
     def _git_ro(args: Sequence[str]) -> tuple[int, str, str]:
@@ -231,7 +242,7 @@ def resolve_git_context(
             env_override=env_override, ignore_env_git_dir=ignore_env_git_dir,
         )
 
-    rc_dir, _, err_dir = _git_ro(["rev-parse", "--git-dir"])
+    rc_dir, out_dir, err_dir = _git_ro(["rev-parse", "--absolute-git-dir"])
     if rc_dir != 0:
         if rc_dir != 128 or "not a git repository" not in err_dir.lower():
             return GitContext(is_git_repo=False, config_query_failed=True)
@@ -249,6 +260,18 @@ def resolve_git_context(
         cfg: dict[str, list[str]] = {}
     else:
         cfg = _parse_config_list(out_cfg)
+
+    context = GitContext(
+        is_git_repo=True,
+        current_branch=current_branch,
+        git_dir=out_dir.strip(),
+        origin_url=_cfg_last(cfg, "remote.origin.url"),
+        configured_repo=_cfg_last(cfg, "xxn-loop.repo"),
+        remotes=tuple(k[7:-4] for k in cfg if k.startswith("remote.") and k.endswith(".url")),
+        config_query_failed=query_failed,
+    )
+    if not for_push:
+        return context
 
     branch_push_remote = _cfg_last(cfg, f"branch.{current_branch}.pushremote") if current_branch else None
     global_push_default = _cfg_last(cfg, "remote.pushdefault")
@@ -308,9 +331,8 @@ def resolve_git_context(
             has_triangular_push_remote=has_triangular,
         )
 
-    return GitContext(
-        is_git_repo=True,
-        current_branch=current_branch,
+    return dataclasses.replace(
+        context,
         remote=effective_remote,
         default_branch=default_branch,
         remote_mirror=bool(mirror_val),
@@ -339,10 +361,12 @@ def collect_protected_branches(
     return frozenset(branches)
 
 
-def _check_dst_branch(dst: str, protected: frozenset[str]) -> tuple[bool, str, str]:
+def _check_dst_branch(
+    dst: str, protected: frozenset[str], tracks: RepoTracks | None,
+) -> tuple[bool, str, str]:
     if dst.startswith("refs/"):
         return False, f"拦截推送非分支引用（{dst}）", "仅允许非强推推送到干活分支 loopwork/*"
-    if dst in protected or dst.startswith("loop/"):
+    if dst in protected or dst.startswith("loop/") or (tracks and tracks.protects(dst)):
         return False, f"拦截直推保护分支/基线分支（{dst}）", "禁止直推默认分支或 loop/* 基线分支，请推送到干活分支 loopwork/*"
     if not (dst.startswith("loopwork/") and len(dst) > len("loopwork/") and not dst.endswith("/") and ".." not in dst):
         return False, f"拦截推送到非干活分支（{dst}）", "仅允许非强推推送到干活分支 loopwork/*"
@@ -386,7 +410,112 @@ def _validate_push_refspec(
         dst = dst[len("refs/heads/") :]
     elif remote_name and dst.startswith(f"refs/remotes/{remote_name}/"):
         dst = dst[len(f"refs/remotes/{remote_name}/") :]
-    return _check_dst_branch(dst, protected)
+    return _check_dst_branch(dst, protected, git_ctx.tracks)
+
+
+@dataclass(frozen=True)
+class TrackConfig:
+    repos: Mapping[str, RepoTracks]
+    paths: Mapping[Path, str]
+    session_root: str | None
+    part_repo: str | None
+
+    def for_target(self, ctx: GitContext, cwd: str | None) -> RepoTracks | None:
+        root = Path(cwd or ".").resolve()
+        if ctx.git_dir:
+            git_dir = Path(ctx.git_dir).resolve()
+            root = git_dir.parent if git_dir.name == ".git" else git_dir
+            if (git_dir / "commondir").is_file() and (git_dir / "gitdir").is_file():
+                pointer = (git_dir / "gitdir").read_text(encoding="utf-8").strip()
+                root = (git_dir / pointer).resolve().parent
+
+        target = classify_path_context(str(root))
+        if target.kind == "corrupt_claim_marker":
+            raise ValueError("目标工作树认领标记损坏")
+        repo = None
+        if target.worktree and target.worktree.worktree_root == str(root):
+            repo = target.part_repo
+            if not repo and target.main_checkout:
+                repo = self.paths.get(Path(target.main_checkout))
+        elif target.workdir_ctx and (not ctx.git_dir or root.name == target.workdir_ctx.repo_slug):
+            repo = target.part_repo
+        if not repo:
+            repo = self.paths.get(root)
+        if not repo:
+            origin = parse_git_remote_url(ctx.origin_url) if ctx.origin_url else None
+            repo = (origin.repo if origin else None) or ctx.configured_repo
+        if not repo and self.session_root:
+            session = Path(self.session_root).resolve()
+            if root == session or (not ctx.git_dir and root.is_relative_to(session)):
+                repo = self.part_repo
+        return self.repos.get(repo.casefold()) if repo else None
+
+
+_STRATEGY_OPTIONS = {"-s", "--strategy", "-X", "--strategy-option"}
+_VALUE_OPTIONS = {
+    "merge": _STRATEGY_OPTIONS | {"-m", "--message", "-F", "--file", "--cleanup", "--into-name"},
+    "pull": _STRATEGY_OPTIONS | {
+        "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--upload-pack", "--server-option",
+    },
+    "rebase": _STRATEGY_OPTIONS | {"-x", "--exec"},
+    "cherry-pick": {"-m", "--mainline", "--strategy", "-X", "--strategy-option", "--cleanup"},
+    "reset": {"--pathspec-from-file"},
+}
+
+
+def _source_refs(sub: str, args: Sequence[str]) -> list[str]:
+    refs = []
+    tokens = iter(args)
+    skip_remote = sub == "pull"
+    for token in tokens:
+        if token == "--":
+            break
+        if sub == "rebase" and token.startswith("--onto="):
+            refs.append(token.split("=", 1)[1])
+        elif token in _VALUE_OPTIONS[sub]:
+            next(tokens, None)
+        elif token.startswith("-"):
+            continue
+        elif skip_remote:
+            skip_remote = False
+        elif sub == "pull":
+            refs.append(token.removeprefix("+").split(":", 1)[0])
+        else:
+            refs.append(token)
+            if sub == "reset":
+                break
+    return refs
+
+
+def _reset_path(
+    ref: str, args: Sequence[str], cwd: str | None, git_dir: str | None, env: Mapping[str, str] | None,
+) -> bool:
+    if any(opt in args for opt in ("--hard", "--soft", "--merge", "--keep", "--")):
+        return False
+    rc, _, _ = _run_git_readonly(
+        ["rev-parse", "--verify", "--quiet", "--end-of-options", ref],
+        repo_dir=cwd, explicit_git_dir=git_dir, env_override=env,
+    )
+    if rc != 1:
+        return False
+    if (Path(cwd or ".") / ref).exists():
+        return True
+    rc, _, _ = _run_git_readonly(
+        ["ls-files", "--error-unmatch", "--", ref],
+        repo_dir=cwd, explicit_git_dir=git_dir, env_override=env,
+    )
+    return rc == 0
+
+
+def _is_test_ref(ref: str, tracks: RepoTracks, remotes: tuple[str, ...]) -> bool:
+    if ref.startswith("refs/heads/"):
+        return tracks.is_test(_strip_refs_heads(ref))
+    if ref.startswith("refs/remotes/"):
+        return tracks.is_test(ref.removeprefix("refs/remotes/").partition("/")[2])
+    return tracks.is_test(ref) or any(
+        ref.startswith(remote + "/") and tracks.is_test(ref[len(remote) + 1:])
+        for remote in ("origin", *remotes)
+    )
 
 
 def evaluate_git_command(
@@ -398,6 +527,7 @@ def evaluate_git_command(
     git_context_resolver: Callable[..., GitContext] | None,
     extra_protected_branches: Collection[str] | None,
     effective_env: Mapping[str, str] | None = None,
+    load_tracks: Callable[[], TrackConfig | None] | None = None,
 ) -> tuple[bool, str, str]:
     """Evaluate a `git` command against role read-only rules, AUTO_CLOSE_RE, and `git push` policy."""
     sub_idx, git_repo_dir, explicit_git_dir, has_explicit_repo_target = parse_git_global_options(
@@ -417,7 +547,37 @@ def evaluate_git_command(
     if sub in {"commit", "tag", "push"} and AUTO_CLOSE_RE.search(" ".join(sub_args)):
         return False, "拦截自动关单关键词（Closes/Fixes/Resolves #n）", "请改用 Loop: <仓>#<号>"
 
+    if sub != "push" and sub not in _VALUE_OPTIONS:
+        return True, "放行", ""
+
+    track_config = load_tracks() if load_tracks else None
+
+    def resolve(remote: str | None) -> GitContext:
+        if git_context_resolver is None:
+            ctx = resolve_git_context(git_repo_dir, explicit_git_dir, remote,
+                                      env_override=effective_env, for_push=sub == "push")
+        else:
+            ctx = git_context_resolver(git_repo_dir, explicit_git_dir, remote)
+        if track_config:
+            return dataclasses.replace(ctx, tracks=track_config.for_target(ctx, git_repo_dir))
+        return ctx
+
     if sub != "push":
+        refs = _source_refs(sub, sub_args) if track_config else []
+        if not refs:
+            return True, "放行", ""
+        ctx = resolve(None)
+        if ctx.config_query_failed:
+            return False, "无法查询目标仓库轨道", "请确认目标仓库和 Git 配置正常"
+        on_loop_branch = (ctx.current_branch or "").startswith(("loop/", "loopwork/"))
+        if not ctx.tracks or (role not in {"阶段", "修复"} and not on_loop_branch):
+            return True, "放行", ""
+        for ref in refs:
+            if not _is_test_ref(ref, ctx.tracks, ctx.remotes):
+                continue
+            if sub == "reset" and _reset_path(ref, sub_args, git_repo_dir, explicit_git_dir, effective_env):
+                continue
+            return False, f"拦截从测试轨道 {ref} 反向合入（git {sub}）", "请从起点或发布分支同步"
         return True, "放行", ""
 
     if role not in {"阶段", "修复"}:
@@ -485,11 +645,7 @@ def evaluate_git_command(
     else:
         remote_hint, explicit_refspecs = positionals[0], positionals[1:]
 
-    if git_context_resolver is None:
-        git_ctx = resolve_git_context(git_repo_dir, explicit_git_dir, remote_hint, env_override=effective_env)
-    else:
-        git_ctx = git_context_resolver(git_repo_dir, explicit_git_dir, remote_hint)
-
+    git_ctx = resolve(remote_hint)
     if git_ctx.config_query_failed:
         return False, "Git 仓库配置查询失败，按 fail-closed 拦截 git push", "请确认目标仓库可访问且 Git 配置正常后重试"
     active_env_git_dir = effective_env.get("GIT_DIR") if effective_env is not None else os.environ.get("GIT_DIR")

@@ -327,6 +327,142 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
             os.chdir(prev_cwd)
         return rc, out_buf.getvalue(), err_buf.getvalue()
 
+    def test_te1_track_configuration(self) -> None:
+        from xxn_lite_loop.config_schema import validate_repos_config_flags
+        from xxn_lite_loop.schema import ValidationError
+
+        def validate(entry):
+            validate_repos_config_flags({"repos_config": {"team/api": entry}})
+
+        validate({})
+        valid = {"base": ["ns/trunk", "v?/dev/*"], "default_base": "v1/dev/a",
+                 "test": "test/*", "default_test": "test/a", "release": "stable/*"}
+        validate({"tracks": {"one": valid, "two": {"base": "next", "test": None}}})
+        for entry in [
+            {"tracks": {}}, {"tracks": None}, {"default_track": "one"},
+            {"tracks": {"": valid}}, {"tracks": {"x": valid, "X": valid}},
+            {"tracks": {"one": valid}, "default_track": "missing"},
+        ]:
+            with self.subTest(entry=entry), self.assertRaises(ValidationError):
+                validate(entry)
+        for spec in [
+            {}, {"base": []}, {"base": 1}, {**valid, "other": True},
+            {**valid, "release": None}, {**valid, "test": None},
+            {**valid, "default_test": "test/x/y"}, {**valid, "default_test": "test/*"},
+            {**valid, "default_release": "next"}, {**valid, "default_base": "v12/dev/a"},
+            *({"base": p} for p in ("loop/*-main", "LOOPWORK/*-r1", "lO?p/a", "????/*-main",
+                                    "*", "*/*", "loopwork/*", "a/**", "[**]", "a/[b]", "a..b",
+                                    "/a", "a//b", "a/", "a.lock/b", "a\nb")),
+        ]:
+            with self.subTest(spec=spec), self.assertRaises(ValidationError):
+                validate({"tracks": {"one": spec}})
+        cfg = self.root / "config.json"
+        cfg.write_text(json.dumps({"repos_config": {"team/api": {"tracks": {"x": {"base": "Loop/*"}}}}}))
+        rc, out, err = self._invoke(["--config", str(cfg), "doctor", "--json"], cwd=self.stage_dir)
+        self.assertEqual(rc, 1, err)
+        self.assertIn("tracks", next(c for c in json.loads(out)["checks"] if c["name"] == "config")["error"])
+
+    def test_te1_defaults_and_retro_protection(self) -> None:
+        from xxn_lite_loop.retro_preflight import _is_protected_branch
+        from xxn_lite_loop.track_rules import parse_repo_tracks
+
+        entry = {"tracks": {"one": {"base": "ns/trunk", "test": "qa/?", "release": "stable/*"}}}
+        parsed = parse_repo_tracks(entry)
+        self.assertEqual(parsed.default_track, "one")
+        self.assertEqual(parsed.tracks["one"].default_base, "ns/trunk")
+        self.assertIsNone(parse_repo_tracks({}).default_track)
+        for name in ("ns/trunk", "qa/a", "stable/v1"):
+            self.assertTrue(_is_protected_branch(name, {"repos_config": {"team/api": entry}}, "team/api"))
+        for name in ("qa/ab", "stable/a/b", "ns/other"):
+            self.assertFalse(_is_protected_branch(name, {"repos_config": {"team/api": entry}}, "team/api"))
+
+    def test_te2_target_tracks(self) -> None:
+        a, b, wt = self.root / "a", self.root / "b", self.root / "claimed"
+        _init_repo(a)
+        _init_repo(b, remote_url="git@example.org:team/web.git")
+        _git(a, "worktree", "add", "-b", "loopwork/claimed", str(wt))
+        marker = Path(_git(wt, "rev-parse", "--absolute-git-dir").stdout.strip()) / "xxn-loop.json"
+        marker.write_text(json.dumps({
+            "v": 1, "role": "阶段", "unit_id": "3.1", "attempt": 1, "repo": "team/api",
+            "issue_ref": "team/api#1", "brief_key": "brief:3.1#1", "claim_id": "claim:3.1#1:1",
+        }), encoding="utf-8")
+        cfg = self.loop_home / ".loop-config.json"
+        cfg.write_text(json.dumps({"repos_config": {
+            "team/api": {"tracks": {"a": {"base": "a/dev", "test": "qa/*"}}},
+            "team/web": {"tracks": {"b": {"base": "b/dev/*", "test": "test/*", "release": "b/prod/?"},
+                                    "next": {"base": "next", "test": "int/web/*"}}},
+        }}), encoding="utf-8")
+
+        def check(expected, *args):
+            with self.subTest(args=args):
+                rc, out, err = self._invoke(["guard", "--json", "--", *args], cwd=wt,
+                                            env_extra={"LOOP_CONFIG": None})
+                self.assertEqual(rc, expected, (out, err))
+                if expected and "push" in args:
+                    self.assertIn("保护", out + err)
+
+        check(2, "git", "merge", "origin/qa/one")
+        check(0, "git", "merge", "test/one")
+        check(2, "git", "push", "origin", "HEAD:a/dev")
+        for prefix in (["git", "-C", str(b)], ["git", "--git-dir", str(b / ".git")]):
+            check(2, *prefix, "merge", "-m", "msg", "refs/remotes/origin/test/one")
+            check(0, *prefix, "merge", "qa/one")
+            check(2, *prefix, "push", "origin", "HEAD:refs/heads/b/prod/1")
+        check(2, f"GIT_DIR={b / '.git'}", "git", "merge", "int/web/a")
+        check(2, "git", "-C", str(b), "push", "origin", "HEAD:b/dev/one")
+        check(2, "git", "-C", str(b), "push", "origin", "HEAD:test/one")
+        check(0, "git", "-C", str(b), "push", "origin", "HEAD:loopwork/topic")
+        for cmd in ("pull origin test/one", "rebase --onto=origin/test/one main",
+                    "cherry-pick -m 1 refs/heads/test/one", "reset --hard test/one",
+                    "merge -X ours main origin/test/one"):
+            check(2, "git", "-C", str(b), *cmd.split())
+        (b / "test").mkdir()
+        (b / "test" / "file").touch()
+        for cmd in ("merge -m test/msg -X test/option b/dev/one", "reset -- test/file",
+                    "reset HEAD test/file", "reset test/file", "merge test/a/b", "pull test/one main"):
+            check(0, "git", "-C", str(b), *cmd.split())
+        _git(b, "add", "test/file")
+        (b / "test" / "file").unlink()
+        check(0, "git", "-C", str(b), "reset", "test/file")
+        (b / "test" / "file").touch()
+        _git(b, "branch", "test/file")
+        check(2, "git", "-C", str(b), "reset", "test/file")
+        nested = wt / "nested"
+        _init_repo(nested, remote_url="git@example.org:team/web.git")
+        check(2, "git", "-C", "nested", "merge", "test/one")
+        check(0, "git", "-C", "nested", "merge", "qa/one")
+        _git(b, "remote", "remove", "origin")
+        _git(b, "config", "xxn-loop.repo", "team/web")
+        check(2, "git", "-C", str(b), "merge", "test/one")
+        _git(b, "config", "--unset", "xxn-loop.repo")
+        linked = self.root / "linked"
+        _git(b, "worktree", "add", "-b", "loop/linked", str(linked))
+        git_dir = _git(linked, "rev-parse", "--absolute-git-dir").stdout.strip()
+        config = json.loads(cfg.read_text())
+        config["repo_dirs"] = {"team/web": str(b)}
+        cfg.write_text(json.dumps(config))
+        check(2, "git", "--git-dir=" + git_dir, "merge", "test/one")
+        check(0, "git", "--git-dir=" + git_dir, "merge", "qa/one")
+        del config["repo_dirs"]
+        config["repos_config"]["team/web"]["local_path"] = str(b)
+        cfg.write_text(json.dumps(config))
+        check(2, "git", "-C", str(b), "merge", "test/one")
+        for role in ("搭档", "调度", "巡检", "修复", "跟进", "裁决", None):
+            with self.subTest(role=role):
+                self.assertFalse(evaluate_guard_command(
+                    ["git", "push", "origin", "HEAD:test/one"], role, cwd=str(b), config_path=cfg,
+                )[0])
+        self.assertFalse(evaluate_guard_command(
+            ["git", "merge", "test/one"], "搭档", cwd=str(linked), config_path=cfg,
+        )[0])
+        _git(b, "checkout", "-b", "feature")
+        self.assertTrue(evaluate_guard_command(
+            ["git", "merge", "test/one"], "搭档", cwd=str(b), config_path=cfg,
+        )[0])
+        self.assertFalse(evaluate_guard_command(
+            ["git", "merge", "test/one"], "修复", cwd=str(b), config_path=cfg,
+        )[0])
+
     def test_print_hook_paths_and_session_root_cli_scope(self) -> None:
         rc, out, err = self._invoke(["guard", "--print-hook-paths"], cwd=self.outside_dir)
         self.assertEqual(rc, 0, err)

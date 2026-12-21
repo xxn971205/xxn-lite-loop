@@ -12,11 +12,12 @@ import shlex
 import sys
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Any
 
 from .claim_marker import main_checkout_hint
-from .guard_git import GitContext, evaluate_git_command, resolve_git_context
+from .guard_git import GitContext, TrackConfig, evaluate_git_command, resolve_git_context
 from .guard_hook import (
     EffectiveProtocol,
     GuardDecision,
@@ -737,7 +738,38 @@ class _EvalCtx:
     depth: int
     git_context_resolver: Callable[..., GitContext] | None
     extra_protected_branches: Collection[str] | None
+    load_tracks: Callable[[], TrackConfig | None]
     management_hint: str | None = None
+
+
+def _load_tracks(
+    config_path: str | Path | None, session_root: str | None, part_repo: str | None,
+) -> TrackConfig | None:
+    from .track_rules import parse_repo_tracks
+
+    path = config_path or os.environ.get("LOOP_CONFIG")
+    config_file = Path(path) if path else Path(active_loop_home()) / ".loop-config.json"
+    if not config_file.is_file() and not path:
+        return None
+    config = json.loads(config_file.read_text(encoding="utf-8"))
+    entries = config.get("repos_config", {})
+    repos = {}
+    for name, entry in entries.items():
+        key = name.strip().casefold()
+        if not key or key in repos or not isinstance(entry, Mapping):
+            raise ValueError(f"repos_config 仓库名重复或配置非法：{name}")
+        repos[key] = parse_repo_tracks(entry, repo=name)
+    if not any(r.tracks for r in repos.values()):
+        return None
+    paths = {}
+    for name, entry in entries.items():
+        for key in ("local_path", "path", "dir"):
+            if entry.get(key):
+                paths[Path(entry[key]).expanduser().resolve()] = name
+    for name, directory in (config.get("repo_dirs") or {}).items():
+        if directory:
+            paths[Path(directory).expanduser().resolve()] = name
+    return TrackConfig(repos, paths, session_root, part_repo)
 
 
 def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
@@ -799,6 +831,7 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
             env_git_dir=ctx.env_git_dir,
             git_context_resolver=ctx.git_context_resolver,
             extra_protected_branches=ctx.extra_protected_branches,
+            load_tracks=ctx.load_tracks,
         )
 
     if exe == "loop":
@@ -843,16 +876,23 @@ def evaluate_guard_command(
     extra_forge_hosts: Collection[str] | None = None,
     extra_protected_branches: Collection[str] | None = None,
     config_path: str | Path | None = None,
+    part_repo: str | None = None,
     management_hint: str | None = None,
 ) -> tuple[bool, str, str]:
     """Evaluate shell text or an argument vector. Returns (allowed, reason, hint)."""
-    del session_root, extra_forge_hosts, config_path
+    del extra_forge_hosts
+
+    @cache
+    def load_tracks() -> TrackConfig | None:
+        return _load_tracks(config_path, session_root, part_repo)
+
     ctx = _EvalCtx(
         role=role,
         unit_id=unit_id,
         shell=shell,
         cwd=cwd,
         env_git_dir=None,
+        load_tracks=load_tracks,
         depth=0,
         git_context_resolver=git_context_resolver,
         extra_protected_branches=extra_protected_branches,
@@ -975,6 +1015,8 @@ def cmd_guard(args: argparse.Namespace) -> int:
                 shell=eff_shell,
                 cwd=eval_cwd,
                 session_root=scope.effective_root,
+                part_repo=scope.part_repo,
+                config_path=args.config if getattr(args, "_config_explicit", False) else None,
                 management_hint=main_checkout_hint(scope.main_checkout) if scope.state == "claimed_worktree" else None,
             )
             check_deadline_exceeded()

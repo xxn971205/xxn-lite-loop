@@ -38,6 +38,7 @@ from .retro_redact import (
 from .retro_report import ALLOWED_PERSONAL_TARGET_FILES
 from .schema import ValidationError, parse_markdown_frontmatter, validate_record
 from .store import FakeForge
+from .track_rules import parse_repo_tracks
 from .write_log import WriteLogStore, resolve_write_log_store
 from .write_ops import _require_management_ctx, _require_workdir_ctx, require_issue_owner
 
@@ -140,6 +141,8 @@ def _is_protected_branch(branch: str, config: Mapping[str, Any] | None = None, r
     if isinstance(config, Mapping):
         rcfg = lookup_repo_config(config.get("repos_config"), repo)
         if isinstance(rcfg, Mapping):
+            if parse_repo_tracks(rcfg, repo=repo).protects(b):
+                return True
             prot = rcfg.get("protected_branches")
             if isinstance(prot, list) and b in {str(x) for x in prot}:
                 return True
