@@ -245,6 +245,43 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                                      env=base_env(self.dirs["loop_home"], loop_bin=loop), stdin_bytes=raw)
                 self.assertEqual((result.returncode, result.stdout), (expected, b""), result.stderr)
 
+    @unittest.skipIf(os.name == "nt", "POSIX resolves the symlink before the parent component")
+    def test_workdir_parent_after_symlink(self) -> None:
+        outside, stage = self.dirs["outside"], self.dirs["stage"]
+        child = stage / "child"
+        child.mkdir()
+        link = outside / "link"
+        link.symlink_to(child)
+        target = link / ".."
+        self.assertTrue(target.samefile(stage))
+        self.assertFalse(target.samefile(outside))
+
+        counter = self.root / "calls"
+        spy = create_counting_loop_spy(self.root / "spy", counter, delegate_to=self.loop_exe)
+        slow = self.root / "slow-loop"
+        slow.write_text("#!/bin/sh\nexec /bin/sleep 10\n", encoding="utf-8")
+        slow.chmod(0o700)
+        for key in ("workdir", "working_directory"):
+            for command, binary, expected in (
+                ("gh pr merge 1", spy, 2),
+                ("git status", spy, 0),
+                ("git status", self.root / "missing-loop", 2),
+                ("git status", slow, 2),
+            ):
+                with self.subTest(key=key, command=command, binary=binary):
+                    raw = json.dumps({"cwd": str(outside), "tool_input": {key: str(target), "command": command}}).encode()
+                    env = base_env(self.dirs["loop_home"], loop_bin=str(binary))
+                    if binary == slow:
+                        env["XXN_LOOP_GUARD_TIMEOUT_SECONDS"] = "0.5"
+                    before = read_spy_count(counter)
+                    result = run_ps_hook(self.shells[0][1], PS_HOOK, ["--protocol", "exit-code"],
+                                         cwd=outside, env=env, stdin_bytes=raw)
+                    self.assertEqual((result.returncode, result.stdout), (expected, b""), result.stderr)
+                    if binary == spy:
+                        self.assertEqual(read_spy_count(counter) - before, 1)
+                    elif binary == slow:
+                        self.assertIn(b"loop guard timed out", result.stderr)
+
     def test_claimed_worktrees_payload_dirs_fallback_matrix_and_over_64kb(self) -> None:
         wt = setup_worktree_fixtures(self.root)
         outside = self.dirs["outside"]
