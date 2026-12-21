@@ -401,7 +401,7 @@ class TestConflictRepair(unittest.TestCase):
         self.assertEqual(brief["repos"], [repo])
         return brief
 
-    def land_fix(self, repo, brief, *, add_four_before_merge=False):
+    def land_fix(self, repo, brief, *, before_merge=None):
         h = self.h
         fq = brief["fq_key"]
         ua = brief["key"].removeprefix("brief:")
@@ -426,8 +426,8 @@ class TestConflictRepair(unittest.TestCase):
         project["ancestry"][pr["head"]] = [old_tip, project["default_branch_head"]]
         h.forge.save()
         h.submit_receipt(fq, _receipt_fix_md({pid: "修好" for pid in brief["problems"]}), real_cwd=wt, prepare_pr=False)
-        if add_four_before_merge:
-            self.change_route()
+        if before_merge:
+            before_merge()
         confirm = self.one("记确认（自动通过）")
         h.execute_action(confirm)
         merge = self.one("合进基线")
@@ -531,10 +531,10 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5")
         self.finish()
 
-    def change_route(self, version=2, stages=("4", "5"), *, refs=None):
+    def change_route(self, version=2, stages=("4", "5"), *, refs=None, redo=None):
         plan = _plan_md(version, [("3.1", "交付"), *((uid, "阶段" + uid) for uid in stages)],
                         gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},
-                        confirm={"确认开工": "关"}, retro=False)
+                        confirm={"确认开工": "关"}, retro=False, redo=redo)
         if "5" not in stages:
             plan = plan.replace("retro: false", "retro: false\nmainline_merge: true")
         self.h.record("plan", self.ref, plan, refs=refs, cwd_role=ROLE_PARTNER)
@@ -584,24 +584,57 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5", 2)
         self.finish()
 
-    def test_te2_replan_add_four_during_repair(self):
-        for before_merge in (False, True):
-            with self.subTest(before_merge=before_merge):
-                h = self.prepare("5")
+    def drop_four(self, *, stuck=False):
+        h = self.prepare()
+        brief = h.execute_action(self.one("开会话"))
+        if stuck:
+            h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+        self.change_route(stages=("5",))
+        if not stuck:
+            h.stop_delivered(brief["fq_key"])
+        return h
+
+    def test_te2_wait_before_restored_four(self):
+        for stuck, redo in ((False, []), (True, []), (False, ["5"])):
+            with self.subTest(stuck=stuck, redo=redo):
+                h = self.drop_four(stuck=stuck)
                 self.stage("5", stuck=True)
-                if before_merge:
-                    brief = self.confirm_repair(REPO, "5", "5")
-                else:
-                    ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
-                    h.record("confirm", self.ref, _confirm_md(choice="转入3.修解冲突"), refs=[ask], cwd_role=ROLE_PARTNER)
-                    self.change_route()
-                    action = self.one("开会话")
-                    self.assertEqual(action["unit"], "3.修-B1")
-                    brief = h.execute_action(action)
-                self.land_fix(REPO, brief, add_four_before_merge=before_merge)
-                self.stage("4")
+                ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.change_route(3, ("4", "5") if redo else ("4",), redo=redo)
+                for scope in (self.ref, None):
+                    out = h.next(scope)
+                    self.assertFalse(out["actions"], out)
+                    self.assertEqual([w["on"] for w in out["waiting"]], ["搭档"], out)
+                self.change_route(4, refs=[ask], redo=["4"] if stuck else [])
+                self.stage("4", 2)
                 self.stage("5", 2)
                 self.finish()
+
+    def test_te2_replan_add_four_during_repair(self):
+        for restored, redo in ((False, []), (False, ["5"]), (True, []), (True, ["5"])):
+            for delivered in (False, True):
+                with self.subTest(restored=restored, redo=redo, delivered=delivered):
+                    h = self.drop_four() if restored else self.prepare("5")
+                    self.stage("5", stuck=True)
+
+                    def add_four():
+                        self.change_route(3 if restored else 2, redo=redo)
+
+                    if delivered:
+                        brief = self.confirm_repair(REPO, "5", "5")
+                    else:
+                        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+                        h.record("confirm", self.ref, _confirm_md(choice="转入3.修解冲突"),
+                                 refs=[ask], cwd_role=ROLE_PARTNER)
+                        add_four()
+                        action = self.one("开会话")
+                        self.assertEqual(action["unit"], "3.修-B1")
+                        brief = h.execute_action(action)
+                    self.land_fix(REPO, brief, before_merge=add_four if delivered else None)
+                    self.stage("4", 2 if restored else 1)
+                    self.stage("5", 2)
+                    self.finish()
 
     def test_te2_replan_close_survives_clean_probe(self):
         for source in ("4", "5"):
