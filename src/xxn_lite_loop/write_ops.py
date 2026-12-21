@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .action_recheck import (
+    _bound_owner_forge,
     _deterministic_key,
     _is_late_before_delivery,
     _resolve_fq_record,
@@ -25,6 +26,7 @@ from .commit_errors import (
     raise_stage_b_partial_remote_error,
     raise_stage_b_write_log_error,
 )
+from .config_schema import resolve_issue_owner, resolve_repo_owner
 from .engine import (
     is_carry_over_rework_attempt,
     latest_valid_mainline_ask,
@@ -35,6 +37,7 @@ from .engine import (
 from .engine.policies import validate_live_mainline_targets_match
 from .engine.state import resolve_brief_repos
 from .follow import find_voided_follow_commitment_dedup
+from .follow_state import resolve_follow_owner
 from .forge import (
     ForgeAuthorMismatchError,
     ForgeError,
@@ -85,6 +88,7 @@ from .session_context import (
     require_legacy_workdir_session,
     resolve_management_caller_ctx,
 )
+from .store import FakeForge
 from .write_log import (
     WriteLogStore,
     canonicalize_issue_ref,
@@ -113,6 +117,7 @@ __all__ = [
     "raise_stage_b_write_log_error",
     "record_entry",
     "require_issue_has_intake",
+    "require_issue_owner",
     "require_issue_not_takeover_pending",
     "require_no_residual_receipt_intents",
     "_append_write_log",
@@ -472,6 +477,18 @@ def _validate_new_delegated_mainline_confirm(
     )
 
 
+def require_issue_owner(config: Mapping[str, Any], issue_ref: str, forge: Any) -> str:
+    owner = resolve_issue_owner(config, issue_ref, forge=_bound_owner_forge(forge), require_configured=True)
+    assert owner is not None
+    return owner
+
+
+# Record validation imports follow, so bind the config-only adapter here to keep imports acyclic.
+@resolve_follow_owner.register(FakeForge)
+def _fake_follow_owner(forge: FakeForge, config: Mapping[str, Any], ref: str) -> str:
+    return require_issue_owner(config, ref, forge)
+
+
 def record_entry(
     forge: Any,
     config: dict[str, Any],
@@ -526,7 +543,7 @@ def record_entry(
     if "by" in fields and fields["by"] is not None:
         raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
 
-    owner = config["owner"]
+    owner = require_issue_owner(config, issue_ref, forge)
     wl_store = _resolve_write_log(write_log, forge=forge)
     wl_entries_pre = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
     if pre_folded is not None:
@@ -1125,7 +1142,7 @@ def create_demand_issue_with_intake(
     write_log: WriteLogStore | None = None,
 ) -> dict[str, Any]:
     """Create a new Loop demand issue and record its initial intake comment with 3-stage boundaries."""
-    owner = config["owner"]
+    owner = resolve_repo_owner(config, repo, forge=_bound_owner_forge(forge), require_configured=True)
     ctx, _ = _require_management_ctx(cwd, config=config, command="new", action_label="loop new")
     if ctx.role != "搭档":
         raise ValidationError(f"loop new 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
@@ -1142,7 +1159,7 @@ def create_demand_issue_with_intake(
         "stage": "",
         "refs": [],
         "at": now_iso(),
-        "owner": meta.get("owner", owner),
+        "owner": owner,
         "source": meta.get("source", "用户"),
         "repos": meta.get("repos", [repo]),
         "brought": meta.get(

@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from .config_schema import resolve_issue_owner
 from .action_recheck import fold_issue_for_command, hydrate_and_fold_issue
 from .engine import (
     BRIEF_KEY_RE, FoldedIssue, UnitAttempt, _valid_patrols_for_attempt,
@@ -1116,7 +1117,6 @@ def collect_issue_retro_metrics(
     hydrate: bool = True,
 ) -> dict[str, Any]:
     """Collect 4-dimension objective retrospective metrics for a single issue (read-only)."""
-    owner = str(config["owner"])
     with _readonly_forge_guard(forge):
         if isinstance(issue_or_ref, str):
             if forge is None:
@@ -1125,6 +1125,7 @@ def collect_issue_retro_metrics(
         else:
             raw_issue = issue_or_ref
 
+        owner = resolve_issue_owner(config, raw_issue, forge=forge)
         wl_store = resolve_write_log_store(write_log, forge=forge) if (forge is not None or write_log is not None) else None
         entries = (
             write_log_entries if write_log_entries is not None

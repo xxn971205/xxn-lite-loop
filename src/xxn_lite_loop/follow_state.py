@@ -16,6 +16,7 @@ import tempfile
 from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from datetime import datetime, timezone
+from functools import singledispatch
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,14 @@ MAX_FOLLOW_INTERVAL_MINUTES = 120
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 FOLLOW_MESSAGE_ID_RE = re.compile(r"^om_[A-Za-z0-9_-]{1,128}$")
+
+
+@singledispatch
+def resolve_follow_owner(forge: Any, config: Mapping[str, Any], ref: str) -> str:
+    repo = ref.rsplit("#", 1)[0]
+    if resolver := getattr(forge, "repo_owner_for", None):
+        return resolver(repo, require_configured=True)
+    return config["owner"]
 
 
 def is_simulated_forge(forge: Any) -> bool:

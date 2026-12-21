@@ -38,7 +38,7 @@ from .retro_report import validate_retro_report
 from .schema import ValidationError
 from .session_context import classify_path_context
 from .write_log import WriteLogStore
-from .write_ops import CommitStageError, create_demand_issue_with_intake, hydrate_and_fold_issue
+from .write_ops import CommitStageError, create_demand_issue_with_intake, hydrate_and_fold_issue, require_issue_owner
 
 __all__ = [
     "PROTECTED_BRANCH_NAMES",
@@ -101,11 +101,11 @@ def apply_retro_plan(
         if in_registered_main:
             # D2.2: Under `registered_main_checkout` (`user_authorized=False`), forbid `retro apply` while
             # any source issue has an active (unstopped, undelivered) `复盘` (`stage="6"`) claim.
-            owner = str(config.get("owner") or "")
             check_refs = list(
                 dict.fromkeys([*source_issues, *(str(i).strip() for i in (cli_issues or ()) if str(i).strip())])
             )
             for src_ref in check_refs:
+                owner = require_issue_owner(config, src_ref, forge)
                 raw_src = forge.get_issue(src_ref)
                 _, folded_src = hydrate_and_fold_issue(forge, raw_src, owner, write_log=write_log)
                 for att_n, ua_obj in sorted((folded_src.unit_attempts.get("6") or {}).items()):
@@ -260,7 +260,7 @@ def apply_retro_plan(
                     normalized_body = ctx["body"].replace("\r\n", "\n").replace("\r", "\n")
                     payload = create_demand_issue_with_intake(
                         forge,
-                        ctx["effective_config"],
+                        config,
                         repo=ctx["repo"],
                         title=ctx["title"],
                         raw_markdown=normalized_body,

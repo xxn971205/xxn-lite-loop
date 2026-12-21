@@ -31,6 +31,7 @@ from .follow_lark import (
     verify_message_in_chat,
 )
 from .follow_state import (
+    resolve_follow_owner,
     FOLLOW_SEND_LOG_FILENAME,
     GROUP_ALIASES_FILENAME,
     _SHA256_HEX_RE,
@@ -326,8 +327,8 @@ def handle_follow_check_reply(
             report["checks"]["group_binding"] = False
 
     ledger_group = ""
-    if fold_issue_fn is not None and "owner" in config:
-        folded = fold_issue_fn(issue, str(config["owner"]), write_log=write_log, forge=forge)
+    if fold_issue_fn is not None and (owner := resolve_follow_owner(forge, config, canonical_ref)):
+        folded = fold_issue_fn(issue, owner, write_log=write_log, forge=forge)
         ledger_group = resolve_ledger_follow_group(folded)
 
     bound_group: str | None = None
@@ -398,7 +399,7 @@ def cmd_follow_send(
     raw_idempotency_key = getattr(args, "idempotency_key", None)
     dry_run = bool(getattr(args, "dry_run", False))
 
-    owner = str(config["owner"])
+    owner = resolve_follow_owner(forge, config, canonical_ref)
     wl_entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=False)
     folded = fold_issue_fn(issue, owner, write_log=write_log, forge=forge, write_log_entries=wl_entries)
     fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)

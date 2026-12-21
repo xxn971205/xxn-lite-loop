@@ -61,6 +61,7 @@ from .write_ops import (
     _resolve_write_log,
     hydrate_and_fold_issue,
     require_issue_has_intake,
+    require_issue_owner,
     require_issue_not_takeover_pending,
 )
 
@@ -520,7 +521,7 @@ def cmd_pr_create(
         bkey = str(brief_rec.get("key") or "")
         if not unit_id or not is_merge_unit(unit_id):
             raise ValidationError(f"简报 {args.brief!r} 对应单元 {unit_id!r} 不是可建 PR 的交付/修复单元")
-        owner = str(config["owner"])
+        owner = require_issue_owner(config, issue_ref, forge)
         raw_issue = forge.get_issue(issue_ref)
         if legacy_ctx is not None:
             if not workdir_matches_attempt(legacy_ctx, unit_id, attempt, issue_ref=issue_ref):

@@ -34,6 +34,7 @@ from .follow_lark import (
     verify_message_in_chat,
 )
 from .follow_state import (
+    resolve_follow_owner,
     _canonical_issue_key,
     _check_follow_writer_permission,
     _has_control_chars,
@@ -643,7 +644,8 @@ def cmd_follow_fetch_media(
         if not explicit_group:
             raise ValidationError("--group 不能为空白字符串")
 
-    folded = fold_issue_fn(issue, str(config["owner"]), write_log=write_log, forge=forge)
+    owner = resolve_follow_owner(forge, config, canonical_ref)
+    folded = fold_issue_fn(issue, owner, write_log=write_log, forge=forge)
     if getattr(folded, "intake", None) is None:
         raise ValidationError(
             f"需求 {canonical_ref} 缺少有效 intake 记录，拒绝执行 loop follow fetch-media（请先由搭档运行 `loop record intake --issue {canonical_ref}` 纳管）"

@@ -1566,7 +1566,7 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                 create_issue.assert_not_called()
             self.assertFalse((home / "hints.md").exists())
 
-            # (c) Keep cross-owner sub-repos in a same-owner ledger item's intake repos.
+            # (c) A configured child can own its own demand or participate in a parent demand.
             sub_store = FakeForge(root / "sub-store.json")
             gh_sub_new = GitHubForge(host="ghe.corp.local", pinned_token="tok2", runner=mock.MagicMock(), base_env={})
             gh_sub_new.create_issue = mock.MagicMock(side_effect=sub_store.create_issue)
@@ -1583,20 +1583,24 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                     "sub/svc": RepoTargetConfig("sub/svc", "github", "ghe.corp.local", "https", "sub_owner", {}),
                 },
             )
-            item_new_sub = dict(item_new, target={"forge_kind": "github", "host": "ghe.corp.local", "repo": " sub/svc "})
+            item_new_sub = dict(item_new, target={"forge_kind": "github", "host": gh_sub_new._client.host, "repo": " SuB/SVC "})
             p_ns, a_ns = self._make_plan_and_approval(
                 "corp/app#1", [item_hints, item_new_sub], [{"id": "R-H", "approved": True}, {"id": "R-N", "approved": True}],
             )
             sub_cfg = {"owner": "alice", "repos": ["corp/app", "sub/svc"]}
-            for dry_run in (True, False):
-                with self.subTest(dry_run=dry_run), self.assertRaisesRegex(ValidationError, "owner=.*frontmatter.*repos"):
-                    apply_retro_plan(
-                        p_ns, a_ns, forge=multi_sub, config=sub_cfg, cwd=str(partner_root), env=env_partner, dry_run=dry_run,
-                    )
+            kwargs = dict(forge=multi_sub, config=sub_cfg, cwd=str(partner_root), env=env_partner)
+            apply_retro_plan(p_ns, a_ns, **kwargs, dry_run=True)
             self.assertFalse((home / "hints.md").exists())
             gh_sub_new.create_issue.assert_not_called()
             gh_sub_new.add_comment.assert_not_called()
             gh_sub_new.update_issue.assert_not_called()
+            res_sub = apply_retro_plan(p_ns, a_ns, **kwargs)
+            sub_issue = sub_store.get_issue(res_sub["results"][1]["issue"])
+            self.assertEqual(sub_issue["repo"], "sub/svc")
+            self.assertEqual(sub_issue["assignee"], "sub_owner")
+            self.assertEqual(fold_issue_for_command(sub_issue, "sub_owner", forge=sub_store).intake["owner"], "sub_owner")
+            gh_sub_new.create_issue.reset_mock()
+            gh_sub_new.add_comment.reset_mock()
 
             ordinary_issue = dict(item_new_sub, delivery_mode="issue")
             p_ord, a_ord = self._make_plan_and_approval("corp/app#1", [ordinary_issue], [{"id": "R-N", "approved": True}])

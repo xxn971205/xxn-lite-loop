@@ -7,8 +7,9 @@ import json
 import os
 from typing import Any
 
+from .config_schema import _unique_config_repos, resolve_issue_owner
 from .repo_scope import resolve_repo_scope
-from .action_recheck import collect_eval_inputs_with_faults, query_trusted_host_snapshot
+from .action_recheck import _bound_owner_forge, collect_eval_inputs_with_faults, query_trusted_host_snapshot
 from .commit_errors import format_takeover_recovery_guidance
 from .engine import current_stage_obj, fold_issue, issue_lifecycle, loop_next, loop_status
 from .forge import (
@@ -65,6 +66,7 @@ from .write_ops import (
     fold_issue_for_command,
     hydrate_and_fold_issue,
     require_issue_has_intake,
+    require_issue_owner,
     require_issue_not_takeover_pending,
     require_no_residual_receipt_intents,
 )
@@ -104,7 +106,7 @@ def _run_adopt_log(
     write_log: WriteLogStore | None = None,
 ) -> int:
     """Atomic cold-machine write-log adoption for one issue under `issue_lock` -> `write_session()` (Ruling D1.2-D1.6)."""
-    owner = config["owner"]
+    owner = require_issue_owner(config, issue_arg, forge)
     wl_store = _resolve_write_log(write_log, forge=forge)
     lock_ref = canonicalize_issue_ref(issue_arg)
 
@@ -486,7 +488,6 @@ def cmd_sync(
     *,
     write_log: WriteLogStore | None = None,
 ) -> int:
-    owner = config["owner"]
     cleanup_obsolete = bool(getattr(args, "cleanup_obsolete_prs", False))
     adopt_log = bool(getattr(args, "adopt_log", False))
     explicit_issue = bool(args.issue)
@@ -514,6 +515,7 @@ def cmd_sync(
         raise ValidationError(f"loop sync 只能由搭档或调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
     if args.issue:
+        owner = require_issue_owner(config, args.issue, forge)
         iss = forge.get_issue(args.issue)
         target_refs = (
             [str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")]
@@ -523,7 +525,7 @@ def cmd_sync(
     else:
         target_refs = [
             str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
-            for iss in forge.list_loop_issues(config.get("repos", []), owner)
+            for iss in forge.list_loop_issues(_unique_config_repos(config), config["owner"])
         ]
 
     synced: list[str] = []
@@ -538,6 +540,7 @@ def cmd_sync(
         try:
             with _issue_lock_for(ref, write_log=write_log, forge=forge):
                 forge.refresh()
+                owner = require_issue_owner(config, ref, forge)
                 fresh = forge.get_issue(ref)
                 if not _issue_eligible_for_sync(
                     fresh, owner, cleanup_obsolete=cleanup_obsolete, explicit_issue=explicit_issue
@@ -658,7 +661,6 @@ def cmd_status(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    owner = config["owner"]
     scope = resolve_repo_scope(args, config)
     as_json = bool(getattr(args, "json", False))
     include_ended = bool(getattr(args, "include_ended", False))
@@ -703,10 +705,11 @@ def cmd_status(
 
         if args.issue:
             iss = forge.get_issue(args.issue)
+            owner = resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge))
             visible = is_owned_loop_issue(iss, owner) if include_ended else issue_visible_to_owner(iss, owner)
-            issues = [iss] if visible else []
+            issues = [iss] if owner and visible else []
         else:
-            issues = forge.list_loop_issues(list(scope.repos) or config.get("repos", []), owner, include_ended=include_ended)
+            issues = forge.list_loop_issues(list(scope.repos) or _unique_config_repos(config), config["owner"], include_ended=include_ended)
         folded_pairs = run_readonly_bounded(
             issues,
             lambda iss: (
@@ -714,7 +717,7 @@ def cmd_status(
                 hydrate_and_fold_issue(
                     forge,
                     iss,
-                    owner,
+                    resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge)),
                     write_log=wl_store,
                     write_log_entries=wl_entries,
                     ignore_corrupt_log=True,
