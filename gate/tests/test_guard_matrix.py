@@ -22,6 +22,7 @@ from xxn_lite_loop import guard as guard_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import tooling as tooling_mod  # noqa: E402
 from xxn_lite_loop.design_validate import check_no_host_call_table  # noqa: E402
+from xxn_lite_loop.guard_hook import parse_hook_stdin_payload  # noqa: E402
 from xxn_lite_loop.guard import (  # noqa: E402
     GitContext,
     evaluate_guard_command,
@@ -359,6 +360,51 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
         rc_inv, out_inv, _ = self._invoke(["guard", "--", "git push origin loopwork/a"], cwd=self.invalid_dir)
         self.assertEqual(rc_inv, 2)
         self.assertIsNone(json.loads(out_inv)["role"])
+
+    def test_command_directory_alias_scope_and_auto_protocol(self) -> None:
+        outside, stage = str(self.outside_dir), str(self.stage_dir)
+        for key in ("workdir", "working_directory"):
+            for command, expected in (("gh pr merge 1", 2), ("git status", 0)):
+                args = {"command": command, key: os.path.relpath(stage, outside)}
+                for container in (args, json.dumps(args)):
+                    raw = json.dumps({"hook_event_name": "PreToolUse", "cwd": outside, "tool_input": container})
+                    rc, out, err = self._invoke(["guard", "--stdin-json", "--protocol", "auto"],
+                                                cwd=self.outside_dir, stdin_text=raw)
+                    self.assertEqual((rc, out), (expected, ""), (raw, err))
+                    raw = json.dumps({"cwd": outside, "toolCall": {"args": container}})
+                    rc, out, err = self._invoke(["guard", "--stdin-json", "--protocol", "auto"],
+                                                cwd=self.outside_dir, stdin_text=raw)
+                    self.assertEqual((rc, json.loads(out)["decision"]), (0, "deny" if expected else "allow"), err)
+            for extra, command in (({"session_root": outside}, "git status"),
+                                   ({"cwd": str(self.partner_dir)}, "loop init --env-only --confirm")):
+                raw = json.dumps({**extra, "tool_input": {"command": command}, key: stage})
+                rc, out, _ = self._invoke(["guard", "--stdin-json", "--protocol", "exit-code"],
+                                          cwd=self.outside_dir, stdin_text=raw)
+                self.assertEqual((rc, out), (2, ""), raw)
+
+            raw = json.dumps({"tool_input": {key: ".", "Cwd": 1}})
+            parsed = parse_hook_stdin_payload(raw, valid_shells=frozenset())
+            self.assertEqual((parsed.kind, parsed.args_cwd), ("non_command_tool", None))
+            self.assertEqual(self._invoke(["guard", "--stdin-json", "--protocol", "exit-code"],
+                                          cwd=self.outside_dir, stdin_text=raw), (0, "", ""))
+
+    def test_directory_aliases_compare_canonical_paths(self) -> None:
+        def parse(**fields):
+            return parse_hook_stdin_payload(json.dumps({"command": "git status", **fields}), valid_shells=frozenset())
+
+        outside = str(self.outside_dir)
+        for key in ("Cwd", "workdir", "working_directory"):
+            flat = parse(**{key: outside})
+            self.assertEqual((flat.args_cwd, flat.inferred_protocol), (outside, "cli"))
+        parse(cwd=outside, workdir=".", working_directory=None, tool_input={"cwd": outside, "Cwd": "./"})
+        parse(cwd="C:/Root", workdir="child", toolCall={"args": {"working_directory": "c:/ROOT/CHILD"}})
+        with self.assertRaisesRegex(ValueError, "工作目录别名冲突"):
+            parse(workdir=outside, tool_input={"working_directory": str(self.stage_dir)})
+        for value in ("", " .", ". ", "a\nb", "C:rel", r"\\.\pipe\foo", 42):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                parse(cwd=outside, workdir=value, tool_input={"working_directory": value})
+        with self.assertRaises(ValueError):
+            parse(workdir=".", working_directory=".")
 
     def test_stdin_json_valid_and_fail_closed(self) -> None:
         payload = json.dumps({

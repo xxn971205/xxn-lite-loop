@@ -341,6 +341,15 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                 self.assertLess(elapsed, 7.0)
         self.assertEqual(read_spy_count(counter), 0)
 
+        for prefix in (b'{"workdir":"/tmp', b'{"working_direc', br'{"tool_input":"{\"workdir\":\"',
+                       br'{"\u0077orkdir":', b'{"workdir":"."}', b'{"workdir":"x\x00'):
+            with self.subTest(prefix=prefix):
+                rc, out, err, _ = run_hook_unclosed_stdin(
+                    [*ps_cmd, "--protocol", "exit-code"], cwd=self.dirs["outside"], env=live_env,
+                    partial_bytes=prefix, wait_timeout=8.0,
+                )
+                self.assertEqual((rc, out), (2, b""), err)
+
         # Unclosed stdin from outside pwd carrying a complete JSON payload with claimed cwd MUST fail closed on timeout
         partial_claimed = json.dumps({
             "hookEventName": "PreToolUse",

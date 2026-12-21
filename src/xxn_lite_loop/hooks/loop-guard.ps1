@@ -29,7 +29,7 @@ $CLI_DENY = '{"allowed":false,"reason":"LOOP GUARD FAIL-CLOSED: guard execution 
 
 $script:loopHomeInit = $false; $script:loopHomeReal = $null; $script:loopHomeErr = $null
 $script:dirFailReason = $null; $script:pwdChecked = $false; $script:pwdManaged = $false
-$script:payloadManaged = $false; $script:needPy = $false; $script:stdinInfo = $null
+$script:payloadManaged = $false; $script:payloadUncertain = $false; $script:needPy = $false; $script:stdinInfo = $null
 
 function Write-Utf8Raw {
     param([bool]$IsErr, [string]$Text)
@@ -279,11 +279,16 @@ function Get-ExactProp {
 
 function Inspect-DirCandidate {
     param($Val, [bool]$MarkManaged)
-    if (-not ($Val -is [string]) -or [string]::IsNullOrWhiteSpace($Val) -or ($Val -cne $Val.Trim())) { $script:needPy = $true; return }
-    foreach ($ch in $Val.ToCharArray()) { if ([int]$ch -lt 32 -or [int]$ch -eq 127) { $script:needPy = $true; return } }
-    $clean = Strip-WinExtPrefix $Val
-    $isAbs = if ($isWinHost) { ($clean -match '^[A-Za-z]:[\\/]' -or $clean -match '^\\\\(?![?.][\\/])') } else { $clean.StartsWith("/") }
-    if (-not $isAbs -or (-not (Test-Path -LiteralPath $clean -PathType Container))) { $script:needPy = $true; return }
+    $valid = $Val -is [string] -and $Val -cnotmatch '^\s|\s$|[\x00-\x1f\x7f]'
+    if ($valid) {
+        $clean = Strip-WinExtPrefix $Val
+        $valid = if ($isWinHost) { ($clean -match '^[A-Za-z]:[\\/]' -or $clean -match '^\\\\(?![?.][\\/])') } else { $clean.StartsWith("/") }
+    }
+    if (-not $valid -or (-not (Test-Path -LiteralPath $clean -PathType Container))) {
+        $script:needPy = $true
+        if ($MarkManaged) { $script:payloadUncertain = $true }
+        return
+    }
     if (-not (Test-DirClean $Val)) { $script:needPy = $true; if ($MarkManaged) { $script:payloadManaged = $true } }
 }
 
@@ -351,10 +356,16 @@ function Resolve-FallbackProto {
 }
 function Inspect-PayloadObject {
     param($Obj)
-    $tcArgsDj = $false; $hasExplicitCwd = $false
+    $aliasCount = 0
     $pSr = Get-ExactProp $Obj "session_root"
     if ($null -ne $pSr) { $script:needPy = $true; if ($null -ne $pSr.Value -and (-not ($pSr.Value -is [string] -and [string]::IsNullOrWhiteSpace($pSr.Value)))) { $script:payloadManaged = $true; $script:dirFailReason = "stdin session_root" } }
-    foreach ($k in @("cwd", "Cwd")) { $p = Get-ExactProp $Obj $k; if ($null -ne $p -and $null -ne $p.Value) { $hasExplicitCwd = $true; Inspect-DirCandidate $p.Value $true } }
+    $cwd = Get-ExactProp $Obj "cwd"
+    $hasExplicitCwd = $null -ne $cwd -and $null -ne $cwd.Value
+    if ($hasExplicitCwd) { Inspect-DirCandidate $cwd.Value $true }
+    foreach ($k in @("Cwd", "workdir", "working_directory")) {
+        $p = Get-ExactProp $Obj $k
+        if ($null -ne $p -and $null -ne $p.Value) { $aliasCount++; Inspect-DirCandidate $p.Value $true }
+    }
     foreach ($cName in @("tool_input", "toolCall")) {
         $pc = Get-ExactProp $Obj $cName; if ($null -eq $pc -or $null -eq $pc.Value) { continue }
         $sub = $pc.Value
@@ -362,54 +373,64 @@ function Inspect-PayloadObject {
             if (-not ($sub -is [System.Management.Automation.PSCustomObject])) { $script:needPy = $true; continue }
             $pa = Get-ExactProp $sub "args"; if ($null -eq $pa -or $null -eq $pa.Value) { continue }; $sub = $pa.Value
         }
-        if ($sub -is [string]) { try { $sub = $sub | ConvertFrom-Json -ErrorAction Stop } catch { $script:needPy = $true; continue } }
+        if ($sub -is [string]) { try { $sub = $sub | ConvertFrom-Json -ErrorAction Stop } catch { $script:needPy = $true; $script:payloadUncertain = $true; continue } }
         if (-not ($sub -is [System.Management.Automation.PSCustomObject])) { $script:needPy = $true; continue }
-        if ($cName -ceq "toolCall" -and (($null -ne (Get-ExactProp $sub "CommandLine")) -or ($null -ne (Get-ExactProp $sub "Cwd")))) { $tcArgsDj = $true }
-        foreach ($k in @("cwd", "Cwd")) { $p = Get-ExactProp $sub $k; if ($null -ne $p -and $null -ne $p.Value) { $hasExplicitCwd = $true; Inspect-DirCandidate $p.Value $true } }
+        foreach ($k in @("Cwd", "cwd", "workdir", "working_directory")) {
+            $p = Get-ExactProp $sub $k
+            if ($null -ne $p -and $null -ne $p.Value) { $aliasCount++; Inspect-DirCandidate $p.Value $true }
+        }
     }
+    if ($aliasCount -gt 1) { $script:needPy = $true; $script:payloadUncertain = $true }
+    $hasExplicitCwd = $hasExplicitCwd -or $aliasCount -gt 0
     $pWp = Get-ExactProp $Obj "workspacePaths"
     if ($null -ne $pWp -and $null -ne $pWp.Value) {
         if ($pWp.Value -is [string] -or $pWp.Value -is [System.Management.Automation.PSCustomObject] -or (-not ($pWp.Value -is [System.Collections.IEnumerable]))) { $script:needPy = $true }
         else { foreach ($wp in @($pWp.Value)) { Inspect-DirCandidate $wp (-not $hasExplicitCwd) } }
     }
-    return $tcArgsDj
 }
 function Inspect-RawPayloadPrefix {
-    param([byte[]]$Bytes, [bool]$IsOver)
-    if ($null -eq $Bytes -or $Bytes.Length -eq 0 -or ([Array]::IndexOf($Bytes, [byte]0) -ge 0)) { return }
-    $raw = $utf8NoBom.GetString($Bytes).TrimStart([char]0xFEFF); if ([string]::IsNullOrWhiteSpace($raw)) { return }
-    if (-not $IsOver) { try { $o = $raw | ConvertFrom-Json -ErrorAction Stop; if ($o -is [System.Management.Automation.PSCustomObject]) { [void](Inspect-PayloadObject $o); return } } catch {} }
-    if ($raw.IndexOf('"session_root"', $ord) -ge 0) { $script:payloadManaged = $true; $script:dirFailReason = "stdin session_root" }
-    foreach ($m in [regex]::Matches($raw, '"(?:cwd|Cwd)"\s*:\s*"((?:[^"\\]|\\.)*)"')) { try { $val = ('"' + $m.Groups[1].Value + '"') | ConvertFrom-Json -ErrorAction Stop; Inspect-DirCandidate $val $true } catch {} }
+    param([byte[]]$Bytes)
+    $raw = $utf8NoBom.GetString($Bytes).TrimStart([char]0xFEFF)
+    if ($raw -cmatch '\\u[0-9A-Fa-f]{4}|\\"(?:cwd|Cwd|workdir|working_directory|workspacePaths|session_root)\\"') { $script:payloadUncertain = $true }
+    try {
+        $o = $raw | ConvertFrom-Json -ErrorAction Stop
+        if ($o -is [System.Management.Automation.PSCustomObject]) { [void](Inspect-PayloadObject $o); return }
+    } catch {}
+    if ($raw -cmatch '"(?:cwd|Cwd|workdir|working_directory|workspacePaths|session_root)"') { $script:payloadUncertain = $true }
+    if ($raw -cmatch '"([a-zA-Z_]+)$') {
+        foreach ($key in @("cwd", "Cwd", "workdir", "working_directory", "workspacePaths", "session_root")) {
+            if ($key.StartsWith($Matches[1], $ord)) { $script:payloadUncertain = $true; break }
+        }
+    }
 }
 function Fallback-Decide {
     param([string]$Reason, [bool]$NoStdin = $false)
     if ($useStdin -and (-not $NoStdin) -and $null -eq $script:stdinInfo) { [void](Read-BoundedStdin $hookTimeoutSec) }
-    if ((-not $script:payloadManaged) -and $null -ne $script:stdinInfo -and $script:stdinInfo.Bytes.Length -gt 0) { Inspect-RawPayloadPrefix $script:stdinInfo.Bytes ([bool]$script:stdinInfo.Over) }
     $fbProto = Resolve-FallbackProto $true
+    $si = $script:stdinInfo
+    if ($null -ne $si -and $si.Bytes.Length -gt 0) {
+        if ($si.Over -or ([Array]::IndexOf($si.Bytes, [byte]0) -ge 0)) { Emit-FailClosed $fbProto ($Reason + " (stdin oversized or NUL)") }
+        if (-not $script:payloadManaged) { Inspect-RawPayloadPrefix $si.Bytes }
+    }
     if ($hasSessionRoot -or $hasRequireSr -or (Has-EnvKey "XXN_LOOP_SESSION_ROOT")) { Emit-FailClosed $fbProto ($Reason + " (explicit session root)") }
     if (-not $script:pwdChecked) { $script:pwdChecked = $true; if (-not (Test-DirClean $PWD.Path)) { $script:pwdManaged = $true } }
-    if ($script:pwdManaged -or $script:payloadManaged) { Emit-FailClosed $fbProto ($Reason + " (" + $(if ($script:dirFailReason) { $script:dirFailReason } else { "managed workspace" }) + ")") }
+    if ($script:pwdManaged -or $script:payloadManaged -or $script:payloadUncertain) { Emit-FailClosed $fbProto ($Reason + " (" + $(if ($script:dirFailReason) { $script:dirFailReason } else { "managed or uncertain workspace" }) + ")") }
     Emit-Allow $fbProto
 }
 function Invoke-FastPath {
     $script:pwdChecked = $true; if (-not (Test-DirClean $PWD.Path)) { $script:pwdManaged = $true; return }
     $si = Read-BoundedStdin $hookTimeoutSec
-    if ($si.Over -or ([Array]::IndexOf($si.Bytes, [byte]0) -ge 0)) { if ($si.TimedOut) { Fallback-Decide "stdin timed out" $true }; return }
+    if ($si.TimedOut) { Fallback-Decide "stdin timed out" $true }
+    if ($si.Over -or ([Array]::IndexOf($si.Bytes, [byte]0) -ge 0)) { return }
     $rawText = $utf8NoBom.GetString($si.Bytes).TrimStart([char]0xFEFF)
-    if ([string]::IsNullOrWhiteSpace($rawText)) { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
-    try { $obj = $rawText | ConvertFrom-Json -ErrorAction Stop } catch { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
-    if ($null -eq $obj -or (-not ($obj -is [System.Management.Automation.PSCustomObject]))) { if ($si.TimedOut) { Emit-Allow (Resolve-FallbackProto $true) }; return }
-    $tcArgsDj = Inspect-PayloadObject $obj
-    if ($si.TimedOut) {
-        if ($script:payloadManaged) { Fallback-Decide ("stdin timed out (" + $hookTimeoutSec.ToString([System.Globalization.CultureInfo]::InvariantCulture) + "s)") $true }
-        Emit-Allow (Resolve-FallbackProto $true)
-    }
+    try { $obj = $rawText | ConvertFrom-Json -ErrorAction Stop } catch { return }
+    if (-not ($obj -is [System.Management.Automation.PSCustomObject])) { return }
+    Inspect-PayloadObject $obj
     if ($script:needPy -or $script:payloadManaged) { return }
     $proto = $reqProto
     if ($proto -ceq "auto") {
         if ($hasJson) { $proto = "cli" }
-        elseif ($tcArgsDj -or ($null -ne (Get-ExactProp $obj "toolCall")) -or ($null -ne (Get-ExactProp $obj "hookEventName")) -or ($null -ne (Get-ExactProp $obj "conversationId")) -or ($null -ne (Get-ExactProp $obj "workspacePaths"))) { $proto = "decision-json" }
+        elseif (($null -ne (Get-ExactProp $obj "toolCall")) -or ($null -ne (Get-ExactProp $obj "hookEventName")) -or ($null -ne (Get-ExactProp $obj "conversationId")) -or ($null -ne (Get-ExactProp $obj "workspacePaths"))) { $proto = "decision-json" }
         elseif (($null -ne (Get-ExactProp $obj "hook_event_name")) -or ($null -ne (Get-ExactProp $obj "tool_name"))) { $proto = "exit-code" }
         else { $proto = "cli" }
     }
