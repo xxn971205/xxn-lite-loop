@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import io
+import json
 import re
 import shlex
 import sys
+import tomllib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -142,6 +144,35 @@ def extract_fenced_bash_cli_commands(md_text: str) -> list[str]:
 
 
 class TestOnboardingDocsContract(unittest.TestCase):
+    def test_command_client_guard_examples(self) -> None:
+        guide = TRY_IT_PATH.read_text(encoding="utf-8")
+        section = guide.split("### 2. 环境体检与守门脚本", 1)[1].split("\n### ", 1)[0]
+        for term in ("Cwd", "cwd", "workdir", "working_directory", "hooks.json", "config.toml"):
+            self.assertIn(f"`{term}`", section)
+        self.assertIn("冲突", section)
+        self.assertEqual(check_no_host_call_table(section), [])
+
+        commands = []
+        for block in re.findall(r"```json\n(.*?)\n```", section, re.S):
+            hook = json.loads(block)["hooks"]["PreToolUse"][0]["hooks"][0]
+            self.assertEqual(hook["type"], "command")
+            args = shlex.split(hook["command"])
+            self.assertEqual(args[-2:], ["--protocol", "exit-code"])
+            commands.append(args[:-2])
+
+        posix, windows = commands
+        [script] = posix
+        self.assertTrue(PurePosixPath(script).is_absolute())
+        self.assertEqual(PurePosixPath(script).name, "loop-guard.sh")
+        self.assertEqual(windows[:-1], ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        self.assertTrue(PureWindowsPath(windows[-1]).is_absolute())
+        self.assertEqual(PureWindowsPath(windows[-1]).name, "loop-guard.ps1")
+
+        [config] = re.findall(r"```toml\n(.*?)\n```", section, re.S)
+        settings = tomllib.loads(config)
+        self.assertIs(settings["features"]["hooks"], True)
+        self.assertGreaterEqual(settings["agents"]["max_depth"], 2)
+
     def test_native_retro_and_config_guidance(self) -> None:
         features = README_PATH.read_text(encoding="utf-8").split("## 核心特性")[1].split("\n## ")[0]
         self.assertIn("xxn-lite-loop-retro", features)
