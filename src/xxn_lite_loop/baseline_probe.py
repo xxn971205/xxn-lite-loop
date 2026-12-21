@@ -2222,7 +2222,6 @@ def inspect_remote_default_ancestor(
         return True
 
     def missing_release(branch: str, branches: Sequence[str]) -> bool:
-        # Only a distinct release may be missing before stage 5. A compare 404 alone is ambiguous.
         if len(branches) != 2 or branch != branches[0] or branch == branches[1]:
             return False
         path = "repository/branches" if gitlab else "branches"
@@ -2234,12 +2233,11 @@ def inspect_remote_default_ancestor(
         uncertain = False
         branches = accepted_branches or ()
         for branch in reversed(branches):
+            if missing_release(branch, branches):
+                continue
             try:
                 if in_base(sha, branch):
                     return True
-            except ForgeNotFoundError:
-                if not missing_release(branch, branches):
-                    uncertain = True
             except (ForgeError, ValueError, TypeError, OSError):
                 uncertain = True
         if uncertain:
@@ -2256,17 +2254,14 @@ def inspect_remote_default_ancestor(
         for source in dict.fromkeys(sources):
             if not is_valid_git_branch_name(source):
                 return unknown
-            try:
-                if gitlab:
-                    mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(source)}&refs[]={head_sha}")
-                    ancestor = mb.get("id")
-                else:
-                    mb = github_compare(source, head_sha).get("merge_base_commit")
-                    ancestor = mb.get("sha") if isinstance(mb, Mapping) else None
-            except ForgeNotFoundError:
-                if missing_release(source, sources):
-                    continue
-                return unknown
+            if missing_release(source, sources):
+                continue
+            if gitlab:
+                mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(source)}&refs[]={head_sha}")
+                ancestor = mb.get("id")
+            else:
+                mb = github_compare(source, head_sha).get("merge_base_commit")
+                ancestor = mb.get("sha") if isinstance(mb, Mapping) else None
             if not is_full_commit_sha(ancestor):
                 return unknown
             if not accepted(ancestor):
