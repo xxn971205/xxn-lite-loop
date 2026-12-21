@@ -492,6 +492,35 @@ class TestTE1AndTE2ForwardSyncPositive(unittest.TestCase):
                         remote.set_branch("prod/v1", upstream)
                         self.assertEqual(inspect()["status"], "ok")
 
+    def test_track_gitlab_missing_release_with_merge_base_400(self) -> None:
+        remote, runner, _, stage, upstream, sync = self._track_graph(GL_REPO, BASELINE_GL, GitLabForge)
+        clean = remote.add_commit(_sha("clean"), [stage], {"stage": "s", "fix": "f"})
+        test = remote.add_commit(_sha("test"), [upstream], {"up": "u", "test": "x"})
+        remote.set_branch("qa", test)
+        sources = ("prod/v1", "dev/v1")
+
+        def gitlab(cmd, **kwargs):
+            if "merge_base?refs[]=prod%2Fv1" in cmd[-1]:
+                return _http_resp(cmd, 400, {"message": "Could not find ref"})
+            if "compare?from=prod%2Fv1" in cmd[-1]:
+                return _http_resp(cmd, 200, {"commit": None, "commits": []})
+            return runner(cmd, **kwargs)
+
+        forge = GitLabForge(owner=OWNER, pinned_token="tok", runner=gitlab, retry_sleep=lambda _: None)
+        probe = forge.inspect_unmerged_default_branch_ancestor
+        for head, status, ancestor in ((clean, "absent", ""), (sync, "confirmed", upstream)):
+            with self.subTest(repair=head):
+                result = probe(GL_REPO, head_sha=head, base_branch=BASELINE_GL, upstream_branches=sources)
+                self.assertEqual((result["status"], result["ancestor_sha"]), (status, ancestor))
+        with self.subTest(delivery=test):
+            result = probe(GL_REPO, head_sha=test, base_branch=BASELINE_GL,
+                           upstream_branches=("qa",), accepted_branches=sources)
+            self.assertEqual((result["status"], result["ancestor_sha"]), ("confirmed", test))
+
+        remote.set_branch("prod/v1", upstream)
+        result = probe(GL_REPO, head_sha=clean, base_branch=BASELINE_GL, upstream_branches=sources)
+        self.assertEqual(result["status"], "inconclusive")
+
     def test_track_missing_release_and_uncertain_comparisons(self) -> None:
         sources = ("prod/v1", "dev/v1")
         for repo, baseline, adapter in ((GH_REPO, BASELINE_GH, GitHubForge), (GL_REPO, BASELINE_GL, GitLabForge)):
