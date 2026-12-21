@@ -2,16 +2,20 @@ import contextlib
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from gate.tests.test_d4_ade_reconcile_and_stop_release import REPO, SessionFixture
 from gate.tests.claim_git_helpers import init_offline_repo, run_git
 from gate.scenarios.run_scenarios import _receipt_done_md
+from xxn_lite_loop import worktree_gc
 from xxn_lite_loop.store import FakeForge
 from xxn_lite_loop.write_log import JsonlWriteLogStore
 
 
 class WorktreeTests(SessionFixture, unittest.TestCase):
+    branch = "loopwork/delivery"
+
     def setUp(self):
         super().setUp()
         self.ref, self.brief = self._seed_stage31_issue()
@@ -50,10 +54,79 @@ class WorktreeTests(SessionFixture, unittest.TestCase):
         self.assertFalse(report.get("worktree_warnings"), report)
 
     def test_push_without_upstream(self):
+        run_git(self.wt, "switch", "-c", self.branch)
         run_git(self.wt, "commit", "--allow-empty", "-m", "delivery")
-        run_git(self.wt, "push", "origin", "HEAD:refs/heads/delivery")
+        run_git(self.wt, "push", "origin", f"HEAD:refs/heads/{self.branch}")
         self.assertTrue(self.stop()["stopped"])
         self.assert_reclaimed()
+        run_git(self.main, "show-ref", "--verify", f"refs/remotes/origin/{self.branch}")
+        run_git(self.main, "worktree", "add", "-b", self.branch, str(self.wt), self.brief["baseline_branch"])
+
+    def assert_branch_kept(self, branch):
+        ref = f"refs/heads/{branch}"
+        before = run_git(self.main, "show-ref", "--verify", ref).stdout
+        self.assertFalse(self.stop().get("worktree_warnings"))
+        self.assert_reclaimed()
+        self.assertEqual(run_git(self.main, "show-ref", "--verify", ref).stdout, before)
+
+    def test_baseline_kept(self):
+        run_git(self.wt, "switch", self.brief["baseline_branch"])
+        self.assert_branch_kept(self.brief["baseline_branch"])
+
+    def test_main_kept(self):
+        run_git(self.main, "switch", "--detach")
+        run_git(self.wt, "switch", "main")
+        self.assert_branch_kept("main")
+
+    def test_master_kept(self):
+        run_git(self.wt, "switch", "-c", "master")
+        self.assert_branch_kept("master")
+
+    def test_lookalike_kept(self):
+        run_git(self.wt, "switch", "-c", "loopwork-other/delivery")
+        self.assert_branch_kept("loopwork-other/delivery")
+
+    def test_detached_head_keeps_matching_branch(self):
+        run_git(self.main, "branch", self.branch)
+        self.assert_branch_kept(self.branch)
+
+    def test_other_checkout_keeps_branch(self):
+        run_git(self.wt, "switch", "-c", self.branch)
+        other = self.root / "other tree"
+        run_git(self.main, "worktree", "add", "--force", str(other), self.branch)
+        self.assert_branch_kept(self.branch)
+        run_git(other, "rev-parse", "--verify", "HEAD")
+
+    def stop_with_concurrent_update(self, *update_args):
+        git = worktree_gc._git
+
+        def update_after_remove(root, *args):
+            result = git(root, *args)
+            if args[:2] == ("worktree", "remove"):
+                run_git(self.main, "update-ref", *update_args)
+            return result
+
+        with mock.patch.object(worktree_gc, "_git", update_after_remove):
+            result = self.stop()
+        self.assertTrue(result["stopped"])
+        self.assert_reclaimed()
+        return result
+
+    def test_concurrent_branch_deletion_is_idempotent(self):
+        run_git(self.wt, "switch", "-c", self.branch)
+        result = self.stop_with_concurrent_update("-d", f"refs/heads/{self.branch}")
+        self.assertFalse(result.get("worktree_warnings"))
+        run_git(self.main, "branch", self.branch)
+
+    def test_branch_advanced_during_reclamation(self):
+        run_git(self.wt, "switch", "-c", self.branch)
+        run_git(self.main, "commit", "--allow-empty", "-m", "concurrent commit")
+        new_head = run_git(self.main, "rev-parse", "HEAD").stdout.strip()
+        ref = f"refs/heads/{self.branch}"
+        result = self.stop_with_concurrent_update(ref, new_head)
+        self.assertEqual(run_git(self.main, "rev-parse", ref).stdout.strip(), new_head)
+        warning, = result["worktree_warnings"]
+        self.assertEqual((warning["category"], warning["code"]), ("worktree_warning", "branch_delete_failed"))
 
     def test_two_claims_on_one_tree(self):
         second = self.cli("claim", "--brief", self.brief["fq_key"], "--json", cwd=self.wt)
@@ -94,11 +167,14 @@ class WorktreeTests(SessionFixture, unittest.TestCase):
         self.assertFalse(self.wt.exists() or self.index.exists())
 
     def test_unpushed(self):
+        run_git(self.wt, "switch", "--orphan", self.branch)
         run_git(self.wt, "commit", "--allow-empty", "-m", "local only")
-        self.assertTrue(self.stop()["worktree_warnings"])
+        self.assertEqual(self.stop()["worktree_warnings"][0]["code"], "unpushed_commits")
         self.assertTrue(self.wt.is_dir())
+        run_git(self.main, "show-ref", "--verify", f"refs/heads/{self.branch}")
 
     def test_merge_after_squash_and_remote_deletion(self):
+        run_git(self.wt, "switch", "-c", self.branch)
         tracked = self.wt / "README.md"
         tracked.write_text("delivery", encoding="utf-8")
         run_git(self.wt, "commit", "-am", "delivery")
@@ -120,6 +196,7 @@ class WorktreeTests(SessionFixture, unittest.TestCase):
         self.assertTrue(self.action("merge")["merged"])
         self.assertTrue(stopped["worktree_warnings"])
         self.assert_reclaimed()
+        run_git(self.main, "branch", self.branch)
 
     def test_locked_and_reused_tree(self):
         run_git(self.main, "worktree", "lock", str(self.wt))
