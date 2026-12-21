@@ -7,7 +7,7 @@ from collections.abc import Collection
 import hashlib
 from typing import Any
 
-from ..config_schema import ConcurrencyPreferences
+from ..config_schema import ConcurrencyPreferences, resolve_issue_owner
 from ..body_hash import issue_body_matches_hash, issue_body_sha256
 from ..schema import CorruptedRecord, is_fix_batch_unit
 from ..repo_scope import QuotaBucket, RepoScope, resolve_quota_buckets
@@ -894,7 +894,6 @@ def evaluate_all_issues(
     dict[str, list[dict[str, Any]]],
 ]:
     """Fold and evaluate all provided issues with global R5-R10 concurrency quota queuing."""
-    owner = config["owner"]
     limits = parse_concurrency_limits(config)
     max_follow = limits.max_follow_sessions
 
@@ -907,7 +906,8 @@ def evaluate_all_issues(
     ordered_refs: list[str] = []
     for issue in issues:
         ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
-        if ref in folded_map:
+        owner = resolve_issue_owner(config, issue)
+        if not owner or ref in folded_map:
             continue
         ordered_refs.append(ref)
         inf_entry = (inflight_by_issue or {}).get(ref)

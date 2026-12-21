@@ -421,6 +421,98 @@ class ReconcileFixture(unittest.TestCase):
         raise ValueError(mode)
 
 
+class TestPerRepoOwner(ReconcileFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.main = self._new_issue()
+        repo = "grp/gl-sub"
+        self.config["repos_config"] = {repo.upper(): {"forge": "gitlab", "owner": "alice.smith"}}
+        self.forge = FakeForge(self.store_path)
+        self.forge.owner_config = self.config
+        self.ref = self.forge.create_issue(repo, "Child", "", "alice.smith", labels=["loop"])["ref"]
+        intake = {
+            "v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+            "owner": "alice.smith", "source": "用户", "repos": [repo], "brought": {"需求说明": "正文"},
+            "at": "2026-01-01T00:00:00Z",
+        }
+        run = {
+            "v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [],
+            "state": "on", "at": "2026-01-01T00:00:01Z",
+        }
+        for rec in (intake, run):
+            body = render_record_comment("Child", rec, rec["kind"])
+            comment = self.forge.add_comment(self.ref, body, author="alice.smith")
+            self.wl.append(self.ref, comment, rec)
+
+    def test_child_owner_eval_and_recheck(self) -> None:
+        from xxn_lite_loop.action_recheck import (
+            _recheck_action, _resolve_fq_record, collect_eval_inputs, recheck_close_all_steps_state,
+        )
+        from xxn_lite_loop.engine import loop_status
+
+        issue = self.forge.get_issue(self.ref)
+        with self.subTest("fold"):
+            status = loop_status([self.forge.get_issue(self.main), issue], self.config)
+            self.assertEqual(status["owner"], OWNER)
+            self.assertEqual([i["issue"] for i in status["issues"]], [self.main, self.ref])
+        for options, expected in [
+            ({}, [self.main, self.ref]),
+            ({"issue_ref": self.ref}, [self.ref]),
+            ({"issue_ref": self.ref, "prefetched_issue": (issue, set())}, [self.ref]),
+        ]:
+            with self.subTest(options.keys()):
+                issues, _, _ = collect_eval_inputs(self.forge, self.config, write_log=self.wl, **options)
+                self.assertEqual([i["ref"] for i in issues], expected)
+        with self.subTest("quota"):
+            issues, _, _ = collect_eval_inputs(
+                self.forge, dict(self.config, max_mainline_sessions=2), issue_ref=self.main, write_log=self.wl,
+            )
+            self.assertEqual([i["ref"] for i in issues], [self.main, self.ref])
+        with self.subTest("lookup"):
+            _, rec = _resolve_fq_record(self.forge, self.config, f"{self.ref}:intake", write_log=self.wl)
+            self.assertEqual(rec["owner"], "alice.smith")
+        with self.subTest("close"):
+            _, folded, _, actions, _, _ = recheck_close_all_steps_state(
+                self.forge, self.config, self.ref, write_log=self.wl,
+            )
+            self.assertIn("intake", folded.by_key)
+            key = f"no-plan:{self.ref}:run:1"
+            self.assertEqual([a["key"] for a in actions], [key])
+            for cfg in (self.config, dict(self.config, max_mainline_sessions=2)):
+                status, _, _ = _recheck_action(self.forge, cfg, key, write_log=self.wl)
+                self.assertEqual(status, "新记")
+
+    def test_missing_child_owner_never_uses_main_login(self) -> None:
+        from xxn_lite_loop.action_recheck import _recheck_action, collect_eval_inputs
+        from xxn_lite_loop.engine import evaluate_all_issues
+        from xxn_lite_loop.forge import ForgeAuthError
+
+        self.config["repos_config"] = {"grp/gl-sub": {"forge": "gitlab"}}
+        issue = self.forge.get_issue(self.ref)
+        issue["assignee"] = OWNER
+        issue["assignees"] = [OWNER]
+        for comment in issue["comments"]:
+            comment["author"] = OWNER
+        self.assertEqual(evaluate_all_issues([issue], self.config)[0], [])
+        issues, _, _ = collect_eval_inputs(
+            self.forge, self.config, issue_ref=self.ref, prefetched_issue=(issue, set()), write_log=self.wl,
+        )
+        self.assertEqual(issues, [])
+        with self.assertRaises(ForgeAuthError):
+            _recheck_action(self.forge, self.config, f"no-plan:{self.ref}:run:1", write_log=self.wl)
+
+    def test_child_owner_reconcile(self) -> None:
+        from xxn_lite_loop.reconcile import cmd_reconcile
+
+        for flags, expected in [([], [self.main, self.ref]), (["--issue", self.ref], [self.ref])]:
+            with self.subTest(flags):
+                args = loop_mod.build_parser().parse_args(["reconcile", *flags])
+                with redirect_stdout(io.StringIO()) as out:
+                    rc = cmd_reconcile(args, self.forge, self.config, write_log=self.wl)
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertEqual([r["issue"] for r in json.loads(out.getvalue())["issues"]], expected)
+
+
 class TestReconcileEndToEnd(ReconcileFixture):
     def test_attacks_1_2_3_author_and_body_detected_by_analyze_reconcile_and_patrol(self) -> None:
         for mode in ("attack1_strip", "attack2_ledger", "attack3_forged_void", "author_tamper", "body_tamper"):

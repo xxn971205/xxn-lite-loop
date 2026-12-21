@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .http_etag_cache import readonly_etag_cache_scope
-from .action_recheck import _untrusted_void_cids_if_logged, query_host_sessions_for_eval
+from .action_recheck import _bound_owner_forge, _untrusted_void_cids_if_logged, query_host_sessions_for_eval
 from .baseline_integrity import (
     BaselineAnchorStore,
     evaluate_issue_baseline_integrity,
@@ -24,6 +24,7 @@ from .claim_store import (
     find_claim_indices_for_issue,
     is_claim_marker_owned_by,
 )
+from .config_schema import _unique_config_repos, resolve_issue_owner
 from .engine import (
     FoldedIssue,
     _host_contradictions_for_issue,
@@ -976,7 +977,6 @@ def cmd_reconcile(
     host_store: Any | None = None,
 ) -> int:
     """Pure read-only diagnostic CLI `loop reconcile [--issue <repo>#<number>]` (zero disk/Git writes)."""
-    owner = config["owner"]
     wl_store = resolve_write_log_store(write_log, forge=forge)
     wl_store.verify_writable()
     hstore = host_store if host_store is not None else forge
@@ -984,12 +984,17 @@ def cmd_reconcile(
         hstore.refresh()
     host_sessions = query_host_sessions_for_eval(hstore)
 
+    owner_forge = _bound_owner_forge(forge)
     with readonly_forge_guard(forge):
         explicit_issue = getattr(args, "issue", None)
         if explicit_issue:
             iss = forge.get_issue(explicit_issue)
-            if not is_owned_loop_issue(iss, owner):
-                reason = f"需求 {explicit_issue} 缺少 loop 标签或负责人非 {owner!r}，无法执行对账"
+            owner = resolve_issue_owner(config, iss, forge=owner_forge)
+            if not owner or not is_owned_loop_issue(iss, owner):
+                reason = (
+                    f"需求 {explicit_issue} 缺少 loop 标签或负责人非 {owner!r}，无法执行对账"
+                    if owner else f"需求 {explicit_issue} 所在仓库未配置 owner，无法执行对账"
+                )
                 print(
                     json.dumps(
                         {"ok": False, "issues": [], "error": reason, "skipped_issue": explicit_issue},
@@ -1000,11 +1005,14 @@ def cmd_reconcile(
                 return 1
             targets = [iss]
         else:
-            targets = list(forge.list_loop_issues(config.get("repos", []), owner))
+            targets = list(forge.list_loop_issues(_unique_config_repos(config), config["owner"]))
 
         wl_entries = wl_store.load_all_entries()
         reports = []
         for iss in targets:
+            owner = resolve_issue_owner(config, iss, forge=owner_forge)
+            if not owner:
+                continue
             dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)
             untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
             hydrated = hydrate_issue_prs(

@@ -11,10 +11,10 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from .action_recheck import _untrusted_void_cids_if_logged, collect_eval_inputs_with_faults
+from .action_recheck import _bound_owner_forge, _untrusted_void_cids_if_logged, collect_eval_inputs_with_faults
 from .repo_scope import RepoScope, resolve_repo_scope
 from .config_layers import resolve_patrol_grace_seconds_map
-from .config_schema import normalize_repo_groups
+from .config_schema import _unique_config_repos, normalize_repo_groups, resolve_issue_owner
 from .telemetry_metrics import sanitize_session_telemetry
 from .engine import (
     BRIEF_KEY_RE,
@@ -55,7 +55,7 @@ from .reconcile import commit_pending_duplicates, reconcile_issue_with_state
 from .remote_path_guard import sanitize_local_machine_paths, sanitize_local_paths_in_value
 from .schema import ValidationError, parse_comment_record
 from .session_context import resolve_session_context
-from .forge import issue_assignees, issue_visible_to_owner
+from .forge import is_owned_loop_issue, issue_visible_to_owner
 from .write_log import (
     WriteLogCorruptedError,
     WriteLogStore,
@@ -146,10 +146,6 @@ def _session_already_pending_stop(
             or has_patrol_stop
         )
     return running_session_stop_reason(folded, unit_id, att) is not None
-
-
-def _issue_owned_by_loop(issue: Mapping[str, Any], owner: str) -> bool:
-    return owner in issue_assignees(dict(issue)) and "loop" in set(issue.get("labels") or [])
 
 
 def _is_genuinely_ended_issue(
@@ -251,7 +247,6 @@ def _run_step2_record_finding(
     dry_run: bool,
 ) -> int:
     """Step 2 locked verification & recording for subagent-verified suspects (失联 / 偏离 / 轮数过多)."""
-    owner = config["owner"]
     finding = str(getattr(args, "record_finding", "") or "")
     target = str(getattr(args, "target", "") or "").strip()
     issue_arg = getattr(args, "issue", None)
@@ -274,7 +269,8 @@ def _run_step2_record_finding(
         if hstore is not forge and hasattr(hstore, "refresh"):
             hstore.refresh()
         iss = forge.get_issue(issue_ref)
-        if not issue_visible_to_owner(iss, owner):
+        owner = resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge), require_configured=not dry_run)
+        if not owner or not issue_visible_to_owner(iss, owner):
             return {"status": "已失效", "recorded": False, "reason": f"需求 {issue_ref} 不可见或非本负责人需求"}
         wl_entries = wl_store.load_all_entries()
         require_issue_not_takeover_pending(
@@ -367,7 +363,7 @@ def _run_step2_record_finding(
         }
         res = record_entry(
             forge,
-            config,
+            {**config, "owner": owner},
             folded.ref,
             "patrol",
             fields,
@@ -525,7 +521,6 @@ def cmd_patrol(
     host_store: Any | None = None,
 ) -> int:
     """5.4 H6, 5.5, D1=A, B4: loop patrol [--issue <仓#号>] [--ignore-grace] [--dry-run] [--record-finding ...] (只有巡检能跑)."""
-    owner = config["owner"]
     cwd = os.getcwd()
     dry_run = bool(getattr(args, "dry_run", False))
     if getattr(args, "prescreen", False):
@@ -553,7 +548,7 @@ def cmd_patrol(
         )
 
     with (readonly_etag_cache_scope(persist_writes=True, reject_linked_home=True) if dry_run else contextlib.nullcontext()):
-        return _cmd_patrol_scan(args, forge, config, cwd=cwd, owner=owner, dry_run=dry_run,
+        return _cmd_patrol_scan(args, forge, config, cwd=cwd, dry_run=dry_run,
                                 hstore=hstore, wl_store=wl_store, selection=selection)
 
 
@@ -563,7 +558,6 @@ def _cmd_patrol_scan(
     config: dict[str, Any],
     *,
     cwd: str,
-    owner: str,
     dry_run: bool,
     hstore: Any,
     wl_store: WriteLogStore,
@@ -576,25 +570,28 @@ def _cmd_patrol_scan(
     thresholds = _patrol_thresholds(config)
     now_dt = datetime.now(timezone.utc)
 
+    owner_forge = _bound_owner_forge(forge)
     explicit_issue = bool(args.issue)
     screened_by_ref: dict[str, dict[str, Any]] = {}
     if args.issue:
         iss = forge.get_issue(args.issue)
-        target_refs = (
-            [str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")] if _issue_owned_by_loop(iss, owner) else []
-        )
+        owner = resolve_issue_owner(config, iss, forge=owner_forge)
+        target_refs = []
+        if owner and is_owned_loop_issue(iss, owner):
+            target_refs.append(str(iss.get("ref") or f"{iss['repo']}#{iss['number']}"))
         scope = "single_issue"
     else:
+        registered = _unique_config_repos(config)
         screened_list = forge.list_loop_issues(
-            list(selection.repos) or config.get("repos", []), owner, include_ended=True, include_comments=False
+            list(selection.repos) or registered, config["owner"], include_ended=True, include_comments=False
         )
         target_refs = []
         for iss in screened_list:
             ref_str = str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
             target_refs.append(ref_str)
             screened_by_ref[ref_str] = iss
-        repos_source = str(config.get("_repos_source") or ("explicit" if config.get("repos") else "empty"))
-        scope = "global" if (repos_source == "explicit" and bool(config.get("repos"))) else "partial_repo_inferred"
+        repos_source = str(config.get("_repos_source") or ("explicit" if registered else "empty"))
+        scope = "global" if (repos_source == "explicit" and registered) else "partial_repo_inferred"
 
         if selection.repos:
             scope = "group" if selection.group else "repo"
@@ -737,9 +734,10 @@ def _cmd_patrol_scan(
 
     def _record_patrol(target_ref: str, fields: dict[str, Any], body_msg: str) -> dict[str, Any]:
         try:
+            owner = resolve_issue_owner(config, target_ref, forge=owner_forge, require_configured=True)
             res = record_entry(
                 forge,
-                config,
+                {**config, "owner": owner},
                 target_ref,
                 "patrol",
                 fields,
@@ -781,7 +779,8 @@ def _cmd_patrol_scan(
             host_sessions_queried = True
 
         iss = forge.get_issue(issue_ref)
-        if not _issue_owned_by_loop(iss, owner):
+        owner = resolve_issue_owner(config, iss, forge=owner_forge)
+        if not owner or not is_owned_loop_issue(iss, owner):
             return
         wl_entries = wl_store.load_all_entries()
         dup_cids = find_verified_duplicate_cids(iss, owner, wl_entries)

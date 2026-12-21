@@ -77,21 +77,21 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         self.config: dict[str, Any] = {"owner": OWNER, "repos": [REPO], "_repos_source": "explicit"}
         self.forge = FakeForge(self.store_path)
 
-    def _seed_running_issue(self, title: str, *, at_ts: str | None = None) -> tuple[str, dict[str, Any]]:
+    def _seed_running_issue(self, title: str, *, at_ts: str | None = None, owner: str = OWNER) -> tuple[str, dict[str, Any]]:
         ts = at_ts or datetime.now(timezone.utc).isoformat()
-        iss = self.forge.create_issue(REPO, title, VALID_DESIGN, OWNER, labels=["loop"])
+        iss = self.forge.create_issue(REPO, title, VALID_DESIGN, owner, labels=["loop"])
         ref = iss["ref"]
         import hashlib
         bhash = hashlib.sha256(VALID_DESIGN.encode("utf-8")).hexdigest()[:12]
         recs = [
-            {"v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文"}, "at": ts},
+            {"v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": owner, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文"}, "at": ts},
             {"v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "origin": "用户", "hash": bhash, "at": ts},
             {"v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付", "task": "交付", "done_when": ["C1"]}], "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "retro": False, "at": ts},
             {"v": 1, "kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on", "at": ts},
             {"v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": f"{title}·3.1", "session": "阶段", "done_when": ["C1"], "branch": f"loopwork/org+app-{iss['number']}-3.1-r1", "at": ts},
         ]
         for r in recs:
-            c = self.forge.add_comment(ref, render_record_comment(title, r, r["kind"]), author=OWNER, created_at=ts)
+            c = self.forge.add_comment(ref, render_record_comment(title, r, r["kind"]), author=owner, created_at=ts)
             self.wl.append(ref, c, r)
         self.forge.set_session(f"{ref}:brief:3.1#1", state="running", turns=1, context_pct=20, last_activity_at=ts)
         return ref, self.forge.get_issue(ref)
@@ -112,6 +112,32 @@ class TestPatrolV3AndD2A(unittest.TestCase):
             os.chdir(prev)
         self.assertEqual(rc, expected_rc, out.getvalue())
         return json.loads(out.getvalue())
+
+    def test_child_owner_patrol_writeback(self) -> None:
+        self.config.update(repos=["org/gh-main"], repos_config={REPO: {"forge": "gitlab", "owner": "alice.smith"}})
+        self.forge.owner_config = self.config
+        ref, _ = self._seed_running_issue("Child", owner="alice.smith")
+        self.forge.set_session(f"{ref}:brief:3.1#1", state="exited")
+        with self.subTest("scan"):
+            self.assertTrue(self._run_patrol(["--issue", ref, "--dry-run"])["would_record"])
+        with self.subTest("write"):
+            findings = self._run_patrol([])["findings"]
+            self.assertIn((ref, "失联"), [(f["issue"], f["finding"]) for f in findings])
+            self._assert_patrol_logged(ref, "失联")
+        with self.subTest("record-finding"):
+            ref, _ = self._seed_running_issue("Step2", owner="alice.smith")
+            args = ["--issue", ref, "--record-finding", "偏离", "--target", "brief:3.1#1", "--evidence", '{"note":"drift"}']
+            self.assertTrue(self._run_patrol(args)["recorded"])
+            self.assertEqual(self._run_patrol(args)["status"], "已存在")
+            self._assert_patrol_logged(ref, "偏离")
+        self.assertEqual(self.config["owner"], OWNER)
+
+    def _assert_patrol_logged(self, ref: str, finding: str) -> None:
+        key = f"patrol:brief:3.1#1:{finding}:1"
+        entries = [e for e in self.wl.load_all_entries() if e["issue"] == ref and e["key"] == key]
+        self.assertEqual(len(entries), 1)
+        comments = self.forge.get_issue(ref)["comments"]
+        self.assertEqual([c["author"] for c in comments if c["id"] == entries[0]["comment_id"]], ["alice.smith"])
 
     def test_prescreen_keys(self):
         from xxn_lite_loop.patrol import _prescreen_keys
