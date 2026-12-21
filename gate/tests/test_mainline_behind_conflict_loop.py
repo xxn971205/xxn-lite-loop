@@ -529,17 +529,41 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5")
         self.finish()
 
-    def test_te2_replan_adds_four(self):
-        h = self.prepare("5")
-        self.stage("5", stuck=True)
+    def replan_conflict(self):
+        h = self.h
         ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
         h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.assertEqual(h.next(self.ref)["waiting"][0]["on"], "搭档")
         plan = _plan_md(2, [("3.1", "交付"), ("4", "验证"), ("5", "上线准备")],
                         gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},
                         confirm={"确认开工": "关"}, retro=False)
         h.record("plan", self.ref, plan, refs=[ask], cwd_role=ROLE_PARTNER)
+        self.assertEqual(fold_issue(h.issue_data(self.ref), HARNESS_OWNER).plan["key"], "plan:v2")
+
+    def test_te2_replan_adds_four(self):
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                self.prepare("5")
+                self.stage("5", stuck=True)
+                if conflict:
+                    self.conflict()
+                self.replan_conflict()
+                self.stage("4")
+                if conflict:
+                    self.land_fix(REPO, self.confirm_repair(REPO, "4", "4"))
+                    self.stage("4", 2)
+                self.stage("5", 2)
+                self.finish()
+
+    def test_te2_replan_adds_five(self):
+        self.prepare("4")
         self.stage("4")
-        h.check_final()
+        self.conflict()
+        self.replan_conflict()
+        self.land_fix(REPO, self.confirm_repair(REPO, "4", "4"))
+        self.stage("4", 2)
+        self.stage("5")
+        self.finish()
 
     def test_te2_serial_repos(self):
         self.prepare(multi=True)
