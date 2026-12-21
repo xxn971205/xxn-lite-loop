@@ -529,25 +529,32 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5")
         self.finish()
 
-    def replan_conflict(self):
+    def replan_conflict(self, *, unrelated_first=False):
         h = self.h
         ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
         h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
         self.assertEqual(h.next(self.ref)["waiting"][0]["on"], "搭档")
-        plan = _plan_md(2, [("3.1", "交付"), ("4", "验证"), ("5", "上线准备")],
-                        gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},
-                        confirm={"确认开工": "关"}, retro=False)
-        h.record("plan", self.ref, plan, refs=[ask], cwd_role=ROLE_PARTNER)
-        self.assertEqual(fold_issue(h.issue_data(self.ref), HARNESS_OWNER).plan["key"], "plan:v2")
+        def plan(version):
+            return _plan_md(version, [("3.1", "交付"), ("4", "验证"), ("5", "上线准备")],
+                            gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},
+                            confirm={"确认开工": "关"}, retro=False)
+
+        if unrelated_first:
+            h.record("plan", self.ref, plan(2), cwd_role=ROLE_PARTNER)
+            out = h.next(self.ref)
+            self.assertFalse(out["actions"])
+            self.assertEqual(out["waiting"][0]["on"], "搭档")
+        h.record("plan", self.ref, plan(3 if unrelated_first else 2), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.assertIn(ask, fold_issue(h.issue_data(self.ref), HARNESS_OWNER).plan["refs"])
 
     def test_te2_replan_adds_four(self):
-        for conflict in (False, True):
-            with self.subTest(conflict=conflict):
+        for conflict, unrelated_first in ((False, False), (True, False), (False, True)):
+            with self.subTest(conflict=conflict, unrelated_first=unrelated_first):
                 self.prepare("5")
                 self.stage("5", stuck=True)
                 if conflict:
                     self.conflict()
-                self.replan_conflict()
+                self.replan_conflict(unrelated_first=unrelated_first)
                 self.stage("4")
                 if conflict:
                     self.land_fix(REPO, self.confirm_repair(REPO, "4", "4"))
