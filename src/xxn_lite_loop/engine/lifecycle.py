@@ -3,18 +3,21 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from typing import Any, NamedTuple
 
 from ..forge import HostSessionSnapshot
 from ..paths import encode_repo_path
 from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit
 from .policies import (
+    _attempt_done_order,
     _completion_basis_info,
     _conflict_replans,
     _consecutive_lost_streak,
     review_limit_exceeded,
     _has_fix_batch_done_after,
     _host_running_briefs_for_issue,
+    _prefix_cutoff,
     _stage4_has_problems_ready,
     design_reconfirm_needed,
     is_attempt_invalidated_by_design,
@@ -384,6 +387,34 @@ def _is_obsolete_ruling_unit(folded: FoldedIssue, ru_id: str) -> bool:
     return False
 
 
+def _fix_prerequisites_changed(folded: FoldedIssue, brief_idx: int) -> bool:
+    stages = [st["id"] for st in (folded.plan or {}).get("stages", [])]
+    for anchor in ("4", "5"):
+        if anchor in stages:
+            stages = stages[:stages.index(anchor)]
+            break
+    pending = {uid for uid in stages if not is_unit_done(folded, uid)}
+    if not pending:
+        return False
+
+    plan = folded.plan_effective_up_to(brief_idx)
+    if not plan or pending.difference(st["id"] for st in plan["stages"]):
+        return True
+
+    opening = replace(
+        folded, plan=plan, records=folded.records[:brief_idx + 1],
+        redo_cutoff={uid: _prefix_cutoff(folded, uid, brief_idx) for uid in folded.redo_cutoff},
+    )
+    brief_order = folded.record_order(folded.records[brief_idx]["key"])
+    for uid in pending:
+        previous = next((a for a in reversed(opening.effective_attempts(uid)) if a.first_idx <= brief_idx), None)
+        if previous is not None:
+            done = _attempt_done_order(opening, uid, previous)
+            if done is not None and done <= brief_order:
+                return True
+    return False
+
+
 def _non_current_running_stop_reason(
     folded: FoldedIssue,
     unit_id: str,
@@ -436,11 +467,10 @@ def _non_current_running_stop_reason(
                 [folded.design["key"]],
             )
 
-    plan_stage_ids = {st["id"] for st in (folded.plan.get("stages") or [])} if folded.plan else set()
-    cur_st = current_stage_obj(folded)
-    cur_st_id = cur_st["id"] if cur_st is not None else None
-
     if is_stage_unit(unit_id):
+        plan_stage_ids = {st["id"] for st in (folded.plan.get("stages") or [])} if folded.plan else set()
+        cur_st = current_stage_obj(folded)
+        cur_st_id = cur_st["id"] if cur_st is not None else None
         p_refs = [folded.plan["key"]] if folded.plan else []
         if unit_id not in plan_stage_ids:
             return f"dropped:{folded.plan['key'] if folded.plan else 'plan'}", "该阶段已从有效路线删掉，结束旧会话", p_refs
@@ -451,14 +481,7 @@ def _non_current_running_stop_reason(
         return None
 
     if is_fix_batch_unit(unit_id):
-        displaced = "4" in plan_stage_ids and cur_st_id != "4"
-        if pending_conflict_repair(folded):
-            opening_plan = folded.plan_effective_at(b_idx)
-            displaced = cur_st_id not in {None, "4", "5"} and (
-                folded.cutoff_for(cur_st_id) > b_idx
-                or not any(st["id"] == cur_st_id for st in opening_plan["stages"])
-            )
-        if is_unit_done(folded, unit_id) or displaced:
+        if is_unit_done(folded, unit_id) or _fix_prerequisites_changed(folded, b_idx):
             return f"noncurrent-fix:{unit_id}", "修复批次不再是当前单元，结束旧会话", []
         return None
 
