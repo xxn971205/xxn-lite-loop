@@ -595,6 +595,10 @@ class TestConflictRepair(unittest.TestCase):
                 self.assertFalse(fold_issue(h.issue_data(self.ref), HARNESS_OWNER).problems)
                 if choice == "改计划":
                     self.assertEqual(h.next(self.ref)["waiting"][0]["on"], "搭档")
+                    self.conflict(merge_state="clean", conflict=False)
+                    out = h.next(self.ref)
+                    self.assertFalse(out["actions"])
+                    self.assertEqual(out["waiting"][0]["on"], "搭档")
                 else:
                     act = self.one("记收尾")
                     self.assertIn(act["result"], choice)
