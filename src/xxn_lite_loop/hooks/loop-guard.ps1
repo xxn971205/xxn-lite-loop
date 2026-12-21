@@ -139,8 +139,8 @@ function Strip-WinExtPrefix {
 }
 
 function Normalize-PhysicalDir {
-    param([string]$RawPath)
-    if ([string]::IsNullOrEmpty($RawPath)) { return $null }
+    param([string]$RawPath, [int]$Depth = 0)
+    if ($Depth -ge 32 -or [string]::IsNullOrEmpty($RawPath)) { return $null }
     $RawPath = Strip-WinExtPrefix $RawPath
     if ($RawPath -match '^(?:\\\\|//)[?.][\\/]' -or $RawPath -match '^[A-Za-z]:(?![\\/])') { return $null }
     try {
@@ -168,7 +168,8 @@ function Normalize-PhysicalDir {
                             $resolved = if ([System.IO.Path]::IsPathRooted($t)) { $t } else { Join-Path $cur $t }
                         }
                     }
-                    $next = if (-not [string]::IsNullOrEmpty($resolved)) { [System.IO.Path]::GetFullPath((Strip-WinExtPrefix $resolved)) } else { $item.FullName }
+                    $next = if ($resolved) { Normalize-PhysicalDir $resolved ($Depth + 1) } else { $item.FullName }
+                    if ($null -eq $next) { return $null }
                 }
             }
             $cur = $next
