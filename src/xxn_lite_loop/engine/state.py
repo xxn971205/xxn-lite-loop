@@ -430,6 +430,26 @@ class FoldedIssue:
     def record_order(self, key: str) -> tuple[int, int]:
         return (self.comment_id_by_key.get(key, -1), 0)
 
+    def plan_repos(self, plan: dict[str, Any]) -> dict[str, str]:
+        """Index participants by case-insensitive identity, preferring issue and intake spelling."""
+        repos = {}
+        for repo in (self.issue["repo"], *resolve_brief_repos(self)):
+            repos.setdefault(repo.casefold(), repo)
+        for stage in plan["stages"]:
+            repo = stage.get("repo")
+            if isinstance(repo, str) and repo.strip():
+                repos.setdefault(repo.strip().casefold(), repo.strip())
+        return repos
+
+    def previous_plan_bases(self) -> dict[str, str | None]:
+        """Remember the last effective start per participant, including default-branch plans."""
+        bases: dict[str, str | None] = {}
+        for _, plan in self.plans:
+            bases.update(dict.fromkeys(self.plan_repos(plan)))
+            for repo, binding in plan.get("repo_tracks", {}).items():
+                bases[repo.casefold()] = binding["base_branch"]
+        return bases
+
     def plan_effective_up_to(self, at_idx: int) -> dict[str, Any] | None:
         """Return the latest effective plan with `eff_idx <= at_idx` without falling back to future plans."""
         chosen: dict[str, Any] | None = None

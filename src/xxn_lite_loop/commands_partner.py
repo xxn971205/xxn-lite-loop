@@ -693,6 +693,8 @@ def cmd_record(
                 "key": res["key"],
                 "status": res["status"],
             }
+            if args.kind == "plan" and res["record"].get("repo_tracks"):
+                out_rec["repo_tracks"] = res["record"]["repo_tracks"]
             if res.get("sync_warning"):
                 out_rec["sync_warning"] = res["sync_warning"]
             if caller_role == "搭档" and not args.action:
