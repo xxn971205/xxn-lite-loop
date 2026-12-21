@@ -260,10 +260,28 @@ class MainlineConflict(NamedTuple):
     ask_key: str
 
 
+def pending_conflict_choice(folded: FoldedIssue) -> MainlineConflict | None:
+    for key, ask in reversed(folded.asks.items()):
+        stage = ask.get("stage")
+        if stage not in ("4", "5") or ask.get("topic") != "主干合并冲突" or not ask.get("repo"):
+            continue
+        att = folded.effective_latest_attempt(stage)
+        if not att or key not in att.asks or folded.is_ask_voided_by_redo(ask):
+            continue
+        choice = (folded.confirms_by_ask.get(key) or {}).get("choice")
+        if choice in CLOSE_CHOICES or (choice == "改计划" and not folded.plan_referencing_ask(key)):
+            return MainlineConflict(stage, att, ask["repo"], key)
+    return None
+
+
 def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
+    if pending := pending_conflict_choice(folded):
+        return pending
     if not requires_mainline_landing(folded) or folded.pending_problems():
         return None
     stages = {s["id"] for s in folded.plan["stages"]}
+    if "4" in stages and not is_unit_done(folded, "4"):
+        return None
     att4 = folded.effective_latest_attempt("4") if "4" in stages else None
     att5 = folded.effective_latest_attempt("5") if "5" in stages else None
     stage, att = ("5", att5) if att5 and (not att4 or att5.first_idx > att4.first_idx) else ("4", att4)
@@ -280,19 +298,16 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
     if stage == "5" and rec.get("status") != "卡住" and not _completion_basis_info(folded, stage, att):
         return None
     replans = _conflict_replans(folded, att)
-    for key, plan in replans.items():
-        if plan is None:
-            return MainlineConflict(stage, att, att.asks[key]["repo"], key)
-    if "4" in stages and not is_unit_done(folded, "4"):
-        return None
     targets = folded.issue.get("mainline_targets") or {}
-    conflicts = {repo for repo, probe in (folded.issue.get("mainline_merge_probe") or {}).items()
+    probes = folded.issue.get("mainline_merge_probe") or {}
+    conflicts = {repo for repo, probe in probes.items()
                  if probe.get("merge_state") == "conflict" and repo in targets}
     if rec.get("mainline_conflict") is True:
         repo = rec.get("conflict_repo")
         if not repo and not conflicts:
             repo = next(iter(targets)) if len(targets) == 1 else folded.issue["repo"]
-        if repo in targets:
+        replanned = any(att.asks[key]["repo"] == repo for key in replans)
+        if repo in targets and not (replanned and probes.get(repo, {}).get("merge_state") == "clean"):
             conflicts.add(repo)
     if not conflicts:
         return None
@@ -302,7 +317,7 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
     target = f"{encode_repo_path(repo)}:{tip[:8]}"
     key = f"ask:主干合并冲突:{route}:{target}"
     for previous, plan in replans.items():
-        if previous == key and plan:
+        if previous == key:
             key = f"ask:主干合并冲突:{route}:p{plan['version']}:{target}"
     return MainlineConflict(stage, att, repo, key)
 

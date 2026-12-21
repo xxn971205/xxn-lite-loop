@@ -1284,15 +1284,14 @@ def _stage4_has_problems_ready(folded: FoldedIssue, att: UnitAttempt | None) -> 
     return False
 
 
-def _conflict_replans(folded: FoldedIssue, att: UnitAttempt) -> dict[str, dict[str, Any] | None]:
-    """按提问顺序关联改计划答复与生效计划，None 表示仍等搭档。"""
+def _conflict_replans(folded: FoldedIssue, att: UnitAttempt) -> dict[str, dict[str, Any]]:
     replans = {}
     for key, ask in att.asks.items():
         if ask.get("topic") != "主干合并冲突" or not ask.get("repo") or folded.is_ask_voided_by_redo(ask):
             continue
         answer = folded.confirms_by_ask.get(key)
-        if answer and answer.get("choice") == "改计划":
-            replans[key] = folded.plan_referencing_ask(key)
+        if answer and answer.get("choice") == "改计划" and (plan := folded.plan_referencing_ask(key)):
+            replans[key] = plan
     return replans
 
 

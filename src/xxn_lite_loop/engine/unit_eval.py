@@ -165,9 +165,9 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
         answer = _conflict_repair_confirm(folded, att)
         if answer and _has_fix_batch_done_after(folded, folded.record_order(answer["key"])):
             return answer["key"], "主干冲突修复完成，重新准备上线", [answer["key"]]
-        for key, plan in reversed(_conflict_replans(folded, att).items()):
-            if plan:
-                return plan["key"], "主干冲突已改计划，重新准备上线", [plan["key"], key]
+        if replans := _conflict_replans(folded, att):
+            key, plan = next(reversed(replans.items()))
+            return plan["key"], "主干冲突已改计划，重新准备上线", [plan["key"], key]
 
     # 4. Unit confirm nodes rejected (works for ALL completion bases including 放行!) or receipt question after_confirm=继续
     if not att.late_delivery:
