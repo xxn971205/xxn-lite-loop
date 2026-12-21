@@ -906,11 +906,14 @@ def evaluate_all_issues(
     ordered_refs: list[str] = []
     for issue in issues:
         ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
-        owner = resolve_issue_owner(config, issue)
-        if not owner or ref in folded_map:
+        if ref in folded_map:
+            continue
+        inf_entry = (inflight_by_issue or {}).get(ref)
+        bound_owner = inf_entry.get("owner") if isinstance(inf_entry, dict) else None
+        owner = bound_owner or resolve_issue_owner(config, issue)
+        if not owner:
             continue
         ordered_refs.append(ref)
-        inf_entry = (inflight_by_issue or {}).get(ref)
         exclude_cids = inf_entry.get("exclude_cids") if isinstance(inf_entry, dict) else None
         folded = fold_issue(issue, owner, exclude_comment_ids=exclude_cids)
         if isinstance(inf_entry, dict):

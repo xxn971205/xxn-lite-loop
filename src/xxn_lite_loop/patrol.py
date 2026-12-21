@@ -859,6 +859,7 @@ def _cmd_patrol_scan(
                         "has_unstopped_briefs": has_unstopped,
                     }
             inflight_by_issue[folded.ref] = {
+                "owner": owner,
                 "exclude_cids": exclude_cids,
                 "inflight_briefs": set(),
                 "tampered_cids": set(),
@@ -951,6 +952,7 @@ def _cmd_patrol_scan(
                     rt_issue_updates.setdefault(folded.ref, {}).update(rt_patch)
                 reconcile_issues.extend(vs_mismatches)
             inflight_by_issue[folded.ref] = {
+                "owner": owner,
                 "exclude_cids": exclude_cids,
                 "inflight_briefs": set(),
                 "tampered_cids": set(),
@@ -963,6 +965,7 @@ def _cmd_patrol_scan(
             if folded.intake is None:
                 return
             inflight_by_issue[folded.ref] = {
+                "owner": owner,
                 "exclude_cids": exclude_cids,
                 "inflight_briefs": set(),
                 "tampered_cids": set(),

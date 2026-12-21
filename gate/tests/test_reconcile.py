@@ -482,6 +482,40 @@ class TestPerRepoOwner(ReconcileFixture):
                 status, _, _ = _recheck_action(self.forge, cfg, key, write_log=self.wl)
                 self.assertEqual(status, "新记")
 
+    def test_bound_child_owner_survives_recheck_and_patrol(self) -> None:
+        from contextlib import chdir
+        from xxn_lite_loop.action_recheck import _recheck_action, collect_eval_inputs
+        from xxn_lite_loop.engine import loop_status
+        from xxn_lite_loop.forge_factory import MultiRepoForge, bind_repo_owners, resolve_repo_targets
+        from xxn_lite_loop.patrol import cmd_patrol
+
+        main, child = "grp/main", "grp/gl-sub"
+        adapter = FakeForge(self.store_path)
+        key = f"no-plan:{self.ref}:run:1"
+        for entry, host in [({"forge": "gitlab"}, None), ({"host": "gitlab.example.test"}, "gitlab.example.test")]:
+            config = {"owner": "alice.smith", "repos": [main], "repos_config": {child: entry}}
+            targets = resolve_repo_targets(config, default_forge="gitlab", default_host=host)
+            router = MultiRepoForge(
+                main_repo=main, default_adapter=adapter, repo_adapters={main: adapter, child: adapter},
+                repo_targets=bind_repo_owners(targets, config["owner"]),
+            )
+            with self.subTest(entry=entry, command="status"):
+                issues, inflight, _ = collect_eval_inputs(router, config, write_log=self.wl, host_store=adapter)
+                self.assertEqual([i["ref"] for i in issues], [self.ref])
+                status = loop_status(issues, config, inflight_by_issue=inflight)
+                self.assertEqual([i["issue"] for i in status["issues"]], [self.ref])
+            with self.subTest(entry=entry, command="recheck"):
+                result, _, _ = _recheck_action(router, config, key, write_log=self.wl, host_store=adapter)
+                self.assertEqual(result, "新记")
+            with self.subTest(entry=entry, command="patrol"):
+                args = loop_mod.build_parser().parse_args(["patrol", "--dry-run"])
+                with chdir(self.home / "roles" / "巡检"), redirect_stdout(io.StringIO()) as out:
+                    rc = cmd_patrol(args, router, config, write_log=self.wl, host_store=adapter)
+                self.assertEqual(rc, 0, out.getvalue())
+                report = json.loads(out.getvalue())
+                self.assertFalse(report["patrol_should_stop"])
+                self.assertIn(key, [r.get("action_key") for r in report["reminders"]])
+
     def test_missing_child_owner_never_uses_main_login(self) -> None:
         from xxn_lite_loop.action_recheck import _recheck_action, collect_eval_inputs
         from xxn_lite_loop.engine import evaluate_all_issues

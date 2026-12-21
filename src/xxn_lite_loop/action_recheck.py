@@ -370,6 +370,7 @@ def collect_eval_inputs_with_faults(
         ref_item = _issue_ref_of(iss_item)
         wl_inflight = derive_write_log_inflight(iss_item, owner, wl_entries)
         inflight_by_issue[ref_item] = {
+            "owner": owner,
             "exclude_cids": wl_inflight.partial_cids | set(dup_item) | untrusted_voids,
             "inflight_briefs": set(),
             "tampered_cids": set(),
