@@ -9,7 +9,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
-from .config_schema import resolve_repo_owner
+from .config_schema import _owner_for_entry, resolve_repo_owner
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
@@ -368,12 +368,15 @@ class FakeForge:
         include_comments: bool = True,
     ) -> list[dict[str, Any]]:
         self._raise_if_fault("list_loop_issues", target=",".join(repos))
-        config = self.owner_config or {"owner": owner, "repos_config": self.repos_config}
         matches = is_owned_loop_issue if include_ended else issue_visible_to_owner
         stored = {name.casefold(): name for name in self.data["repos"]}
         matched = []
         for repo in repos:
-            target_owner = resolve_repo_owner(config, repo)
+            if self.owner_config is None:
+                entry = lookup_repo_config(self.repos_config, repo)
+                target_owner = _owner_for_entry({"owner": owner}, {}, entry)
+            else:
+                target_owner = resolve_repo_owner(self.owner_config, repo)
             if target_owner:
                 issues = self.list_all_issues([stored.get(repo.casefold(), repo)])
                 matched.extend(issue for issue in issues if matches(issue, target_owner))

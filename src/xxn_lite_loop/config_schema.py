@@ -983,25 +983,33 @@ def resolve_repo_owner(
     main_name = next(iter(_unique_config_repos(config)), "")
     main = entries.get(main_name.casefold(), {})
     entry = entries.get(repo.strip().casefold(), {})
+    owner = _owner_for_entry(config, main, entry)
+    if not owner and require_configured:
+        raise ForgeAuthError(f"仓库 {repo!r} 未配置预期 owner，拒绝写入（B7）")
+    return owner
+
+
+def _owner_for_entry(
+    config: Mapping[str, Any], main: Mapping[str, Any], entry: Mapping[str, Any],
+) -> str | None:
     owner = (entry.get("owner") or "").strip()
     if owner:
         return owner
 
-    top_host = str(config.get("host") or "")
+    top_host = str(config.get("host") or "").strip()
     default = str(config.get("forge") or "").strip().lower()
     if default in ("", "auto", "fake"):
-        default = main.get("forge") or _infer_forge_from_host(top_host or main.get("host") or "") or "github"
+        main_forge = str(main.get("forge") or "").strip().lower()
+        default = main_forge or _infer_forge_from_host(top_host or main.get("host") or "") or "github"
 
     def identity(target: Mapping[str, Any]) -> tuple[str, str]:
         kind = str(target.get("forge") or default).strip().lower()
         host = target.get("host") or (top_host if kind == default else "") or f"{kind}.com"
         return kind, _normalize_host_key(str(host))
 
-    if identity(entry) == identity(main):
-        owner = str(main.get("owner") or config.get("owner") or "").strip()
-    if not owner and require_configured:
-        raise ForgeAuthError(f"仓库 {repo!r} 未配置预期 owner，拒绝写入（B7）")
-    return owner or None
+    if identity(entry) != identity(main):
+        return None
+    return str(main.get("owner") or config.get("owner") or "").strip() or None
 
 
 def resolve_issue_owner(

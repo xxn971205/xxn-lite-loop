@@ -680,6 +680,36 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 schema.validate_repos_config_flags({"repos_config": {"org/main": {"owner": bad}}})
 
+    def test_main_forge_casing_preserves_host_for_owner_fallback(self) -> None:
+        from xxn_lite_loop.config_schema import resolve_repo_owner
+
+        cfg = {"repos": ["grp/main"], "owner": "alice", "host": "gitlab.example.test",
+               "repos_config": {"grp/main": {"forge": "GITLAB"}, "grp/sub": {"host": "gitlab.example.test"},
+                                "grp/cloud": {"host": "gitlab.com"}}}
+        router, _ = create_multi_repo_forge(
+            cfg, default_forge="gitlab", runner=lambda cmd, **kw: _proc(cmd, rc=1), base_env={},
+        )
+        for repo, expected in (("grp/sub", "alice"), ("grp/cloud", None)):
+            self.assertEqual(router.repo_owner_for(repo), expected)
+            self.assertEqual(resolve_repo_owner(cfg, repo), expected)
+
+    def test_standalone_fake_does_not_treat_first_override_as_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            forge = FakeForge(Path(tmp) / "store.json", repos_config={
+                "grp/sub": {"forge": "gitlab", "host": "gitlab.example.test"},
+                "grp/owned": {"forge": "gitlab", "owner": "bob"},
+            })
+            for repo in ("org/main", "grp/sub", "grp/owned"):
+                forge.create_issue(repo, repo, "", "alice", labels=["loop"])
+            forge.create_issue("grp/owned", "assigned", "", "bob", labels=["loop"])
+            for repos, expected in (
+                (["org/main", "grp/sub"], ["org/main"]),
+                (["grp/sub"], []),
+                (["grp/sub", "grp/owned", "org/main"], ["assigned", "org/main"]),
+            ):
+                issues = forge.list_loop_issues(repos, "alice", include_ended=True)
+                self.assertEqual([issue["title"] for issue in issues], expected)
+
     def test_sub_issue_owner_guards_local_and_cross_repo_merges(self) -> None:
         from xxn_lite_loop.forge import ForgeNetworkError
 

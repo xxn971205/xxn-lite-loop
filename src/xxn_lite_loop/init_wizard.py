@@ -20,7 +20,7 @@ from .forge_factory import (
 )
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
-from .forge_http import CliHttpClient, validate_repo_slug
+from .forge_http import CliHttpClient, _is_ghe_cloud_host, validate_repo_slug
 from .forge_merge import normalize_merge_method
 from .forge_remote import RealForgeKind, RemoteRepoInfo, _infer_forge_from_host, parse_git_remote_url as _parse_remote_url
 from .hook_assets import sync_guard_hooks
@@ -94,7 +94,8 @@ def _remote_ci_advice(client: CliHttpClient, repo: str) -> dict[str, Any] | None
         runs = read(f"{prefix}/runs?per_page=1")
         if isinstance(runs, Mapping) and (runs.get("total_count") == 0 or runs.get("workflow_runs") == []):
             reasons.append("未发现近期工作流运行记录")
-        if _normalize_host_key(client.host) != "github.com" and not client.host.endswith(".ghe.com"):
+        host = _normalize_host_key(client.host)
+        if host != "github.com" and not _is_ghe_cloud_host(host):
             result = read(f"{prefix}/runners?per_page=1")
             if isinstance(result, Mapping):
                 runners = result.get("runners")
@@ -600,9 +601,10 @@ def run_init(
         else (initial_known["allow_no_ci"] if initial_known["allow_no_ci"] is not None else False)
     )
     if prompt and not confirm:
+        owner_summary = explicit_owner or ("未配置，写入将被阻止" if detect_owner else "沿用配置")
         print(
             f"即将接入仓库 {repo_slug}（模式={resolved_mode}, forge={forge_kind}, host={host_name}, "
-            f"owner={explicit_owner or '沿用配置'}, allow_no_ci={effective_allow_no_ci}, allow_mainline_merge={effective_mainline}, "
+            f"owner={owner_summary}, allow_no_ci={effective_allow_no_ci}, allow_mainline_merge={effective_mainline}, "
             f"merge_method={effective_method or '平台默认'}, 目标配置={target_cfg_path}）",
             file=stream,
         )

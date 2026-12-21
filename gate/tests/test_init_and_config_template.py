@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import os
 import shutil
@@ -193,6 +194,10 @@ class TestLoopInitWizard(unittest.TestCase):
                 self.assertEqual(offline["needs_answers"], ["owner"])
                 self.assertIsNone(offline["confirm_argv"])
                 self.assertIn("--owner", _format_init_text(offline))
+                stream = io.StringIO()
+                run_init(**{**opts, "interactive": True}, **answers, merge_method="merge",
+                         input_fn=lambda _: "", out_stream=stream)
+                self.assertIn("owner=未配置", stream.getvalue())
                 network.assert_not_called()
 
             def response(endpoint, **kwargs):
@@ -216,6 +221,7 @@ class TestLoopInitWizard(unittest.TestCase):
                 self.assertIn("--owner=alice.smith", argv)
                 self.assertIn(f"--config={cfg}", argv)
                 prompts = []
+
                 def answer(prompt):
                     prompts.append(prompt)
                     return "override" if "alice.smith" in prompt else "n"
@@ -262,6 +268,8 @@ class TestLoopInitWizard(unittest.TestCase):
             with mock.patch.object(CliHttpClient, "get_json", side_effect=replies.__getitem__):
                 _, preview = run_init(**opts, host_override="github.example.test")
                 self.assertIn("执行器", _format_init_text(preview))
+                _, cloud = run_init(**opts, host_override="MY.GHE.COM")
+                self.assertIsNone(cloud["remote_ci"])
             with mock.patch.object(CliHttpClient, "get_json", side_effect=ForgeAuthError("403")):
                 rc, preview = run_init(**opts)
                 self.assertEqual(rc, 0)
