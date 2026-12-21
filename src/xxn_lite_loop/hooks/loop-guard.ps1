@@ -144,35 +144,30 @@ function Normalize-PhysicalDir {
     $RawPath = Strip-WinExtPrefix $RawPath
     if ($RawPath -match '^(?:\\\\|//)[?.][\\/]' -or $RawPath -match '^[A-Za-z]:(?![\\/])') { return $null }
     try {
-        $full = [System.IO.Path]::GetFullPath($RawPath)
-        $root = [System.IO.Path]::GetPathRoot($full)
-        $rel = $full.Substring($root.Length)
-        $cur = $root
+        $full = if ($isWinHost -or -not $RawPath.StartsWith('/')) { [System.IO.Path]::GetFullPath($RawPath) } else { $RawPath }
+        $cur = [System.IO.Path]::GetPathRoot($full)
+        $rel = $full.Substring($cur.Length)
         foreach ($seg in ($rel -split '[\\/]+')) {
-            if ([string]::IsNullOrEmpty($seg)) { continue }
+            if ([string]::IsNullOrEmpty($seg) -or $seg -eq '.') { continue }
             $next = Join-Path $cur $seg
-            if (Test-Path -LiteralPath $next) {
-                $item = Get-Item -LiteralPath $next -Force -ErrorAction SilentlyContinue
-                if ($null -ne $item) {
-                    $resolved = $null
-                    if ($item.PSObject.Methods['ResolveLinkTarget']) {
-                        try {
-                            $tInfo = $item.ResolveLinkTarget($true)
-                            if ($null -ne $tInfo) { $resolved = $tInfo.FullName }
-                        } catch {}
-                    }
-                    if ([string]::IsNullOrEmpty($resolved) -and $item.PSObject.Properties['Target'] -and $item.Target) {
-                        $t = if ($item.Target -is [array]) { [string]$item.Target[0] } else { [string]$item.Target }
-                        if (-not [string]::IsNullOrEmpty($t)) {
-                            $t = Strip-WinExtPrefix $t
-                            $resolved = if ([System.IO.Path]::IsPathRooted($t)) { $t } else { Join-Path $cur $t }
-                        }
-                    }
-                    $next = if ($resolved) { Normalize-PhysicalDir $resolved ($Depth + 1) } else { $item.FullName }
-                    if ($null -eq $next) { return $null }
+            if ($seg -eq '..') { $cur = [System.IO.Path]::GetFullPath($next); continue }
+            $item = Get-Item -LiteralPath $next -Force -ErrorAction Stop
+            $resolved = $null
+            if ($isWinHost -and $item.PSObject.Methods['ResolveLinkTarget']) {
+                try {
+                    $tInfo = $item.ResolveLinkTarget($true)
+                    if ($null -ne $tInfo) { $resolved = $tInfo.FullName }
+                } catch {}
+            }
+            if ([string]::IsNullOrEmpty($resolved) -and $item.PSObject.Properties['Target'] -and $item.Target) {
+                $t = if ($item.Target -is [array]) { [string]$item.Target[0] } else { [string]$item.Target }
+                if (-not [string]::IsNullOrEmpty($t)) {
+                    $t = Strip-WinExtPrefix $t
+                    $resolved = [System.IO.Path]::Combine($cur, $t)
                 }
             }
-            $cur = $next
+            $cur = if ($resolved) { Normalize-PhysicalDir $resolved ($Depth + 1) } else { $item.FullName }
+            if ($null -eq $cur) { return $null }
         }
         $full = [System.IO.Path]::GetFullPath($cur)
     } catch {
