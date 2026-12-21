@@ -21,6 +21,7 @@ from .host_sessions import (
     _split_command_string,
     resolve_host_sessions_path,
 )
+from .wakeup import ENV_HOST_WAKEUP_CMD, resolve_host_wakeup_cmd
 
 __all__ = [
     "ENV_PATROL_PRESCREEN_CMD",
@@ -172,6 +173,7 @@ def probe_zero_token_patrol_capability(
     eff_env = os.environ if env is None else env
 
     refresh, terminate = resolve_host_commands(host_terminate_cmd, eff_env, config or {})
+    wakeup_cmd = resolve_host_wakeup_cmd(eff_env, config or {})
     prescreen_info = _probe_prescreen_command(eff_env.get(ENV_PATROL_PRESCREEN_CMD), env=eff_env)
     snap_path, snap_source = resolve_host_sessions_path(
         cli_path=host_sessions,
@@ -235,6 +237,7 @@ def probe_zero_token_patrol_capability(
         "readonly": True,
         "mode": mode,
         "prescreen": prescreen_info,
+        "host_wakeup_cmd": _probe_prescreen_command(wakeup_cmd, env=eff_env, env_var=ENV_HOST_WAKEUP_CMD),
         "host_refresh_cmd": _probe_prescreen_command(refresh, env=eff_env, env_var=ENV_HOST_REFRESH_CMD),
         "host_terminate_cmd": _probe_prescreen_command(terminate, env=eff_env, env_var=ENV_HOST_TERMINATE_CMD),
         "snapshot": snapshot_info,
@@ -287,7 +290,7 @@ def format_zero_token_patrol_lines(probe_result: Mapping[str, Any] | None) -> li
         snap_label = f"未提供（来源={snapshot.get('source')}，已降级）"
 
     lines = [f"0-Token 巡检探测：mode={mode} | 外部预筛={pre_label} | 会话快照={snap_label}"]
-    for field in ("host_refresh_cmd", "host_terminate_cmd"):
+    for field in ("host_refresh_cmd", "host_terminate_cmd", "host_wakeup_cmd"):
         cmd = probe_result.get(field) or {}
         status = "可执行" if cmd.get("executable") else "不可执行" if cmd.get("configured") else "未配置"
         lines.append(f"{field}（静态检查）：{status}")

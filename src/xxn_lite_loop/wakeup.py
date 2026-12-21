@@ -1,26 +1,35 @@
-"""Partner-command wakeup signal builder for the v4.0.0 three-layer self-bootstrap loop (D5)."""
+"""Host-neutral wakeup signals and optional handoff hook."""
 
 from __future__ import annotations
 
+import json
 import os
-from collections.abc import Mapping
+import subprocess
+import sys
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from .claim_marker import inspect_linked_worktree
 from .config_schema import resolve_runtime_model_slot
+from .host_sessions import _split_command_string
 from .messages import PRIORITY_DECLARATION
-from .paths import parse_loop_workdir
+from .paths import active_loop_home, parse_loop_workdir
 from .session_context import classify_path_context
 
 __all__ = [
+    "ENV_HOST_WAKEUP_CMD",
     "WAKEUP_ROLES",
+    "handoff_wakeup",
+    "resolve_host_wakeup_cmd",
+    "trigger_host_wakeup_hook",
     "build_wakeup_signals",
     "resolve_wakeup_model",
     "resolve_wakeup_model_spec",
     "resolve_wakeup_run_dir",
 ]
 
+ENV_HOST_WAKEUP_CMD = "XXN_LOOP_HOST_WAKEUP_CMD"
 WAKEUP_ROLES: tuple[str, str] = ("scheduler", "patrol")
 _LEGACY_ROLE_DIR_NAME: dict[str, str] = {
     "scheduler": "调度",
@@ -123,30 +132,29 @@ def resolve_wakeup_run_dir(
     raw_cwd = str(cwd) if cwd is not None else os.getcwd()
     wctx = parse_loop_workdir(raw_cwd)
     target_role_name = _LEGACY_ROLE_DIR_NAME.get(role)
+    cwd_path = Path(raw_cwd)
+    role_dir = None
     if target_role_name:
-        cwd_path = Path(raw_cwd)
-        partner_dir: Path | None = None
-        if wctx is not None and wctx.role == "搭档":
-            for cand in (cwd_path, *cwd_path.parents):
-                if cand.name == "搭档" and cand.parent.name == "roles":
-                    partner_dir = cand
-                    break
+        if wctx is not None and wctx.role not in {"调度", "巡检"}:
+            role_dir = Path(active_loop_home()) / "roles" / target_role_name
         elif cwd_path.name == "搭档" and cwd_path.parent.name == "roles":
-            partner_dir = cwd_path
-        if partner_dir is not None:
-            sibling = partner_dir.parent / target_role_name
-            if sibling.is_dir():
-                return str(sibling)
-            reg_dir = _find_registered_main_checkout(config, preferred=repo_dir)
-            if reg_dir is not None:
-                return reg_dir
-            return str(sibling)
+            role_dir = cwd_path.parent / target_role_name
+    if role_dir is not None:
+        if role_dir.is_dir():
+            return str(role_dir)
+        return _find_registered_main_checkout(config, preferred=repo_dir) or str(role_dir)
 
     insp = inspect_linked_worktree(raw_cwd)
     if insp.state in {"unclaimed_linked_worktree", "claimed_worktree", "corrupt_claim_marker"}:
-        if insp.main_checkout:
-            if not isinstance(config, Mapping) or _is_registered_main_checkout(insp.main_checkout, config):
-                return insp.main_checkout
+        if insp.main_checkout and _is_registered_main_checkout(insp.main_checkout, config):
+            return insp.main_checkout
+        registered = _find_registered_main_checkout(config, preferred=repo_dir)
+        if registered:
+            return registered
+        role_dir = Path(active_loop_home()) / "roles" / (target_role_name or role)
+        if role_dir.is_dir() or not insp.main_checkout:
+            return str(role_dir)
+        return insp.main_checkout
 
     if isinstance(config, Mapping):
         if _is_registered_main_checkout(raw_cwd, config):
@@ -293,3 +301,62 @@ def build_wakeup_signals(
             record_key=record_key,
         ),
     }
+
+
+def resolve_host_wakeup_cmd(env: Mapping[str, str], config: Mapping[str, Any]) -> Any:
+    override = env.get(ENV_HOST_WAKEUP_CMD, "").strip()
+    return override or config.get("host_wakeup_cmd")
+
+
+def trigger_host_wakeup_hook(
+    *, event: str, issue_ref: str, brief_key: str, record_key: str, url: str,
+    wakeup: Mapping[str, Any], config: Mapping[str, Any], env: Mapping[str, str] | None = None,
+    timeout_seconds: float = 5.0, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+) -> str | None:
+    if wakeup.get("scheduler", {}).get("needed") is not True:
+        return None
+    raw = resolve_host_wakeup_cmd(os.environ if env is None else env, config)
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return None
+    try:
+        cmd = _split_command_string(raw.strip()) if isinstance(raw, str) else raw
+        if (not isinstance(cmd, (list, tuple)) or not cmd
+                or not all(isinstance(arg, str) and "\0" not in arg for arg in cmd) or not cmd[0].strip()):
+            raise ValueError
+    except ValueError:
+        return "唤醒命令格式无效"
+
+    payload = {"v": 1, "op": "wakeup", "event": event, "issue": issue_ref, "brief_key": brief_key,
+               "record_key": record_key, "url": url, "wakeup": wakeup}
+    try:
+        result = (runner or subprocess.run)(
+            [os.path.expanduser(cmd[0]), *cmd[1:]],
+            input=json.dumps(payload, ensure_ascii=False) + "\n", shell=False, timeout=timeout_seconds,
+            text=True, encoding="utf-8", capture_output=True, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return "唤醒命令执行超时"
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "唤醒命令执行失败"
+    if result.returncode != 0:
+        return f"唤醒命令退出码 {result.returncode}"
+    return None
+
+
+def handoff_wakeup(
+    *, event: str, issue_ref: str, brief_key: str, record_key: str, url: str,
+    late: bool, config: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Run the optional Stage C hook and return the fields for JSON output."""
+    wakeup = build_wakeup_signals(
+        config=config, issue_ref=issue_ref, record_key=record_key, scheduler_needed=not late,
+        scheduler_reason="已交回，需调度读取台账并继续推进", patrol_needed=False,
+    )
+    warning = trigger_host_wakeup_hook(
+        event=event, issue_ref=issue_ref, brief_key=brief_key, record_key=record_key,
+        url=url, wakeup=wakeup, config=config,
+    )
+    if warning:
+        print(f"WARNING: {warning}", file=sys.stderr)
+        return {"wakeup": wakeup, "wakeup_warning": warning}
+    return {"wakeup": wakeup}

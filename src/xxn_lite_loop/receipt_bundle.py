@@ -155,6 +155,7 @@ def _build_planned_bundle(
     observe_delivery: bool = False,
     claim_id: str | None = None,
     require_delivery_review: bool = True,
+    landed_review_timestamps: dict[str, str] | None = None,
 ) -> _PlannedBundle:
     """Parse input files, plan all comments for this receipt bundle, and run Stage A validation."""
     unit_id, attempt, bkey = brief_rec.get("stage") or "", brief_rec.get("attempt"), brief_rec["key"]
@@ -259,13 +260,15 @@ def _build_planned_bundle(
             if not isinstance(rnd, int) or isinstance(rnd, bool) or rnd != idx_r:
                 raise ValidationError(f"回执 reviews[{idx_r - 1}].round={rnd!r} 非法：轮次必须从 1 起连续递增（期望 {idx_r}）（R5-S1）")
             r_summary = str(item.get("summary") or f"第 {rnd} 轮代码评审")
+            review_key = f"review:{unit_id}#{attempt}-r{rnd}"
+            default_at = (landed_review_timestamps or {}).get(review_key, bundle_now)
             r_fields: dict[str, Any] = {
-                "v": 1, "kind": "review", "key": f"review:{unit_id}#{attempt}-r{rnd}", "by": ctx.role,
+                "v": 1, "kind": "review", "key": review_key, "by": ctx.role,
                 "stage": unit_id, "attempt": attempt, "refs": [bkey], "round": rnd,
-                "pass": item.get("pass"), "blocking": item.get("blocking"), "at": review_timestamp(item, bundle_now),
+                "pass": item.get("pass"), "blocking": item.get("blocking"), "at": review_timestamp(item, default_at),
             }
             if "at" in item or "completed_at" in item:
-                explicit[r_fields["key"]] = r_fields["at"]
+                explicit[review_key] = r_fields["at"]
             if "blocking_items" in item:
                 r_fields["blocking_items"] = item["blocking_items"]
             if validate_live:

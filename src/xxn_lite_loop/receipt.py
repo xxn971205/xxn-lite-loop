@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import shlex
+from contextlib import ExitStack
 from typing import Any, NoReturn
 
 from .body_hash import issue_body_matches_hash, issue_body_matches_sha256
@@ -23,13 +24,16 @@ from .forge import (
 )
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir
 from .pr_hydration import hydrate_issue_prs
-from .receipt_bundle import _PlannedBundle, _build_planned_bundle, _collect_unit_attempt_comments
+from .receipt_bundle import (
+    _PlannedBundle, _build_planned_bundle, _collect_unit_attempt_comments, verify_landed_review_timestamps,
+)
 from .remote_path_guard import assert_rendered_records_no_local_path_leaks
 from .schema import (
     ValidationError,
     parse_comment_record,
     render_record_comment,
 )
+from .wakeup import handoff_wakeup
 from .write_log import (
     WriteLogStore,
     comment_semantic_hash,
@@ -79,13 +83,16 @@ def _format_receipt_retry_cmd(args: Any) -> str:
 
 def _compute_plan_hash(planned: _PlannedBundle) -> str:
     """Compute a deterministic SHA-256 over the full planned bundle (keys, semantic hashes, body hash, late flag)."""
+    fields = {
+        "planned_keys": planned.planned_keys,
+        "planned_semantic_hashes": planned.planned_semantic_hashes,
+        "target_body_sha256": planned.target_body_sha256,
+        "is_late": planned.is_late,
+    }
+    if planned.explicit_review_timestamps:
+        fields["explicit_review_timestamps"] = planned.explicit_review_timestamps
     payload = json.dumps(
-        {
-            "planned_keys": list(planned.planned_keys),
-            "planned_semantic_hashes": dict(planned.planned_semantic_hashes),
-            "target_body_sha256": planned.target_body_sha256,
-            "is_late": bool(planned.is_late),
-        },
+        fields,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
@@ -188,18 +195,24 @@ def _print_receipt_output(
     status_label: str,
     planned: _PlannedBundle,
     written_comp: str | None,
-    as_json: bool = False,
-    issue_ref: str = "",
-    receipt_key: str = "",
-    fq_brief: str = "",
+    as_json: bool,
+    issue_ref: str,
+    receipt_key: str,
+    brief_key: str,
+    config: dict[str, Any],
 ) -> None:
+    wakeup_fields = handoff_wakeup(
+        event="receipt", issue_ref=issue_ref, brief_key=brief_key, record_key=receipt_key,
+        url=url, late=planned.is_late, config=config,
+    )
     if as_json:
         payload: dict[str, Any] = {
             "url": url,
             "status": status_label,
             "key": receipt_key,
-            "fq_key": f"{issue_ref}:{receipt_key}" if issue_ref and receipt_key else receipt_key,
-            "brief": fq_brief,
+            "fq_key": f"{issue_ref}:{receipt_key}",
+            "brief": f"{issue_ref}:{brief_key}",
+            **wakeup_fields,
             "late": bool(planned.is_late),
         }
         if not planned.is_late and planned.oversized_split is not None:
@@ -253,7 +266,8 @@ def cmd_receipt(
     fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
     retry_cmd = _format_receipt_retry_cmd(args)
 
-    with _issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge):
+    with ExitStack() as issue_lock:
+        issue_lock.enter_context(_issue_lock_for(lock_issue_ref, write_log=wl_store, forge=forge))
         require_no_residual_receipt_intents(fallback_dir=fb_dir, issue_ref=lock_issue_ref, write_log=wl_store)
         all_entries = wl_store.load_all_entries()
 
@@ -461,6 +475,10 @@ def cmd_receipt(
                     recovery=rec_msg,
                 )
 
+        landed_review_timestamps = {
+            rec["key"]: rec["at"] for _, rec in existing_partials if rec["kind"] == "review"
+        }
+
         # Case 1: Terminal receipt comment already exists on platform.
         # - Already logged -> R5-H1 freeze (rc=1, zero writes).
         # - Unlogged -> strict single-layer pure log backfill (0 remote comments, 0 body changes).
@@ -526,8 +544,11 @@ def cmd_receipt(
                 observe_delivery=False,
                 claim_id=eff_claim_id,
                 require_delivery_review=False,
+                landed_review_timestamps=landed_review_timestamps,
             )
 
+            verify_landed_review_timestamps(planned_bf, existing_partials, brief_rec, rc_rec)
+            plan_hash = _compute_plan_hash(planned_bf)
             expected_sub_keys = set(planned_bf.planned_keys[:-1])
             seen_sub_keys: set[str] = set()
             for c_part, rec_part in existing_partials:
@@ -536,6 +557,9 @@ def cmd_receipt(
                     raise ValidationError(f"纯补账核对已入账子评论 #{c_part['id']}（{pkey}）与重算计划不符，拒绝补账（rc=1）")
                 if comment_semantic_hash(c_part) != planned_bf.planned_semantic_hashes.get(pkey):
                     raise ValidationError(f"纯补账核对已入账子评论 #{c_part['id']}（{pkey}）语义哈希不符，拒绝补账（rc=1）")
+                saved_hash = logged[int(c_part["id"])].get("plan_hash")
+                if rec_part["kind"] == "review" and isinstance(saved_hash, str) and saved_hash != plan_hash:
+                    raise ValidationError(f"纯补账核对评审 {pkey} 的计划哈希不符，拒绝补账（rc=1）")
                 seen_sub_keys.add(pkey)
             if seen_sub_keys != expected_sub_keys:
                 raise ValidationError("纯补账核对缺失计划内前置子评论，拒绝补账（rc=1）")
@@ -591,6 +615,7 @@ def cmd_receipt(
                 ) from exc
 
             _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+            issue_lock.close()
             _print_receipt_output(
                 str(rc_comment.get("url", "")),
                 status_label="已恢复",
@@ -599,7 +624,8 @@ def cmd_receipt(
                 as_json=bool(getattr(args, "json", False)),
                 issue_ref=issue_ref,
                 receipt_key=receipt_key,
-                fq_brief=fq_brief,
+                brief_key=bkey,
+                config=config,
             )
             return 0
 
@@ -650,11 +676,14 @@ def cmd_receipt(
             cwd=cwd,
             wl_store=wl_store,
             is_late=is_late,
+            landed_review_timestamps=landed_review_timestamps,
             delivery_fields=None if is_late else saved_delivery_fields,
             observe_delivery=(not is_late and saved_delivery_fields is None),
             claim_id=eff_claim_id,
         )
 
+        if existing_partials:
+            verify_landed_review_timestamps(planned, existing_partials, brief_rec)
         plan_hash = _compute_plan_hash(planned)
         logged_partials_by_key: dict[str, dict[str, Any]] = {}
         for c_part, rec_part in existing_partials:
@@ -1133,14 +1162,16 @@ def cmd_receipt(
 
         # Step C: Non-fatal derived sync (labels + ledger view).
         _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
-        _print_receipt_output(
-            str(terminal_comment.get("url", "")),
-            status_label="新记",
-            planned=planned,
-            written_comp=written_comp,
-            as_json=bool(getattr(args, "json", False)),
-            issue_ref=issue_ref,
-            receipt_key=receipt_key,
-            fq_brief=fq_brief,
-        )
-        return 0
+
+    _print_receipt_output(
+        str(terminal_comment.get("url", "")),
+        status_label="新记",
+        planned=planned,
+        written_comp=written_comp,
+        as_json=bool(getattr(args, "json", False)),
+        issue_ref=issue_ref,
+        receipt_key=receipt_key,
+        brief_key=bkey,
+        config=config,
+    )
+    return 0

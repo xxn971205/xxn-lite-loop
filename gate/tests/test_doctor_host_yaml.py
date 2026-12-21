@@ -297,6 +297,28 @@ class TestReadonlyDoctor(unittest.TestCase):
         _, report = run_doctor(config_path=config_path, env=env, tool_probe=_all_tools_ok)
         self.assertTrue(report["zero_token_patrol"]["host_refresh_cmd"]["executable"])
 
+    def test_wakeup_static_probe_never_runs_or_echoes_command(self) -> None:
+        cfg = self.outside / ".loop-config.json"
+        cfg.write_text(json.dumps({"owner": "alice", "repos": ["team/api"],
+                                   "host_wakeup_cmd": [sys.executable, "private-hook"]}), encoding="utf-8")
+        for command, executable in (("  ", True), ("missing-private-hook-282", False)):
+            env = {"XXN_LOOP_HOME": str(self.loop_home), "XXN_LOOP_HOST_WAKEUP_CMD": command}
+            for args in (["--json"], ["--format", "text"]):
+                out = io.StringIO()
+                with mock.patch.dict(os.environ, env), redirect_stdout(out), mock.patch("subprocess.run") as run, \
+                        mock.patch.object(doctor_mod, "_default_tool_probe", return_value=True):
+                    rc = loop_mod.main(["--config", str(cfg), "doctor", *args])
+                    run.assert_not_called()
+                self.assertEqual(rc, 0, out.getvalue())
+                self.assertNotIn("private-hook", out.getvalue())
+                if args == ["--json"]:
+                    probe = json.loads(out.getvalue())["zero_token_patrol"]
+                    self.assertIs(probe["host_wakeup_cmd"]["executable"], executable)
+                    self.assertEqual(probe["mode"], "standard_fallback")
+                else:
+                    status = "可执行" if executable else "不可执行"
+                    self.assertIn(f"host_wakeup_cmd（静态检查）：{status}", out.getvalue())
+
     def test_doctor_static_commands(self):
         env = {"XXN_LOOP_HOME": str(self.loop_home), "XXN_LOOP_HOST_REFRESH_CMD": f'"{sys.executable}" -V',
                "XXN_LOOP_HOST_TERMINATE_CMD": "missing-executable-261"}
