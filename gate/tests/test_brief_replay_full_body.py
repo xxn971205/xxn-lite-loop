@@ -23,13 +23,120 @@ from run_scenarios import (  # noqa: E402
     Harness,
     _plan_md,
     _receipt_done_md,
+    _receipt_fix_md,
     _run_md,
 )
-from xxn_lite_loop.engine.state import _extract_comment_human_body  # noqa: E402
+from xxn_lite_loop.engine.actions import _ask_action, _open_action_readiness, _open_unit_action  # noqa: E402
+from xxn_lite_loop.engine.fold import fold_issue  # noqa: E402
+from xxn_lite_loop.engine.render import compute_labels, render_brief_body  # noqa: E402
+from xxn_lite_loop.engine.state import FoldedIssue, UnitAttempt, _extract_comment_human_body  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 
 
 class TestBriefReplayFullBody(unittest.TestCase):
+    def test_fix_brief_splits_smoke_from_full_retest_and_keeps_legacy_repro(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            h = Harness(Path(td), "fix-brief-smoke")
+            issue = h.new_issue("修复冒烟")
+            plan = _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"})
+            h.record("plan", issue, plan, cwd_role=ROLE_PARTNER)
+            h.record("run", issue, _run_md("on"), cwd_role=ROLE_PARTNER)
+            verify = h.drain_auto_open(issue)
+            common = dict(triage="修", state="待修", baseline="s1")
+            problems = [
+                dict(common, pid="P1", repro="bench --all", smoke_repro="bench --one"),
+                dict(common, pid="P2", repro="check legacy"),
+                dict(common, pid="P3", repro="other full", smoke_repro="other quick"),
+            ]
+            h.submit_receipt(verify["fq_key"], _receipt_done_md(result="有问题", problems=problems),
+                             workdir=verify["workdir"])
+            fix = h.drain_auto_open(issue)
+            self.assertEqual(fix["key"], "brief:3.修-B1#1")
+            task, rest = fix["brief"].split("3. 完成判定：")
+            checks, rest = rest.split("4. 依据：")
+            basis = rest.split("5. 做法与方法论：")[0]
+            for section in (task, checks):
+                self.assertIn("bench --one", section)
+                self.assertNotIn("bench --all", section)
+            self.assertIn("P2（复现：check legacy）", task)
+            self.assertIn("P2（baseline=s1，repro=check legacy）", checks)
+            self.assertEqual(basis.count("bench --all"), 1)
+            self.assertIn("阶段 4#2", basis)
+
+            fixes = _receipt_fix_md({"P1": "修好", "P2": "修好", "P3": "修好"})
+            h.submit_receipt(fix["fq_key"], fixes, workdir=fix["workdir"])
+            h.drain_merge_auto_confirm(issue, "3.修-B1")
+            retest = h.drain_auto_open(issue)
+            self.assertEqual(retest["key"], "brief:4#2")
+            repeated = [dict(common, pid="P1", repro="bench --all"), dict(common, pid="P3")]
+            h.submit_receipt(retest["fq_key"], _receipt_done_md(result="有问题", problems=repeated),
+                             workdir=retest["workdir"])
+            second = h.drain_auto_open(issue)["brief"]
+            self.assertIn("P1（复现：bench --all）", second)
+            self.assertIn("P3（复现：other full）", second)
+            self.assertNotIn("smoke_repro", second)
+            self.assertNotIn("bench --one", second)
+
+    def test_problem_updates_inherit_target_and_drop_stale_smoke(self) -> None:
+        first = dict(repro="full", smoke_repro="quick", repo="o/lib")
+        for update, expected in [
+            ({}, "quick"), ({"smoke_repro": ""}, ""), ({"smoke_repro": "new"}, "new"),
+            ({"repro": "other"}, ""), ({"repro": "other", "smoke_repro": "new"}, "new"),
+        ]:
+            with self.subTest(update=update):
+                comments = []
+                for i, fields in enumerate((first, update), 1):
+                    rec = dict(v=1, kind="problem", key=f"problem:P1:{i}", pid="P1", by="搭档",
+                               stage="", refs=[], at="2026-06-01T00:00:00Z", triage="修", state="待修",
+                               baseline="s1")
+                    rec.update(fields)
+                    comments.append(dict(id=i, author=OWNER, body=render_record_comment("修复", rec, "问题")))
+                folded = fold_issue(dict(repo=REPO, number=1, title="修复", comments=comments), OWNER)
+                self.assertFalse(folded.corrupted)
+                problem = folded.problems["P1"]
+                self.assertEqual(problem.repro, update.get("repro", "full"))
+                self.assertEqual(problem.smoke_repro, expected)
+                self.assertEqual(problem.repo, "o/lib")
+                action = _open_unit_action(folded, {}, "3.修-B1", 1)
+                self.assertEqual((action["repo"], action["repos"]), ("o/lib", ["o/lib"]))
+                _, body, _ = render_brief_body(folded, "修复", "3.修-B1", 1, [])
+                self.assertIn("仓库：o/lib |", body)
+                if expected:
+                    self.assertIn(problem.repro, body.split("4. 依据：")[1])
+                else:
+                    self.assertNotIn("quick", body)
+
+    def test_retest_readiness_counts_effective_repairs_only(self) -> None:
+        folded = FoldedIssue({"repo": REPO}, f"{REPO}#1", OWNER)
+        folded.redo_cutoff["4"] = 2
+        batch = "3.修-B2"
+        att = UnitAttempt(1, 3, stopped={"key": "stop"}, asks={"ask": {}})
+        folded.unit_attempts = {"3.修-B1": {1: UnitAttempt(1, 1)}, batch: {1: att}}
+        folded.comment_id_by_key = {"stop": 10, "approved": 12, "auto": 13, "merge": 14}
+        folded.merged_prs["3.修-B1#1"] = {"after_comment_id": 99}
+        for stage in ("4", "5"):
+            self.assertEqual(_open_action_readiness(folded, {"unit": stage}), (10, "stop"))
+        folded.confirms_by_ask["ask"] = {"key": "approved"}
+        self.assertEqual(_open_action_readiness(folded, {"unit": "4"}), (12, "approved"))
+        att.auto_confirms["node"] = {"key": "auto"}
+        self.assertEqual(_open_action_readiness(folded, {"unit": "4"}), (13, "auto"))
+        att.merge_auto_confirms[("pr", "head")] = {"key": "merge"}
+        folded.merged_prs[f"{batch}#1"] = {"after_comment_id": 17}
+        for stage in ("4", "5"):
+            self.assertEqual(_open_action_readiness(folded, {"unit": stage}), (17, "merge"))
+        self.assertEqual(_open_action_readiness(folded, {"unit": "3.1"})[0], 0)
+
+    def test_only_stage_five_conflict_skips_stuck_label(self) -> None:
+        folded = FoldedIssue({"repo": REPO, "title": "上线"}, f"{REPO}#1", OWNER)
+        for stage, conflict, stuck in [("5", True, False), ("5", False, True), ("4", True, True)]:
+            folded.plan = {"stages": [{"id": stage}]}
+            receipt = dict(key=f"receipt:{stage}#1", status="卡住", reason="卡住", mainline_conflict=conflict)
+            folded.unit_attempts = {stage: {1: UnitAttempt(1, 0, receipt=receipt)}}
+            self.assertEqual("loop:卡住" in compute_labels(folded), stuck)
+        ask = _ask_action(folded, "ask:主干合并冲突:5:lib:abcd1234", "5", 1, "主干合并冲突",
+                          ["转入3.修解冲突", "改计划"], "转入3.修解冲突", repo="o/lib")
+        self.assertEqual(ask["repo"], "o/lib")
+
     def test_extract_comment_human_body_preserves_html_comments_and_loop_prefixed_body_lines(self) -> None:
         rec = {
             "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度",
