@@ -10,6 +10,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from .config_schema import resolve_issue_owner
 from .design_convert import (
     convert_existing_design_doc,
     expected_repos_for_issue,
@@ -236,7 +237,7 @@ def _follow_errors(text: str, args: argparse.Namespace) -> list[str]:
 
 
 def _receipt_context(args: argparse.Namespace) -> tuple[dict[str, Any] | None, Any, str]:
-    from .action_recheck import hydrate_and_fold_issue
+    from .action_recheck import _bound_owner_forge, hydrate_and_fold_issue
     from .claim_store import find_brief_snapshot
     from .forge import parse_fq_key
     from .forge_factory import build_cli_runtime
@@ -274,7 +275,9 @@ def _receipt_context(args: argparse.Namespace) -> tuple[dict[str, Any] | None, A
     if not args._store_explicit:
         try:
             runtime = build_cli_runtime(args, fake_forge_cls=lambda path: FakeForge(path, read_only=True))
-            return from_issue(runtime.forge, "只读 Forge", runtime.config["owner"]) or unavailable
+            owner = resolve_issue_owner(runtime.config, ref, forge=_bound_owner_forge(runtime.forge))
+            if owner:
+                return from_issue(runtime.forge, "只读 Forge", owner) or unavailable
         except (OSError, ValueError, KeyError, RuntimeError):
             pass
     return unavailable

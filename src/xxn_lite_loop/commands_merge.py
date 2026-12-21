@@ -68,6 +68,7 @@ from .write_ops import (
     hydrate_and_fold_issue,
     record_entry,
     require_issue_has_intake,
+    require_issue_owner,
     require_issue_not_takeover_pending,
 )
 
@@ -297,7 +298,6 @@ def cmd_merge(
     cli_merge_method = getattr(args, "merge_method", None)
     if cli_merge_method is not None:
         cli_merge_method = normalize_merge_method(cli_merge_method, field_desc="--merge-method")
-    owner = config["owner"]
     cwd = os.getcwd()
     ctx, _ = _require_management_ctx(cwd, config=config, command="merge", variant="action", action_label="loop merge")
     if ctx.role != "调度":
@@ -309,6 +309,7 @@ def cmd_merge(
 
     # Parse issue_ref & ua_key up front before acquiring per-issue lock (B4) and running Step 0 (B2)
     hinted_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
+    owner = require_issue_owner(config, hinted_issue_ref, forge)
     hinted_ua_key: str | None = None
     if args.action.startswith(f"merge:{hinted_issue_ref}:"):
         hinted_ua_key = args.action.split(":", 2)[2]

@@ -18,6 +18,7 @@ from typing import Any
 from .design_validate import ValidationError
 from .file_locks import resolve_compat_fallback_dir
 from .follow_state import (
+    resolve_follow_owner,
     FOLLOW_MESSAGE_ID_RE,
     _check_follow_writer_permission,
     _resolve_caller_context,
@@ -529,7 +530,8 @@ def cmd_follow_poll(
     else:
         limit = raw_limit
 
-    folded = fold_issue_fn(issue, str(config["owner"]), write_log=write_log, forge=forge)
+    owner = resolve_follow_owner(forge, config, canonical_ref)
+    folded = fold_issue_fn(issue, owner, write_log=write_log, forge=forge)
     if getattr(folded, "intake", None) is None:
         raise ValidationError(
             f"需求 {canonical_ref} 缺少有效 intake 记录，拒绝执行 loop follow poll（请先由搭档运行 `loop record intake --issue {canonical_ref}` 纳管）"
@@ -575,7 +577,7 @@ def cmd_follow_poll(
         if not can_write:
             raise ValidationError(deny_reason)
         wl_entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=False)
-        if is_issue_takeover_pending(issue, str(config["owner"]), wl_entries):
+        if is_issue_takeover_pending(issue, owner, wl_entries):
             raise ValidationError(
                 f"需求 {canonical_ref} 处于换机待接管状态，拒绝更新本地拉取水位缓存；"
                 f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {canonical_ref}` 接管，"

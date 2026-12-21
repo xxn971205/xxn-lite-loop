@@ -58,6 +58,7 @@ from .write_ops import (
     _require_management_ctx, _require_workdir_ctx, _resolve_fallback_dir, _resolve_write_log,
     _try_nonfatal_sync, hydrate_and_fold_issue, record_entry,
     require_issue_has_intake, require_issue_not_takeover_pending,
+    require_issue_owner,
 )
 
 __all__ = [
@@ -103,13 +104,13 @@ def cmd_brief(
     write_log: WriteLogStore | None = None,
     host_store: Any | None = None,
 ) -> int:
-    owner = config["owner"]
     cwd = os.getcwd()
     ctx, _ = _require_management_ctx(cwd, config=config, command="brief", action_label="loop brief")
     if ctx.role != "调度":
         raise ValidationError(f"loop brief 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
+    owner = require_issue_owner(config, lock_issue_ref, forge)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
 
@@ -453,6 +454,7 @@ def cmd_ruling(
         if brief_rec["kind"] != "brief":
             raise ValidationError(f"--brief 指向的 {args.brief!r} 不是 brief 记录")
 
+        owner = require_issue_owner(config, issue_ref, forge)
         pre_ruling_raw = forge.get_issue(issue_ref)
         if legacy_ctx is not None:
             if legacy_ctx.issue_ref:
@@ -491,10 +493,10 @@ def cmd_ruling(
 
         # P-1: Pre-write late-delivery check shares the same single predicate as cmd_receipt / fold_issue / evaluate_issue
         require_issue_not_takeover_pending(
-            pre_ruling_raw, config["owner"], issue_ref=issue_ref, write_log=wl_store, forge=forge, action_label="提交裁决"
+            pre_ruling_raw, owner, issue_ref=issue_ref, write_log=wl_store, forge=forge, action_label="提交裁决"
         )
         _, pre_folded = hydrate_and_fold_issue(
-            forge, pre_ruling_raw, config["owner"], write_log=wl_store
+            forge, pre_ruling_raw, owner, write_log=wl_store
         )
         require_issue_has_intake(issue_ref, pre_folded, action_label="提交裁决")
         pre_att = (pre_folded.unit_attempts.get(unit_id) or {}).get(attempt)
@@ -1284,7 +1286,7 @@ def _void_pure_baseline_reconcile_comments(
     """Atomically record standard partner `void:<cid>` entries for pure-baseline reconcile alerts (I5 partner-only)."""
     if caller_role != "搭档" or not targets:
         return [], wrote_so_far
-    owner = config["owner"]
+    owner = require_issue_owner(config, issue_ref, forge)
     voided: list[dict[str, Any]] = []
     wrote_any = wrote_so_far
     pre_max_cid = max([initial_max_cid, *landed_comment_ids], default=0)
@@ -1439,7 +1441,7 @@ def _cmd_close_all_steps(
     hstore: Any,
 ) -> int:
     """D4.3: Single-lock stepwise close execution reusing Table A4 evaluation at every step."""
-    owner = config["owner"]
+    owner = require_issue_owner(config, issue_ref, forge)
     retry_cmd = _close_retry_command(args, issue_ref)
     completed_steps: list[str] = []
     landed_comment_ids: list[int] = []
@@ -2047,7 +2049,6 @@ def cmd_close(
     host_store: Any | None = None,
 ) -> int:
     """5.1 & B4: loop close 只记收尾一条记录；带 --action 时也可执行表 A4 的单个收尾步骤（关 issue / 打标签）。"""
-    owner = config["owner"]
     cwd = os.getcwd()
     ctx, _ = _require_management_ctx(
         cwd,
@@ -2069,6 +2070,7 @@ def cmd_close(
         raise ValidationError("loop close 需要 --action，或同时提供 --issue / --result / --reason")
 
     lock_issue_ref = canonicalize_issue_ref(_resolve_action_or_issue_ref(args.action, args.issue))
+    owner = require_issue_owner(config, lock_issue_ref, forge)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
 
@@ -2568,6 +2570,7 @@ def cmd_stop(
         raise ValidationError(f"loop stop 只能由调度执行，当前目录角色为 {ctx.role!r}（I5）")
 
     lock_issue_ref = _resolve_action_or_issue_ref(args.action, args.issue)
+    owner = require_issue_owner(config, lock_issue_ref, forge)
     wl_store = _resolve_write_log(write_log, forge=forge)
     hstore = host_store if host_store is not None else forge
 
@@ -2576,10 +2579,10 @@ def cmd_stop(
         forge.refresh()
         pre_stop_raw = forge.get_issue(lock_issue_ref)
         require_issue_not_takeover_pending(
-            pre_stop_raw, config["owner"], issue_ref=lock_issue_ref, write_log=wl_store, forge=forge, action_label="结束会话"
+            pre_stop_raw, owner, issue_ref=lock_issue_ref, write_log=wl_store, forge=forge, action_label="结束会话"
         )
         _, stop_folded = hydrate_and_fold_issue(
-            forge, pre_stop_raw, config["owner"], write_log=wl_store
+            forge, pre_stop_raw, owner, write_log=wl_store
         )
         require_issue_has_intake(lock_issue_ref, stop_folded, action_label="结束会话")
         st, issue_ref, info = _recheck_action(

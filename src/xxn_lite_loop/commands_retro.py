@@ -12,10 +12,10 @@ from typing import Any, Callable
 
 from .http_etag_cache import readonly_etag_cache_scope
 from . import forge_factory
-from .action_recheck import fold_issue_for_command
+from .action_recheck import _bound_owner_forge, fold_issue_for_command
 from .claim_auth import normalize_claim_arg, resolve_unit_caller_context, verify_active_claim_for_attempt
 from .claim_store import parse_local_claim_key
-from .config_schema import normalize_repo_groups
+from .config_schema import _unique_config_repos, normalize_repo_groups, resolve_issue_owner
 from .engine import issue_lifecycle
 from .repo_scope import resolve_repo_scope
 from .host_sessions import FileHostSessionStore
@@ -43,7 +43,7 @@ from .schema import ValidationError
 from .session_context import require_partner_or_outside_session
 from .store import FakeForge
 from .write_log import canonicalize_issue_ref
-from .write_ops import load_config
+from .write_ops import load_config, require_issue_owner
 
 __all__ = [
     "cmd_retro",
@@ -309,16 +309,17 @@ def cmd_retro_metrics(args: argparse.Namespace, *, runtime_builder: Callable[[ar
     explicit_hs = getattr(args, "host_sessions", None)
     if isinstance(explicit_hs, str) and explicit_hs.strip():
         host_store = FileHostSessionStore(explicit_hs.strip())
-    owner = str(config["owner"])
-
     scope = resolve_repo_scope(args, config)
-    repos = scope.repos or config.get("repos", [])
+    repos = scope.repos or _unique_config_repos(config)
     target_refs: list[str] = list(dict.fromkeys(raw_issues))
     with _readonly_forge_guard(forge):
         if all_ended:
             rows = []
-            for iss in forge.list_loop_issues(repos, owner, include_ended=True):
+            for iss in forge.list_loop_issues(repos, config["owner"], include_ended=True):
                 if not scope.contains(iss.get("ref") or iss["repo"]):
+                    continue
+                owner = resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge))
+                if not owner:
                     continue
                 folded = fold_issue_for_command(iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
                 rows.append((str(iss.get("ref") or folded.ref), issue_lifecycle(folded) == "已结束"))
@@ -458,10 +459,10 @@ def cmd_retro_redact(args: argparse.Namespace, *, runtime_builder: Callable[[arg
         if raw_out is not None:
             out_target = validate_redact_out_path(raw_out, config=config)
         extra_hosts = forge_private_hosts(forge)
-        owner = str(config["owner"])
         folded_by_ref: dict[str, Any] = {}
         with _readonly_forge_guard(forge):
             for ref in dict.fromkeys(raw_issues):
+                owner = require_issue_owner(config, ref, forge)
                 raw_iss = forge.get_issue(ref)
                 f_iss = fold_issue_for_command(raw_iss, owner, forge=forge, write_log=write_log, ignore_corrupt_log=True)
                 folded_issues.append(f_iss)
@@ -554,11 +555,7 @@ def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argp
     cwd = Path(os.getcwd())
     cli_issues = _clean_issue_args(getattr(args, "issue", None))
     raw_repo_dirs = list(getattr(args, "repo_dirs", None) or [])
-    expected_repos: list[str] = []
-    raw_cfg_repos = rt.config.get("repos") if isinstance(rt.config, dict) else None
-    for r in raw_cfg_repos if isinstance(raw_cfg_repos, list) else ():
-        if isinstance(r, str) and r.strip():
-            expected_repos.append(r.strip())
+    expected_repos = _unique_config_repos(rt.config)
     raw_src_issues = plan.get("source_issues") if isinstance(plan, dict) else None
     for src in raw_src_issues if isinstance(raw_src_issues, list) else ():
         if isinstance(src, str) and "#" in src:
@@ -607,24 +604,7 @@ def cmd_retro_apply(args: argparse.Namespace, *, runtime_builder: Callable[[argp
 def _resolve_retro_notes_default_repo(config: dict[str, Any] | None, *, cwd: Path) -> str | None:
     """Resolve single-repo context: explicit config with exactly 1 repo, else unique Git remote slug of cwd."""
     if isinstance(config, dict):
-        cfg_repos: list[str] = []
-        seen_low: set[str] = set()
-        raw_repos = config.get("repos")
-        if isinstance(raw_repos, list):
-            for r in raw_repos:
-                if isinstance(r, str) and r.strip():
-                    rc = r.strip()
-                    if rc.lower() not in seen_low:
-                        seen_low.add(rc.lower())
-                        cfg_repos.append(rc)
-        raw_rcfg = config.get("repos_config")
-        if isinstance(raw_rcfg, dict):
-            for r in raw_rcfg:
-                if isinstance(r, str) and r.strip():
-                    rc = r.strip()
-                    if rc.lower() not in seen_low:
-                        seen_low.add(rc.lower())
-                        cfg_repos.append(rc)
+        cfg_repos = _unique_config_repos(config)
         if len(cfg_repos) == 1:
             return cfg_repos[0]
         if len(cfg_repos) > 1:

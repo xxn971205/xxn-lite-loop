@@ -39,6 +39,7 @@ from .follow_send import (
     resolve_group_chat_id,
 )
 from .follow_state import (
+    resolve_follow_owner,
     DEFAULT_FOLLOW_INTERVAL_MINUTES,
     _canonical_issue_key,
     _check_follow_writer_permission,
@@ -737,7 +738,7 @@ def cmd_follow(
     if action == "cursor":
         if fold_issue_fn is None:
             raise ValidationError("内部调用缺少 fold_issue_fn")
-        owner = str(config["owner"])
+        owner = resolve_follow_owner(forge, config, canonical_ref)
         folded = fold_issue_fn(issue, owner, write_log=write_log, forge=forge)
         fb_dir = _resolve_fallback_dir_for_cmd(write_log, forge)
         explicit_group = getattr(args, "group", None)
