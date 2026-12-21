@@ -1,7 +1,5 @@
 #!/bin/sh
 # 5.10 Thin POSIX shell guard hook for xxn-lite-loop.
-# Fast-path checks pwd, bounded stdin (<=64KB), and literal cwd/Cwd/workspacePaths
-# before spawning `loop guard` (zero Python for clean outside-Loop workspaces).
 # Fallback path (missing/crashed/timed-out `loop`) fails closed inside Loop home,
 # claimed worktrees (`<gitdir>/xxn-loop.json`), explicit roots, or uncertain scope.
 
@@ -25,17 +23,8 @@ _PWD_CHECKED=0; _PWD_MANAGED=0; _PWD_REAL=""; _PAYLOAD_INSPECTED=0; _PAYLOAD_MAN
 _STDIN_READ=0; _STDIN_OVER=0; _STDIN_NUL=0; _STDIN_TO=0; _RAW_IN=""; _need_py=0
 _tmp_dir=""; _child_pid=""; _wd_pid=""; _tmp_done=""
 
-is_valid_protocol() {
-    case "$1" in
-        auto|cli|exit-code|decision-json) return 0 ;;
-        *) return 1 ;;
-    esac
-}
-
 is_valid_timeout_seconds() {
-    _tv=$1
-    [ -n "$_tv" ] || return 1
-    case "$_tv" in
+    case "$1" in
         *[!0-9.]*|*.*.*|.|.*|*.) return 1 ;;
         *[1-9]*) return 0 ;;
         *) return 1 ;;
@@ -72,7 +61,7 @@ emit_fail_closed() {
 }
 
 # 1. Inspect leading guard options (preserving original "$@" untouched).
-_proto_err=""; _skip_next=0; _after_ddash=0; _opt_count=0
+_skip_next=0; _after_ddash=0; _opt_count=0
 for _arg in "$@"; do
     if [ "$_after_ddash" -eq 1 ]; then HAS_CMD_ARGS=1; break; fi
     if [ "$_skip_next" -eq 1 ]; then _skip_next=0; _opt_count=$((_opt_count + 1)); continue; fi
@@ -94,11 +83,9 @@ for _arg in "$@"; do
         *) HAS_CMD_ARGS=1; NEED_DDASH=1; break ;;
     esac
 done
-[ "$_skip_next" -eq 2 ] && _proto_err="missing value for --protocol"
+[ "$_skip_next" -eq 2 ] && emit_fail_closed "exit-code" "missing value for --protocol"
 [ "$REQ_PROTO" = "auto" ] && [ "${XXN_LOOP_GUARD_PROTOCOL+x}" = "x" ] && REQ_PROTO=$XXN_LOOP_GUARD_PROTOCOL
-if [ -n "$_proto_err" ] || ! is_valid_protocol "$REQ_PROTO"; then
-    emit_fail_closed "exit-code" "${_proto_err:-invalid guard protocol: $REQ_PROTO}"
-fi
+case "$REQ_PROTO" in auto|cli|exit-code|decision-json) ;; *) emit_fail_closed "exit-code" "invalid guard protocol: $REQ_PROTO" ;; esac
 if [ "${XXN_LOOP_GUARD_TIMEOUT_SECONDS+x}" = "x" ]; then
     if is_valid_timeout_seconds "$XXN_LOOP_GUARD_TIMEOUT_SECONDS"; then HOOK_TIMEOUT_SECONDS=$XXN_LOOP_GUARD_TIMEOUT_SECONDS
     else TIMEOUT_INVALID=1; fi
@@ -209,6 +196,7 @@ check_dir_clean() {
         case "$_d" in "$_LOOP_HOME_REAL"|"${_LOOP_HOME_REAL%/}"/*) _DIR_FAIL_REASON="inside Loop home"; return 1 ;; esac
     fi
     while :; do
+        [ -n "$_LOOP_HOME_REAL" ] && [ "$_d" -ef "$_LOOP_HOME_REAL" ] 2>/dev/null && { _DIR_FAIL_REASON="inside Loop home"; return 1; }
         _dg="${_d%/}/.git"
         if [ ! -d "$_dg" ] && { [ -e "$_dg" ] || [ -L "$_dg" ]; }; then
             [ -f "$_dg" ] && [ -r "$_dg" ] || { _DIR_FAIL_REASON="unreadable .git file"; return 1; }
@@ -310,10 +298,11 @@ inspect_payload_fast() {
         [ "$_need_py" -eq 0 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_PAYLOAD_UNCERTAIN" -eq 0 ]
         return $?
     fi
-    _PAYLOAD_INSPECTED=1; _need_py=0; _exp_clean=0; _exp_bad=0; _wp_managed=0; _glob_unc=0; _fail_reason=$_DIR_FAIL_REASON; _wp_reason=""
+    _PAYLOAD_INSPECTED=1; _need_py=0; _exp_clean=0; _exp_bad=0; _wp_managed=0; _cwd_count=0; _cwd_maybe_nested=0; _fail_reason=$_DIR_FAIL_REASON; _wp_reason=""
     case "$_RAW_IN" in *'session_root'*) _need_py=1; _PAYLOAD_MANAGED=1; _SCOPE_SIGNAL=1; _fail_reason="stdin session_root" ;; esac
-    case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'\"workspacePaths\"'*) _need_py=1; _glob_unc=1; _exp_bad=1; _SCOPE_SIGNAL=1 ;; esac
-    for _k in '"cwd"' '"Cwd"'; do
+    case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'\"workdir\"'*|*'\"working_directory\"'*|*'\"workspacePaths\"'*) _need_py=1; _exp_bad=1; _SCOPE_SIGNAL=1 ;; esac
+    case "$_RAW_IN" in *'"tool_input"'*'"toolCall"'*|*'"toolCall"'*'"tool_input"'*) _need_py=1 ;; esac
+    for _k in '"cwd"' '"Cwd"' '"workdir"' '"working_directory"'; do
         _scan=$_RAW_IN
         while :; do
             case "$_scan" in *"$_k"*) ;; *) break ;; esac
@@ -332,10 +321,21 @@ inspect_payload_fast() {
                 *) _need_py=1; _exp_bad=1; continue ;;
             esac
             [ -d "$_val" ] || { _need_py=1; _exp_bad=1; continue; }
+            if [ "$_k" = '"cwd"' ]; then
+                _cwd_count=$((_cwd_count + 1)); _cwd_val=$_val
+                case "${_RAW_IN%"$_scan"}" in *'"tool_input"'*|*'"toolCall"'*)
+                    case "${_s#*\"}" in *'}'*'}'*) _cwd_maybe_nested=1 ;; esac ;;
+                esac
+            else _alias_val=$_val; fi
             if check_dir_clean "$_val"; then _exp_clean=$((_exp_clean + 1))
             else _need_py=1; _PAYLOAD_MANAGED=1; _exp_bad=1; [ -z "$_fail_reason" ] && _fail_reason=$_DIR_FAIL_REASON; fi
         done
     done
+    case "$_exp_clean:$_cwd_count:$_cwd_maybe_nested" in
+        0:*|1:*|2:1:0) ;;
+        2:1:1) [ "$_cwd_val" = "$_alias_val" ] || { _need_py=1; _exp_bad=1; } ;;
+        *) _need_py=1; _exp_bad=1 ;;
+    esac
     _scan=$_RAW_IN
     while :; do
         case "$_scan" in *'"workspacePaths"'*) ;; *) break ;; esac
@@ -366,10 +366,8 @@ inspect_payload_fast() {
             case "$_s" in ','*) _s=${_s#','}; _wp_expect=1 ;; ']'*) break ;; *) _need_py=1; _WP_UNCERTAIN=1; break ;; esac
         done
     done
-    _c8_clean=0
-    [ "$_STDIN_TO" -eq 0 ] && [ "$_STDIN_OVER" -eq 0 ] && [ "$_exp_clean" -gt 0 ] && [ "$_exp_bad" -eq 0 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_glob_unc" -eq 0 ] && _c8_clean=1
-    if [ "$_glob_unc" -eq 1 ] || [ "$_exp_bad" -eq 1 ]; then _PAYLOAD_UNCERTAIN=1; fi
-    if [ "$_c8_clean" -eq 0 ]; then
+    [ "$_exp_bad" -eq 1 ] && _PAYLOAD_UNCERTAIN=1
+    if [ "$_STDIN_TO" -eq 1 ] || [ "$_STDIN_OVER" -eq 1 ] || [ "$_exp_clean" -eq 0 ] || [ "$_exp_bad" -eq 1 ] || [ "$_PAYLOAD_MANAGED" -eq 1 ]; then
         [ "$_wp_managed" -eq 1 ] && { _PAYLOAD_MANAGED=1; [ -z "$_fail_reason" ] && _fail_reason=$_wp_reason; }
         [ "$_WP_UNCERTAIN" -eq 1 ] && _PAYLOAD_UNCERTAIN=1
     fi

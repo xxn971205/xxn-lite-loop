@@ -84,6 +84,52 @@ loop guard --print-hook-paths
 - **定位说明**：守门脚本的目标是防止协作会话在日常执行中跑偏（如误推受保护分支、越权直连写平台接口或偏离角色目录），并非替代操作系统沙箱隔离恶意对手。
 - **工作区认领与已登记主检出的残余风险边界（D2.5）**：已登记主检出（要求显式配置 `_repos_source == "explicit"` 并命中 `repos` 或 `local_path`，按静态「命令 + 参数 → 角色」表放行管理命令且保持 `user_authorized=False`）与 worktree 认领边界所解决的是「单元会话在自己的 linked worktree 里被当成外部终端」（以及把未登记外仓误当已登记主检出）；该机制并非操作系统沙箱，**不宣称可彻底阻断所有目录切换**——若会话手动 `cd` 切回已登记主检出目录，其残余风险由**远端分支保护**、**精确 head SHA 原子合并校验**以及**用户确认记录（`confirm` / `plan_sha256` 审批单）**共同兜底。
 
+#### 命令行客户端挂载示例（可选）
+
+如果客户端支持 `PreToolUse`、通过标准输入传入 JSON，并按退出码决定是否执行命令，可按下例挂载。先运行 `loop guard --print-hook-paths`，用返回的绝对路径替换示例路径。按系统选一份，将配置合并到客户端配置目录下的 `hooks.json` 或 `settings.json`。文件名和字段以客户端支持的格式为准。
+
+macOS 或 Linux 使用 `posix` 路径。
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "hooks": [{
+        "type": "command",
+        "command": "\"/home/user/.xxn-loop/hooks/loop-guard.sh\" --protocol exit-code"
+      }]
+    }]
+  }
+}
+```
+
+Windows 使用 `powershell` 路径。写入 JSON 时把路径中的每个反斜杠写成 `\\`。
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [{
+      "hooks": [{
+        "type": "command",
+        "command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"C:\\Users\\user\\.xxn-loop\\hooks\\loop-guard.ps1\" --protocol exit-code"
+      }]
+    }]
+  }
+}
+```
+
+客户端传入的顶层 `cwd` 是会话目录。命令的实际工作目录可在 `tool_input` 或 `toolCall.args` 中用 `Cwd`、`cwd`、`workdir` 或 `working_directory` 指定。除小写 `cwd` 外，其余三个别名也可以写在顶层。守门脚本以会话目录为基准解析相对路径。多个命令目录别名指向不同目录时，脚本会拦截这次冲突并返回退出码 `2`。
+
+如果客户端还要求在 `config.toml` 中开启 Hook，可合并下例的 `[features]` 设置。需要让子代理继续分派任务时，再按客户端的层数计算方式设置 `[agents]`。示例将子代理嵌套上限设为 3 层。已有同名配置段时只更新对应的键。
+
+```toml
+[features]
+hooks = true
+
+[agents]
+max_depth = 3
+```
+
 ### 3. 个人偏好：零配置启用或按模板选配
 
 - **零配置启用（推荐）**：无需创建个人偏好文件，直接进入 Day-1。

@@ -222,6 +222,70 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
 
         self.assertEqual(read_spy_count(counter), 0, "Unmarked external dirs must never invoke XXN_LOOP_BIN on PowerShell")
 
+    def test_workdir_link_with_linked_target_parent(self) -> None:
+        outside = self.dirs["outside"]
+        parent = self.root / "linked-parent"
+        target = outside / "project"
+        try:
+            parent.symlink_to(self.root.resolve(), target_is_directory=True)
+            target.symlink_to(parent / self.dirs["stage"].relative_to(self.root), target_is_directory=True)
+        except OSError as exc:
+            if os.name == "nt" and exc.winerror == 1314:
+                self.skipTest("Directory symlinks require Windows developer mode or link privileges")
+            raise
+        self.assertTrue(target.samefile(self.dirs["stage"]))
+        for key, command, loop, expected in (
+            ("workdir", "gh pr merge 1", self.loop_exe, 2),
+            ("working_directory", "git status", self.loop_exe, 0),
+            ("working_directory", "git status", str(self.root / "missing-loop"), 2),
+        ):
+            with self.subTest(key=key, command=command, loop=loop):
+                raw = json.dumps({"cwd": str(outside), "tool_input": {key: str(target), "command": command}}).encode()
+                result = run_ps_hook(self.shells[0][1], PS_HOOK, ["--protocol", "exit-code"], cwd=outside,
+                                     env=base_env(self.dirs["loop_home"], loop_bin=loop), stdin_bytes=raw)
+                self.assertEqual((result.returncode, result.stdout), (expected, b""), result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX resolves the symlink before the parent component")
+    def test_workdir_parent_after_symlink(self) -> None:
+        outside, stage = self.dirs["outside"], self.dirs["stage"]
+        child = stage / "child"
+        child.mkdir()
+        link = outside / "link"
+        link.symlink_to(child)
+        target = link / ".."
+        indirect = outside / "indirect"
+        indirect.symlink_to("link/..")
+        self.assertTrue(indirect.samefile(stage))
+        self.assertTrue(target.samefile(stage))
+        self.assertFalse(target.samefile(outside))
+
+        counter = self.root / "calls"
+        spy = create_counting_loop_spy(self.root / "spy", counter, delegate_to=self.loop_exe)
+        slow = self.root / "slow-loop"
+        slow.write_text("#!/bin/sh\nexec /bin/sleep 10\n", encoding="utf-8")
+        slow.chmod(0o700)
+        for key in ("workdir", "working_directory"):
+            for path, command, binary, expected in (
+                (target, "gh pr merge 1", spy, 2),
+                (target, "git status", spy, 0),
+                (target, "git status", self.root / "missing-loop", 2),
+                (target, "git status", slow, 2),
+                (indirect, "git status", self.root / "missing-loop", 2),
+            ):
+                with self.subTest(key=key, path=path, command=command, binary=binary):
+                    raw = json.dumps({"cwd": str(outside), "tool_input": {key: str(path), "command": command}}).encode()
+                    env = base_env(self.dirs["loop_home"], loop_bin=str(binary))
+                    if binary == slow:
+                        env["XXN_LOOP_GUARD_TIMEOUT_SECONDS"] = "0.5"
+                    before = read_spy_count(counter)
+                    result = run_ps_hook(self.shells[0][1], PS_HOOK, ["--protocol", "exit-code"],
+                                         cwd=outside, env=env, stdin_bytes=raw)
+                    self.assertEqual((result.returncode, result.stdout), (expected, b""), result.stderr)
+                    if binary == spy:
+                        self.assertEqual(read_spy_count(counter) - before, 1)
+                    elif binary == slow:
+                        self.assertIn(b"loop guard timed out", result.stderr)
+
     def test_claimed_worktrees_payload_dirs_fallback_matrix_and_over_64kb(self) -> None:
         wt = setup_worktree_fixtures(self.root)
         outside = self.dirs["outside"]
@@ -340,6 +404,15 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                 self.assertEqual((rc, out_b, err_b), (0, b"", b""))
                 self.assertLess(elapsed, 7.0)
         self.assertEqual(read_spy_count(counter), 0)
+
+        for prefix in (b'{"workdir":"/tmp', b'{"working_direc', br'{"tool_input":"{\"workdir\":\"',
+                       br'{"\u0077orkdir":', b'{"workdir":"."}', b'{"workdir":"x\x00'):
+            with self.subTest(prefix=prefix):
+                rc, out, err, _ = run_hook_unclosed_stdin(
+                    [*ps_cmd, "--protocol", "exit-code"], cwd=self.dirs["outside"], env=live_env,
+                    partial_bytes=prefix, wait_timeout=8.0,
+                )
+                self.assertEqual((rc, out), (2, b""), err)
 
         # Unclosed stdin from outside pwd carrying a complete JSON payload with claimed cwd MUST fail closed on timeout
         partial_claimed = json.dumps({
