@@ -534,6 +534,7 @@ class TestConflictRepair(unittest.TestCase):
         ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
         h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
         self.assertEqual(h.next(self.ref)["waiting"][0]["on"], "搭档")
+
         def plan(version):
             return _plan_md(version, [("3.1", "交付"), ("4", "验证"), ("5", "上线准备")],
                             gates={"进入环境验证": "自动", "进入上线准备": "自动", "进入阶段交付": "自动"},

@@ -36,6 +36,7 @@ from .policies import (
     _brief_checks_all_ok,
     _completion_basis_info,
     _conflict_repair_confirm,
+    _conflict_replans,
     _has_fix_batch_done_after,
     _consecutive_lost_streak,
     _formal_node_rejection,
@@ -160,9 +161,13 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
                     if new_plan is not None:
                         return new_plan["key"], "已按用户裁决改计划，重开单元", [new_plan["key"], r_rec["key"], conf["key"]]
 
-    if unit_id == "5" and (answer := _conflict_repair_confirm(folded, att)):
-        if _has_fix_batch_done_after(folded, folded.record_order(answer["key"])):
+    if unit_id == "5":
+        answer = _conflict_repair_confirm(folded, att)
+        if answer and _has_fix_batch_done_after(folded, folded.record_order(answer["key"])):
             return answer["key"], "主干冲突修复完成，重新准备上线", [answer["key"]]
+        for key, plan in reversed(_conflict_replans(folded, att).items()):
+            if plan:
+                return plan["key"], "主干冲突已改计划，重新准备上线", [plan["key"], key]
 
     # 4. Unit confirm nodes rejected (works for ALL completion bases including 放行!) or receipt question after_confirm=继续
     if not att.late_delivery:

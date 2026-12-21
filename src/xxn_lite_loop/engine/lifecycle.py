@@ -10,6 +10,7 @@ from ..paths import encode_repo_path
 from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit
 from .policies import (
     _completion_basis_info,
+    _conflict_replans,
     _consecutive_lost_streak,
     review_limit_exceeded,
     _has_fix_batch_done_after,
@@ -263,8 +264,6 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
     if not requires_mainline_landing(folded) or folded.pending_problems():
         return None
     stages = {s["id"] for s in folded.plan["stages"]}
-    if "4" in stages and not is_unit_done(folded, "4"):
-        return None
     att4 = folded.effective_latest_attempt("4") if "4" in stages else None
     att5 = folded.effective_latest_attempt("5") if "5" in stages else None
     stage, att = ("5", att5) if att5 and (not att4 or att5.first_idx > att4.first_idx) else ("4", att4)
@@ -280,6 +279,12 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
         return None
     if stage == "5" and rec.get("status") != "卡住" and not _completion_basis_info(folded, stage, att):
         return None
+    replans = _conflict_replans(folded, att)
+    for key, plan in replans.items():
+        if plan is None:
+            return MainlineConflict(stage, att, att.asks[key]["repo"], key)
+    if "4" in stages and not is_unit_done(folded, "4"):
+        return None
     targets = folded.issue.get("mainline_targets") or {}
     conflicts = {repo for repo, probe in (folded.issue.get("mainline_merge_probe") or {}).items()
                  if probe.get("merge_state") == "conflict" and repo in targets}
@@ -293,7 +298,12 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
         return None
     repo = min(conflicts)
     tip = targets[repo]["head"]
-    key = f"ask:主干合并冲突:{stage}#{att.attempt}:{encode_repo_path(repo)}:{tip[:8]}"
+    route = f"{stage}#{att.attempt}"
+    target = f"{encode_repo_path(repo)}:{tip[:8]}"
+    key = f"ask:主干合并冲突:{route}:{target}"
+    for previous, plan in replans.items():
+        if previous == key and plan:
+            key = f"ask:主干合并冲突:{route}:p{plan['version']}:{target}"
     return MainlineConflict(stage, att, repo, key)
 
 
