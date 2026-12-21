@@ -35,6 +35,8 @@ from .policies import (
     _ask_matches_confirm_node,
     _brief_checks_all_ok,
     _completion_basis_info,
+    _conflict_repair_confirm,
+    _has_fix_batch_done_after,
     _consecutive_lost_streak,
     _formal_node_rejection,
     _is_formal_rejection,
@@ -61,6 +63,7 @@ from .lifecycle import (
     _stage4_needs_fix_or_retest,
     _unresolved_reconcile_bell,
     is_unit_pending_open,
+    mainline_conflict,
 )
 from .actions import (
     _ask_action,
@@ -156,6 +159,10 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
                     new_plan = folded.plan_referencing_ask(ask_key)
                     if new_plan is not None:
                         return new_plan["key"], "已按用户裁决改计划，重开单元", [new_plan["key"], r_rec["key"], conf["key"]]
+
+    if unit_id == "5" and (answer := _conflict_repair_confirm(folded, att)):
+        if _has_fix_batch_done_after(folded, folded.record_order(answer["key"])):
+            return answer["key"], "主干冲突修复完成，重新准备上线", [answer["key"]]
 
     # 4. Unit confirm nodes rejected (works for ALL completion bases including 放行!) or receipt question after_confirm=继续
     if not att.late_delivery:
@@ -482,6 +489,9 @@ def _evaluate_unit(
         )
         return actions, waiting
 
+    if unit_id in {"4", "5"} and mainline_conflict(folded):
+        return actions, waiting
+
     # B1: Handover (换新: 旧会话还在跑 -> 结束会话；旧会话已结束 -> 开 attempt+1)
     ho = _handover_trigger(folded, unit_id, att)
     if ho is not None:
@@ -769,6 +779,8 @@ def _evaluate_unit(
     # B5: 交回·卡住；或评审记录已到上限仍未通过（不论回执怎么写）；且还没有它的裁决单元
     # 会话还在跑（跑中到评审上限）-> 先按 I4 结束会话记 stopped，再开裁决单元
     is_stuck = att.receipt is not None and not att.late_delivery and att.receipt["status"] == "卡住"
+    if unit_id == "4" and _conflict_repair_confirm(folded, att):
+        return actions, waiting
     if (is_stuck or rev_exceeded) and ruling_info is None:
         trigger_key = att.receipt["key"] if (att.receipt is not None and not att.late_delivery) else _review_limit_trigger_key(folded.plan, att)
         if unstopped_now:

@@ -1284,6 +1284,15 @@ def _stage4_has_problems_ready(folded: FoldedIssue, att: UnitAttempt | None) -> 
     return False
 
 
+def _conflict_repair_confirm(folded: FoldedIssue, att: UnitAttempt) -> dict[str, Any] | None:
+    for ask in reversed(att.asks.values()):
+        if ask.get("topic") == "主干合并冲突" and not folded.is_ask_voided_by_redo(ask):
+            answer = folded.confirms_by_ask.get(ask["key"])
+            if answer and answer.get("decision") == "拒绝" and answer.get("choice") == "转入3.修解冲突":
+                return answer
+    return None
+
+
 def _has_fix_batch_done_after(folded: FoldedIssue, after_order: tuple[int, int]) -> bool:
     for uid in folded.unit_attempts.keys():
         if is_fix_batch_unit(uid):
@@ -1346,6 +1355,8 @@ def _completion_basis_info(
     if att.receipt is None or att.late_delivery:
         return None
 
+    if unit_id == "5" and _conflict_repair_confirm(folded, att):
+        return None
     if review_limit_exceeded(folded.plan, att):
         return None
     # R4-N5: 这次 attempt 最新一轮评审仍有阻塞项或未通过，不作为完成依据

@@ -31,7 +31,7 @@ from .engine import (
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
 from .forge import AMBIGUOUS_PR_ERROR, ForgeError, extract_pr_repo, is_full_commit_sha, now_iso, pr_identity
 from .forge_http import run_readonly_bounded
-from .pr_ownership import provenance_line, resolve_unit_target_repo, verify_pr_ownership
+from .pr_ownership import _is_fork_pr, provenance_line, resolve_unit_target_repo, verify_pr_ownership
 from .schema import (
     MERGE_ASK_KEY_RE,
     MERGE_AUTO_CONFIRM_KEY_RE,
@@ -967,6 +967,36 @@ def _verify_sync_chain_to_stage_tip(
     return hops >= 1
 
 
+def _mainline_merge_probe(
+    forge: Any, issue_ref: str, repo: str, baseline: str, default_branch: str, tip: str,
+) -> dict[str, Any] | None:
+    def matches(pr: Mapping[str, Any]) -> bool:
+        return (
+            pr.get("repo") == repo and pr.get("same_repo", True) is True
+            and not _is_fork_pr(pr, repo, case_insensitive_repo=False)
+            and pr.get("state") == "open" and not pr.get("merged")
+            and pr.get("head_branch") == baseline and pr.get("base_branch") == default_branch
+            and pr.get("head") == tip and extract_pr_repo(pr.get("pr") or "") == repo
+        )
+
+    try:
+        prs = forge.find_prs(repo, head_branch=baseline, base_branch=default_branch, state="open")
+        candidates = [pr["pr"] for pr in prs if matches(pr)]
+        if len(candidates) != 1:
+            return None
+        detail = forge.get_pr(issue_ref, f"mainline:{repo}", repo=repo, branch=baseline,
+                              base_branch=default_branch, pr_id=candidates[0])
+    except ForgeError:
+        return None
+    if not detail or detail.get("pr") != candidates[0] or not matches(detail):
+        return None
+    state = detail.get("merge_state")
+    if state not in ("clean", "behind", "conflict"):
+        state = "unknown"
+    files = (detail.get("conflict_files") or []) if state == "conflict" else []
+    return {"merge_state": state, "conflict_files": files, "head": tip, "pr": candidates[0]}
+
+
 def _hydrate_mainline_landing(
     forge: Any,
     issue: dict[str, Any],
@@ -1012,7 +1042,13 @@ def _hydrate_mainline_landing(
         and plan_has_stage3_or_later(folded.plan)
         and current_stage_obj(folded) is None
     )
-    if not (force_mainline_check or has_close_complete or has_confirm or stage5_needs_ask or no_stage5_ready):
+    att4 = folded.effective_latest_attempt("4")
+    probe_ready = not folded.close and not folded.pending_problems() and (
+        ("5" in plan_stage_ids and att5 is not None and att5.receipt is not None)
+        or ("4" in plan_stage_ids and att4 is not None and att4.receipt is not None
+            and (att5 is None or att5.stopped is not None))
+    )
+    if not (probe_ready or force_mainline_check or has_close_complete or has_confirm or stage5_needs_ask or no_stage5_ready):
         return issue
 
     issue_ref = str(issue.get("ref") or f"{issue['repo']}#{issue['number']}")
@@ -1178,8 +1214,8 @@ def _hydrate_mainline_landing(
     def _probe_mainline_repo(
         spec: tuple[str, list[str], str | None, str | None, str | None, str | None, bool],
     ) -> Any:
-        repo, req_commits, latest_stage_merged_at, _, expected_baseline_tip, _, _ = spec
-        return forge.inspect_mainline_landing(
+        repo, req_commits, latest_stage_merged_at, _, expected_baseline_tip, _, missing_landed_sha = spec
+        result = forge.inspect_mainline_landing(
             repo,
             baseline_branch,
             anchor_sha=anchors.get(repo),
@@ -1187,6 +1223,15 @@ def _hydrate_mainline_landing(
             latest_stage_merged_at=latest_stage_merged_at,
             expected_baseline_tip=expected_baseline_tip,
         )
+
+        if (probe_ready and isinstance(result, dict) and result.get("default_branch")
+                and expected_baseline_tip and result.get("baseline_tip") == expected_baseline_tip
+                and not result.get("baseline_deleted") and not missing_landed_sha):
+            probe = _mainline_merge_probe(forge, issue_ref, repo, baseline_branch,
+                                         result["default_branch"], expected_baseline_tip)
+            if probe:
+                result = dict(result, merge_probe=probe)
+        return result
 
     probe_results = run_readonly_bounded(
         repo_specs,
@@ -1329,6 +1374,11 @@ def _hydrate_mainline_landing(
     all_verified = bool(participants) and bool(status_by_repo) and all(
         st.get("verified") is True for st in status_by_repo.values()
     )
+    if probe_ready:
+        out["mainline_merge_probe"] = {
+            spec[0]: result["merge_probe"] for spec, result in zip(repo_specs, probe_results)
+            if isinstance(result, dict) and result.get("merge_probe")
+        }
     out["mainline_evidence"] = evidence_by_repo
     if participants and set(live_targets_by_repo.keys()) == set(probe_repos):
         out["mainline_targets"] = live_targets_by_repo

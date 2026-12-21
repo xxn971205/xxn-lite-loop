@@ -24,14 +24,17 @@ from .lifecycle import (
     latest_valid_mainline_ask,
     latest_valid_mainline_confirm,
     mainline_targets_drifted,
+    mainline_conflict,
     next_mainline_ask_key,
     requires_mainline_landing,
 )
 from .policies import (
     _has_fix_batch_done_after,
+    _valid_merge_confirm_for_attempt,
     is_unit_done,
 )
 from .state import (
+    CLOSE_CHOICES,
     ENTRY_ASK_RE,
     FoldedIssue,
     _entry_stage_group,
@@ -168,6 +171,27 @@ def _evaluate_mainline(
                 return a_d6, w_d6
 
     st_obj = current_stage_obj(folded)
+
+    if st_obj is None or st_obj["id"] in {"4", "5"}:
+        conflict = mainline_conflict(folded)
+        if conflict:
+            stage, source, repo, key = conflict
+            if key not in folded.asks:
+                actions.append(_ask_action(
+                    folded, key, stage, source.attempt, "主干合并冲突",
+                    ["转入3.修解冲突", "改计划", "收尾（暂停）", "收尾（放弃）"],
+                    "转入3.修解冲突", refs=[source.receipt["key"]], repo=repo,
+                    summary=f"{repo} 的需求基线与主干冲突，建议转入 3.修 解冲突后复测。",
+                ))
+            elif not (answer := folded.confirms_by_ask.get(key)):
+                waiting.append({"issue": ref, "unit": stage, "on": "用户", "ref": format_fq_key(ref, key), "ask": key})
+            elif answer.get("choice") in CLOSE_CHOICES:
+                result = "暂停" if answer["choice"] == "收尾（暂停）" else "放弃"
+                actions.append(_close_record_action(folded, result, "主干合并冲突，用户选择收尾", refs=[answer["key"]]))
+            else:
+                waiting.append({"issue": ref, "unit": stage, "on": "搭档", "ref": format_fq_key(ref, answer["key"]),
+                                "why": "主干合并冲突，等待搭档更新路线"})
+            return actions, waiting
 
     # D1: 路线里的阶段全部做完（统一复用 check_d1_completion_conditions，含主线会话与可信 H6 校验）
     if st_obj is None:
@@ -355,6 +379,11 @@ def _evaluate_mainline(
             retest_refs = [att.receipt["key"]] + [
                 folded.problems[pid].latest_record["key"] for pid in sorted_pids
             ]
+            for uid in folded.unit_attempts:
+                if is_fix_batch_unit(uid) and (fix := folded.effective_latest_attempt(uid)):
+                    confirm = _valid_merge_confirm_for_attempt(folded, uid, fix, folded.plan)
+                    if confirm and folded.record_order(confirm["key"]) > r4_order:
+                        retest_refs.append(confirm["key"])
             actions.append(
                 _open_unit_action(
                     folded,

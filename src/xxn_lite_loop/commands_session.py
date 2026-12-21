@@ -30,6 +30,7 @@ from .engine import (
     compute_branch_lineage, current_stage_obj, default_work_branch,
     is_merge_unit, render_brief_body,
 )
+from .engine.actions import _batch_target_repo
 from .engine.state import is_valid_issue_baseline_branch, resolve_brief_repos
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
 from .host_sessions import ENV_HOST_REFRESH_CMD, FileHostSessionStore, _parse_iso_utc
@@ -70,11 +71,12 @@ def _resolve_brief_hints_repo_dir(
     folded: Any,
     unit_id: str,
     main_repo: str,
+    batch_repo: str | None = None,
 ) -> Path | None:
     mapped = dict(discover_mapped_repo_dirs(config))
     if not mapped:
         return None
-    target_repo = resolve_target_repo(folded, unit_id, None)
+    target_repo = batch_repo or resolve_target_repo(folded, unit_id, None)
     if target_repo and target_repo in mapped:
         return mapped[target_repo]
     if main_repo and main_repo in mapped:
@@ -187,6 +189,12 @@ def cmd_brief(
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         require_issue_has_intake(issue_ref, folded, action_label="创建简报")
         brief_repos = resolve_brief_repos(folded)
+        batch_problems = _batch_problems_for_unit(folded, unit_id, problems_override) if is_fix_batch_unit(unit_id) else None
+        batch_repo = _batch_target_repo(folded, batch_problems)
+        if batch_repo:
+            if batch_repo not in brief_repos:
+                raise ValidationError(f"修复目标仓 {batch_repo} 不在参与仓中")
+            brief_repos = [batch_repo]
         if workdir and not args.action:
             work_ctx = parse_loop_workdir(workdir, allow_tilde_logical=True)
             if work_ctx is None or not workdir_matches_attempt(
@@ -195,7 +203,6 @@ def cmd_brief(
                 raise ValidationError(
                     f"--workdir 的工作目录单元/尝试、需求或参与仓与简报（{issue_ref}:{unit_id}#{attempt}）不一致（I5）"
                 )
-        batch_problems = _batch_problems_for_unit(folded, unit_id, problems_override) if is_fix_batch_unit(unit_id) else None
 
         # R5-R5 & R5-R8: Branch lineage & open PR carry-over
         lineage_round, should_carry_over, prev_att_num = compute_branch_lineage(folded, unit_id, attempt)
@@ -208,7 +215,7 @@ def cmd_brief(
             else (None, "", "")
         )
 
-        hints_repo_dir = _resolve_brief_hints_repo_dir(config, folded, unit_id, issue["repo"])
+        hints_repo_dir = _resolve_brief_hints_repo_dir(config, folded, unit_id, issue["repo"], batch_repo)
         title, brief_body, done_when = render_brief_body(
             folded,
             session,
@@ -228,7 +235,7 @@ def cmd_brief(
         baseline_repos: list[str] = []
         if is_merge_unit(unit_id) and key not in folded.by_key:
             baseline = resolve_expected_base_branch(issue)
-            planned_repo = resolve_target_repo(folded, unit_id, None)
+            planned_repo = batch_repo or resolve_target_repo(folded, unit_id, None)
             baseline_repos = list(dict.fromkeys([*brief_repos, planned_repo]))
             if hasattr(forge, "assert_configured_write_repo"):
                 for repo in baseline_repos:
@@ -266,6 +273,8 @@ def cmd_brief(
             fields["workdir"] = workdir
         if branch:
             fields["branch"] = branch
+        if batch_repo:
+            fields["repo"] = batch_repo
         if batch_problems is not None:
             fields["problems"] = batch_problems
         if baseline_repos:
@@ -361,7 +370,7 @@ def cmd_brief(
                 if res["key"] in post_folded.comment_body_by_key:
                     persisted_brief = post_folded.comment_body_by_key[res["key"]]
         fq_brief_out = f"{issue_ref}:{res['key']}"
-        out_repos = resolve_brief_repos(folded, existing_rec)
+        out_repos = resolve_brief_repos(folded, existing_rec or fields)
         eff_unit_out = str(existing_rec.get("stage") or unit_id) if existing_rec else unit_id
         out_new: dict[str, Any] = {
             "status": res["status"],
