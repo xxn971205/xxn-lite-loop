@@ -521,6 +521,54 @@ class TestTE1AndTE2ForwardSyncPositive(unittest.TestCase):
         result = probe(GL_REPO, head_sha=clean, base_branch=BASELINE_GL, upstream_branches=sources)
         self.assertEqual(result["status"], "inconclusive")
 
+    def test_track_gitlab_missing_branches_cannot_prove_ancestry_or_landing(self) -> None:
+        remote, runner, root, stage, upstream, sync = self._track_graph(GL_REPO, BASELINE_GL, GitLabForge)
+        test = remote.add_commit(_sha("test"), [upstream], {"up": "u", "test": "x"})
+        remote.set_branch("qa", test)
+        remote.delete_branch("dev/v1")
+        sources = ("prod/v1", "dev/v1")
+
+        fault = None
+
+        def empty_compare(cmd, **kwargs):
+            if fault and fault in cmd[-1]:
+                return _http_resp(cmd, 503, {"message": "unavailable"})
+            if any(f"compare?from={quote(branch, safe='')}&" in cmd[-1] for branch in sources):
+                return _http_resp(cmd, 200, {"commit": None, "commits": []})
+            return runner(cmd, **kwargs)
+
+        forge = GitLabForge(owner=OWNER, pinned_token="tok", runner=empty_compare, retry_sleep=lambda _: None)
+
+        def delivery(head, branches):
+            return forge.inspect_unmerged_default_branch_ancestor(
+                GL_REPO, head_sha=head, base_branch=BASELINE_GL, upstream_branches=("qa",),
+                accepted_branches=branches)["status"]
+
+        def landing():
+            return forge.inspect_mainline_landing(GL_REPO, BASELINE_GL, anchor_sha=root,
+                                                  required_stage_commits=(stage,), target_branch="prod/v1")
+
+        for branches in (("dev/v1",), sources):
+            with self.subTest(missing=branches):
+                self.assertEqual(delivery(test, branches), "inconclusive")
+        with self.subTest(release="missing"):
+            result = landing()
+            self.assertFalse(result["verified"], result)
+            self.assertEqual(result["baseline_tip"], stage)
+
+        remote.set_branch("prod/v1", upstream)
+        with self.subTest(release="independent"):
+            self.assertEqual(delivery(sync, sources), "absent")
+            self.assertEqual(delivery(test, sources), "inconclusive")
+        with self.subTest(release="before landing"):
+            self.assertFalse(landing()["verified"])
+        remote.set_branch("prod/v1", sync)
+        self.assertTrue(landing()["verified"])
+        for fault in ("branches/prod%2Fv1", f"compare?from={sync}&"):
+            with self.subTest(fault=fault):
+                self.assertEqual(delivery(sync, sources), "inconclusive")
+                self.assertFalse(landing()["verified"])
+
     def test_track_missing_release_and_uncertain_comparisons(self) -> None:
         sources = ("prod/v1", "dev/v1")
         for repo, baseline, adapter in ((GH_REPO, BASELINE_GH, GitHubForge), (GL_REPO, BASELINE_GL, GitLabForge)):
