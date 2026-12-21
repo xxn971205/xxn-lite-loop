@@ -442,6 +442,49 @@ class _MockGitRepo:
 
 
 class TestTE1AndTE2ForwardSyncPositive(unittest.TestCase):
+    def test_track_dual_upstream_and_test_ancestry(self) -> None:
+        for repo, baseline, adapter in ((GH_REPO, BASELINE_GH, GitHubForge), (GL_REPO, BASELINE_GL, GitLabForge)):
+            for source in ("dev/v1", "prod/v1"):
+                with self.subTest(repo=repo, source=source):
+                    remote = _MockGitRepo(repo)
+                    root = remote.add_commit(_sha("root"), [], {})
+                    stage = remote.add_commit(_sha("stage"), [root], {"stage": "s"})
+                    upstream = remote.add_commit(_sha("up"), [root], {"up": "u"})
+                    sync = remote.add_commit(_sha("sync"), [stage, upstream], {"stage": "s", "up": "u"})
+                    if adapter is GitHubForge:
+                        remote.link_github_pr(stage, number=10, base_branch=baseline)
+                        runner = remote.github_runner()
+                    else:
+                        remote.link_gitlab_mr(stage, iid=10, target_branch=baseline)
+                        runner = remote.gitlab_runner()
+                    forge = adapter(owner=OWNER, pinned_token="tok", runner=runner, retry_sleep=lambda _: None)
+                    sources = ("prod/v1", "dev/v1")
+                    for branch in ("main", *sources):
+                        remote.set_branch(branch, root)
+                    remote.set_branch(baseline, stage)
+                    remote.set_branch("qa", upstream)
+                    proof = forge.inspect_unmerged_default_branch_ancestor(
+                        repo, head_sha=sync, base_branch=baseline, upstream_branches=("qa",), accepted_branches=sources)
+                    self.assertEqual(proof["ancestor_sha"], upstream, proof)
+                    remote.set_branch(source, upstream)
+                    dual = forge.inspect_unmerged_default_branch_ancestor(
+                        repo, head_sha=sync, base_branch=baseline, upstream_branches=sources)
+                    self.assertEqual(dual["ancestor_sha"], upstream, dual)
+                    proof = forge.inspect_unmerged_default_branch_ancestor(
+                        repo, head_sha=sync, base_branch=baseline, upstream_branches=("qa",), accepted_branches=sources)
+                    self.assertEqual(proof["status"], "absent", proof)
+                    remote.set_branch(baseline, sync)
+                    result = forge.inspect_baseline_integrity(
+                        repo, baseline, anchor_sha=root, expected_landed_commits=(stage,),
+                        base_branch="dev/v1", release_branch="prod/v1")
+                    self.assertEqual(result["unlinked_commits"], [], result)
+                    self.assertEqual(result["sync_merges"][sync]["second_parent"], upstream)
+                    self.assertEqual(result["default_branch"], "prod/v1")
+                    remote.set_branch("prod/v1", sync)
+                    landing = forge.inspect_mainline_landing(repo, baseline, anchor_sha=root, target_branch="prod/v1",
+                                                             required_stage_commits=(stage,), expected_baseline_tip=sync)
+                    self.assertTrue(landing["verified"], landing)
+
     def test_te1_github_forward_sync_pr197_topology_consecutive_syncs_and_reconcile(self) -> None:
         mock_repo = _MockGitRepo(GH_REPO)
         a = mock_repo.add_commit(_sha("A"), [], {"base.txt": "v0\n"})

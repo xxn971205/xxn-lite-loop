@@ -330,9 +330,12 @@ class MultiRepoForge:
             repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state
         )
 
-    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
+    def get_branch_head(self, repo: str, branch: str) -> str | None:
+        return self.adapter_for_repo(repo).get_branch_head(repo, branch)
+
+    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
         canonical_repo = self.assert_configured_write_repo(repo, "ensure_baseline_branch")
-        return self._repo_adapters[canonical_repo].ensure_baseline_branch(canonical_repo, branch)
+        return self._repo_adapters[canonical_repo].ensure_baseline_branch(canonical_repo, branch, base_branch=base_branch)
 
     def create_pr(
         self,
@@ -388,6 +391,7 @@ class MultiRepoForge:
         base_branch: str,
         title: str,
         body: str = "",
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         canonical_repo = self.assert_configured_write_repo(repo, "create_mainline_pr")
         return self._repo_adapters[canonical_repo].create_mainline_pr(
@@ -396,6 +400,7 @@ class MultiRepoForge:
             base_branch=base_branch,
             title=title,
             body=body,
+            allowed_base_branch=allowed_base_branch,
         )
 
     def update_mainline_pr_branch(
@@ -405,6 +410,7 @@ class MultiRepoForge:
         *,
         expected_head: str,
         expected_base_branch: str,
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         canonical_repo = self.assert_configured_write_repo(
             repo, "update_mainline_pr_branch"
@@ -414,6 +420,7 @@ class MultiRepoForge:
             pr_id,
             expected_head=expected_head,
             expected_base_branch=expected_base_branch,
+            allowed_base_branch=allowed_base_branch,
         )
 
     def merge_mainline_pr(
@@ -428,6 +435,7 @@ class MultiRepoForge:
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
         confirm_cid: int | None = None,
+        allowed_base_branch: str | None = None,
     ) -> MergeResult:
         self._assert_write_owner_configured(repo, "merge_mainline_pr")
         return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).merge_mainline_pr(
@@ -440,13 +448,16 @@ class MultiRepoForge:
             allow_merge_queue=allow_merge_queue,
             merge_method=merge_method,
             confirm_cid=confirm_cid,
+            allowed_base_branch=allowed_base_branch,
         )
 
     def inspect_unmerged_default_branch_ancestor(
         self, repo: str, *, head_sha: str, base_branch: str,
+        upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         return self.adapter_for_repo(repo).inspect_unmerged_default_branch_ancestor(
             repo, head_sha=head_sha, base_branch=base_branch,
+            upstream_branches=upstream_branches, accepted_branches=accepted_branches,
         )
 
     def merge_pr(
@@ -529,6 +540,7 @@ class MultiRepoForge:
         expected_landed_commits: Sequence[str] = (),
         require_anchor: bool = True,
         target_ref: str | None = None,
+        base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
         return self.adapter_for_repo(repo).inspect_baseline_integrity(
             repo,
@@ -538,6 +550,7 @@ class MultiRepoForge:
             expected_landed_commits=expected_landed_commits,
             require_anchor=require_anchor,
             target_ref=target_ref,
+            base_branch=base_branch, release_branch=release_branch,
         )
 
     def inspect_mainline_landing(
@@ -549,6 +562,7 @@ class MultiRepoForge:
         required_stage_commits: Sequence[str] = (),
         latest_stage_merged_at: str | None = None,
         expected_baseline_tip: str | None = None,
+        target_branch: str | None = None,
     ) -> dict[str, Any]:
         return self.adapter_for_repo(repo).inspect_mainline_landing(
             repo,
@@ -557,6 +571,7 @@ class MultiRepoForge:
             required_stage_commits=required_stage_commits,
             latest_stage_merged_at=latest_stage_merged_at,
             expected_baseline_tip=expected_baseline_tip,
+            target_branch=target_branch,
         )
 
 

@@ -38,6 +38,47 @@ def _open_multi_repo_action(h: Harness, repos: list[str]) -> tuple[str, dict[str
 
 
 class TestBaselineBranchCreation(unittest.TestCase):
+    def test_track_brief_preflight_and_pr_test_ancestry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = Harness(Path(tmp), "track-brief")
+            api, web, plain = "team/api", "team/web", "team/jobs"
+            h.update_config(repos_config={
+                api: {"tracks": {"app": {"base": "dev/api", "test": "qa", "release": "stable",
+                                         "default_test": "qa", "default_release": "stable"}}},
+                web: {"tracks": {"app": {"base": "dev/web"}}},
+            })
+            issue, action = _open_multi_repo_action(h, [api, web, plain])
+            baseline = default_baseline_branch(h.issue_data(issue))
+            a, b, c, test, work = (ch * 40 for ch in "abcde")
+            h.forge.reload()
+            h.forge._ensure_repo(api).update(branch_heads={"dev/api": a, "qa": test, "stable": c})
+            h.forge._ensure_repo(plain).update(branch_heads={"main": c})
+            h.forge.save()
+            result = h.cli("brief", "--action", action["key"], cwd_role=ROLE_SCHED, expect_ok=False)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertIn("dev/web", result.stderr)
+            h.forge.reload()
+            self.assertNotIn(baseline, h.forge.data["repos"][api]["branch_heads"])
+            h.forge._ensure_repo(web).update(branch_heads={"dev/web": b})
+            h.forge.save()
+            brief = h.execute_action(action)
+            h.forge.reload()
+            for repo, sha in [(api, a), (web, b), (plain, c)]:
+                self.assertEqual(h.forge.data["repos"][repo]["branch_heads"][baseline], sha)
+            project = h.forge.data["repos"][api]
+            project["branch_heads"][brief["branch"]] = work
+            project["ancestry"] = {work: [test], test: [a], c: [a]}
+            h.forge.save()
+            args = ("pr", "create", "--brief", brief["fq_key"], "--title", "首个 PR", "--json")
+            with patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "1"}):
+                rejected = h.cli(*args, cwd_role=brief["workdir"][api], expect_ok=False)
+                self.assertEqual(rejected.returncode, 1, rejected.stderr)
+                self.assertIn("qa", rejected.stderr)
+                project["ancestry"][work] = [c]
+                h.forge.save()
+                created = h.cli(*args, cwd_role=brief["workdir"][api])
+                self.assertEqual(json.loads(created.stdout)["base_branch"], baseline)
+
     def test_unregistered_repo_rejects_brief_before_creating_any_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = Harness(Path(tmp), "baseline-unregistered-repo")
@@ -154,4 +195,7 @@ class TestBaselineBranchCreation(unittest.TestCase):
                 forge = adapter(owner="alice", pinned_token="mock", runner=runner)
                 self.assertTrue(forge.ensure_baseline_branch(repo, branch))
                 self.assertFalse(forge.ensure_baseline_branch(repo, branch))
+                self.assertEqual(posted, [expected])
+                posted.clear()
+                self.assertTrue(forge.ensure_baseline_branch(repo, branch, base_branch="release/stable"))
                 self.assertEqual(posted, [expected])

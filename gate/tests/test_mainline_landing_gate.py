@@ -530,6 +530,12 @@ class TestWitnessPreservationHydrationTimingAndMultiRepoGate(unittest.TestCase):
             self.assertEqual(updated["confirm_key"], "confirm:ask:合并进基线:3.2#1:deadbeef:22222222")
 
     def test_stages_1_to_4_zero_mainline_calls_and_multirepo_fail_closed(self) -> None:
+        self._verify_multirepo_landing()
+
+    def test_track_mixed_targets_require_both_landings(self) -> None:
+        self._verify_multirepo_landing("release/v1")
+
+    def _verify_multirepo_landing(self, release: str = "main") -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
             root = Path(td)
             forge = FakeForge(root / "forge.json", default_author=OWNER)
@@ -570,7 +576,10 @@ class TestWitnessPreservationHydrationTimingAndMultiRepoGate(unittest.TestCase):
             from xxn_lite_loop.schema import pr_token
 
             _add({"kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO, SEC_REPO], "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"}}, "2026-01-01T00:00:01Z")
-            _add({"kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "定型", "stages": [{"id": "3.1", "name": "A", "kind": "交付", "repo": REPO}, {"id": "3.2", "name": "B", "kind": "交付", "repo": SEC_REPO}, {"id": "5", "name": "上线", "kind": "上线准备"}], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"}, "review_limit": 3, "retro": False}, "2026-01-01T00:00:02Z")
+            tracks = {} if release == "main" else {"repo_tracks": {REPO: {
+                "track": "stable", "base_branch": "main", "release_branch": release, "test_branch": None,
+            }}}
+            _add({**tracks, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "定型", "stages": [{"id": "3.1", "name": "A", "kind": "交付", "repo": REPO}, {"id": "3.2", "name": "B", "kind": "交付", "repo": SEC_REPO}, {"id": "5", "name": "上线", "kind": "上线准备"}], "gates": {}, "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"}, "review_limit": 3, "retro": False}, "2026-01-01T00:00:02Z")
             _add({"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on"}, "2026-01-01T00:00:03Z")
             for uid, rslug, lsha, prn in (("3.1", REPO, landed_a, 10), ("3.2", SEC_REPO, landed_b, 20)):
                 pr_id = f"{rslug}#{prn}"
@@ -602,17 +611,24 @@ class TestWitnessPreservationHydrationTimingAndMultiRepoGate(unittest.TestCase):
 
             # After user confirm, only REPO landed (SEC_REPO NOT landed) -> Fail-Closed!
             _add({"kind": "confirm", "key": "confirm:ask:合并主分支:5#1", "by": "用户", "stage": "5", "attempt": 1, "refs": ["ask:合并主分支:5#1"], "decision": "同意"}, "2026-01-01T00:00:12Z")
-            forge.data["repos"][REPO]["default_branch_head"] = main_a
+            forge.data["repos"][REPO]["branch_heads"][release] = main_a
+            forge.data["repos"][REPO]["default_branch_head"] = main_a if release == "main" else anchor
             forge.data["repos"][REPO]["default_branch_commits"] = [anchor, main_a]
             forge.data["repos"][REPO]["extra_prs"] = [{
                 "repo": REPO, "pr": f"{REPO}#90", "head": landed_a, "head_branch": baseline,
-                "base_branch": "main", "same_repo": True, "state": "merged", "merged": True,
+                "base_branch": release, "same_repo": True, "state": "merged", "merged": True,
                 "squash": True, "landed_sha": main_a, "merged_at": "2026-01-01T00:00:13Z",
             }]
             forge.save()
 
             hyd_partial = hydrate_issue_prs(forge, forge.get_issue(ref), OWNER)
             self.assertEqual(call_count, 2)
+            self.assertEqual(hyd_partial["mainline_targets"], {
+                REPO: {"base_branch": release, "head": landed_a},
+                SEC_REPO: {"base_branch": "main", "head": landed_b},
+            })
+            self.assertEqual(hyd_partial["mainline_evidence"][REPO]["target_branch"], release)
+            self.assertEqual(hyd_partial["mainline_evidence"][REPO]["default_branch"], release)
             self.assertFalse(hyd_partial["mainline_status"]["verified"])
             folded_partial = fold_issue(hyd_partial, OWNER)
             errs = check_d1_completion_conditions(folded_partial)

@@ -1520,6 +1520,7 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
         proto_methods = self._protocol_methods(forge.Forge)
         self.assertGreaterEqual(len(proto_methods), 20, "Forge Protocol method inventory unexpectedly shrank")
         self.assertIn("create_pr", proto_methods)
+        self.assertIn("get_branch_head", proto_methods)
         self.assertIn("ensure_baseline_branch", proto_methods)
         self.assertIn("inspect_mainline_landing", proto_methods)
         self.assertIn("inspect_unmerged_default_branch_ancestor", proto_methods)

@@ -89,6 +89,7 @@ def _seed_stage5_ready_issue(
     mainline_pr_required_ci: dict[str, str] | None = None,
     auto_delete_head_branch: bool = False,
     title: str = "PR3B-Mainline",
+    release: str | None = None,
 ) -> tuple[FakeForge, Path, Path, Path, Path, str, str, int | None]:
     partner_dir = root / "roles" / "搭档"
     sched_dir = root / "roles" / "调度"
@@ -114,6 +115,8 @@ def _seed_stage5_ready_issue(
     if mainline_pr_required_ci is not None:
         r_obj["mainline_pr_required_ci"] = dict(mainline_pr_required_ci)
     r_obj["branch_heads"] = {"main": ANCHOR, baseline: STAGE_LANDED}
+    if release:
+        r_obj["branch_heads"][release] = ANCHOR
     r_obj["ancestry"] = {STAGE_LANDED: [ANCHOR]}
     r_obj["baselines"] = {
         baseline: {
@@ -147,6 +150,8 @@ def _seed_stage5_ready_issue(
         {
             "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
             "version": 1, "tier": "定型",
+            **({"repo_tracks": {REPO: {"track": "app", "base_branch": "main", "test_branch": None,
+                                       "release_branch": release}}} if release else {}),
             "stages": [
                 {"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"], "repo": REPO},
                 {"id": "5", "name": "上线准备", "task": "t", "done_when": ["C1"]},
@@ -299,6 +304,65 @@ class TestSchemaAndStage5Reask(unittest.TestCase):
 
 
 class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
+    def test_track_ask_and_stage5_brief_show_release(self) -> None:
+        from xxn_lite_loop.engine.render import render_brief_body
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
+            forge, _, _, _, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                Path(td), with_ask=False, release="release/v1")
+            issue = hydrate_issue_prs(forge, forge.get_issue(ref), OWNER, force_mainline_check=True)
+            folded = fold_issue(issue, OWNER)
+            actions, _ = evaluate_issue(folded, {"owner": OWNER, "repos": [REPO]})
+            ask, = actions
+            self.assertEqual(ask["targets"], {REPO: {"base_branch": "release/v1", "head": STAGE_LANDED}})
+            route = f"{REPO}：main -> {baseline} -> release/v1"
+            self.assertIn(route, ask["summary"])
+            _, body, _ = render_brief_body(folded, "阶段", "5", 1, [])
+            self.assertIn(route, body)
+
+    def test_track_manual_landing_without_ci(self) -> None:
+        for method in ("merge", "squash", "ff", "direct"):
+            with self.subTest(method=method), tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                os.environ, {"XXN_LOOP_HOME": td}
+            ):
+                release = "release/v1"
+                forge, store, cfg, partner, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                    Path(td), release=release, delegate_merge=False,
+                    ask_targets={REPO: {"base_branch": release, "head": STAGE_LANDED}})
+                project = forge.data["repos"][REPO]
+                landed = STAGE_LANDED if method in ("ff", "direct") else MAINLINE_LANDED
+                project["branch_heads"][release] = landed
+                if method != "direct":
+                    project["extra_prs"] = [{
+                        "pr": f"{REPO}#99", "head": STAGE_LANDED, "head_branch": baseline,
+                        "base_branch": release, "same_repo": True, "state": "merged", "merged": True,
+                        "squash": method == "squash", "landed_sha": landed, "merged_at": "2026-12-12T10:01:00Z",
+                    }]
+                forge.save()
+                rc, out, err = _run_cli(partner, store, cfg, ["merge", "--mainline", "--issue", ref, "--json"], env_home=td)
+                self.assertEqual(rc, 0, (out, err))
+                self.assertEqual(json.loads(out)["attribution"], "platform_only")
+                if method != "direct":
+                    self.assertEqual(json.loads(out)["pr"], f"{REPO}#99")
+
+    def test_track_mainline_merge_targets_release_only(self) -> None:
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
+            release = "release/v1"
+            forge, store, cfg, partner, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                Path(td), release=release, ask_targets={REPO: {"base_branch": release, "head": STAGE_LANDED}},
+                mainline_pr_required_ci={"build": "pass"})
+            args = ["merge", "--mainline", "--issue", ref, "--json"]
+            rc, out, err = _run_cli(partner, store, cfg, args, env_home=td)
+            self.assertEqual(rc, 0, (out, err))
+            forge.reload()
+            heads = forge.data["repos"][REPO]["branch_heads"]
+            self.assertEqual(heads["main"], ANCHOR)
+            self.assertNotEqual(heads[release], ANCHOR)
+            self.assertTrue(forge.inspect_mainline_landing(
+                REPO, baseline, target_branch=release, required_stage_commits=(STAGE_LANDED,))["verified"])
+            self.assertFalse(forge.inspect_mainline_landing(
+                REPO, baseline, required_stage_commits=(STAGE_LANDED,))["verified"])
+
     def test_default_merge_notice_only_on_authorized_default(self) -> None:
         for method, cli in ((None, []), ("squash", []), (None, ["--merge-method", "squash"])):
             with self.subTest(method=method, cli=cli), tempfile.TemporaryDirectory() as td, mock.patch.dict(
@@ -736,6 +800,47 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
 
 
 class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
+    def test_track_platform_release_guard(self) -> None:
+        from xxn_lite_loop.forge import ForgeNotFoundError
+
+        for adapter in (GitHubForge, GitLabForge):
+            with self.subTest(platform=adapter.__name__):
+                forge = adapter(owner=OWNER, pinned_token="tok")
+                github = adapter is GitHubForge
+                branch = "release/v1"
+                head = "loop/app-1-main"
+                raw = ({"number": 10, "state": "open", "head": {"ref": head, "sha": STAGE_LANDED,
+                        "repo": {"full_name": REPO}}, "base": {"ref": branch, "repo": {"full_name": REPO}}}
+                       if github else {"iid": 10, "state": "opened", "source_branch": head,
+                        "target_branch": branch, "source_project_id": 1, "target_project_id": 1, "sha": STAGE_LANDED})
+
+                def read(path, **kwargs):
+                    if path == "user":
+                        return {"login": OWNER, "username": OWNER, "id": 1}
+                    if path.endswith("/branches/release%2Fv1"):
+                        return {"commit": {"sha" if github else "id": ANCHOR}}
+                    if path.endswith("/branches/missing"):
+                        raise ForgeNotFoundError("missing")
+                    self.assertIn(path, ("repos/org/app", "projects/org%2Fapp"))
+                    return {"default_branch": "main"}
+
+                with mock.patch.object(forge._client, "get_json", side_effect=read), mock.patch.object(
+                    forge._client, "write_json", return_value=raw
+                ) as write:
+                    with self.assertRaises(ForgeConflictError):
+                        forge.create_mainline_pr(REPO, head_branch=head, base_branch=branch, title="t")
+                    with self.assertRaises(ForgeConflictError):
+                        forge.create_mainline_pr(REPO, head_branch=head, base_branch="main", title="t",
+                                                 allowed_base_branch=branch)
+                    with self.assertRaises(ForgeNotFoundError):
+                        forge.create_mainline_pr(REPO, head_branch=head, base_branch="missing", title="t",
+                                                 allowed_base_branch="missing")
+                    write.assert_not_called()
+                    result = forge.create_mainline_pr(REPO, head_branch=head, base_branch=branch, title="t",
+                                                      allowed_base_branch=branch)
+                    self.assertEqual(result["base_branch"], branch)
+                    self.assertEqual(write.call_args.kwargs["json_body"]["base" if github else "target_branch"], branch)
+
     def test_github_allow_no_ci_false_create_and_merge_mainline_pr(self) -> None:
         gh = GitHubForge(
             host="github.com",

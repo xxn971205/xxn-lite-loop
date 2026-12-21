@@ -86,6 +86,25 @@ def _resolve_hydration_fold(
     return fold_issue(issue, owner, exclude_comment_ids=exclude_ids or None), exclude_ids
 
 
+def check_test_ancestry(
+    forge: Any, folded: FoldedIssue, repo: str, baseline: str, *, head: str = "", branch: str = "",
+) -> None:
+    test = folded.repo_track(repo).get("test_branch")
+    if not test or forge.get_branch_head(repo, test) is None:
+        return
+    candidate = forge.get_branch_head(repo, branch) if branch else head
+    if not is_full_commit_sha(candidate):
+        raise ValidationError(f"仓库 {repo} 无法核实候选提交，不能排除测试分支 {test} 污染")
+    proof = forge.inspect_unmerged_default_branch_ancestor(
+        repo, head_sha=candidate, base_branch=baseline,
+        upstream_branches=(test,), accepted_branches=folded.upstream_branches(repo),
+    )
+    if proof.get("status") == "confirmed":
+        raise ValidationError(f"仓库 {repo} 含测试分支 {test} 独有祖先 {proof['ancestor_sha']}，拒绝交付")
+    if proof.get("status") != "absent":
+        raise ValidationError(f"仓库 {repo} 无法核实与测试分支 {test} 的共同祖先，拒绝交付")
+
+
 def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
     """Resolve the required `loop/*` demand baseline branch for an issue."""
     explicit = issue.get("baseline_branch")
@@ -1195,6 +1214,8 @@ def _hydrate_mainline_landing(
                     expected_landed_commits=expected_landed_tuple,
                     require_anchor=True,
                     target_ref=locked_head,
+                    base_branch=folded.repo_track(repo).get("base_branch"),
+                    release_branch=folded.repo_track(repo).get("release_branch"),
                 )
             except ForgeError:
                 bl_res = None
@@ -1222,6 +1243,7 @@ def _hydrate_mainline_landing(
             repo,
             baseline_branch,
             anchor_sha=anchors.get(repo),
+            target_branch=folded.repo_track(repo).get("release_branch"),
             required_stage_commits=tuple(req_commits),
             latest_stage_merged_at=latest_stage_merged_at,
             expected_baseline_tip=expected_baseline_tip,
@@ -1347,7 +1369,8 @@ def _hydrate_mainline_landing(
             live_targets_by_repo[repo] = {"base_branch": default_br, "head": b_tip}
 
         evidence_by_repo[repo] = {
-            "default_branch": str(res.get("default_branch") or ""),
+            "default_branch": default_br,
+            "target_branch": default_br,
             "baseline_branch": str(res.get("baseline_branch") or baseline_branch),
             "baseline_deleted": bool(res.get("baseline_deleted")),
             "baseline_tip": res.get("baseline_tip"),

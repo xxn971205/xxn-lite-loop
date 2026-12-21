@@ -217,6 +217,21 @@ def _open_unit_action(
     return act
 
 
+def mainline_routes(folded: FoldedIssue, repos: list[str]) -> str:
+    if not (folded.plan or {}).get("repo_tracks"):
+        return ""
+    baseline = _expected_issue_base_branch(folded.issue)
+    targets = folded.issue.get("mainline_targets") or {}
+    routes = []
+    for repo in repos:
+        binding = folded.repo_track(repo)
+        default = targets.get(repo, {}).get("base_branch") or "默认分支"
+        start = binding.get("base_branch", default)
+        end = binding.get("release_branch", default)
+        routes.append(f"{repo}：{start} -> {baseline} -> {end}")
+    return "；".join(routes)
+
+
 def _ask_action(
     folded: FoldedIssue,
     ask_key: str,
@@ -260,6 +275,8 @@ def _ask_action(
     if head is not None:
         act["head"] = head
     if targets is not None:
+        if routes := mainline_routes(folded, list(targets)):
+            act["summary"] += "\n" + routes
         act["targets"] = {str(repo): dict(spec) for repo, spec in targets.items()}
     return act
 

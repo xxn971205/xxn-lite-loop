@@ -8,7 +8,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -119,8 +119,12 @@ class _RecordingForgeAdapter:
         )
         return [{"adapter": self.name, "repo": repo, "pr": pr_id or f"{repo}#1"}]
 
-    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
-        self._record("ensure_baseline_branch", (repo, branch), {})
+    def get_branch_head(self, repo: str, branch: str) -> str | None:
+        self._record("get_branch_head", (repo, branch), {})
+        return "a" * 40
+
+    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+        self._record("ensure_baseline_branch", (repo, branch), {"base_branch": base_branch})
         return True
 
     def create_pr(
@@ -181,6 +185,7 @@ class _RecordingForgeAdapter:
         base_branch: str,
         title: str,
         body: str = "",
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         self._record(
             "create_mainline_pr",
@@ -202,6 +207,7 @@ class _RecordingForgeAdapter:
         *,
         expected_head: str,
         expected_base_branch: str,
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         self._record(
             "update_mainline_pr_branch",
@@ -230,6 +236,7 @@ class _RecordingForgeAdapter:
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
         confirm_cid: int | None = None,
+        allowed_base_branch: str | None = None,
     ) -> MergeResult:
         self._record(
             "merge_mainline_pr",
@@ -249,6 +256,7 @@ class _RecordingForgeAdapter:
 
     def inspect_unmerged_default_branch_ancestor(
         self, repo: str, *, head_sha: str, base_branch: str,
+        upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         self._record("inspect_unmerged_default_branch_ancestor", (repo,), {"head_sha": head_sha, "base_branch": base_branch})
         return {"adapter": self.name}
@@ -330,6 +338,7 @@ class _RecordingForgeAdapter:
         expected_landed_commits: Any = (),
         require_anchor: bool = True,
         target_ref: str | None = None,
+        base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
         self._record(
             "inspect_baseline_integrity",
@@ -353,6 +362,7 @@ class _RecordingForgeAdapter:
         required_stage_commits: Any = (),
         latest_stage_merged_at: str | None = None,
         expected_baseline_tip: str | None = None,
+        target_branch: str | None = None,
     ) -> dict[str, Any]:
         self._record(
             "inspect_mainline_landing",
@@ -507,9 +517,12 @@ class TestMultiRepoForgeDelegation(unittest.TestCase):
         self.assertEqual(router.find_prs(sub_repo, head_branch="h", base_branch="b", state="open")[0]["adapter"], "gl-sub")
         exercised.add("find_prs")
 
-        self.assertTrue(router.ensure_baseline_branch(sub_repo, "loop/Team+Main-1-main"))
+        self.assertTrue(router.ensure_baseline_branch(sub_repo, "loop/Team+Main-1-main", base_branch="dev/v1"))
         exercised.add("ensure_baseline_branch")
-        self.assertEqual(gl_sub.calls[-1], ("ensure_baseline_branch", (sub_repo, "loop/Team+Main-1-main"), {}))
+        self.assertEqual(gl_sub.calls[-1], ("ensure_baseline_branch", (sub_repo, "loop/Team+Main-1-main"), {"base_branch": "dev/v1"}))
+        self.assertEqual(router.get_branch_head(sub_repo, "dev/v1"), "a" * 40)
+        exercised.add("get_branch_head")
+        self.assertEqual(gl_sub.calls[-1], ("get_branch_head", (sub_repo, "dev/v1"), {}))
 
         pr_res = router.create_pr(sub_repo, head_branch="loopwork/Team+Main-1-3.1-r1", base_branch="loop/Team+Main-1-main", title="t", body="Loop: Team/Main#1")
         exercised.add("create_pr")
