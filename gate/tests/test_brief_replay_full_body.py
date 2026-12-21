@@ -29,7 +29,7 @@ from run_scenarios import (  # noqa: E402
 from xxn_lite_loop.engine.actions import _ask_action, _open_action_readiness, _open_unit_action  # noqa: E402
 from xxn_lite_loop.engine.fold import fold_issue  # noqa: E402
 from xxn_lite_loop.engine.render import compute_labels, render_brief_body  # noqa: E402
-from xxn_lite_loop.engine.state import FoldedIssue, UnitAttempt, _extract_comment_human_body  # noqa: E402
+from xxn_lite_loop.engine.state import FoldedIssue, FoldedProblem, UnitAttempt, _extract_comment_human_body  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 
 
@@ -105,6 +105,29 @@ class TestBriefReplayFullBody(unittest.TestCase):
                     self.assertIn(problem.repro, body.split("4. 依据：")[1])
                 else:
                     self.assertNotIn("quick", body)
+
+    def test_fix_batch_only_narrows_to_a_shared_explicit_repo(self) -> None:
+        folded = FoldedIssue({"repo": REPO, "number": 1, "title": "跨仓修复"}, f"{REPO}#1", OWNER)
+        folded.intake = {"repos": [REPO, "o/lib"]}
+        folded.problems = {
+            "P1": FoldedProblem("P1", {}, "修", "待修", "s1"),
+            "P2": FoldedProblem("P2", {}, "修", "待修", "s1", repo="o/lib"),
+        }
+        for repo in ("", REPO, "o/lib"):
+            with self.subTest(repo=repo):
+                folded.problems["P1"].repo = repo
+                action = _open_unit_action(folded, {}, "3.修-B1", 1)
+                _, body, _ = render_brief_body(folded, "修复", "3.修-B1", 1, [])
+                self.assertEqual(action["problems"], ["P1", "P2"])
+                if repo == "o/lib":
+                    self.assertEqual((action["repo"], action["repos"]), ("o/lib", ["o/lib"]))
+                    self.assertIn("仓库：o/lib |", body)
+                    self.assertNotIn("--join", body)
+                else:
+                    self.assertEqual(action["repos"], [REPO, "o/lib"])
+                    self.assertNotIn("repo", action)
+                    self.assertIn(f"仓库：{REPO}、o/lib |", body)
+                    self.assertIn("--join", body)
 
     def test_retest_readiness_counts_effective_repairs_only(self) -> None:
         folded = FoldedIssue({"repo": REPO}, f"{REPO}#1", OWNER)

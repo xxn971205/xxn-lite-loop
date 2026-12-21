@@ -51,8 +51,13 @@ def _batch_problems_for_unit(folded: FoldedIssue, unit_id: str, problems_overrid
 
 
 def _batch_target_repo(folded: FoldedIssue, pids: list[str] | None) -> str | None:
-    repos = {p.repo for pid in pids or [] if (p := folded.problems.get(pid)) and p.repo}
-    return next(iter(repos)) if len(repos) == 1 else None
+    target = None
+    for pid in pids or []:
+        problem = folded.problems.get(pid)
+        if not problem or not problem.repo or (target and problem.repo != target):
+            return None
+        target = problem.repo
+    return target
 
 
 def _unit_task_and_done_when(
