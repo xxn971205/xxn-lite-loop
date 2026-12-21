@@ -100,6 +100,24 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     self.assertIn("路线串行依赖", hard)
                     self.assertIn("独立工作分支", hard)
 
+    def test_smoke_and_full_verification_are_separate_hard_requirements(self) -> None:
+        for name in ("fix.md", "verification.md"):
+            with self.subTest(method=name):
+                text = (METHODS_REPO_DIR / name).read_text(encoding="utf-8")
+                hard = text.partition("## 默认内环实践")[0]
+                self.assertRegex(hard, r"`3\.修`.*仅跑离线单测.*单场景小样本.*`smoke_repro`")
+                self.assertRegex(hard, r"阶段 4.*统一跑一次全套高成本基准")
+                self.assertRegex(
+                    hard,
+                    r"同一 `HEAD`.*上游基础设施或网络瞬时错误.*保留已通过分片.*仅补跑失败分片",
+                )
+
+    def test_scheduler_batches_actions_and_hands_off_at_round_end(self) -> None:
+        text = (METHODS_REPO_DIR / "scheduler.md").read_text(encoding="utf-8")
+        self.assertRegex(text, r"按序串联执行.*已知即时动作")
+        self.assertRegex(text, r"仅在轮末或动作失败需重判时.*复核一次全仓 `loop next --json`")
+        self.assertRegex(text, r"上下文逼近压缩阈值或跨需求波次.*轮末.*排干.*落账.*交接摘要.*换窗.*无状态续接")
+
     def test_independent_retro_first_step(self) -> None:
         from xxn_lite_loop.design_validate import check_no_host_call_table
 
