@@ -436,20 +436,76 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
             client.get_json.side_effect = [ForgeNotFoundError("no branch"), {"default_branch": "trunk"}]
             self.assertEqual(self._track_plan(ref, changed, version=2)["o/r"]["base_branch"], "src/b")
 
-    def test_te3_issued_brief_locks_start_without_anchor(self):
+    def _seed_delivery_brief(self, ref, repos):
         from xxn_lite_loop.forge import now_iso
         from xxn_lite_loop.schema import render_record_comment
 
-        ref = self._create_issue()
-        self.config["repos_config"] = {"o/r": {"tracks": {"a": {"base": "src/*", "default_base": "src/a"}}}}
-        self._track_plan(ref)
         brief = {
             "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
-            "refs": [], "title": "交付", "session": "阶段", "repos": ["o/r"], "done_when": ["验证通过"], "at": now_iso(),
+            "refs": [], "title": "交付", "session": "阶段", "repos": repos, "done_when": ["验证通过"], "at": now_iso(),
         }
         comment = self.forge.add_comment(ref, render_record_comment("Demo", brief, "交付"), author="alice")
         self.wl.append(ref, comment, brief)
+
+    def test_te3_issued_brief_locks_start_without_anchor(self):
+        ref = self._create_issue()
+        self.config["repos_config"] = {"o/r": {"tracks": {"a": {"base": "src/*", "default_base": "src/a"}}}}
+        self._track_plan(ref)
+        self._seed_delivery_brief(ref, ["o/r"])
         self._track_plan(ref, {"o/r": {"base_branch": "src/b"}}, version=2, error="已切基线或发出")
+
+    def test_te3_repo_case_aliases_share_one_binding_and_lock(self):
+        from xxn_lite_loop.baseline_integrity import BaselineAnchorStore
+        from xxn_lite_loop.engine import default_baseline_branch
+
+        ref = self._create_issue()
+        self.config["repos_config"] = {"O/R": {"tracks": {"dev": {"base": "src/*", "default_base": "src/a"}}}}
+        for bindings in ({"o/r": {}, "O/R": {}}, {"o/r ": {}}):
+            with self.subTest(bindings=bindings):
+                self._track_plan(ref, bindings, stage_repo="O/R", error="repo_tracks")
+        tracks = self._track_plan(ref, {"O/R": {"base_branch": "src/b"}}, stage_repo="O/R")
+        self.assertEqual(list(tracks), ["o/r"])
+        self.assertEqual(tracks["o/r"]["base_branch"], "src/b")
+        branch = default_baseline_branch(self.forge.get_issue(ref))
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            BaselineAnchorStore().record_anchor_immutable(ref, "O/R", branch, "1" * 40)
+        self._track_plan(ref, {"o/r": {"base_branch": "src/c"}}, version=2, error="已切基线")
+
+    def test_te3_reassigned_stage_keeps_history_when_repo_returns(self):
+        from xxn_lite_loop.forge import ForgeNotFoundError
+
+        ref = self._create_issue()
+        self.config["repos_config"] = {
+            "o/b": {"tracks": {"dev": {"base": "src/*", "default_base": "src/a"}}},
+            "o/c": {"tracks": {"dev": {"base": "work"}}},
+        }
+        original = self._track_plan(ref, stage_repo="o/b")
+        self._seed_delivery_brief(ref, ["o/r", "o/b"])
+        self._track_plan(ref, original, version=2, stage_repo="o/c", error="非参与仓")
+        with mock.patch.object(FakeForge, "_client", create=True) as client:
+            client.platform = "github"
+            client.get_json.return_value = {"commit": {"sha": "a" * 40}}
+            self._track_plan(ref, version=2, stage_repo="o/c", error="已切基线")
+            client.get_json.side_effect = [ForgeNotFoundError("no branch"), {"default_branch": "trunk"}]
+            self.assertEqual(list(self._track_plan(ref, version=2, stage_repo="o/c")), ["o/c"])
+        self._track_plan(ref, {"O/B": {"base_branch": "src/b"}}, version=3, stage_repo="O/B", error="已切基线")
+        self.assertEqual(self._track_plan(ref, version=3, stage_repo="o/b"), original)
+
+    def test_te3_unregistered_repo_does_not_use_default_adapter(self):
+        from xxn_lite_loop.forge import ForgeNotFoundError
+        from xxn_lite_loop.forge_factory import MultiRepoForge
+        from xxn_lite_loop.schema import ValidationError
+
+        default = mock.Mock()
+        default._client.platform = "github"
+        default._client.get_json.side_effect = [ForgeNotFoundError("no branch"), {"default_branch": "trunk"}]
+        router = MultiRepoForge(main_repo="o/r", default_adapter=default,
+                                repo_adapters={"o/r": default}, repo_targets={})
+        with self.assertRaises(ValidationError):
+            write_ops_mod._remote_baseline_exists(router, "o/b", "loop/demo")
+        default._client.get_json.assert_not_called()
+        self.assertFalse(write_ops_mod._remote_baseline_exists(router, "O/R", "loop/demo"))
+        self.assertEqual(default._client.get_json.call_args_list[0].args[0], "repos/o/r/branches/loop%2Fdemo")
 
     def test_three_stage_exit_codes_stage_a_guard_stage_b_retryable_stage_b_rc4_and_stage_c_nonfatal(self) -> None:
         issue_ref = self._create_issue("StageTest")

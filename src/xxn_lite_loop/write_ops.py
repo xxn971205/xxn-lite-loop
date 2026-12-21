@@ -495,11 +495,13 @@ def _fake_follow_owner(forge: FakeForge, config: Mapping[str, Any], ref: str) ->
 
 
 def _remote_baseline_exists(forge: Any, repo: str, branch: str) -> bool:
-    adapter = forge.adapter_for_repo(repo) if hasattr(forge, "adapter_for_repo") else forge
-    client = getattr(adapter, "_client", None)
-    if client is None:
-        raise ValidationError(f"无法核验 {repo} 远端基线 {branch}，拒绝修改 base_branch")
     try:
+        if hasattr(forge, "resolve_configured_repo"):
+            repo = forge.resolve_configured_repo(repo)
+        adapter = forge.adapter_for_repo(repo) if hasattr(forge, "adapter_for_repo") else forge
+        client = getattr(adapter, "_client", None)
+        if client is None:
+            raise ForgeError("当前平台不支持查询远端分支")
         validate_repo_slug(client.platform, repo)
         if client.platform == "gitlab":
             project = f"projects/{quote(repo, safe='')}"
@@ -522,11 +524,11 @@ def _check_plan_starts(
 ) -> None:
     if folded.plan is None:
         return
-    old = folded.plan.get("repo_tracks", {})
-    new = plan.get("repo_tracks", {})
+    previous = folded.previous_plan_bases()
+    current = plan.get("repo_tracks", {})
     changed = {
-        repo for repo in old.keys() | new.keys()
-        if old.get(repo, {}).get("base_branch") != new.get(repo, {}).get("base_branch")
+        repo for key, repo in folded.plan_repos(plan).items()
+        if previous.get(key) != current.get(repo, {}).get("base_branch")
     }
     if not changed:
         return
@@ -540,9 +542,10 @@ def _check_plan_starts(
             if att.brief:
                 locked.update(resolve_brief_repos(folded, att.brief))
                 locked.add(resolve_target_repo(folded, unit, att))
+    locked_keys = {repo.strip().casefold() for repo in locked}
     baseline = resolve_expected_base_branch(folded.issue)
     for repo in sorted(changed):
-        if repo in locked or _remote_baseline_exists(forge, repo, baseline):
+        if repo.casefold() in locked_keys or _remote_baseline_exists(forge, repo, baseline):
             raise ValidationError(f"plan.repo_tracks[{repo!r}] 已切基线或发出交付、修复简报，不能修改 base_branch")
 
 

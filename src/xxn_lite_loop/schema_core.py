@@ -565,10 +565,14 @@ def plan_tracks_error(bindings: Any, *, snapshot: bool = False) -> str | None:
     if not isinstance(bindings, dict):
         return "plan.repo_tracks 必须为按参与仓绑定的对象"
     fields = {"track", "base_branch", "test_branch", "release_branch"}
+    seen: set[str] = set()
     for repo, binding in bindings.items():
         path = f"plan.repo_tracks[{repo!r}]"
         if not isinstance(repo, str) or not repo.strip() or not isinstance(binding, dict):
             return f"{path} 必须使用非空仓库名和轨道绑定对象"
+        if repo != repo.strip() or repo.casefold() in seen:
+            return f"{path} 仓库名不能含首尾空白或忽略大小写后重复"
+        seen.add(repo.casefold())
         if unknown := binding.keys() - fields:
             return f"{path} 包含未知字段 {unknown}"
         if snapshot and binding.keys() != fields:
