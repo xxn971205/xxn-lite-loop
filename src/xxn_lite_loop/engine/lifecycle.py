@@ -280,14 +280,35 @@ def pending_conflict_repair(folded: FoldedIssue) -> bool:
     pending = {p.pid for p in folded.pending_problems()}
     if not pending:
         return False
-    cutoff = folded.cutoff_for("4")
-    return any(
-        folded.asks.get(key, {}).get("topic") == "主干合并冲突"
-        and folded.confirms_by_ask.get(key, {}).get("choice") == "转入3.修解冲突"
-        for index, rec in enumerate(folded.records)
-        if index > cutoff and rec["kind"] == "problem" and rec["pid"] in pending
-        for key in rec.get("refs") or []
-    )
+    conflicts: dict[str, tuple[int, int]] = {}
+    for rec in folded.records[folded.cutoff_for("4") + 1:]:
+        if rec["kind"] != "problem" or rec["pid"] not in pending:
+            continue
+        pid = rec["pid"]
+        if rec["by"] == "阶段":
+            conflicts.pop(pid, None)
+        elif any(
+            folded.asks.get(key, {}).get("topic") == "主干合并冲突"
+            and folded.confirms_by_ask.get(key, {}).get("choice") == "转入3.修解冲突"
+            for key in rec.get("refs") or []
+        ):
+            conflicts[pid] = folded.record_order(rec["key"])
+
+    for uid in folded.unit_attempts:
+        if not conflicts:
+            break
+        if not is_fix_batch_unit(uid):
+            continue
+        fix = folded.effective_latest_attempt(uid)
+        if not fix or not fix.receipt:
+            continue
+        done = _attempt_done_order(folded, uid, fix)
+        if done is None:
+            continue
+        for pid, result in (fix.receipt.get("fixes") or {}).items():
+            if result == "修好" and pid in conflicts and done > conflicts[pid]:
+                del conflicts[pid]
+    return bool(conflicts)
 
 
 def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:

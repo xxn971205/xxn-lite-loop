@@ -498,8 +498,11 @@ def cmd_record(
         # idempotency FIRST (zero writes on replay!), then atomically validate & split before confirm!
         bundled_problems: list[tuple[dict[str, Any], str]] = []
         confirm_had_problems = False
-        repair = meta.get("choice") == "转入3.修解冲突" and any(
-            str(r).startswith("ask:主干合并冲突:") for r in meta.get("refs") or []
+        refs = meta.get("refs", [])
+        if args.kind == "confirm" and (not isinstance(refs, list) or not all(isinstance(r, str) for r in refs)):
+            raise ValidationError("confirm.refs 必须为字符串列表")
+        repair = args.kind == "confirm" and meta.get("choice") == "转入3.修解冲突" and any(
+            r.startswith("ask:主干合并冲突:") for r in refs
         )
         if caller_role == "搭档" and args.kind == "confirm" and ("problems" in meta or repair):
             confirm_had_problems = True
@@ -580,8 +583,9 @@ def cmd_record(
                         "state": "待修",
                         "baseline": baseline_v,
                     }
-                    if repair:
-                        p_fields["repo"] = item["repo"]
+                    for field in ("smoke_repro", "repo"):
+                        if field in item:
+                            p_fields[field] = item[field]
                     repro_v = item.get("repro")
                     if repro_v is not None:
                         p_fields["repro"] = str(repro_v)

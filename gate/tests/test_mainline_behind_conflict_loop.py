@@ -689,6 +689,20 @@ class TestConflictRepair(unittest.TestCase):
         self.assertEqual(action["problems"], ["P1"])
         h.check_final()
 
+    def test_te2_partner_reuses_fixed_pid_before_retest(self):
+        h = self.prepare()
+        self.stage("4")
+        self.stage("5", stuck=True)
+        fix = self.confirm_repair(REPO, "5", "4")
+        pid, = fix["problems"]
+        self.land_fix(REPO, fix)
+        h.record("problem", self.ref,
+                 f"---\npid: {pid}\ntriage: 修\nstate: 待修\nbaseline: s2\nrepro: 新验收问题\n---\n补充",
+                 cwd_role=ROLE_PARTNER)
+        action = self.one("开会话")
+        self.assertEqual((action["unit"], action["attempt"]), ("4", 2))
+        h.check_final()
+
     def test_te2_retest_reopens_conflict_pid(self):
         for waiting in (True, False):
             with self.subTest(waiting=waiting):
