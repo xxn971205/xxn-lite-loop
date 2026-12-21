@@ -253,6 +253,9 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
         link = outside / "link"
         link.symlink_to(child)
         target = link / ".."
+        indirect = outside / "indirect"
+        indirect.symlink_to("link/..")
+        self.assertTrue(indirect.samefile(stage))
         self.assertTrue(target.samefile(stage))
         self.assertFalse(target.samefile(outside))
 
@@ -262,14 +265,15 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
         slow.write_text("#!/bin/sh\nexec /bin/sleep 10\n", encoding="utf-8")
         slow.chmod(0o700)
         for key in ("workdir", "working_directory"):
-            for command, binary, expected in (
-                ("gh pr merge 1", spy, 2),
-                ("git status", spy, 0),
-                ("git status", self.root / "missing-loop", 2),
-                ("git status", slow, 2),
+            for path, command, binary, expected in (
+                (target, "gh pr merge 1", spy, 2),
+                (target, "git status", spy, 0),
+                (target, "git status", self.root / "missing-loop", 2),
+                (target, "git status", slow, 2),
+                (indirect, "git status", self.root / "missing-loop", 2),
             ):
-                with self.subTest(key=key, command=command, binary=binary):
-                    raw = json.dumps({"cwd": str(outside), "tool_input": {key: str(target), "command": command}}).encode()
+                with self.subTest(key=key, path=path, command=command, binary=binary):
+                    raw = json.dumps({"cwd": str(outside), "tool_input": {key: str(path), "command": command}}).encode()
                     env = base_env(self.dirs["loop_home"], loop_bin=str(binary))
                     if binary == slow:
                         env["XXN_LOOP_GUARD_TIMEOUT_SECONDS"] = "0.5"
