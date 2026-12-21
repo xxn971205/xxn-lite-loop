@@ -636,6 +636,25 @@ class TestConflictRepair(unittest.TestCase):
                     self.stage("5", 2)
                     self.finish()
 
+    def test_te2_repair_survives_updated_problem(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        md = _confirm_md(choice="转入3.修解冲突", problems=[{"pid": "P1"}])
+        h.record("confirm", self.ref, md, refs=[ask], cwd_role=ROLE_PARTNER)
+        problem, = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).pending_problems()
+        h.record("problem", self.ref,
+                 f"---\npid: P1\ntriage: 修\nstate: 待修\nbaseline: {problem.baseline}\nrepro: 补充复现步骤\n---\n补充",
+                 cwd_role=ROLE_PARTNER)
+        self.change_route(redo=["5"])
+        action = self.one("开会话")
+        self.assertEqual(action["unit"], "3.修-B1")
+        self.assertEqual(action["problems"], ["P1"])
+        self.land_fix(REPO, h.execute_action(action))
+        self.stage("4")
+        self.stage("5", 2)
+        self.finish()
+
     def test_te2_replan_close_survives_clean_probe(self):
         for source in ("4", "5"):
             with self.subTest(source=source):
