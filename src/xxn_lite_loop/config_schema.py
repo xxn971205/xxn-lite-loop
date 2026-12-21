@@ -21,6 +21,7 @@ from .paths import (
     _is_windows_reserved_name,
     is_windows_style_path,
 )
+from .track_rules import parse_repo_tracks
 from .schema import (
     VALID_CONFIRM_NODES,
     VALID_CONFIRM_SWITCH_VALUES,
@@ -570,6 +571,7 @@ def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
         if key in seen:
             raise ValidationError(f"repos_config 中仓库名重复（忽略大小写）：{repo}")
         seen.add(key)
+        parse_repo_tracks(entry, repo=repo)
         owner = entry.get("owner")
         if owner is not None and (not isinstance(owner, str) or not owner.strip()):
             raise ValidationError(f"repos_config.{repo}.owner 必须是非空字符串")
