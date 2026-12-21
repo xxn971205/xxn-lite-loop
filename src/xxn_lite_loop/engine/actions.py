@@ -50,6 +50,16 @@ def _batch_problems_for_unit(folded: FoldedIssue, unit_id: str, problems_overrid
     ]
 
 
+def _batch_target_repo(folded: FoldedIssue, pids: list[str] | None) -> str | None:
+    target = None
+    for pid in pids or []:
+        problem = folded.problems.get(pid)
+        if not problem or not problem.repo or (target and problem.repo != target):
+            return None
+        target = problem.repo
+    return target
+
+
 def _unit_task_and_done_when(
     folded: FoldedIssue,
     unit_id: str,
@@ -71,7 +81,10 @@ def _unit_task_and_done_when(
         parts = []
         for pid in pids:
             prob = folded.problems.get(pid)
-            repro_note = f"（复现：{prob.repro}）" if (prob and prob.repro) else ""
+            if prob and prob.smoke_repro:
+                repro_note = f"（仅跑最小冒烟：{prob.smoke_repro}）"
+            else:
+                repro_note = f"（复现：{prob.repro}）" if prob and prob.repro else ""
             parts.append(f"{pid}{repro_note}")
         list_str = "、".join(parts) if parts else "本批待修问题"
         return (
@@ -198,6 +211,9 @@ def _open_unit_action(
         act["baseline_branch"] = _expected_issue_base_branch(folded.issue)
     if batch_problems is not None:
         act["problems"] = list(batch_problems)
+        if target_repo := _batch_target_repo(folded, batch_problems):
+            act["repo"] = target_repo
+            act["repos"] = [target_repo]
     return act
 
 
@@ -214,6 +230,7 @@ def _ask_action(
     pr: str | None = None,
     head: str | None = None,
     targets: dict[str, dict[str, str]] | None = None,
+    repo: str | None = None,
 ) -> dict[str, Any]:
     ref = folded.ref
     fq_ask = format_fq_key(ref, ask_key)
@@ -236,6 +253,8 @@ def _ask_action(
         "record": f"loop record ask --action {action_key}",
         "then": f"记待您确认（{topic}）后敲搭档：{_format_bell_text(folded.issue['title'], unit_id, f'待您确认（{topic}）')}",
     }
+    if repo is not None:
+        act["repo"] = repo
     if pr is not None:
         act["pr"] = pr
     if head is not None:
@@ -579,6 +598,24 @@ def _open_action_readiness(folded: FoldedIssue, act: dict[str, Any]) -> tuple[in
         if prev_att.receipt:
             _add_key(prev_att.receipt["key"])
 
+    def _add_completion(uid: str, att: UnitAttempt) -> None:
+        if att.stopped:
+            _add_key(att.stopped["key"])
+        for ask_key in att.asks:
+            if conf := folded.confirms_by_ask.get(ask_key):
+                _add_key(conf["key"])
+        for conf in (*att.auto_confirms.values(), *att.merge_auto_confirms.values()):
+            _add_key(conf["key"])
+        merged = folded.merged_prs.get(f"{uid}#{att.attempt}")
+        if merged and merged.get("after_comment_id") is not None:
+            extra_cids.append(int(merged["after_comment_id"]))
+
+    if unit_id in {"4", "5"}:
+        for uid in folded.unit_attempts:
+            if is_fix_batch_unit(uid):
+                for att in folded.effective_attempts(uid):
+                    _add_completion(uid, att)
+
     # Entry confirms & auto-confirms for this stage, plus previous stage completion/stopped/merged_prs
     if is_stage_unit(unit_id):
         p_ver = folded.entry_redo_version(unit_id)
@@ -602,22 +639,9 @@ def _open_action_readiness(folded: FoldedIssue, act: dict[str, Any]) -> tuple[in
             if prev_st_id:
                 p_att = folded.effective_latest_attempt(prev_st_id)
                 if p_att:
-                    if p_att.stopped:
-                        _add_key(p_att.stopped["key"])
+                    _add_completion(prev_st_id, p_att)
                     if p_att.receipt:
                         _add_key(p_att.receipt["key"])
-                    for ak in p_att.asks:
-                        conf = folded.confirms_by_ask.get(ak)
-                        if conf:
-                            _add_key(conf["key"])
-                    for ac in p_att.auto_confirms.values():
-                        _add_key(ac["key"])
-                    for mac in p_att.merge_auto_confirms.values():
-                        _add_key(mac["key"])
-                    ua_k = f"{prev_st_id}#{p_att.attempt}"
-                    mp = folded.merged_prs.get(ua_k)
-                    if mp and mp.get("after_comment_id") is not None:
-                        extra_cids.append(int(mp["after_comment_id"]))
 
     if folded.design_confirmed_at_idx >= 0 and folded.design_confirmed_at_idx < len(folded.records):
         _add_key(folded.records[folded.design_confirmed_at_idx]["key"])

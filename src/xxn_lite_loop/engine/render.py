@@ -33,7 +33,7 @@ from .lifecycle import (
     current_stage_obj,
     issue_lifecycle,
 )
-from .actions import _batch_problems_for_unit, _format_bell_text, _unit_task_and_done_when
+from .actions import _batch_problems_for_unit, _batch_target_repo, _format_bell_text, _unit_task_and_done_when
 
 def compute_labels(folded: FoldedIssue) -> list[str]:
     """Compute synchronized labels per 5.1 Labels table, preserving non-loop business labels."""
@@ -64,7 +64,11 @@ def compute_labels(folded: FoldedIssue) -> list[str]:
     if st_obj is not None:
         labels.add(f"loop:{stage_to_label(st_obj['id'])}")
         att = folded.effective_latest_attempt(st_obj["id"])
-        if att and att.receipt and not att.late_delivery and att.receipt["status"] == "卡住" and _latest_ruling_for_parent(folded, st_obj["id"], att.attempt) is None:
+        if (
+            att and att.receipt and not att.late_delivery and att.receipt["status"] == "卡住"
+            and not (st_obj["id"] == "5" and att.receipt.get("mainline_conflict") is True)
+            and _latest_ruling_for_parent(folded, st_obj["id"], att.attempt) is None
+        ):
             labels.add("loop:卡住")
 
     return sorted(labels)
@@ -336,9 +340,10 @@ def render_brief_body(
     """Render 5.3 brief with R5-S1, R5-P1, R5-P3, R5-R5, R5-R8 rules. Returns (title, body, done_when_list)."""
     issue_title = folded.issue["title"]
     issue_ref = folded.ref
-    brief_repos = resolve_brief_repos(folded)
-    repos_str = "、".join(brief_repos)
     batch_problems = _batch_problems_for_unit(folded, unit_id, problems) if is_fix_batch_unit(unit_id) else None
+    target_repo = _batch_target_repo(folded, batch_problems)
+    brief_repos = [target_repo] if target_repo else resolve_brief_repos(folded)
+    repos_str = "、".join(brief_repos)
     task, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems)
     brief_key = f"brief:{unit_id}#{attempt}"
     fq_brief_key = format_fq_key(issue_ref, brief_key)
@@ -440,18 +445,28 @@ def render_brief_body(
                     "\n  测试期望（TE，当前路线不含阶段 4，done_when 须逐条对应以下 TE 实测并附真实证据）：\n"
                     f"{te_block}"
                 )
-    if is_fix_batch_unit(unit_id) and batch_problems:
+    ref_notes: list[str] = []
+    deferred: dict[str, str] = {}
+    if batch_problems:
         prob_lines: list[str] = []
         for pid in batch_problems:
             prob = folded.problems.get(pid)
-            if prob is not None:
-                repro_part = f"，repro={prob.repro}" if prob.repro else ""
-                prob_lines.append(f"  - {pid}（baseline={prob.baseline}{repro_part}）")
-            else:
+            if prob is None:
                 prob_lines.append(f"  - {pid}")
+                continue
+            if prob.smoke_repro:
+                repro_part = f"，smoke_repro={prob.smoke_repro}"
+                if prob.repro:
+                    deferred[pid] = prob.repro
+            else:
+                repro_part = f"，repro={prob.repro}" if prob.repro else ""
+            prob_lines.append(f"  - {pid}（baseline={prob.baseline}{repro_part}）")
         dw_lines += "\n  冻结待修问题清单：\n" + "\n".join(prob_lines)
 
-    ref_notes: list[str] = []
+    if deferred:
+        retest = folded.max_attempt_num("4") + 1
+        full_repros = "、".join(f"{pid} repro={cmd}" for pid, cmd in deferred.items())
+        ref_notes.append(f"全量复现留给阶段 4#{retest} 复测：{full_repros}")
     for rk in refs:
         rec = folded.by_key.get(rk)
         if not rec:
@@ -464,7 +479,7 @@ def render_brief_body(
             ref_notes.append(f"裁决（{rk}）：outcome={rec.get('outcome')} instructions={rec.get('instructions')}")
         elif rec["kind"] == "patrol":
             ref_notes.append(f"巡检（{rk}）：finding={rec.get('finding')} evidence={rec.get('evidence')}")
-        elif rec["kind"] == "problem":
+        elif rec["kind"] == "problem" and rec["pid"] not in deferred:
             ref_notes.append(f"问题（{rk}）：pid={rec.get('pid')} repro={rec.get('repro', '')}")
         elif rec["kind"] == "design":
             ref_notes.append(

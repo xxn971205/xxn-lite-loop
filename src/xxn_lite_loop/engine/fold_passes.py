@@ -222,6 +222,9 @@ def _replay_pass4b_problems(
                 streak = 0
                 streak_rec = None
             repro = rec.get("repro") or (prev.repro if prev else "")
+            smoke_repro = rec.get("smoke_repro", "")
+            if prev and "smoke_repro" not in rec and rec["by"] == "搭档" and not rec.get("repro"):
+                smoke_repro = prev.smoke_repro
             folded.problems[pid] = FoldedProblem(
                 pid=pid,
                 latest_record=rec,
@@ -229,6 +232,8 @@ def _replay_pass4b_problems(
                 state=rec["state"],
                 baseline=rec["baseline"],
                 repro=repro,
+                smoke_repro=smoke_repro if smoke_repro.strip() else "",
+                repo=rec.get("repo") or (prev.repo if prev else ""),
                 last_marked_todo_idx=marked_todo_idx,
                 last_marked_todo_order=marked_todo_order,
                 last_triage_change_idx=triage_change_idx,
