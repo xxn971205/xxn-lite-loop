@@ -673,6 +673,22 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5", 2)
         self.finish()
 
+    def test_te2_partial_conflict_fix_keeps_unresolved_problem_first(self):
+        h = self.prepare("5")
+        self.stage("5", stuck=True)
+        ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
+        md = _confirm_md(choice="转入3.修解冲突", problems=[{"pid": "P1"}, {"pid": "P2"}])
+        h.record("confirm", self.ref, md, refs=[ask], cwd_role=ROLE_PARTNER)
+        self.change_route()
+        fix = h.execute_action(self.one("开会话"))
+        md = _receipt_fix_md({"P1": "没修好", "P2": "修好"})
+        h.submit_receipt(fix["fq_key"], md, workdir=fix["workdir"])
+        h.drain_merge_auto_confirm(self.ref, "3.修-B1")
+        action = self.one("开会话")
+        self.assertEqual(action["unit"], "3.修-B2")
+        self.assertEqual(action["problems"], ["P1"])
+        h.check_final()
+
     def test_te2_retest_reopens_conflict_pid(self):
         for waiting in (True, False):
             with self.subTest(waiting=waiting):
