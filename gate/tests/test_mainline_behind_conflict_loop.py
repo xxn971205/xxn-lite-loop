@@ -764,6 +764,33 @@ class TestConflictRepair(unittest.TestCase):
                 self.stage("5", 2)
                 self.finish()
 
+    def test_te2_running_repair_route_change(self):
+        for multi, tail, added, stop in (
+            (False, ("4", "5"), (), False),
+            (False, ("5",), (), False),
+            (False, ("4", "5"), ("3.3",), True),
+            (True, ("4", "5"), (), True),
+        ):
+            with self.subTest(multi=multi, tail=tail, added=added):
+                h = self.prepare("5", multi=multi)
+                self.stage("5", stuck=True)
+                self.repair_action(REPO, "5", "5")
+                self.change_route(2, ("3.2", *tail), redo=["3.1"] if multi else [])
+                brief = h.execute_action(self.one("开会话"))
+                self.assertEqual(brief["key"], "brief:3.修-B1#1")
+                self.change_route(3, ("3.2", *added, *tail), redo=[] if added else ["3.2"])
+
+                with self.subTest(entry="next"):
+                    actions = h.next(self.ref)["actions"]
+                    self.assertEqual([a["type"] for a in actions], ["结束会话"] if stop else [])
+                with self.subTest(entry="receipt"):
+                    md = _receipt_fix_md({pid: "修好" for pid in brief["problems"]})
+                    workdir = brief["workdir"][REPO] if multi else brief["workdir"]
+                    h.submit_receipt(brief["fq_key"], md, workdir=workdir, auto_stop=False)
+                    receipt = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).by_key["receipt:3.修-B1#1"]
+                    self.assertEqual(receipt.get("late", False), stop)
+                    h.check_final()
+
     def test_te2_replan_adds_four(self):
         for conflict, unrelated_first in ((False, False), (True, False), (False, True)):
             with self.subTest(conflict=conflict, unrelated_first=unrelated_first):
