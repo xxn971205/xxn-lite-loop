@@ -89,7 +89,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-离线安装脚本同样支持 `--dry-run` / `-DryRun`、`--target` / `-Target`、`--with-helper-skills` / `-WithHelperSkills` 与 `--wheel` / `-Wheel`；从旧版 v2 升级时会自动清理目标技能目录中的旧版 `references/`、`scripts/`、`hooks/` 副本，并检测本机是否残留旧版 `guard-command.mjs` Hook 引用以给出迁移提示。
+离线安装脚本同样支持 `--dry-run` / `-DryRun`、`--target` / `-Target`、`--with-helper-skills` / `-WithHelperSkills` 与 `--wheel` / `-Wheel`；从旧版 v2 升级时会自动清理目标技能目录中的旧版 `references/`、`scripts/`、`hooks/` 副本，并检测本机是否残留旧版守门 Hook 引用以给出迁移提示。
 
 ## 零个人配置冷启动与接入
 

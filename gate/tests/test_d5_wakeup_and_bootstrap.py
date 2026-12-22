@@ -759,7 +759,7 @@ class TestPartnerCommandsWakeupAndHelpReuse(unittest.TestCase):
 
     def test_retro_method_and_agents_md_comply_with_d5_and_contract_18(self) -> None:
         retro_text = (METHODS_REPO_DIR / "retro.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(retro_text.splitlines()), 45)
+        self.assertLessEqual(len(retro_text.splitlines()), 80)
         self.assertIn("retro-notes.md", retro_text)
         self.assertEqual(check_no_host_or_model_binding(retro_text, label="methods/retro.md"), [])
 

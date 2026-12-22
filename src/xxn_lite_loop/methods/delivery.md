@@ -7,10 +7,15 @@
 - 非作者独立验证在途时，主会话禁止在同一共享工作树并发重跑构建或测试门禁。
 - 主会话已提供精确同一 `HEAD` 的全量本地基础门禁真实通过输出且代码未变时，非作者聚焦改动域定向探针和真实入口黑盒验证，不重复整套重型测试。单独报告既有基线抖动与新增缺陷。
 - 非作者独立实证只拦失败门禁、真实缺陷与错文档，严守当前生效路线的评审轮次上限；第 2 轮仅复核缺陷修复与回归；沿用原分支续改时先逐条回应既有验证或审查意见再推新提交。
-- **审稿 3 要素与限域锁**：`reviews` 中凡 `blocking > 0` 须附等长 `blocking_items`（每项绑定合法 `anchor/trigger_surface/scope_origin`，本地自毁、合成极限常量与风格偏好禁入阻断项）；`round >= 2` 及沿用原分支返工（`attempt >= 2` 且非改设计/`reset=true`/`plan.redo`/未核实停机新血统）仅允许 `r1_unfixed`、`r1_fix_regression` 或 `normal_entry_contract_miss`，机械拒收 `r1_initial` 发散挑刺。
-- **R1 作者显式申诉通道**：路线未在首轮触限（`review_limit >= 2` 或未设上限）时，若 `round == 1` 遭遇违背设计或「明确不防」的阻塞项，可在完成推送与 `loop pr create` 锁定候选 PR 后，附可复现反证交 `status: 卡住`（`reason: 争议`）直通完整权限独立裁决；裁定 `放行` 后可直接进入 `合并进基线` 无需重开 `#2`。
+- **审稿 3 要素与限域锁**：`reviews` 中凡 `blocking > 0` 须附等长 `blocking_items`（每项绑定合法 `anchor/trigger_surface/scope_origin`）。
+  本地自毁、合成极限常量与风格偏好禁入阻断项。
+  `round >= 2` 及沿用原分支返工（`attempt >= 2` 且非改设计/`reset=true`/`plan.redo`/未核实停机新血统）
+  仅允许 `r1_unfixed`、`r1_fix_regression` 或 `normal_entry_contract_miss`，机械拒收 `r1_initial` 发散挑刺。
+- **R1 作者显式申诉通道**：路线未在首轮触限（`review_limit >= 2` 或未设上限）时，若 `round == 1` 遭遇违背设计或「明确不防」的阻塞项，可在完成推送与 `loop pr create` 锁定候选 PR 后，
+  附可复现反证交 `status: 卡住`（`reason: 争议`）直通完整权限独立裁决；裁定 `放行` 后可直接进入 `合并进基线` 无需重开 `#2`。
 - 子代理隔离边界：严禁子代理修改工作仓或远端 Git、严禁调用平台或台账写命令；仅允许在系统临时目录（如 `tempfile.TemporaryDirectory`）创建一次性 `git init` 隔离夹具并在退出前清理。
-- 需求基线从本仓轨道的 `base_branch` 切出，未配置轨道时从平台默认分支切出。遇到合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边业务意图与存量行为不回归；需要联调时请调度或搭档用 `loop merge --to-test` 将需求基线单向合入共享集成测试分支 `test_branch`。严禁反向合入 `loop/<单号>` 需求基线或 `loopwork/*` 工作分支以防未上线变更污染主干，遇集成冲突须留痕通知关联需求方复测。
+- 需求基线从本仓轨道的 `base_branch` 切出，未配置轨道时从平台默认分支切出。遇到合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边业务意图与存量行为不回归；
+  需要联调时请调度或搭档用 `loop merge --to-test` 将需求基线单向合入共享集成测试分支 `test_branch`。严禁反向合入 `loop/<单号>` 需求基线或 `loopwork/*` 工作分支以防未上线变更污染主干，遇集成冲突须留痕通知关联需求方复测。
 - 路线不含阶段 4 时，须对照简报附带的测试期望（TE）逐条真跑实证并保留真实输出；推分支、建/复用 PR 且完成本地快检与非作者独立实证后即可交回，勿在交付会话内同步等待远端 PR CI。
 
 ## 默认内环实践（零配置开箱基线）

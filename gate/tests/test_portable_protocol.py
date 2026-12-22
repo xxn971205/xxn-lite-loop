@@ -43,13 +43,15 @@ def private_terms(path, text):
 
 
 def idle_policy(text):
+    blocks = re.split(r"\n(?:[ \t]*\n|(?=[ \t]*(?:[-*+] |\d+\. |#)))", text)
+    text = "\n".join("".join(line.strip() for line in block.splitlines()) for block in blocks)
     if re.search(r"(?:空闲|无变化|无待办|退场|idle=true)[^。\n]*(?:一律|无论如何|必须|始终)[^。\n]*(?:汇总|汇报)", text):
         return False
-    lines = [line for line in text.splitlines() if "idle=true" in line]
-    return bool(lines) and all(re.search(
+    policies = [block for block in text.splitlines() if "idle=true" in block]
+    return bool(policies) and all(block.count("idle=true") == 1 and re.search(
         r"全仓.*loop next --json.*idle=true.*复查一次.*在途会话.*0 条状态变更.*且待用户确认"
-        r".*(?:无变化|没有变化).*则静默退场.*(?:否则|其余情况).*搭档.*单次结构化业务汇总", line
-    ) for line in lines)
+        r".*(?:无变化|没有变化).*则静默退场.*(?:否则|其余情况).*搭档.*单次结构化业务汇总", block
+    ) for block in policies)
 
 
 def partner_only(text):
@@ -90,9 +92,13 @@ class PortableProtocol(unittest.TestCase):
             ("skill", (ROOT / "SKILL.md").read_text(encoding="utf-8")),
         ):
             self.assertTrue(idle_policy(text), name)
+            self.assertTrue(idle_policy(text.replace("则静默退场", "\n则静默退场")), name)
+            self.assertFalse(idle_policy(text.replace("则静默退场", "\n\n则静默退场")), name)
             self.assertFalse(idle_policy(text.replace("则静默退场", "则必须汇报后退场")), name)
             self.assertFalse(idle_policy(text + "\n当 idle=true 时一律汇报。"), name)
+            self.assertFalse(idle_policy(text + "\n当 idle=true 时跳过复查。"), name)
             self.assertFalse(idle_policy(text + "\n空闲退场必须发送汇总。"), name)
+            self.assertFalse(idle_policy(text + "\n空闲退场必须\n  发送汇总。"), name)
 
     def test_only_partner_can_reask(self):
         for name in ("methods/release.md", "commands_merge_mainline.py"):
