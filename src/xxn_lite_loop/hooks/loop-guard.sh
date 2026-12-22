@@ -40,7 +40,7 @@ sys_bin() {
 
 sys_bin cat; _CAT_BIN=$_sb; sys_bin rm; _RM_BIN=$_sb; sys_bin mktemp; _MKTEMP_BIN=$_sb
 sys_bin sleep; _SLEEP_BIN=$_sb; sys_bin dd; _DD_BIN=$_sb; sys_bin pgrep; _PGREP_BIN=$_sb
-sys_bin ps; _PS_BIN=$_sb; sys_bin tr; _TR_BIN=$_sb; sys_bin wc; _WC_BIN=$_sb
+sys_bin ps; _PS_BIN=$_sb; sys_bin tr; _TR_BIN=$_sb; sys_bin wc; _WC_BIN=$_sb; sys_bin awk; _AWK_BIN=$_sb
 
 emit_allow() {
     case "$1" in
@@ -234,8 +234,7 @@ read_stdin_bounded() {
             "$_DD_BIN" bs=$((65537 - _n)) count=1 >>"$_in_file" 2>/dev/null || exit 1
             "$_WC_BIN" -c < "$_in_file" >"$_tmp_dir/size" || exit 1
             read -r _size <"$_tmp_dir/size" || exit 1
-            [ "$_size" -gt "$_n" ] || break
-            _n=$_size
+            [ "$_size" -gt "$_n" ] || break; _n=$_size
         done
     ) <&3 &
     _rp=$!; exec 3<&-; _rwp=""
@@ -259,11 +258,12 @@ read_stdin_bounded() {
     if [ "$_STDIN_TO" -eq 1 ]; then _sz=$("$_WC_BIN" -c < "$_in_file") || emit_fail_closed "$REQ_PROTO" "stdin size failed"
     else read -r _sz <"$_tmp_dir/size" || emit_fail_closed "$REQ_PROTO" "stdin size failed"; fi
     [ "$_sz" -gt 65536 ] && _STDIN_OVER=1
-    # Count before shortening quoted non-path fields. The final dot preserves trailing newlines.
-    sys_bin awk
-    _view=$( (LC_ALL=C "$_TR_BIN" -d '\000' <"$_in_file" && printf .) | LC_ALL=C "$_sb" -F '"' '
-        {OFS=FS; n+=length($0)+1; for (i=2; i<NF; i+=2)
-            if (length($i)>512 && $(i-1) ~ /:[[:space:]]*$/ && $i !~ /^\/|[\\}]|session_root/) $i="#"
+    _view=$( (LC_ALL=C "$_TR_BIN" -d '\000' <"$_in_file" && printf .) | LC_ALL=C "$_AWK_BIN" -F '"' '
+        {OFS=FS; n+=length($0)+1
+         if (length($0)>512 && $0 !~ /session_root|\\u|\\"(cwd|Cwd|workdir|working_directory|workspacePaths)\\"/)
+             gsub(/"(CommandLine|commandLine|command_line|command|cmd)"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"/, index($0,"\"CommandLine\"") ? "\"CommandLine\":\"\"" : "\"command\":\"\"")
+         for (i=2; i<NF; i+=2)
+             if (length($i)>512 && $(i-1) ~ /:[[:space:]]*$/ && $i !~ /^\/|[\\}]|session_root/) $i="#"
          print}
         END {print n-2}') || emit_fail_closed "$REQ_PROTO" "scope scan failed"
     [ "${_view##*"$LF"}" -eq "$_sz" ] || _STDIN_NUL=1

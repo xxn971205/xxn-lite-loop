@@ -432,6 +432,9 @@ class TestPosixHookEndToEnd(unittest.TestCase):
             ("workspace_paths_escaped", json.dumps({"workspacePaths": [f"{outside}\\sub", str(outside)], "command": "git status"}).encode("utf-8")),
             ("workspace_paths_non_array", json.dumps({"workspacePaths": str(outside), "command": "git status"}).encode("utf-8")),
             ("workspace_paths_truncated", f'{{"workspacePaths":["{outside}"'.encode("utf-8")),
+            ("multiline_managed", json.dumps({"command": 'printf "a"\n{}' * 2500,
+                                               "cwd": str(wt["claimed_wt"])}).encode()),
+            ("multiline_embedded_scope", json.dumps({"command": "a" * 5000 + '\n{"cwd":"/tmp"}'}).encode()),
             ("nul_byte", b'{"cwd":"' + str(outside).encode("utf-8") + b'","command":"git\x00status"}'),
         ]
         for label, payload in cases:

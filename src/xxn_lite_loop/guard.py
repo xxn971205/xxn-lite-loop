@@ -800,21 +800,26 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
             if exe == "command" and re.fullmatch(r"-[pvV]*[vV][pvV]*", arg):
                 return True, "放行", ""
             if exe == "env":
-                if arg in {"-i", "-", "--ignore-environment", "--unset=GIT_DIR", "-uGIT_DIR"}:
-                    env_git_dir = None
-                elif arg in {"-u", "--unset", "-C", "--chdir", "-P"} and i < len(tokens):
-                    if arg in {"-C", "--chdir"}:
-                        cwd = _join_dir(cwd, tokens[i], physical=True)
-                    elif arg != "-P" and tokens[i] == "GIT_DIR":
+                if arg.startswith("--"):
+                    option, sep, value = arg.partition("=")
+                    attached = bool(sep)
+                else:
+                    prefix = re.match(r"-[i0v]*", arg).group()
+                    if arg == "-" or "i" in prefix:
                         env_git_dir = None
-                    i += 1
-                elif arg.startswith("--chdir="):
-                    cwd = _join_dir(cwd, arg.partition("=")[2], physical=True)
-                elif arg.startswith("-C") and len(arg) > 2:
-                    cwd = _join_dir(cwd, arg[2:], physical=True)
-                elif arg.startswith(("-S", "--split-string")):
+                    rest = arg[len(prefix):]
+                    option, value = "-" + rest[:1], rest[1:]
+                    attached = bool(value)
+                if option in {"-S", "--split-string"}:
                     return False, "无法静态检查 env 拆分命令", "请直接传入命令与参数"
-            elif exe == "exec" and arg == "-a":
+                if option in {"-u", "--unset", "-C", "--chdir", "-P", "-a", "--argv0"} and not attached and i < len(tokens):
+                    value = tokens[i]
+                    i += 1
+                if option in {"-C", "--chdir"}:
+                    cwd = _join_dir(cwd, value, physical=True)
+                elif option == "--ignore-environment" or (option in {"-u", "--unset"} and value == "GIT_DIR"):
+                    env_git_dir = None
+            elif exe == "exec" and re.fullmatch(r"-[cl]*a", arg):
                 i += 1
         return _evaluate_tokens(tokens[i:], dataclasses.replace(
             ctx, cwd=cwd, env_git_dir=env_git_dir, depth=ctx.depth + 1,

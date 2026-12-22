@@ -574,8 +574,12 @@ def evaluate_git_command(
     sub = tokens[sub_idx].lower()
     sub_args = list(tokens[sub_idx + 1 :])
 
-    while sub in aliases:
-        if sub in _VALUE_OPTIONS or sub in {"push", "commit", "tag"}:
+    # Git builtins take precedence over aliases. An alias cannot grant a read-only role new commands.
+    if role == "跟进" and sub not in _GIT_FOLLOW_READONLY_SUBCMDS:
+        return False, f"跟进会话禁止执行写 Git 命令（git {sub}）", "跟进会话只允许只读 Git 查询（status/log/diff/show 等），严禁修改仓库或推送代码"
+
+    while sub in aliases and sub not in _GIT_FOLLOW_READONLY_SUBCMDS:
+        if sub in _VALUE_OPTIONS or sub in {"push", "commit"}:
             return False, "禁止用临时别名覆盖受管 Git 命令", "请直接执行原命令"
         expansion = aliases.pop(sub)
         try:
@@ -585,9 +589,6 @@ def evaluate_git_command(
         if not parts or expansion.startswith("!") or parts[0].startswith("-"):
             return False, "无法静态检查 Git 临时别名", "请直接执行原命令"
         sub, sub_args = parts[0].lower(), parts[1:] + sub_args
-
-    if role == "跟进" and sub not in _GIT_FOLLOW_READONLY_SUBCMDS:
-        return False, f"跟进会话禁止执行写 Git 命令（git {sub}）", "跟进会话只允许只读 Git 查询（status/log/diff/show 等），严禁修改仓库或推送代码"
 
     if sub in {"commit", "tag", "push"} and AUTO_CLOSE_RE.search(" ".join(sub_args)):
         return False, "拦截自动关单关键词（Closes/Fixes/Resolves #n）", "请改用 Loop: <仓>#<号>"

@@ -77,9 +77,11 @@ class TestPosixHookFastpathBench(unittest.TestCase):
         outside = self.dirs["outside"]
         env, marker = self._create_fake_python_env("large-bin", "large.marker")
         for obj in ({"cwd": str(outside), "tool_input": {"command": ""}},
-                    {"tool_input": {"command": ""}, "cwd": str(outside)}):
-            template = json.dumps(obj).encode()
-            payload = template.replace(b'""', b'"' + b'a' * (63995 - len(template)) + b'"')
+                    {"tool_input": {"command": ""}, "cwd": str(outside)},
+                    {"tool_input": {"command": 'printf "a"\n{}'}, "cwd": str(outside)}):
+            size = len(json.dumps(obj).encode())
+            obj["tool_input"]["command"] += "a" * (63995 - size)
+            payload = json.dumps(obj).encode()
             self.assertEqual(len(payload), 63995)
             times = []
             for _ in range(6):
