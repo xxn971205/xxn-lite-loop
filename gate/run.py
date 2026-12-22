@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -284,6 +284,37 @@ def _check_import_target(
         )
 
 
+def check_src_checker_cochange(changed_paths: Iterable[str]) -> list[str]:
+    has_src = has_checker = False
+    for path in changed_paths:
+        has_src |= path.startswith("src/")
+        has_checker |= path.startswith("gate/checker/")
+        if has_src and has_checker:
+            return ["违反 AGENTS.md §2 同变更隔离要求，请将 src/ 与 gate/checker/ 拆为独立变更"]
+    return []
+
+
+def _changed_paths(base_sha: str | None, head_sha: str) -> Iterator[str]:
+    def git(*args: str) -> str:
+        return subprocess.check_output(["git", *args], cwd=REPO_ROOT).decode("utf-8", "surrogateescape")
+
+    if base_sha is None:
+        status = git("status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all")
+        yield from (entry[3:] for entry in status.split("\0") if entry)
+        if git("rev-parse", "--is-shallow-repository").strip() == "true":
+            return
+        merge_base = subprocess.run(
+            ["git", "merge-base", "refs/remotes/origin/main", "HEAD"],
+            cwd=REPO_ROOT, capture_output=True,
+        )
+        if merge_base.returncode:
+            return
+        base_sha = merge_base.stdout.decode("ascii").strip()
+
+    diff = git("diff", "--no-renames", "--name-only", "-z", base_sha, head_sha, "--")
+    yield from diff.split("\0")
+
+
 def check_checker_boundary(checker_dir: Path) -> list[str]:
     """Validate that gate/checker/ stays strictly isolated from xxn_lite_loop."""
     target_dir = Path(checker_dir)
@@ -483,12 +514,18 @@ def _run_lane(
     exhaustive_jobs: int | None = None,
     unit_jobs: int | None = None,
     cold_spawn: bool = False,
+    base_sha: str | None = None,
+    head_sha: str = "HEAD",
 ) -> LaneResult:
     print(f"=== [gate] lane: {lane} ===", flush=True)
     start = time.perf_counter()
 
     if lane == "boundary":
         errors = check_checker_boundary(CHECKER_DIR) + check_exhaustive_boundary(EXHAUSTIVE_SCRIPT)
+        try:
+            errors.extend(check_src_checker_cochange(_changed_paths(base_sha, head_sha)))
+        except (OSError, subprocess.CalledProcessError) as exc:
+            errors.append(f"无法读取同变更隔离检查所需的 Git 路径清单: {exc}")
         elapsed = time.perf_counter() - start
         if errors:
             for err in errors:
@@ -610,6 +647,12 @@ def _print_summary(results: list[LaneResult]) -> float:
     return total_s
 
 
+def _git_revision(value: str) -> str:
+    if not value.strip() or value.startswith("-"):
+        raise argparse.ArgumentTypeError("expected a non-empty Git revision that does not start with '-'")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python gate/run.py",
@@ -627,6 +670,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=LANES,
         help="Run one or more gate lanes in order (repeatable)",
     )
+    parser.add_argument("--base-sha", type=_git_revision, help="Compare committed paths from this base instead of local changes")
+    parser.add_argument("--head-sha", type=_git_revision, help="Commit to compare against --base-sha (default: HEAD)")
     parser.add_argument(
         "--list",
         action="store_true",
@@ -679,6 +724,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("specify a profile (fast|local|full), --lane <name>, or --list")
 
     target_lanes = tuple(dict.fromkeys(args.lane)) if args.lane else PROFILES[args.profile]
+    if args.head_sha and not args.base_sha:
+        parser.error("--head-sha requires --base-sha")
+    if args.base_sha and "boundary" not in target_lanes:
+        parser.error("--base-sha requires the boundary lane")
     try:
         exhaustive_seconds = _resolve_exhaustive_seconds(args.exhaustive_seconds)
         exhaustive_jobs = _resolve_exhaustive_jobs(
@@ -700,6 +749,8 @@ def main(argv: list[str] | None = None) -> int:
         lane_kwargs["unit_jobs"] = unit_jobs
     if args.cold_spawn:
         lane_kwargs["cold_spawn"] = True
+    if args.base_sha:
+        lane_kwargs.update(base_sha=args.base_sha, head_sha=args.head_sha or "HEAD")
     with _worktree_gate_lock():
         results = [_run_lane(lane, **lane_kwargs) for lane in target_lanes]
         total_s = _print_summary(results)

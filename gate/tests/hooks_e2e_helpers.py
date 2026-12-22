@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shlex
@@ -9,6 +10,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +20,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from gate.cli_worker import scrub_hermetic_env
+from gate.unit_runner import _create_windows_job_for_process, terminate_process_tree
 
 POSIX_HOOK = SRC_DIR / "xxn_lite_loop" / "hooks" / "loop-guard.sh"
 PS_HOOK = SRC_DIR / "xxn_lite_loop" / "hooks" / "loop-guard.ps1"
@@ -172,6 +175,113 @@ def run_posix_hook(
         capture_output=True,
         check=False,
     )
+
+
+# The unmodified hook opens raw streams, so Console.SetIn/SetOut cannot redirect it.
+_PS_HOST = r"""
+class Console {
+    static [bool] $IsInputRedirected = $true
+    static [Text.Encoding] $InputEncoding
+    static [Text.Encoding] $OutputEncoding
+    static [IO.MemoryStream] $Source
+    static [IO.MemoryStream] $Output
+    static [IO.MemoryStream] $Errors
+    static [IO.Stream] OpenStandardInput() { return [Console]::Source }
+    static [IO.Stream] OpenStandardOutput() { return [Console]::Output }
+    static [IO.Stream] OpenStandardError() { return [Console]::Errors }
+}
+
+$utf8 = [Text.UTF8Encoding]::new($false)
+[System.Console]::InputEncoding = $utf8
+[System.Console]::OutputEncoding = $utf8
+$root = $PWD.Path
+while ($null -ne ($line = [System.Console]::ReadLine())) {
+    try {
+        $request = ConvertFrom-Json -InputObject $line -ErrorAction Stop
+        $desired = @{}
+        foreach ($pair in $request.env) { $desired[$pair[0]] = $pair[1] }
+        foreach ($key in [Environment]::GetEnvironmentVariables().Keys) {
+            if (!$desired.ContainsKey($key)) { Remove-Item -LiteralPath "Env:$key" -ErrorAction Stop }
+        }
+        foreach ($key in $desired.Keys) {
+            if ([Environment]::GetEnvironmentVariable($key) -cne $desired[$key]) {
+                [Environment]::SetEnvironmentVariable($key, $desired[$key])
+            }
+        }
+        Set-Location -LiteralPath $request.cwd -ErrorAction Stop
+        [Environment]::CurrentDirectory = $request.cwd
+        [Console]::Source = [IO.MemoryStream]::new([Convert]::FromBase64String($request.stdin))
+        [Console]::Output = [IO.MemoryStream]::new()
+        [Console]::Errors = [IO.MemoryStream]::new()
+        $argv = @($request.argv)
+        $LASTEXITCODE = $null
+        & $request.hook @argv
+        if ($null -eq $LASTEXITCODE) { throw 'hook did not exit' }
+        $reply = @{
+            rc = $LASTEXITCODE
+            stdout = [Convert]::ToBase64String([Console]::Output.ToArray())
+            stderr = [Convert]::ToBase64String([Console]::Errors.ToArray())
+        }
+    } catch {
+        $reply = @{error = $_.ToString() + $_.ScriptStackTrace}
+    } finally {
+        Set-Location -LiteralPath $root
+        [Environment]::CurrentDirectory = $root
+    }
+    [System.Console]::WriteLine((ConvertTo-Json -InputObject $reply -Compress))
+}
+"""
+
+
+class PersistentPowerShellHost:
+    def __init__(self, exe: str):
+        self.proc = subprocess.Popen(
+            [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", _PS_HOST],
+            cwd=REPO_ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            start_new_session=os.name != "nt",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+        )
+        self.job = _create_windows_job_for_process(self.proc)
+
+    def close(self) -> None:
+        with self.proc:
+            terminate_process_tree(self.proc, job_handle=self.job)
+
+    def run(self, hook: Path, args: list[str], *, cwd: Path, env: dict[str, str],
+            stdin_bytes: bytes | None = None) -> subprocess.CompletedProcess[bytes]:
+        request = dict(hook=str(hook), argv=args, cwd=str(cwd), env=list(env.items()),
+                       stdin=base64.b64encode(stdin_bytes or b"").decode("ascii"))
+        assert self.proc.stdin and self.proc.stdout
+        watchdog = threading.Timer(30, self.proc.kill)
+        watchdog.start()
+        try:
+            self.proc.stdin.write(json.dumps(request).encode("ascii") + b"\n")
+            self.proc.stdin.flush()
+            line = self.proc.stdout.readline()
+        finally:
+            watchdog.cancel()
+        if not line:
+            raise AssertionError(f"PowerShell host stopped or timed out running {hook}")
+        result = json.loads(line)
+        if "error" in result:
+            raise AssertionError(result["error"])
+        return subprocess.CompletedProcess([str(hook), *args], result["rc"],
+                                           base64.b64decode(result["stdout"]), base64.b64decode(result["stderr"]))
+
+
+class PowerShellHostMixin:
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._shells = available_powershell_shells()
+        cls._hosts = {}
+        for _, exe in cls._shells:
+            host = PersistentPowerShellHost(exe)
+            cls.addClassCleanup(host.close)
+            cls._hosts[exe] = host
+
+    def run_ps_hook(self, exe, hook, args, **kwargs):
+        return self._hosts[exe].run(hook, args, **kwargs)
 
 
 def run_ps_hook(

@@ -103,42 +103,6 @@ def load_template(
     raise ValidationError(f"未找到默认模板：{TEMPLATES_REPO_DIR / filename}")
 
 
-def load_hints(
-    *,
-    repo_dir: str | Path | None = None,
-    loop_home: str | Path | None = None,
-) -> list[dict[str, str]]:
-    """Load optional `hints.md` from repo (`.xxn-loop/hints.md`) and personal `<loop_home>/hints.md`.
-    Silently returns `[]` under zero personal config."""
-    entries: list[dict[str, str]] = []
-    seen: set[Path] = set()
-
-    def _try_add(source: str, path: Path) -> None:
-        try:
-            resolved = path.resolve()
-        except OSError:
-            resolved = path
-        if resolved in seen:
-            return
-        try:
-            if not path.is_file():
-                return
-            text = path.read_text(encoding="utf-8").strip()
-        except (UnicodeDecodeError, OSError):
-            return
-        if not text:
-            return
-        seen.add(resolved)
-        entries.append({"source": source, "path": str(path), "content": text})
-
-    if repo_dir is not None:
-        _try_add("仓库", Path(repo_dir) / ".xxn-loop" / "hints.md")
-    home_path = _safe_loop_home_path(loop_home)
-    if home_path is not None:
-        _try_add("个人", home_path / "hints.md")
-    return entries
-
-
 def _single_line(val: str) -> str:
     return re.sub(r"[\r\n]+", " ", str(val or "")).strip()
 

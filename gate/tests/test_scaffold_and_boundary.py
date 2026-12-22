@@ -21,7 +21,9 @@ from gate.run import (
     REPO_ROOT,
     check_checker_boundary,
     check_exhaustive_boundary,
+    check_src_checker_cochange,
 )
+from gate.tests.claim_git_helpers import init_main_checkout, run_git
 from xxn_lite_loop.engine import METHODS_REPO_DIR
 from xxn_lite_loop.paths import (
     canonicalize_posix_path,
@@ -387,6 +389,64 @@ class TestLoopGuardShells(unittest.TestCase):
 
 
 class TestCheckerBoundary(unittest.TestCase):
+    def test_src_checker_cochange_requires_both_directories(self) -> None:
+        src = "src/xxn_lite_loop/foo.py"
+        checker = "gate/checker/indep_checker.py"
+        for paths in ([], [src, "gate/checker_extra/test.py"], [checker, "src-old/foo.py"]):
+            self.assertEqual(check_src_checker_cochange(paths), [])
+        for paths in ([src, checker], ["gate/checker/fixtures/a.json", src]):
+            self.assertIn("AGENTS.md §2", " ".join(check_src_checker_cochange(iter(paths))))
+
+    def test_boundary_branch_worktree_pr_and_shallow_clone(self) -> None:
+        def boundary(repo: Path, *args: str, expected: int = 0) -> None:
+            proc = subprocess.run(
+                [sys.executable, "-B", "gate/run.py", "--lane", "boundary", *args],
+                env={**os.environ, "TMPDIR": tmp},
+                cwd=repo, capture_output=True, encoding="utf-8",
+            )
+            self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+            if expected == 1:
+                self.assertIn("AGENTS.md §2", proc.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = init_main_checkout(root / "work", "boundary", None)
+            for name in ("__init__.py", "run.py", "cli_worker.py", "unit_runner.py", "exhaustive/explore.py"):
+                dest = repo / "gate" / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO_ROOT / "gate" / name, dest)
+            checker = repo / "gate/checker"
+            checker.mkdir()
+            self._write_checker_pair(checker, "import ast\n", "import unittest\n")
+            run_git(repo, "add", "gate")
+            run_git(repo, "commit", "-m", "gate")
+            run_git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+            (repo / "src").mkdir()
+            (repo / "src/foo.py").touch()
+            run_git(repo, "add", "src")
+            run_git(repo, "commit", "-m", "source only")
+            boundary(repo)
+            (checker / "indep_checker.py").write_text("import json\n", encoding="utf-8")
+            boundary(repo, expected=1)
+            run_git(repo, "commit", "-am", "checker only")
+            boundary(repo, "--base-sha", "HEAD^1", "--head-sha", "HEAD")
+            boundary(repo, "--base-sha", "HEAD~2", "--head-sha", "HEAD", expected=1)
+
+            run_git(root, "clone", "--depth=1", repo.as_uri(), "shallow")
+            shallow = root / "shallow"
+            self.assertEqual(run_git(shallow, "rev-parse", "--is-shallow-repository").stdout.strip(), "true")
+            boundary(shallow)
+            for args in (("--base-sha", ""), ("--base-sha=-p",), ("--base-sha", "HEAD", "--head-sha", "")):
+                with self.subTest(args=args):
+                    boundary(shallow, *args, expected=2)
+            (shallow / "src/untracked.py").touch()
+            (shallow / "gate/checker/fixture.txt").touch()
+            boundary(shallow, expected=1)
+            (shallow / "src/untracked.py").unlink()
+            (shallow / "gate/checker/fixture.txt").unlink()
+            run_git(shallow, "mv", "src/foo.py", "gate/checker/moved.txt")
+            boundary(shallow, expected=1)
+
     def _write_checker_pair(self, root: Path, indep_src: str, test_src: str) -> None:
         (root / "indep_checker.py").write_text(indep_src, encoding="utf-8")
         (root / "test_counterexamples.py").write_text(test_src, encoding="utf-8")
@@ -673,6 +733,7 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         # changes job: single source of truth for tier/engine/packaging + trusted base verify-policy
         changes_block = jobs["changes"]
         self.assertIn("fetch-depth: 0", changes_block)
+        self.assertIn("python3 gate/run.py --lane boundary --base-sha HEAD^1 --head-sha HEAD", changes_block)
         self.assertIn("tier: ${{ steps.detect.outputs.tier }}", changes_block)
         self.assertIn("engine: ${{ steps.detect.outputs.engine }}", changes_block)
         self.assertIn("packaging: ${{ steps.detect.outputs.packaging }}", changes_block)

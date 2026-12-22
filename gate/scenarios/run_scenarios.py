@@ -18,6 +18,7 @@ import copy
 import ctypes
 import hashlib
 import inspect
+import io
 import json
 import math
 import os
@@ -33,7 +34,7 @@ import traceback
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -49,8 +50,10 @@ from gate.cli_worker import (
     CliBudgetExceededError,
     RotatingCliWorker,
     get_shared_worker,
+    _normalize_exit_code,
     _sync_environ,
     scrub_hermetic_env,
+    temporary_fsync_mode,
     is_cold_spawn_enabled,
     resolve_max_calls,
 )
@@ -520,16 +523,20 @@ def _snapshot_intents(home_raw: str) -> dict[str, dict[str, Any]]:
     return snap
 
 
-def _snapshot_write_log(home_raw: str) -> list[dict[str, Any]]:
+def _write_log_bytes(home_raw: str) -> bytes:
     if os.name != "nt" and re.match(r"^[A-Za-z]:[/\\]", home_raw):
-        return []
-    log_path = Path(home_raw) / "write-log.jsonl"
-    if not log_path.is_file():
-        return []
+        return b""
     try:
-        raw_bytes = log_path.read_bytes()
+        return (Path(home_raw) / "write-log.jsonl").read_bytes()
     except OSError:
-        return []
+        return b""
+
+
+def _snapshot_write_log(home_raw: str) -> list[dict[str, Any]]:
+    return _parse_write_log(_write_log_bytes(home_raw))
+
+
+def _parse_write_log(raw_bytes: bytes) -> list[dict[str, Any]]:
     raw_lines = raw_bytes.split(b"\n")
     has_trailing_newline = raw_bytes.endswith(b"\n")
     last_idx = len(raw_lines) - 1
@@ -594,6 +601,36 @@ def _diff_written_records(pre_snap: dict[str, dict[int, str]], forge: FakeForge)
     return written
 
 
+class CliRunner(Protocol):
+    def run(self, argv: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]: ...
+
+
+class InProcessCliRunner:
+    @staticmethod
+    def run(argv: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+        from xxn_lite_loop import loop as loop_mod
+
+        out, err = io.StringIO(), io.StringIO()
+        original = dict(os.environ)
+        stdin, args = sys.stdin, sys.argv
+        try:
+            _sync_environ(env)
+            sys.stdin, sys.argv = io.StringIO(), ["loop", *argv]
+            with contextlib.chdir(cwd), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                try:
+                    rc = loop_mod.main(argv)
+                except SystemExit as exc:
+                    rc = _normalize_exit_code(exc.code, err)
+        finally:
+            sys.stdin, sys.argv = stdin, args
+            _sync_environ(original)
+        return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
+
+
+def unit_cli_runner() -> CliRunner:
+    return get_shared_worker() if is_cold_spawn_enabled() else InProcessCliRunner()
+
+
 class Harness:
     """Isolated temp workspace invoking loop.py as a real CLI using real os.getcwd() & XXN_LOOP_HOME,
     with unconditional framework-level checker hooks."""
@@ -602,13 +639,15 @@ class Harness:
         self,
         tmpdir: Path,
         scenario_id: str = "",
-        cli_worker: RotatingCliWorker | None = None,
+        cli_worker: CliRunner | None = None,
     ) -> None:
         self.dir = tmpdir
         self.scenario_id = scenario_id
         self.cli_worker = cli_worker
         self.store = tmpdir / "forge.json"
         self.forge = FakeForge(self.store)
+        self._store_bytes: bytes | None = None
+        self._prs: dict[str, Any] = {}
         self.config = tmpdir / ".loop-config.json"
         self.loop_home = tmpdir / "loop-home"
         self.loop_home.mkdir(parents=True, exist_ok=True)
@@ -622,6 +661,8 @@ class Harness:
         self._close_seq = 0
         self._head_seq = 0
         self.cli_call_count = 0
+        self._checker_version: tuple[Any, ...] | None = None
+        self._checker_snapshot: dict[str, Any] = {}
         self.require_mainline_evidence = False
         self.config.write_text(
             json.dumps(
@@ -815,9 +856,25 @@ class Harness:
     def _checker_store_snapshot(self, home_raw: str) -> Any:
         if not self.require_mainline_evidence:
             return self.forge
+        home = Path(home_raw)
+        wl_path = home / "write-log.jsonl"
+
+        def digest(path: Path) -> bytes | None:
+            try:
+                return hashlib.sha256(path.read_bytes()).digest()
+            except FileNotFoundError:
+                return None
+
+        def directory_version(name: str):
+            return tuple((p.name, digest(p)) for p in sorted((home / name).glob("*.json")))
+
+        version = (home, digest(self.store), digest(wl_path),
+                   directory_version("merge-witness"), directory_version("merge-pending"))
+        if version == self._checker_version:
+            return self._checker_snapshot
+
         self.forge.reload()
         data_copy = copy.deepcopy(self.forge.data)
-        wl_path = Path(home_raw) / "write-log.jsonl"
         wl = JsonlWriteLogStore(path=wl_path)
         with self._with_loop_home(home_raw):
             w_store = MergeWitnessStore(fallback_dir=Path(home_raw))
@@ -843,6 +900,8 @@ class Harness:
                         iss["mainline_status"] = hydrated["mainline_status"]
                     if isinstance(hydrated.get("merged_prs"), dict):
                         iss["merged_prs"] = hydrated["merged_prs"]
+        self._checker_version = version
+        self._checker_snapshot = data_copy
         return data_copy
 
     def cli(
@@ -855,10 +914,7 @@ class Harness:
     ) -> subprocess.CompletedProcess[str]:
         self.cli_call_count += 1
         step = self._next_step(" ".join(args[:3]))
-        before = _store_data(self.store)
-        pre_snap = _snapshot_comments(before)
-        pre_bodies = _snapshot_bodies(before)
-        pre_prs = _snapshot_prs(before)
+        before = self.store.read_bytes() if self.store.exists() else None
         cli_args = ["--store", str(self.store), "--config", str(self.config), *args]
         env = {
             **os.environ,
@@ -871,7 +927,7 @@ class Harness:
             env.update(env_extra)
         home_raw = os.path.expanduser(env["XXN_LOOP_HOME"])
         pre_intents = _snapshot_intents(home_raw)
-        pre_log = _snapshot_write_log(home_raw)
+        pre_log = _write_log_bytes(home_raw)
         is_mainline_merge = bool(args and args[0] == "merge" and "--mainline" in args)
         ml_ref = self._cli_flag_value(args, "--issue") if is_mainline_merge else None
         ml_repo = (
@@ -909,24 +965,37 @@ class Harness:
 
         # Unconditional framework-level checker hook on EVERY CLI call (read-only & write) — ZERO exemptions!
         if not _skip_indep_checker():
-            self.forge.reload()
-            written = _diff_written_records(pre_snap, self.forge)
-            post_bodies = _snapshot_bodies(self.forge.data)
-            body_changed_issues = sorted(
-                k for k in (set(post_bodies) | set(pre_bodies)) if post_bodies.get(k) != pre_bodies.get(k)
+            after = self.store.read_bytes() if self.store.exists() else None
+            if before != after or after != self._store_bytes:
+                self.forge.reload()
+                self._store_bytes = after
+                self._prs = _snapshot_prs(self.forge.data)
+            if before == after:
+                written = []
+                body_changed_issues = []
+                pre_prs = self._prs
+            else:
+                previous = json.loads(before) if before is not None else {}
+                written = _diff_written_records(_snapshot_comments(previous), self.forge)
+                pre_bodies = _snapshot_bodies(previous)
+                post_bodies = _snapshot_bodies(self.forge.data)
+                body_changed_issues = sorted(
+                    k for k in post_bodies.keys() | pre_bodies.keys() if post_bodies.get(k) != pre_bodies.get(k)
+                )
+                pre_prs = _snapshot_prs(previous)
+            post_log = _write_log_bytes(home_raw)
+            log_delta = [] if pre_log == post_log else _diff_write_log(
+                _parse_write_log(pre_log), _parse_write_log(post_log)
             )
-            body_changed = bool(body_changed_issues)
-            post_prs = _snapshot_prs(self.forge.data)
-            log_delta = _diff_write_log(pre_log, _snapshot_write_log(home_raw))
             checker_result: dict[str, Any] = {
                 "rc": proc.returncode,
                 "stdout": proc.stdout,
                 "stderr": proc.stderr,
                 "written_records": written,
-                "body_changed": body_changed,
+                "body_changed": bool(body_changed_issues),
                 "body_changed_issues": body_changed_issues,
                 "pre_prs": pre_prs,
-                "post_prs": post_prs,
+                "post_prs": self._prs,
                 "pre_intents": pre_intents,
                 "log_delta": log_delta,
             }
@@ -1205,7 +1274,6 @@ class Harness:
         out = json.loads(self.cli(*args).stdout)
         # Unconditional framework-level checker hook — ZERO exemptions!
         if not _skip_indep_checker():
-            self.forge.reload()
             check_after_next(
                 self._checker_store_snapshot(self.real_home),
                 self.real_home,
@@ -3795,7 +3863,8 @@ def main(argv: list[str] | None = None) -> int:
     original = dict(os.environ)
     try:
         _sync_environ(scrub_hermetic_env(original))
-        return _run_selected(args, cold_spawn, max_calls, budget_scale)
+        with temporary_fsync_mode(skip=not cold_spawn):
+            return _run_selected(args, cold_spawn, max_calls, budget_scale)
     finally:
         _sync_environ(original)
 
@@ -3878,12 +3947,12 @@ def _run_in_process(
 ) -> list[ScenarioResult]:
     results = []
     with RotatingCliWorker(max_calls=max_calls, cold_spawn=cold_spawn) as worker:
-        # Pre-warm persistent worker once outside scenario timers & rotation quota so S1 never absorbs cold startup tax.
-        if not cold_spawn and all_scenarios:
+        if not cold_spawn and any(sid == "V4-MAINLINE-1" for sid, _, _ in all_scenarios):
             worker.warmup(timeout=30.0)
         for sid, _, fn in all_scenarios:
             with tempfile.TemporaryDirectory(prefix=f"loop_{sid}_", ignore_cleanup_errors=True) as td:
-                h = Harness(Path(td), scenario_id=sid, cli_worker=worker)
+                runner = worker if cold_spawn or sid == "V4-MAINLINE-1" else InProcessCliRunner()
+                h = Harness(Path(td), scenario_id=sid, cli_worker=runner)
                 try:
                     elapsed_ms, cli_calls, warn = run_scenario_with_budget(
                         sid, fn, h, worker=worker, budget_scale=budget_scale, cold_spawn=cold_spawn

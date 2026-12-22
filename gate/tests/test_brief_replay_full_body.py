@@ -130,7 +130,7 @@ class TestBriefReplayFullBody(unittest.TestCase):
                     self.assertIn("--join", body)
 
     def test_retest_readiness_counts_effective_repairs_only(self) -> None:
-        folded = FoldedIssue({"repo": REPO}, f"{REPO}#1", OWNER)
+        folded = FoldedIssue({"repo": REPO, "number": 1}, f"{REPO}#1", OWNER)
         folded.redo_cutoff["4"] = 2
         batch = "3.修-B2"
         att = UnitAttempt(1, 3, stopped={"key": "stop"}, asks={"ask": {}})
@@ -149,12 +149,17 @@ class TestBriefReplayFullBody(unittest.TestCase):
             self.assertEqual(_open_action_readiness(folded, {"unit": stage}), (17, "merge"))
         self.assertEqual(_open_action_readiness(folded, {"unit": "3.1"})[0], 0)
 
-    def test_only_stage_five_conflict_skips_stuck_label(self) -> None:
-        folded = FoldedIssue({"repo": REPO, "title": "上线"}, f"{REPO}#1", OWNER)
-        for stage, conflict, stuck in [("5", True, False), ("5", False, True), ("4", True, True)]:
-            folded.plan = {"stages": [{"id": stage}]}
+    def test_only_effective_conflict_skips_stuck_label(self) -> None:
+        folded = FoldedIssue({"repo": REPO, "number": 1, "title": "上线"}, f"{REPO}#1", OWNER)
+        folded.issue["mainline_targets"] = {REPO: {"base_branch": "main", "head": "a" * 40}}
+        for stage, conflict, stopped, stuck in (
+            ("5", True, True, False), ("5", True, False, False),
+            ("5", False, True, True), ("4", True, True, True),
+        ):
+            folded.plan = {"key": "plan:v1", "version": 1, "stages": [{"id": stage}]}
             receipt = dict(key=f"receipt:{stage}#1", status="卡住", reason="卡住", mainline_conflict=conflict)
-            folded.unit_attempts = {stage: {1: UnitAttempt(1, 0, receipt=receipt)}}
+            stop = {"key": f"stopped:brief:{stage}#1"} if stopped else None
+            folded.unit_attempts = {stage: {1: UnitAttempt(1, 0, receipt=receipt, stopped=stop)}}
             self.assertEqual("loop:卡住" in compute_labels(folded), stuck)
         ask = _ask_action(folded, "ask:主干合并冲突:5:lib:abcd1234", "5", 1, "主干合并冲突",
                           ["转入3.修解冲突", "改计划"], "转入3.修解冲突", repo="o/lib")

@@ -30,6 +30,7 @@ from gate.scenarios.run_scenarios import (  # noqa: E402
     _plan_md,
     _receipt_done_md,
     _run_md,
+    unit_cli_runner,
 )
 from xxn_lite_loop import cli, design_doc, messages, schema  # noqa: E402
 from xxn_lite_loop.engine import fold_issue  # noqa: E402
@@ -281,6 +282,9 @@ class TestDesignDocValidationAndParsing(unittest.TestCase):
 
 
 class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
+    def setUp(self) -> None:
+        self.worker = unit_cli_runner()
+
     def test_builtin_five_templates_clean_and_valid(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             empty_home = Path(td) / "empty-home"
@@ -321,11 +325,14 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             with self.assertRaises(schema.ValidationError):
                 messages.load_template("brief", repo_dir=repo, loop_home=home)
 
+            from xxn_lite_loop.config_layers import _load_hints_safely
+
             # Hints loading: empty -> [], present -> both repo & personal
-            self.assertEqual(messages.load_hints(repo_dir=repo, loop_home=home), [])
+            self.assertEqual(_load_hints_safely(repo_dir=repo, loop_home=home), ([], []))
             (home / "hints.md").write_text("个人提示", encoding="utf-8")
             (repo / ".xxn-loop" / "hints.md").write_text("工程提示", encoding="utf-8")
-            hints = messages.load_hints(repo_dir=repo, loop_home=home)
+            hints, errors = _load_hints_safely(repo_dir=repo, loop_home=home)
+            self.assertEqual(errors, [])
             self.assertEqual([h["source"] for h in hints], ["仓库", "个人"])
 
     def test_receipt_ruling_and_bell_render_and_validate(self) -> None:
@@ -404,26 +411,16 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             self.assertTrue(chk_data["ok"])
             self.assertEqual(chk_data["tier"], "直行")
 
-            p_tpl_design = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "template", "design", "--validate", "--json"],
-                cwd=str(root),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
+            p_tpl_design = self.worker.run(
+                ["template", "design", "--validate", "--json"],
+                cwd=root, env=env,
             )
             self.assertEqual(p_tpl_design.returncode, 0, p_tpl_design.stdout + p_tpl_design.stderr)
             self.assertTrue(json.loads(p_tpl_design.stdout)["ok"])
 
-            p_tpl = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "template", "bell", "--validate", "--json"],
-                cwd=str(root),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
+            p_tpl = self.worker.run(
+                ["template", "bell", "--validate", "--json"],
+                cwd=root, env=env,
             )
             self.assertEqual(p_tpl.returncode, 0, p_tpl.stdout + p_tpl.stderr)
             self.assertTrue(json.loads(p_tpl.stdout)["ok"])
@@ -484,18 +481,18 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             env.pop("LOOP_CONFIG", None)
 
             out_conv = root / "forbidden_conv.md"
-            p1 = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "design-convert", "--file", str(src_f), "--source-link", "https://x", "--out", str(out_conv)],
-                cwd=str(follow_wd), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            p1 = self.worker.run(
+                ["design-convert", "--file", str(src_f), "--source-link", "https://x", "--out", str(out_conv)],
+                cwd=follow_wd, env=env,
             )
             self.assertEqual(p1.returncode, 1, p1.stdout + p1.stderr)
             self.assertFalse(out_conv.exists())
 
             out_body = root / "forbidden_body.md"
             out_comp = root / "forbidden_comp.md"
-            p2 = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "design-split", "--file", str(src_f), "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 180), "--detail-link", "docs/d.md", "--out-body", str(out_body), "--out-companion", str(out_comp)],
-                cwd=str(follow_wd), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            p2 = self.worker.run(
+                ["design-split", "--file", str(src_f), "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 180), "--detail-link", "docs/d.md", "--out-body", str(out_body), "--out-companion", str(out_comp)],
+                cwd=follow_wd, env=env,
             )
             self.assertEqual(p2.returncode, 1, p2.stdout + p2.stderr)
             self.assertFalse(out_body.exists())
@@ -504,9 +501,9 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             # Outside Loop home, offline design-split writes cleanly!
             ok_body = root / "ok_body.md"
             ok_comp = root / "ok_comp.md"
-            p3 = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "design-split", "--file", str(src_f), "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 180), "--detail-link", "docs/d.md", "--out-body", str(ok_body), "--out-companion", str(ok_comp), "--json"],
-                cwd=str(outside_wd), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            p3 = self.worker.run(
+                ["design-split", "--file", str(src_f), "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 180), "--detail-link", "docs/d.md", "--out-body", str(ok_body), "--out-companion", str(ok_comp), "--json"],
+                cwd=outside_wd, env=env,
             )
             self.assertEqual(p3.returncode, 0, p3.stdout + p3.stderr)
             res3 = json.loads(p3.stdout)
@@ -605,23 +602,23 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             env.pop("LOOP_CONFIG", None)
 
             # Missing --detail-link when --max-chars is given -> rc=1
-            p_err = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "design-convert", "--file", str(src_f), "--source-link", "https://wiki.test/1", "--max-chars", "800"],
-                cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            p_err = self.worker.run(
+                ["design-convert", "--file", str(src_f), "--source-link", "https://wiki.test/1", "--max-chars", "800"],
+                cwd=root, env=env,
             )
             self.assertEqual(p_err.returncode, 1)
             self.assertIn("--detail-link", p_err.stderr)
 
             # Oversized split via design-convert writes compact body + companion doc and returns oversized_split metadata
-            p_ok = subprocess.run(
+            p_ok = self.worker.run(
                 [
-                    sys.executable, "-m", "xxn_lite_loop", "design-convert",
+                    "design-convert",
                     "--file", str(src_f), "--source-link", "https://wiki.test/1",
                     "--max-chars", str(len(VALID_DESIGN_PIPE_WITH_SEP) + 260),
                     "--detail-link", "docs/detail.md",
                     "--out", str(out_body), "--companion-out", str(out_comp), "--json",
                 ],
-                cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                cwd=root, env=env,
             )
             self.assertEqual(p_ok.returncode, 0, p_ok.stdout + p_ok.stderr)
             res = json.loads(p_ok.stdout)
@@ -671,17 +668,17 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             env.pop("LOOP_CONFIG", None)
 
             # `loop template receipt --validate` (without --file) checks template existence & no host table -> rc=0
-            p_tpl = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "template", "receipt", "--validate"],
-                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            p_tpl = self.worker.run(
+                ["template", "receipt", "--validate"],
+                cwd=Path(td), env=env,
             )
             self.assertEqual(p_tpl.returncode, 0, p_tpl.stdout + p_tpl.stderr)
             self.assertTrue(json.loads(p_tpl.stdout)["ok"])
 
             # Validating the raw unfilled template file as a 3.1 receipt MUST fail (rc=1)
-            p_file = subprocess.run(
-                [sys.executable, "-m", "xxn_lite_loop", "template", "receipt", "--validate", "--file", str(tpl_path), "--unit", "3.1"],
-                cwd=td, env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+            p_file = self.worker.run(
+                ["template", "receipt", "--validate", "--file", str(tpl_path), "--unit", "3.1"],
+                cwd=Path(td), env=env,
             )
             self.assertEqual(p_file.returncode, 1, p_file.stdout + p_file.stderr)
             self.assertFalse(json.loads(p_file.stdout)["ok"])
@@ -904,9 +901,9 @@ S-1 | 实现导出与脱敏 | 单测通过、评审无阻塞 | org/demo
                     "--detail-link", "docs/detail.md", "--out-companion", str(existing_dir),
                 ],
             ):
-                p = subprocess.run(
-                    [sys.executable, "-m", "xxn_lite_loop", *argv],
-                    cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                p = self.worker.run(
+                    argv,
+                    cwd=root, env=env,
                 )
                 self.assertEqual(p.returncode, 1, f"{argv}: {p.stdout}\n{p.stderr}")
                 self.assertNotIn("Traceback", p.stderr, p.stderr)
@@ -932,9 +929,9 @@ S-1 | 实现导出与脱敏 | 单测通过、评审无阻塞 | org/demo
                     "--detail-link", "docs/detail.md", "--out-c", str(abbr_target),
                 ],
             ):
-                p_ab = subprocess.run(
-                    [sys.executable, "-m", "xxn_lite_loop", *abbr_argv],
-                    cwd=str(root), env=env, capture_output=True, text=True, encoding="utf-8", check=False,
+                p_ab = self.worker.run(
+                    abbr_argv,
+                    cwd=root, env=env,
                 )
                 self.assertNotEqual(p_ab.returncode, 0, f"Abbreviated flag should fail: {abbr_argv}")
                 self.assertFalse(abbr_target.exists(), f"Abbreviated flag must not write file: {abbr_argv}")
@@ -997,7 +994,7 @@ class TestCompanionOutputFailures(unittest.TestCase):
     def setUp(self) -> None:
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.root = Path(tmp)
-        self.harness = Harness(self.root)
+        self.harness = Harness(self.root, cli_worker=unit_cli_runner())
         self.design_file = self.harness.write_md(
             "oversized", FULL_DESIGN_MD + "\n## 风险与待定问题\n" + "待验证的风险说明。" * 150,
         )

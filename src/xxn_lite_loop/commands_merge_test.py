@@ -19,7 +19,7 @@ from .record_validate import resolve_plan_tracks
 from .schema import ValidationError
 from .write_log import WriteLogStore
 from .write_ops import (
-    CommitStageError, _issue_lock_for, _require_management_ctx, _resolve_write_log,
+    CommitStageError, _issue_lock_for, _require_management_ctx, _resolve_fallback_dir, _resolve_write_log,
     hydrate_and_fold_issue, require_issue_has_intake, require_issue_not_takeover_pending, require_issue_owner,
 )
 
@@ -111,7 +111,7 @@ def cmd_merge_to_test(args: argparse.Namespace, forge: Forge, config: dict[str, 
         issue, folded = hydrate_and_fold_issue(forge, raw, owner, write_log=log)
         require_issue_has_intake(ref, folded, action_label=label)
         base = resolve_expected_base_branch(issue)
-        anchors = collect_issue_anchors(issue, folded)
+        anchors = collect_issue_anchors(issue, folded, fallback_dir=_resolve_fallback_dir(log, forge=forge))
         targets = []
         for repo, branch, required in _targets(folded, config, args.repo):
             source = forge.get_branch_head(repo, base)

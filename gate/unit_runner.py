@@ -27,9 +27,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gate.cli_worker import scrub_hermetic_env
+from gate.cli_worker import is_cold_spawn_enabled, scrub_hermetic_env, temporary_fsync_mode
 
 DEFAULT_TESTS_DIR = REPO_ROOT / "gate" / "tests"
+
+# Durability, file locking, installation and process isolation keep real flushes.
+FSYNC_REAL_MODULES = frozenset({
+    "test_write_log", "test_write_log_cache_and_r1_regressions", "test_file_locks",
+    "test_reconcile", "test_installer_and_update_check", "test_self_host_upgrade",
+    "test_packaging_and_installers", "test_cli_worker", "test_unit_runner",
+    "test_gate_local_and_jobs", "test_hooks_e2e", "test_hooks_powershell_e2e",
+    "test_hooks_protocol_e2e", "test_hooks_fastpath_bench", "test_scenario_budget_guard",
+    "test_command_split_and_commit_stages", "test_pr_create", "test_receipt_resume",
+    "test_follow_v3", "test_init_and_config_template", "test_external_first_order",
+    "test_host_sessions_and_baseline_reconcile", "test_patrol_v3", "test_http_etag_cache",
+    "test_cold_machine_takeover",
+})
 
 MIN_UNIT_JOBS = 1
 CI_DEFAULT_MAX_UNIT_JOBS = 4
@@ -43,27 +56,27 @@ SERIAL_MODULES: tuple[str, ...] = ("test_control_plane_read_perf_and_retry", "te
 
 # Measured local seconds. Unregistered files still run with the median weight.
 MODULE_WEIGHT_SECONDS: dict[str, float] = {
-    "test_mainline_behind_conflict_loop": 35.295,
+    "test_mainline_behind_conflict_loop": 35.875,
     "test_hooks_e2e": 33.537,
     "test_hooks_protocol_e2e": 24.105,
     "test_cli_worker": 20.756,
-    "test_health_gate": 9.429,
-    "test_record_schema_hardening": 17.878,
+    "test_health_gate": 12.271,
+    "test_record_schema_hardening": 8.872,
     "test_init_and_config_template": 17.703,
-    "test_cold_machine_takeover": 14.715,
+    "test_cold_machine_takeover": 8.323,
     "test_delivery_handoff": 8.452,
     "test_claim_and_unit_auth": 7.206,
     "test_status_json": 0.761,
-    "test_self_host_upgrade": 4.234,
+    "test_self_host_upgrade": 10.338,
     "test_scenario_budget_guard": 5.289,
     "test_command_split_and_commit_stages": 5.105,
     "test_brief_protocol_decoupling": 4.723,
     "test_pr_create": 4.657,
     "test_unit_runner": 4.473,
-    "test_worktree_gc": 2.406,
+    "test_worktree_gc": 10.330,
     "test_stop_snapshot_and_paused_closure": 1.340,
     "test_follow_v3": 2.398,
-    "test_d4_ade_reconcile_and_stop_release": 3.870,
+    "test_d4_ade_reconcile_and_stop_release": 9.084,
     "test_retro_redact_and_apply": 3.783,
     "test_phase3_r5": 0.994,
     "test_d5_wakeup_and_bootstrap": 0.727,
@@ -99,7 +112,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_onboarding_docs": 0.582,
     "test_remote_path_sanitization": 0.575,
     "test_write_log_cache_and_r1_regressions": 0.521,
-    "test_mainline_merge": 0.512,
+    "test_mainline_merge": 5.576,
     "test_config_layers": 0.488,
     "test_anti_rot_inventories": 0.477,
     "test_telemetry_containment_and_scientific_retro": 0.447,
@@ -140,22 +153,41 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_hooks_powershell_e2e": 0.004,
 }
 
-# Relative scheduling estimates in local seconds, adjusted for platform skips and process startup.
+WINDOWS_REMAINING_MODULE_SCALE = 5.47
 WINDOWS_MODULE_WEIGHT_OVERRIDES = {
-    "test_hooks_e2e": 0.8,
-    "test_hooks_powershell_e2e": 32.0,
-    "test_hooks_protocol_e2e": 13.0,
-    "test_init_and_config_template": 23.0,
-    "test_health_gate": 17.0,
-    "test_cli_worker": 17.0,
-    "test_self_host_upgrade": 6.0,
+    "test_mainline_behind_conflict_loop": 125.000,
+    # Estimates after switching ordinary CLI calls in init, follow and req6 to in-process.
+    "test_init_and_config_template": 68.0,
+    "test_cli_worker": 66.640,
+    "test_hooks_powershell_e2e": 62.855,
+    "test_atomic_merge_and_hydration": 53.338,
+    "test_worktree_gc": 50.656,
+    "test_health_gate": 43.246,
+    "test_delivery_handoff": 40.973,
+    "test_d4_ade_reconcile_and_stop_release": 37.450,
+    "test_cold_machine_takeover": 35.807,
+    "test_self_host_upgrade": 30.280,
+    "test_record_schema_hardening": 29.700,
+    "test_claim_and_unit_auth": 29.023,
+    "test_packaging_and_installers": 27.883,
+    "test_brief_legacy_workdir_auth": 26.605,
+    "test_mainline_merge": 21.821,
+    "test_receipt_resume": 21.341,
+    "test_hooks_protocol_e2e": 20.355,
+    "test_follow_v3": 16.0,
+    "test_req6_templates_and_design": 10.0,
+    "test_guard_matrix": 18.644,
+    "test_d5_wakeup_and_bootstrap": 18.463,
+    "test_scenario_budget_guard": 16.493,
+    "test_hooks_e2e": 0.283,
 }
 
 
 def default_module_weights(*, is_windows: bool | None = None) -> dict[str, float]:
     windows = os.name == "nt" if is_windows is None else is_windows
     if windows:
-        return MODULE_WEIGHT_SECONDS | WINDOWS_MODULE_WEIGHT_OVERRIDES
+        scaled = {k: v * WINDOWS_REMAINING_MODULE_SCALE for k, v in MODULE_WEIGHT_SECONDS.items()}
+        return scaled | WINDOWS_MODULE_WEIGHT_OVERRIDES
     if shutil.which("pwsh"):
         return MODULE_WEIGHT_SECONDS | {"test_hooks_powershell_e2e": 35.0}
     return MODULE_WEIGHT_SECONDS.copy()
@@ -188,6 +220,7 @@ class BucketResult:
     returncode: int
     log_text: str
     protocol_errors: tuple[str, ...] = ()
+    module_seconds: tuple[tuple[str, float], ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -342,6 +375,31 @@ def discover_test_modules(tests_dir: Path = DEFAULT_TESTS_DIR, pattern: str = "t
     return modules
 
 
+def _module_costs(modules: Sequence[str], weights: Mapping[str, float]) -> dict[str, float]:
+    positive = [float(v) for v in weights.values() if v > 0.0]
+    fallback = statistics.median(positive) if positive else 1.0
+    return {m: float(weights.get(m, fallback)) for m in modules}
+
+
+def weight_drift_warnings(
+    elapsed: Mapping[str, float], weights: Mapping[str, float], first_wave: set[str], bucket_wall: float,
+) -> list[str]:
+    ranked = sorted(elapsed, key=lambda m: (-elapsed[m], m))
+    costs = _module_costs(ranked, weights)
+    total, estimated = sum(elapsed.values()), sum(costs.values())
+    if total <= 0 or estimated <= 0:
+        return []
+    warnings = []
+    for index, name in enumerate(ranked):
+        seconds = elapsed[name]
+        ratio = seconds * estimated / (total * max(costs[name], 1e-6 * estimated))
+        late = index < len(first_wave) and name not in first_wave and seconds >= 0.15 * bucket_wall
+        if (seconds >= 15 and ratio >= 3) or late:
+            warnings.append(f"[WEIGHT-DRIFT-WARN] {name} elapsed={seconds:.2f}s "
+                            f"share_ratio={ratio:.2f} first_wave={name in first_wave}")
+    return warnings
+
+
 def plan_buckets(
     modules: Sequence[str],
     jobs: int,
@@ -358,9 +416,7 @@ def plan_buckets(
         raise ValueError(f"jobs must be an integer in {MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}, got: {jobs!r}")
 
     weight_map = default_module_weights() if weights is None else weights
-    positive_weights = [float(v) for v in weight_map.values() if v > 0.0]
-    fallback = statistics.median(positive_weights) if positive_weights else 1.0
-    costs = {m: float(weight_map.get(m, fallback)) for m in modules}
+    costs = _module_costs(modules, weight_map)
     bucket_count = min(jobs, len(modules))
     if bucket_count == 1:
         ordered = tuple(sorted(modules))
@@ -483,6 +539,8 @@ def build_worker_env(
 ) -> dict[str, str]:
     """Construct an isolated per-bucket subprocess environment while preserving OS and UV essentials."""
     env = scrub_hermetic_env(base_env)
+    if "GIT_CONFIG_COUNT" not in env:
+        env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsync", GIT_CONFIG_VALUE_0="none")
 
     bucket_home = bucket_root / "home"
     bucket_tmp = bucket_root / "tmp"
@@ -888,23 +946,27 @@ def run_worker_plan(plan_file: Path) -> int:
     # A separate top-level run closes all fixtures before the next module is imported.
     results: list[RecordingTestResult] = []
     pending = _take_pending(plan_file.parent, plan.get("pending", ()))
+    module_seconds = {}
     for name in chain(plan["modules"], pending):
         modules.append(name)
         t0 = time.perf_counter()
-        try:
-            suite = loader.loadTestsFromName(name)
-        except BaseException as exc:
-            loader_errors.append(f"{name}: {type(exc).__name__}: {exc}")
-            continue
-        for leaf in _iter_leaf_tests(suite):
-            if _is_loader_failed_test(leaf):
-                failed_tests.append(leaf.id())
-            else:
-                discovered_ids.append(leaf.id())
-        result = runner.run(suite)
+        real = name in FSYNC_REAL_MODULES or name.startswith(("test_write_log", "test_file_locks"))
+        with temporary_fsync_mode(skip=not real and not is_cold_spawn_enabled()):
+            try:
+                suite = loader.loadTestsFromName(name)
+            except BaseException as exc:
+                loader_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+                continue
+            for leaf in _iter_leaf_tests(suite):
+                if _is_loader_failed_test(leaf):
+                    failed_tests.append(leaf.id())
+                else:
+                    discovered_ids.append(leaf.id())
+            result = runner.run(suite)
         assert isinstance(result, RecordingTestResult)
         results.append(result)
-        print(f"[unit module] {name} elapsed={time.perf_counter() - t0:.3f}s", flush=True)
+        module_seconds[name] = time.perf_counter() - t0
+        print(f"[unit module] {name} elapsed={module_seconds[name]:.3f}s", flush=True)
 
     loader_errors.extend(loader.errors)
     elapsed_s = time.perf_counter() - start
@@ -924,6 +986,7 @@ def run_worker_plan(plan_file: Path) -> int:
         "failed_tests": failed_tests,
         "tests_run": sum(r.testsRun for r in results),
         "elapsed_s": elapsed_s,
+        "module_seconds": module_seconds,
     }
     _write_json_atomic(result_file, payload)
 
@@ -1025,6 +1088,7 @@ def _parse_bucket_result(
         failed_tests=tuple(str(x) for x in data.get("failed_tests", ())),
         tests_run=int(data.get("tests_run", 0)),
         elapsed_s=float(data.get("elapsed_s", wall_elapsed_s)),
+        module_seconds=tuple(data.get("module_seconds", {}).items()),
         returncode=returncode,
         log_text=log_text,
         protocol_errors=tuple(protocol_errors),
@@ -1358,6 +1422,15 @@ def run_unit_suite(
             file=out,
             flush=True,
         )
+    if parallel_bucket_count > 1:
+        parallel = ordered_buckets[:parallel_bucket_count]
+        for warning in weight_drift_warnings(
+            dict(chain.from_iterable(b.module_seconds for b in parallel)),
+            default_module_weights() if weights is None else weights,
+            {b.modules[0] for b in parallel if b.modules},
+            max(b.elapsed_s for b in parallel),
+        ):
+            print(warning, file=out, flush=True)
     if integrity_errors:
         print("[unit-runner] INTEGRITY / EXECUTION ERRORS:", file=err_out, flush=True)
         for err in integrity_errors:

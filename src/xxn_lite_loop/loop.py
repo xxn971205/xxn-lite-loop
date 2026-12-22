@@ -34,6 +34,24 @@ class _TrackExplicitAction(argparse.Action):
         setattr(namespace, self._flag_attr, True)
 
 
+def _patrol_epilog() -> str:
+    from .patrol_probe import format_patrol_prescreen_contract_text
+
+    return (
+        "传入宿主中立会话快照（--host-sessions 为全局选项，也可通过 XXN_LOOP_HOST_SESSIONS 指定）：\n"
+        "  loop --host-sessions /path/to/host-sessions.json patrol [--dry-run] [--issue <仓#号>]\n\n"
+        "中性会话快照 JSON 示例（updated_at 须带时区且在 max_age_seconds 有效期内；state 仅取 running 或 exited）：\n"
+        '  {"v": 1, "trusted": true, "updated_at": "2026-12-01T10:15:00+08:00", "max_age_seconds": 300, '
+        '"sessions": {"owner/repo#1:brief:3.1#1": {"state": "running", "last_activity_at": "2026-12-01T10:15:00+08:00"}}}\n\n'
+        + format_patrol_prescreen_contract_text()
+    )
+
+
+class _PatrolHelpFormatter(argparse.RawDescriptionHelpFormatter):
+    def add_text(self, text):
+        super().add_text(text() if callable(text) else text)
+
+
 class _PrCreateParser(argparse.ArgumentParser):
     def parse_known_args(self, args=None, namespace=None):
         tokens = list(sys.argv[1:] if args is None else args)
@@ -236,21 +254,12 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_stop.add_argument("--issue")
     p_stop.add_argument("--json", action="store_true", help="Output structured JSON")
 
-    from .patrol_probe import format_patrol_prescreen_contract_text
-
     p_pat = _add_sub(
         sub,
         "patrol",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        formatter_class=_PatrolHelpFormatter,
         description="巡检当前活跃需求与会话状态（--dry-run 仅可写 HTTP 传输缓存，不写业务状态与台账；传入外部会话快照时须把全局选项 --host-sessions 写在 patrol 之前）",
-        epilog=(
-            "传入宿主中立会话快照（--host-sessions 为全局选项，也可通过 XXN_LOOP_HOST_SESSIONS 指定）：\n"
-            "  loop --host-sessions /path/to/host-sessions.json patrol [--dry-run] [--issue <仓#号>]\n\n"
-            "中性会话快照 JSON 示例（updated_at 须带时区且在 max_age_seconds 有效期内；state 仅取 running 或 exited）：\n"
-            '  {"v": 1, "trusted": true, "updated_at": "2026-12-01T10:15:00+08:00", "max_age_seconds": 300, '
-            '"sessions": {"owner/repo#1:brief:3.1#1": {"state": "running", "last_activity_at": "2026-12-01T10:15:00+08:00"}}}\n\n'
-            + format_patrol_prescreen_contract_text()
-        ),
+        epilog=_patrol_epilog,
     )
     p_pat.add_argument("--prescreen", action="store_true", help="与 --dry-run 同用，维护本机冷却状态，0 唤醒、10 静默、1 降级")
     p_pat.add_argument("--force", action="store_true", help="强制唤醒并更新预筛状态")

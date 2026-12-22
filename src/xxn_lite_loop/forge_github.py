@@ -27,6 +27,7 @@ from .forge_http import (
     run_readonly_bounded, validate_cached_pagination_step, validate_repo_slug,
 )
 from .forge_merge import (
+    _make_merge_owner_recheck,
     _QUEUE_OR_AUTO_RE,
     assert_final_get_after_critical_second,
     classify_mainline_pr_merge_state,
@@ -534,18 +535,6 @@ class GitHubForge:
     def _ensure_write_owner(self, expected_owner: str | None = None) -> str:
         actual, _ = self._ensure_write_owner_with_token(expected_owner=expected_owner)
         return actual
-
-    def _make_merge_owner_recheck(self, owner: str, active_token: list[str | None]) -> Callable[[], str]:
-        def _recheck() -> str:
-            with self._auth_lock:
-                cur_token = self._client.pinned_token
-            if active_token[0] and cur_token == active_token[0]:
-                return owner
-            new_owner, new_token = self._ensure_write_owner_with_token()
-            active_token[0] = new_token
-            return new_owner
-
-        return _recheck
 
     def _acquire_verified_merge_put_token(self, active_token: list[str | None]) -> str | None:
         with self._auth_lock:
@@ -1332,7 +1321,7 @@ class GitHubForge:
 
         owner, verified_tok = run_stage1_read(self._ensure_write_owner_with_token)
         active_token: list[str | None] = [verified_tok]
-        recheck_owner = self._make_merge_owner_recheck(owner, active_token)
+        recheck_owner = _make_merge_owner_recheck(self, owner, active_token)
         repo_meta = run_stage1_read(lambda: self._client.get_json(f"repos/{repo}", pinned_token_override=active_token[0]))
         platform_default = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
         default_branch = run_stage1_read(
@@ -1522,7 +1511,7 @@ class GitHubForge:
 
         owner, verified_token = run_stage1_read(self._ensure_write_owner_with_token)
         active_token: list[str | None] = [verified_token]
-        recheck_merge_owner = self._make_merge_owner_recheck(owner, active_token)
+        recheck_merge_owner = _make_merge_owner_recheck(self, owner, active_token)
         resolved_merge_method = run_stage1_read(
             lambda: self._resolve_merge_method(repo, requested_merge_method=merge_method)
         )
@@ -1753,7 +1742,7 @@ class GitHubForge:
         # Every Stage-1 network/rate-limit error is normalized to sent=False (0 PUTs, 0 pending locks).
         owner, verified_token = run_stage1_read(self._ensure_write_owner_with_token)
         active_token: list[str | None] = [verified_token]
-        recheck_merge_owner = self._make_merge_owner_recheck(owner, active_token)
+        recheck_merge_owner = _make_merge_owner_recheck(self, owner, active_token)
         resolved_merge_method = run_stage1_read(
             lambda: self._resolve_merge_method(repo, requested_merge_method=merge_method, preserve_dual_parent=preserve_dual_parent)
         )

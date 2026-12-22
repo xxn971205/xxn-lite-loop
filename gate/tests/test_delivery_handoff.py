@@ -11,7 +11,7 @@ from unittest import mock
 from gate.scenarios.r4_scenarios import _open_stage4
 from gate.scenarios.r5_scenarios import _open_stage31
 from gate.scenarios.run_scenarios import (
-    OWNER, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, _confirm_md, _plan_md, _receipt_done_md, _receipt_fix_md,
+    OWNER, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, InProcessCliRunner, _confirm_md, _plan_md, _receipt_done_md, _receipt_fix_md,
     _receipt_stuck_md, _run_md,
 )
 from xxn_lite_loop.engine import default_baseline_branch, default_workdir, fold_issue, is_unit_done
@@ -35,7 +35,7 @@ def _commit(workdir: Path, message: str) -> str:
 class TestDeliveryHandoff(unittest.TestCase):
     def test_no_host_can_stop_merge_reconcile_and_close(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "no-host-handoff")
+            h = Harness(Path(tmp), "no-host-handoff", cli_worker=InProcessCliRunner())
             h.forge.data["host_unavailable"] = True
             h.forge.save()
             issue, brief = _open_stage31(h, "无宿主交付", retro=False, confirm={"合并进基线": "开"})
@@ -105,7 +105,7 @@ class TestDeliveryHandoff(unittest.TestCase):
         for unit, finding, ask_user, trusted_host in cases:
             with self.subTest(unit=unit, finding=finding, ask_user=ask_user, trusted_host=trusted_host):
                 with tempfile.TemporaryDirectory() as tmp:
-                    h = Harness(Path(tmp), "release-without-receipt")
+                    h = Harness(Path(tmp), "release-without-receipt", cli_worker=InProcessCliRunner())
                     h.forge.data["host_unavailable"] = not trusted_host
                     h.forge.save()
                     if unit == "3.1":
@@ -187,7 +187,7 @@ class TestDeliveryHandoff(unittest.TestCase):
 
     def test_legacy_merge_without_receipt_stays_done(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "legacy-merge-without-receipt")
+            h = Harness(Path(tmp), "legacy-merge-without-receipt", cli_worker=InProcessCliRunner())
             issue, brief = _open_stage31(h, "升级前已合并", retro=False)
             pr = h.ensure_pr(issue, "3.1#1")
             self._patrol(h, issue, brief, "偏离")
@@ -217,7 +217,7 @@ class TestDeliveryHandoff(unittest.TestCase):
     def test_unverified_stop_isolates_late_pushes_from_new_delivery(self) -> None:
         for status in ("完成", "卡住"):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
-                h = Harness(Path(tmp), "late-push")
+                h = Harness(Path(tmp), "late-push", cli_worker=InProcessCliRunner())
                 h.forge.data["host_unavailable"] = True
                 h.forge.save()
                 issue, first = _open_stage31(h, "无宿主交回后推送", retro=False, tier="直行")
@@ -304,7 +304,7 @@ class TestDeliveryHandoff(unittest.TestCase):
             {"status": "待确认", "after_confirm": "完成", "question": "确认修复？", "options": ["确认", "再查"]},
         ):
             with self.subTest(status=status["status"]), tempfile.TemporaryDirectory() as tmp:
-                h = Harness(Path(tmp), "stage4-evidence")
+                h = Harness(Path(tmp), "stage4-evidence", cli_worker=InProcessCliRunner())
                 issue, brief = _open_stage4(h, "验证失败证据")
                 before = h.issue_data(issue)["comments"]
 
@@ -382,7 +382,7 @@ class TestDeliveryHandoff(unittest.TestCase):
     def test_repair_dual_parent_merge(self):
         for pending in (False, True):
             with self.subTest(pending=pending), tempfile.TemporaryDirectory() as tmp:
-                h = Harness(Path(tmp), "repair-merge")
+                h = Harness(Path(tmp), "repair-merge", cli_worker=InProcessCliRunner())
                 issue, first = _open_stage4(h, "双亲合并", confirm={"合并进基线": "关"}, retro=False)
                 problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "超时"}
                 report = _receipt_done_md("有问题", problems=[problem], failed_evidence="扫码超时")
@@ -454,7 +454,7 @@ class TestDeliveryHandoff(unittest.TestCase):
     def test_stage4_failed_check_pauses_release_until_retest(self) -> None:
         for with_release in (True, False):
             with self.subTest(with_release=with_release), tempfile.TemporaryDirectory() as tmp:
-                h = Harness(Path(tmp), "stage4-retest")
+                h = Harness(Path(tmp), "stage4-retest", cli_worker=InProcessCliRunner())
                 stages = [("3.1", "交付"), ("4", "环境验证")]
                 if with_release:
                     stages.append(("5", "上线准备"))
@@ -482,7 +482,7 @@ class TestDeliveryHandoff(unittest.TestCase):
 
     def test_host_confirmed_stop_keeps_branch_and_pr(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "trusted-stop")
+            h = Harness(Path(tmp), "trusted-stop", cli_worker=InProcessCliRunner())
             issue, brief = _open_stage31(h, "可信宿主确认结束", retro=False)
             pr = h.ensure_pr(issue, "3.1#1")
             h.submit_receipt(brief["fq_key"], _receipt_done_md(), workdir=brief["workdir"])
@@ -497,7 +497,7 @@ class TestDeliveryHandoff(unittest.TestCase):
     def test_explicit_reset_after_unverified_stop_starts_from_baseline(self) -> None:
         for reset in ("redo", "reset:true"):
             with self.subTest(reset=reset), tempfile.TemporaryDirectory() as tmp:
-                h = Harness(Path(tmp), "unverified-stop-explicit-reset")
+                h = Harness(Path(tmp), "unverified-stop-explicit-reset", cli_worker=InProcessCliRunner())
                 h.forge.data["host_unavailable"] = True
                 h.forge.save()
                 issue, first = _open_stage31(h, "无宿主停妥后重做", retro=False, confirm={"合并进基线": "开"})
@@ -529,7 +529,7 @@ class TestDeliveryHandoff(unittest.TestCase):
 
     def test_unverified_stop_starts_fresh_fix_batch_branch_without_a_receipt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "fix-batch-no-host")
+            h = Harness(Path(tmp), "fix-batch-no-host", cli_worker=InProcessCliRunner())
             h.forge.data["host_unavailable"] = True
             h.forge.save()
             issue, verify = _open_stage4(h, "无宿主修复批次换新", retro=False)
@@ -558,7 +558,7 @@ class TestDeliveryHandoff(unittest.TestCase):
 
     def test_receipt_accepts_checkout_in_workdir_subdirectory(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "nested-checkout")
+            h = Harness(Path(tmp), "nested-checkout", cli_worker=InProcessCliRunner())
             issue, brief = _open_stage31(h, "在子目录检出后交回", retro=False)
             source = h.dir / "source"
             source.mkdir()
@@ -577,7 +577,7 @@ class TestDeliveryHandoff(unittest.TestCase):
 
     def test_partial_receipt_resumes_with_original_delivery_after_push(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "resume-after-push")
+            h = Harness(Path(tmp), "resume-after-push", cli_worker=InProcessCliRunner())
             issue, brief = _open_stage31(h, "回执续写期间提交变化", retro=False)
             workdir = Path(brief["workdir"])
             workdir.mkdir(parents=True)
@@ -604,7 +604,7 @@ class TestDeliveryHandoff(unittest.TestCase):
 
     def test_manual_brief_rejects_other_unit_or_attempt_workdir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "manual-brief-workdir")
+            h = Harness(Path(tmp), "manual-brief-workdir", cli_worker=InProcessCliRunner())
             issue, _ = _open_stage31(h, "手动简报目录错配", retro=False)
             before = h.issue_data(issue)
             for unit, attempt in (("4", 2), ("3.1", 1)):
@@ -622,7 +622,7 @@ class TestDeliveryHandoff(unittest.TestCase):
     def test_manual_brief_rejects_other_issue_or_repo_workdir(self) -> None:
         for scope in ("issue", "repo"):
             with self.subTest(scope=scope), tempfile.TemporaryDirectory() as tmp:
-                h = Harness(Path(tmp), "manual-brief-workdir-scope")
+                h = Harness(Path(tmp), "manual-brief-workdir-scope", cli_worker=InProcessCliRunner())
                 issue, _ = _open_stage31(h, "手动简报目录归属", retro=False)
                 other = h.new_issue("另一个需求")
                 with mock.patch.dict(os.environ, XXN_LOOP_HOME=str(h.loop_home)):
@@ -642,7 +642,7 @@ class TestDeliveryHandoff(unittest.TestCase):
 
     def test_pr_created_after_handoff_requires_a_new_attempt(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            h = Harness(Path(tmp), "pr-after-handoff")
+            h = Harness(Path(tmp), "pr-after-handoff", cli_worker=InProcessCliRunner())
             issue, brief = _open_stage31(h, "回执后才创建 PR", retro=False)
             h.submit_receipt(brief["fq_key"], _receipt_done_md(), workdir=brief["workdir"], prepare_pr=False)
             h.ensure_pr(issue, "3.1#1")
@@ -655,7 +655,7 @@ class TestDeliveryHandoff(unittest.TestCase):
     def test_ambiguous_pr_blocks_completion_only(self) -> None:
         for retry_as_stuck in (True, False):
             with self.subTest(retry_as_stuck=retry_as_stuck), tempfile.TemporaryDirectory() as tmp:
-                h = Harness(Path(tmp), "ambiguous-delivery-pr")
+                h = Harness(Path(tmp), "ambiguous-delivery-pr", cli_worker=InProcessCliRunner())
                 issue, brief = _open_stage31(h, "交回前处理重复 PR", retro=False)
                 pr = h.ensure_pr(issue, "3.1#1", head="a" * 40)
                 h.set_pr_state(issue, "3.1#1", error="找到多个匹配 PR，无法唯一确定")

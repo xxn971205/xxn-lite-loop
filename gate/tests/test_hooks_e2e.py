@@ -387,6 +387,47 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 self.assertEqual(r_miss_dj.returncode, 0)
                 self.assertEqual(json.loads(decode_utf8(r_miss_dj.stdout))["decision"], "deny")
 
+    def test_te5_short_pipe_and_embedded_nul(self):
+        import time
+
+        outside = self.dirs["outside"]
+        env = base_env(self.dirs["loop_home"], loop_bin="/nonexistent/loop", clear_path=True)
+        for name, shell in self.shells:
+            for tail, expected in ((b'b"}', 0), (b'\0b"}', 2),
+                                   (b'", "cwd":' + json.dumps(str(self.dirs["stage"])).encode() + b'}', 2)):
+                with self.subTest(shell=name, tail=tail), subprocess.Popen(
+                    [shell, str(POSIX_HOOK), "--protocol", "exit-code"], cwd=outside, env=env,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as proc:
+                    proc.stdin.write(b'{"cmd":"a')
+                    proc.stdin.flush()
+                    time.sleep(0.03)
+                    _, err = proc.communicate(tail, timeout=10)
+                    self.assertEqual(proc.returncode, expected, err)
+                    if b"\0" in tail:
+                        self.assertIn(b"NUL", err)
+
+    def test_te5_short_pipe_forwards_every_chunk_at_eof(self) -> None:
+        import time
+
+        chunks = (b'{"cmd":"a', b'\0bc', b'def"}')
+        for name, shell in self.shells:
+            dump = self.root / f"{name}.stdin"
+            spy = create_counting_loop_spy(self.root / name, self.root / "calls", dump_stdin_to=dump)
+            with self.subTest(shell=name), subprocess.Popen(
+                [shell, str(POSIX_HOOK), "--protocol", "exit-code"], cwd=self.dirs["outside"],
+                env=base_env(self.dirs["loop_home"], loop_bin=str(spy)),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as proc:
+                for chunk in chunks[:-1]:
+                    proc.stdin.write(chunk)
+                    proc.stdin.flush()
+                    time.sleep(0.03)
+                _, err = proc.communicate(chunks[-1], timeout=10)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertTrue(dump.exists(), "NUL input must reach the guard")
+                self.assertEqual(dump.read_bytes(), b"".join(chunks))
+
     def test_posix_mandatory_fallback_matrix_and_over_64kb_untruncated_forwarding(self) -> None:
         wt = setup_worktree_fixtures(self.root)
         outside = self.dirs["outside"]
@@ -412,6 +453,9 @@ class TestPosixHookEndToEnd(unittest.TestCase):
             ("workspace_paths_escaped", json.dumps({"workspacePaths": [f"{outside}\\sub", str(outside)], "command": "git status"}).encode("utf-8")),
             ("workspace_paths_non_array", json.dumps({"workspacePaths": str(outside), "command": "git status"}).encode("utf-8")),
             ("workspace_paths_truncated", f'{{"workspacePaths":["{outside}"'.encode("utf-8")),
+            ("multiline_managed", json.dumps({"command": 'printf "a"\n{}' * 2500,
+                                               "cwd": str(wt["claimed_wt"])}).encode()),
+            ("multiline_embedded_scope", json.dumps({"command": "a" * 5000 + '\n{"cwd":"/tmp"}'}).encode()),
             ("nul_byte", b'{"cwd":"' + str(outside).encode("utf-8") + b'","command":"git\x00status"}'),
         ]
         for label, payload in cases:

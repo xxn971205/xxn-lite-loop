@@ -8,15 +8,33 @@
    - 以上三层统一把真实快照喂给 `loop --host-sessions <快照文件> patrol`（全局选项 `--host-sessions` 须写在子命令之前，也可用 `XXN_LOOP_HOST_SESSIONS`）；绝不编造或猜测未核实的会话状态。
    - 采集简报键须扫描多行首消息全文（严禁只扫首行截断）；若快照扫描范围不完整或未复核，必须标注 `probe_meta`（`incomplete=true` 或 `verified=false`）交脚本 fail-closed 拒收，绝不充当可信快照。
    - 若会话前台暂歇但仍有活跃后台任务，如实填写 `background_active` 或 `active_background_tasks`；刚切换退出的会话可提供 `transient_grace_seconds` 与 `state_changed_at` 避免瞬态误判。
-   - 中性快照 JSON 示例（`updated_at` 须带时区且未超 `max_age_seconds`，state 仅取 `"running"` 或 `"exited"`）：`{"v":1,"trusted":true,"updated_at":"2026-12-01T10:15:00+08:00","max_age_seconds":300,"sessions":{"owner/repo#1:brief:3.1#1":{"state":"running","last_activity_at":"2026-12-01T10:15:00+08:00"}}}`。
+   - 中性快照 JSON 示例（`updated_at` 须带时区且未超 `max_age_seconds`，state 仅取 `"running"` 或 `"exited"`）：
+
+   ```json
+   {
+     "v": 1,
+     "trusted": true,
+     "updated_at": "2026-12-01T10:15:00+08:00",
+     "max_age_seconds": 300,
+     "sessions": {
+       "owner/repo#1:brief:3.1#1": {
+         "state": "running",
+         "last_activity_at": "2026-12-01T10:15:00+08:00"
+       }
+     }
+   }
+   ```
+
 4. **零数据源兜底**：无任何可用数据源时严禁伪造快照，直接运行 `loop patrol`，由脚本按台账超期阈值输出 `unverified_session_stale` 提醒，绝不记无持证 `失联`。
 
 ## 2. 周期节制与 0-token 预筛优先
 
-- 外部定时器可运行 `loop patrol --dry-run --prescreen --json`。无 Webhook 时，巡检会话每轮先运行同一命令。返回 `10` 静默待命，`0` 唤醒执行正式 `loop patrol`，`1` 降级执行常规巡检。未配置宿主快照时按台账和提醒预筛，已配置的快照不可信时返回 `1`。仅预筛更新 `<loop_home>/state/patrol-prescreen-state.json`。`--force` 强制唤醒。
+- 外部定时器可运行 `loop patrol --dry-run --prescreen --json`。无 Webhook 时，巡检会话每轮先运行同一命令。返回 `10` 静默待命，`0` 唤醒执行正式 `loop patrol`，`1` 降级执行常规巡检。
+  未配置宿主快照时按台账和提醒预筛，已配置的快照不可信时返回 `1`。仅预筛更新 `<loop_home>/state/patrol-prescreen-state.json`。`--force` 强制唤醒。
 - 新增、变化或消退后复现的提醒立即唤醒。管理会话换新后首次超阈值立即唤醒，同一会话的占比或轮数上升不算换新。静默时清除已消退的键，保留上次唤醒时间。仍满足提醒条件、仅因正式巡检冷却而暂时静音的提醒保留原键。
 - 重复唤醒至少间隔一个巡检周期。仍有发现、待记发现、疑似异常、待调度动作提醒或视图同步异常时，最短间隔为 15 分钟。仅剩静态提醒或被动状态时，最短间隔为 60 分钟。
-- 可信快照确认目标需求范围内没有在跑或状态不明的调度时，待执行动作满该仓 `grace_seconds`（默认 120 秒）即首次补敲，`--ignore-grace` 免等待。后台任务仍算在跑。调度范围字段冲突或非法时，不能用剩余字段排除该调度。快照缺失、不可信或无法排除在跑调度时，首次补敲仍等 `bell_reminder_minutes`（默认 15 分钟）。同一动作重复补敲始终遵守此间隔。
+- 可信快照确认目标需求范围内没有在跑或状态不明的调度时，待执行动作满该仓 `grace_seconds`（默认 120 秒）即首次补敲，`--ignore-grace` 免等待。后台任务仍算在跑。调度范围字段冲突或非法时，不能用剩余字段排除该调度。
+  快照缺失、不可信或无法排除在跑调度时，首次补敲仍等 `bell_reminder_minutes`（默认 15 分钟）。同一动作重复补敲始终遵守此间隔。
 - 若运行环境支持 0-token 定时触发或外部轻预筛（`XXN_LOOP_PATROL_PRESCREEN_CMD`：0 唤醒、10 静默跳过、其他 fail-safe 降级），优先用于唤醒前筛查，无变化不耗模型轮次。
 - 无 0-token 预筛时，严格按 `patrol.interval_minutes`（默认 15 分钟，合法范围 5–120 分钟）周期运行，严禁短间隔高频自刷；代码交付/修复会话不等远端 PR CI 即异步交回，巡检只关注失联、超期、偏离与对账。
 

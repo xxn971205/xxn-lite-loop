@@ -13,7 +13,6 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .action_recheck import fold_issue_for_command
 from .config_schema import _unique_config_repos, parse_preferences_yaml, resolve_repo_owner
-from .design_validate import check_no_host_call_table
 from .forge import ForgeAuthError, now_iso, readonly_forge_guard
 from .forge_factory import MultiRepoForge, _scope_env_for_host, parse_git_remote_url
 from .forge_github import GitHubForge
@@ -26,6 +25,7 @@ from .session_context import require_partner_or_outside_session
 from .retro_redact import (
     RedactConfig,
     RedactionBlockedError,
+    _binding_violations,
     _canonical_fs_path,
     _is_subpath,
     _patched_env,
@@ -286,7 +286,7 @@ def _preflight_personal_item(item: Mapping[str, Any], home_canon: Path) -> dict[
     if fname == "preferences.yaml":
         parse_preferences_yaml(content, scope="personal", source_label=f"retro:{item['id']}:preferences.yaml")
     elif fname == "hints.md":
-        violations = check_no_host_call_table(content)
+        violations = _binding_violations(content)
         if violations:
             raise ValidationError(f"个人 hints.md 校验失败：{'; '.join(violations)}")
     elif fname == "redact.yaml":

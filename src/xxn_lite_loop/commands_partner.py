@@ -38,7 +38,7 @@ from .forge import (
     parse_fq_key,
 )
 from .engine.actions import mainline_routes
-from .engine.lifecycle import mainline_conflict
+from .engine.derived import DerivedIssueState, derive_issue_state
 from .pr_hydration import record_pre_close_mainline_observations, resolve_expected_base_branch
 from .remote_path_guard import assert_no_remote_local_path_leaks, normalize_design_origin
 from .schema import (
@@ -119,7 +119,7 @@ def cmd_new(
     return 0
 
 
-def _prepare_conflict_repair(meta: dict[str, Any], folded: FoldedIssue) -> None:
+def _prepare_conflict_repair(meta: dict[str, Any], folded: FoldedIssue, derived: DerivedIssueState) -> None:
     asks = [folded.asks[r] for r in meta.get("refs", []) if r in folded.asks]
     if len(asks) != 1 or asks[0].get("topic") != "主干合并冲突":
         raise ValidationError("冲突直修确认必须且只能引用一个主干合并冲突提问")
@@ -131,13 +131,13 @@ def _prepare_conflict_repair(meta: dict[str, Any], folded: FoldedIssue) -> None:
     meta.setdefault("key", f"confirm:{key}")
     if meta["key"] in folded.by_key:
         return
-    current = mainline_conflict(folded)
+    current = derived.conflicts.mainline_conflict
     if (not current or current.ask_key != key or current.repo != ask.get("repo")
             or (ask.get("stage"), ask.get("attempt")) != (current.stage, current.source.attempt)
-            or key in folded.confirms_by_ask):
+            or key in derived.confirmations.answers_by_ask):
         raise ValidationError("冲突提问已失效，请重新查看当前主干合并状态")
     repo = current.repo
-    att4 = folded.effective_latest_attempt("4") if any(s["id"] == "4" for s in folded.plan["stages"]) else None
+    att4 = derived.unit("4").latest_attempt if any(s["id"] == "4" for s in folded.plan["stages"]) else None
     meta["stage"], meta["attempt"] = ("4", att4.attempt) if att4 else (ask["stage"], ask["attempt"])
     tip = folded.issue["mainline_targets"][repo]["head"]
     baseline = f"{resolve_expected_base_branch(folded.issue)}@{tip[:8]}"
@@ -511,9 +511,11 @@ def cmd_record(
             confirm_had_problems = True
             if repair:
                 _, owner_folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
-                _prepare_conflict_repair(meta, owner_folded)
             else:
                 owner_folded = fold_issue_for_command(forge.get_issue(issue_ref), owner, write_log=wl_store, forge=forge)
+            derived = derive_issue_state(owner_folded)
+            if repair:
+                _prepare_conflict_repair(meta, owner_folded, derived)
             raw_probs = meta.pop("problems", None)
             require_issue_has_intake(issue_ref, owner_folded, action_label="记确认")
             target_confirm_key = meta.get("key")
@@ -559,7 +561,7 @@ def cmd_record(
                     raise ValidationError("confirm.problems 只能附带在拒绝确认（decision='拒绝'）中（R5-R9）")
                 if not isinstance(raw_probs, list) or not raw_probs:
                     raise ValidationError("confirm.problems 必须为非空列表（R5-R9）")
-                seq_counts: dict[str, int] = {}
+                seq_counts = dict(derived.history.problem_seq_by_pid)
                 for idx_p, item in enumerate(raw_probs):
                     if not isinstance(item, dict):
                         raise ValidationError(f"confirm.problems[{idx_p}] 必须为对象（R5-R9）")
@@ -575,7 +577,7 @@ def cmd_record(
                     baseline_v = item.get("baseline")
                     if not isinstance(baseline_v, str) or not baseline_v.strip():
                         raise ValidationError(f"confirm.problems[{idx_p}] 缺少非空 baseline（R5-R9）")
-                    prev_cnt = seq_counts.get(pid, sum(1 for r in owner_folded.records if r["kind"] == "problem" and r.get("pid") == pid))
+                    prev_cnt = seq_counts.get(pid, 0)
                     seq_counts[pid] = prev_cnt + 1
                     p_fields: dict[str, Any] = {
                         "key": f"problem:{pid}:{prev_cnt + 1}",
@@ -901,9 +903,7 @@ def cmd_ask_downgrade(
         )
         folded = fold_issue_for_command(issue, owner, write_log=wl_store, forge=forge)
         require_issue_has_intake(args.issue, folded, action_label="发起降档确认")
-        existing_seq = sum(
-            1 for k in folded.asks.keys() if k.startswith(f"ask:降档:{to_tier}:")
-        )
+        existing_seq = derive_issue_state(folded).history.downgrade_ask_seq_by_tier.get(to_tier, 0)
         new_key = f"ask:降档:{to_tier}:{existing_seq + 1}"
         cur_tier = folded.effective_plan_tier
         meta: dict[str, Any] = {

@@ -14,21 +14,17 @@ from ..schema import (
     MERGE_AUTO_CONFIRM_KEY_RE,
     check_record_role_authorization,
     evaluate_void_chain,
-    parse_comment_record,
     validate_record_core_schema,
 )
 
+from ..schema_core import _clone_json, parse_comment_record_readonly
 from .fold_passes import (
     _filter_orphan_unit_records,
     _prevalidate_pass2_record,
     _replay_pass4b_problems,
     _validate_pass4a_rulings,
 )
-from .lifecycle import (
-    _is_retro_ended,
-    _non_current_running_stop_reason,
-    _unresolved_reconcile_bell,
-)
+from .lifecycle import has_stop_trigger_before_delivery, running_session_stop_reason
 from .state import (
     BRIEF_KEY_RE,
     ENTRY_ASK_RE,
@@ -43,131 +39,18 @@ from .state import (
     _problem_pid_from_ruling_trigger,
     _ruling_unit_parent,
     _te_hash_of,
-    _unit_has_delivery,
     _unit_record_target_brief,
-    _valid_patrols_for_attempt,
     all_unstopped_briefs,
     resolve_brief_repos,
     effective_plan_tier,
-    is_retro_on,
     collect_merge_evidence_errors,
 )
 from .policies import (
     _UNIT_AUTO_CONFIRM_TARGET_RE,
     _recompute_design_baseline_state,
-    _review_limit_trigger_key,
+    active_unanswered_asks,
     evaluate_reviews_against_limit,
-    review_limit_exceeded,
 )
-from .unit_eval import _handover_trigger
-
-def running_session_stop_reason(
-    folded: FoldedIssue,
-    unit_id: str,
-    att: UnitAttempt | None,
-) -> tuple[str, str, list[str]] | None:
-    """P-1: Single authoritative stop-reason predicate for an undelivered, unstopped non-follow brief.
-    Reuses the exact same stop conditions as `evaluate_issue` & `_evaluate_unit` (close, stop-fail,
-    `_non_current_running_stop_reason` incl. design-changed / noncurrent-stage / pending-problems / redo /
-    dropped / obsolete-ruling, `_handover_trigger`, patrol 失联 / 2nd+ 偏离·轮数过多, and review_limit)."""
-    if unit_id == "跟进" or att is None or att.brief is None:
-        return None
-    if att.stopped is not None or _unit_has_delivery(unit_id, att):
-        return None
-
-    b_idx = folded.record_index.get(att.brief["key"], att.first_idx)
-
-    # 0a. A1: Unvoided corrupted record exists -> all running sessions must stop
-    if folded.corrupted:
-        first_bad = folded.corrupted[0]
-        return (
-            f"corrupt:{first_bad.comment_id}",
-            f"发现坏记录（评论 #{first_bad.comment_id}），需求暂停，结束会话",
-            [],
-        )
-
-    # 0b. A2: Externally closed issue without close record -> all running sessions must stop
-    if folded.close is None and folded.issue.get("state") == "closed":
-        closed_at = folded.issue.get("closed_at") or "unknown"
-        return (
-            f"external-close:{closed_at}",
-            "需求已被外部关闭（对账不符），结束会话",
-            [],
-        )
-
-    # 0c. D2=A: Unvoided reconcile-mismatch patrol or bell -> all running sessions must stop first
-    if folded.reconcile_patrols:
-        latest_rp = folded.reconcile_patrols[-1]
-        return (
-            f"reconcile-mismatch:{latest_rp['key']}",
-            f"对账不符（{latest_rp['key']}），需求暂停，结束会话",
-            [latest_rp["key"]],
-        )
-    rec_bell = _unresolved_reconcile_bell(folded)
-    if rec_bell is not None:
-        return (
-            f"reconcile-mismatch:{rec_bell['key']}",
-            f"对账不符（{rec_bell['key']}），需求暂停，结束会话",
-            [rec_bell["key"]],
-        )
-
-    # 1. Close recorded (A4 / A5)
-    in_retro = False
-    if folded.close is not None:
-        retro_ended = _is_retro_ended(folded)
-        if b_idx < folded.close_index or not is_retro_on(folded.plan) or retro_ended:
-            return ("close", "需求已收尾，结束在跑会话", [folded.close["key"]])
-        in_retro = True
-
-    # 2. Active stop-fail bell (I4 / R5-H4)
-    if att.stop_fail_bell is not None:
-        return ("stop-fail", "此前结束会话失败，会话已处于待结束状态", [att.stop_fail_bell["key"]])
-
-    # 3. Non-current running session (redo, superseded, basis, design-changed, dropped,
-    #    noncurrent-stage, pending-problems, obsolete-ruling, retro-noncurrent)
-    nc = _non_current_running_stop_reason(folded, unit_id, att, in_retro=in_retro)
-    if nc is not None:
-        return nc
-
-    # 4. Unit-level stop triggers shared with `_evaluate_unit`
-    ho = _handover_trigger(folded, unit_id, att)
-    if ho is not None:
-        tkey, reason, _ = ho
-        return (f"handover:{tkey}", f"{reason}，结束旧会话", [tkey])
-
-    valid_patrols = _valid_patrols_for_attempt(unit_id, att)
-    lost_patrols = [p for p in valid_patrols if p["finding"] == "失联"]
-    if lost_patrols:
-        p = lost_patrols[-1]
-        return (f"lost:{p['key']}", "巡检报失联，结束会话确认已退出", [p["key"]])
-
-    drift_patrols = [p for p in valid_patrols if p["finding"] in {"偏离", "轮数过多"}]
-    if len(drift_patrols) >= 2:
-        latest_p = drift_patrols[-1]
-        return (
-            f"drift:{latest_p['key']}",
-            f"{latest_p['finding']}第 {len(drift_patrols)} 次，结束会话",
-            [latest_p["key"]],
-        )
-
-    if review_limit_exceeded(folded.plan, att):
-        tk = _review_limit_trigger_key(folded.plan, att)
-        return (f"review-limit:{tk}", f"{unit_id}#{att.attempt} 评审已到上限仍未通过，结束会话", [tk])
-
-    return None
-
-
-def has_stop_trigger_before_delivery(
-    folded: FoldedIssue,
-    unit_id: str,
-    att: UnitAttempt | None,
-) -> bool:
-    """R5-H4 (option a) & P-1: Single-source late-delivery check on pre-delivery state `folded`.
-    Returns True iff the undelivered & unstopped brief already satisfies `running_session_stop_reason`."""
-    if att is None or att.brief is None:
-        return False
-    return running_session_stop_reason(folded, unit_id, att) is not None
-
 
 def _parse_local_claim_key(raw_key: Any, issue_ref: str) -> tuple[str, int, int] | None:
     if not isinstance(raw_key, str) or not raw_key.strip():
@@ -291,6 +174,7 @@ def fold_issue(
     owner: str,
     *,
     exclude_comment_ids: Collection[int] | None = None,
+    inflight_briefs: Collection[str] | None = None,
     write_log_entries: Collection[dict[str, Any]] | None = None,
 ) -> FoldedIssue:
     """Fold an issue's comments into structured state per 5.1 & 5.2 (R5)."""
@@ -299,14 +183,14 @@ def fold_issue(
     folded.merged_prs = dict(issue.get("merged_prs") or {})
     exclude_ids: set[int] = {int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
 
+    parsed_comments = []
     void_pairs: list[tuple[int, int]] = []
     unindexed_voided: set[int] = set()
     for comment in issue.get("comments", []):
-        if exclude_ids and comment.get("id") in exclude_ids:
-            continue
-        if comment.get("author") != owner:
-            continue
-        parsed = parse_comment_record(comment)
+        # Keep every position for the claim prefix cutoff, including excluded comments.
+        eligible = not (exclude_ids and comment.get("id") in exclude_ids) and comment.get("author") == owner
+        parsed = parse_comment_record_readonly(comment) if eligible else None
+        parsed_comments.append((comment, parsed))
         if isinstance(parsed, dict) and parsed.get("kind") == "void" and parsed.get("by") == "搭档":
             cid = parsed.get("comment")
             if isinstance(cid, int) and not isinstance(cid, bool):
@@ -329,14 +213,11 @@ def fold_issue(
     logged_claim_seqs = _logged_claim_seqs_for_issue(ref, write_log_entries)
     prior_void_pairs: list[tuple[int, int]] = []
 
-    for comment in issue.get("comments", []):
-        if exclude_ids and comment.get("id") in exclude_ids:
-            continue
-        if comment.get("author") != owner:
+    for comment, parsed_raw in parsed_comments:
+        if parsed_raw is None:
             continue
         c_id = comment.get("id")
         c_id_int = c_id if isinstance(c_id, int) and not isinstance(c_id, bool) else -1
-        parsed_raw = parse_comment_record(comment)
         if isinstance(parsed_raw, dict) and parsed_raw.get("kind") == "claim":
             ck = _parse_local_claim_key(parsed_raw.get("key"), ref)
             if ck is not None:
@@ -391,8 +272,6 @@ def fold_issue(
             continue
 
         parsed = parsed_raw
-        if parsed is None:
-            continue
         if isinstance(parsed, CorruptedRecord):
             folded.corrupted.append(parsed)
             continue
@@ -423,15 +302,10 @@ def fold_issue(
             else:
                 # High-water check against all earlier platform claims (incl. voided) & earlier logged claims
                 prior_hw = 0
-                for prev_c in issue.get("comments", []):
+                for prev_c, prev_p in parsed_comments:
                     prev_cid = prev_c.get("id")
                     if prev_c is comment or (isinstance(prev_cid, int) and c_id_int > 0 and prev_cid >= c_id_int):
                         break
-                    if exclude_ids and prev_cid in exclude_ids:
-                        continue
-                    if prev_c.get("author") != owner:
-                        continue
-                    prev_p = parse_comment_record(prev_c)
                     if isinstance(prev_p, dict) and prev_p.get("kind") == "claim":
                         prev_ck = _parse_local_claim_key(prev_p.get("key"), ref)
                         if prev_ck is not None and prev_ck[:2] == (c_u, c_a):
@@ -456,15 +330,10 @@ def fold_issue(
                         prior_root_seq = 0
                         prior_root_cid = -1
                         prior_root_rec: dict[str, Any] | None = None
-                        for prev_c in issue.get("comments", []):
+                        for prev_c, prev_p in parsed_comments:
                             prev_cid = prev_c.get("id")
                             if prev_c is comment or (isinstance(prev_cid, int) and c_id_int > 0 and prev_cid >= c_id_int):
                                 break
-                            if exclude_ids and prev_cid in exclude_ids:
-                                continue
-                            if prev_c.get("author") != owner:
-                                continue
-                            prev_p = parse_comment_record(prev_c)
                             if (
                                 isinstance(prev_p, dict)
                                 and prev_p.get("kind") == "claim"
@@ -512,6 +381,7 @@ def fold_issue(
                 )
                 continue
             accepted_claim_cids.add(c_id_int)
+            parsed = _clone_json(parsed)
             idx = len(folded.records)
             folded.by_key[key] = parsed
             folded.record_index[key] = idx
@@ -537,6 +407,7 @@ def fold_issue(
             tb = _unit_record_target_brief(parsed)
             if tb:
                 delivered_briefs_seen.add(tb)
+        parsed = _clone_json(parsed)
         idx = len(folded.records)
         folded.by_key[key] = parsed
         folded.record_index[key] = idx
@@ -548,7 +419,7 @@ def fold_issue(
     clean_records = _filter_orphan_unit_records(folded)
     latest_root_keys = {ua_key: info[2] for ua_key, info in latest_root_claim_all.items()}
 
-    return _fold_clean_records(
+    result = _fold_clean_records(
         issue=issue,
         owner=owner,
         records=clean_records,
@@ -563,6 +434,10 @@ def fold_issue(
         claim_latest_root_key=latest_root_keys,
         attempts_with_any_claim=attempts_with_any_claim,
     )
+    # In-flight writes affect current confirmations, never historical receipt prefixes.
+    result.inflight_briefs = set(inflight_briefs or ())
+    result.active_unanswered_asks = active_unanswered_asks(result)
+    return result
 
 
 def _fold_clean_records(

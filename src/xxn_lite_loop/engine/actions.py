@@ -10,13 +10,11 @@ from ..forge import format_fq_key
 from ..messages import render_bell_message
 from ..schema import ValidationError, is_delivery_substage, is_fix_batch_unit, unit_to_session_role
 
+from .derived import DerivedIssueState, derive_issue_state
 from .state import (
-    ENTRY_ASK_RE,
     FoldedIssue,
     UnitAttempt,
-    _entry_stage_group,
-    _expected_issue_base_branch,
-    _pid_sort_key,
+    resolve_expected_base_branch,
     all_running_briefs,
     all_unstopped_briefs,
     compute_branch_lineage,
@@ -33,27 +31,20 @@ from .policies import (
     _session_waiting_item,
 )
 
-def _batch_problems_for_unit(folded: FoldedIssue, unit_id: str, problems_override: list[str] | None = None) -> list[str]:
-    """5.2 工作单元表 (R4-S2): 修复批次的问题清单在开单元时冻结，同一批次换新时清单不变。"""
+def _batch_problems_for_unit(
+    folded: FoldedIssue, unit_id: str, problems_override: list[str] | None = None,
+    *, derived: DerivedIssueState | None = None,
+) -> list[str]:
     if problems_override:
         return list(problems_override)
-    atts = folded.unit_attempts.get(unit_id) or {}
-    for _, att in sorted(atts.items()):
-        if att.brief and att.brief.get("problems"):
-            return list(att.brief["problems"])
-    return [
-        pid
-        for pid in sorted(folded.problems.keys(), key=_pid_sort_key)
-        if folded.problems[pid].triage == "修"
-        and folded.problems[pid].state == "待修"
-        and folded.problems[pid].unfixed_streak < 2
-    ]
+    derived = derived or derive_issue_state(folded)
+    return list(derived.unit(unit_id).batch_pids or derived.problems.todo_pids)
 
 
 def _batch_target_repo(folded: FoldedIssue, pids: list[str] | None) -> str | None:
     target = None
     for pid in pids or []:
-        problem = folded.problems.get(pid)
+        problem = folded.problem(pid)
         if not problem or not problem.repo or (target and problem.repo != target):
             return None
         target = problem.repo
@@ -64,6 +55,7 @@ def _unit_task_and_done_when(
     folded: FoldedIssue,
     unit_id: str,
     problems_override: list[str] | None = None,
+    *, derived: DerivedIssueState | None = None,
 ) -> tuple[str, list[str], str]:
     """Return (task, done_when, stage_name) for any of the 5 unit types (5.2 工作单元表, R4)."""
     if folded.plan:
@@ -77,10 +69,10 @@ def _unit_task_and_done_when(
                 )
     if is_fix_batch_unit(unit_id):
         batch_tag = unit_id.split("3.修-", 1)[1]
-        pids = _batch_problems_for_unit(folded, unit_id, problems_override)
+        pids = _batch_problems_for_unit(folded, unit_id, problems_override, derived=derived)
         parts = []
         for pid in pids:
-            prob = folded.problems.get(pid)
+            prob = folded.problem(pid)
             if prob and prob.smoke_repro:
                 repro_note = f"（仅跑最小冒烟：{prob.smoke_repro}）"
             else:
@@ -163,11 +155,12 @@ def _open_unit_action(
     reason_label: str = "",
     note: str = "",
     problems: list[str] | None = None,
+    *, derived: DerivedIssueState | None = None,
 ) -> dict[str, Any]:
     ref = folded.ref
     role = unit_to_session_role(unit_id)
-    batch_problems = _batch_problems_for_unit(folded, unit_id, problems) if is_fix_batch_unit(unit_id) else None
-    _, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems)
+    batch_problems = _batch_problems_for_unit(folded, unit_id, problems, derived=derived) if is_fix_batch_unit(unit_id) else None
+    _, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems, derived=derived)
     brief_repos = resolve_brief_repos(folded)
     title = session_title(folded.issue["title"], unit_id, attempt, stage_name=st_name, reason_label=reason_label)
     brief_key = f"brief:{unit_id}#{attempt}"
@@ -208,7 +201,7 @@ def _open_unit_action(
     if branch:
         act["branch"] = branch
     if is_merge_unit(unit_id):
-        act["baseline_branch"] = _expected_issue_base_branch(folded.issue)
+        act["baseline_branch"] = resolve_expected_base_branch(folded.issue)
     if batch_problems is not None:
         act["problems"] = list(batch_problems)
         if target_repo := _batch_target_repo(folded, batch_problems):
@@ -220,7 +213,7 @@ def _open_unit_action(
 def mainline_routes(folded: FoldedIssue, repos: list[str]) -> str:
     if not (folded.plan or {}).get("repo_tracks"):
         return ""
-    baseline = _expected_issue_base_branch(folded.issue)
+    baseline = resolve_expected_base_branch(folded.issue)
     targets = folded.issue.get("mainline_targets") or {}
     routes = []
     for repo in repos:
@@ -579,8 +572,11 @@ def has_any_session_limit(config: dict[str, Any]) -> bool:
     return any(parse_concurrency_limits(config).to_dict().values())
 
 
-def _open_action_readiness(folded: FoldedIssue, act: dict[str, Any]) -> tuple[int, str]:
+def _open_action_readiness(
+    folded: FoldedIssue, act: dict[str, Any], *, derived: DerivedIssueState | None = None,
+) -> tuple[int, str]:
     """R5-R10: Compute (readiness_comment_id, real_trigger_record_key) for FIFO ordering of `开会话` actions."""
+    derived = derived or derive_issue_state(folded)
     real_candidates: list[tuple[int, str]] = []
     extra_cids: list[int] = []
 
@@ -593,7 +589,7 @@ def _open_action_readiness(folded: FoldedIssue, act: dict[str, Any]) -> tuple[in
     if folded.plan:
         _add_key(folded.plan["key"])
         for rk in folded.plan.get("refs") or []:
-            conf = folded.confirms_by_ask.get(rk)
+            conf = derived.confirmations.answers_by_ask.get(rk)
             if conf:
                 _add_key(conf["key"])
     for rk in act.get("refs") or []:
@@ -609,17 +605,14 @@ def _open_action_readiness(folded: FoldedIssue, act: dict[str, Any]) -> tuple[in
             _add_key(folded.close["key"])
 
     # Previous attempts stopped on this unit
-    for prev_att in (folded.unit_attempts.get(unit_id) or {}).values():
-        if prev_att.stopped:
-            _add_key(prev_att.stopped["key"])
-        if prev_att.receipt:
-            _add_key(prev_att.receipt["key"])
+    for key in derived.unit(unit_id).prior_keys:
+        _add_key(key)
 
     def _add_completion(uid: str, att: UnitAttempt) -> None:
         if att.stopped:
             _add_key(att.stopped["key"])
         for ask_key in att.asks:
-            if conf := folded.confirms_by_ask.get(ask_key):
+            if conf := derived.confirmations.answers_by_ask.get(ask_key):
                 _add_key(conf["key"])
         for conf in (*att.auto_confirms.values(), *att.merge_auto_confirms.values()):
             _add_key(conf["key"])
@@ -628,25 +621,18 @@ def _open_action_readiness(folded: FoldedIssue, act: dict[str, Any]) -> tuple[in
             extra_cids.append(int(merged["after_comment_id"]))
 
     if unit_id in {"4", "5"}:
-        for uid in folded.unit_attempts:
+        for uid in derived.units:
             if is_fix_batch_unit(uid):
                 for att in folded.effective_attempts(uid):
                     _add_completion(uid, att)
 
     # Entry confirms & auto-confirms for this stage, plus previous stage completion/stopped/merged_prs
     if is_stage_unit(unit_id):
-        p_ver = folded.entry_redo_version(unit_id)
-        st_group = _entry_stage_group(unit_id, folded.plan)
-        for ak, ask_rec in folded.asks.items():
-            m = ENTRY_ASK_RE.match(ak)
-            if m and m.group(1) in st_group and int(m.group(2)) == p_ver:
-                conf = folded.confirms_by_ask.get(ak)
-                if conf:
-                    _add_key(conf["key"])
-        for c in folded.confirms:
-            if c.get("by") == "偏好" and c["key"].startswith("confirm:自动:"):
-                if "ask:入口:" in c["key"]:
-                    _add_key(c["key"])
+        for _, ask in derived.confirmations.entry_asks_by_stage.get(unit_id, ()):
+            if conf := derived.confirmations.answers_by_ask.get(ask["key"]):
+                _add_key(conf["key"])
+        for key in derived.confirmations.auto_entry_keys:
+            _add_key(key)
         if folded.plan:
             prev_st_id: str | None = None
             for st in folded.plan.get("stages") or []:
@@ -654,17 +640,16 @@ def _open_action_readiness(folded: FoldedIssue, act: dict[str, Any]) -> tuple[in
                     break
                 prev_st_id = st["id"]
             if prev_st_id:
-                p_att = folded.effective_latest_attempt(prev_st_id)
+                p_att = derived.unit(prev_st_id).latest_attempt
                 if p_att:
                     _add_completion(prev_st_id, p_att)
                     if p_att.receipt:
                         _add_key(p_att.receipt["key"])
 
-    if folded.design_confirmed_at_idx >= 0 and folded.design_confirmed_at_idx < len(folded.records):
-        _add_key(folded.records[folded.design_confirmed_at_idx]["key"])
+    _add_key(derived.history.design_confirm_key)
 
-    if not real_candidates and folded.records:
-        _add_key(folded.records[-1]["key"])
+    if not real_candidates:
+        _add_key(derived.history.last_key)
 
     if real_candidates:
         best_cid, best_key = max(real_candidates, key=lambda x: x[0])

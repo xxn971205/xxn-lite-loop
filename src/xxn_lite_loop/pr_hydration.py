@@ -15,11 +15,11 @@ from typing import Any
 
 from .baseline_integrity import collect_issue_anchors
 from .baseline_probe import _clean_sha, _is_full_sha40, _parse_iso_tz
+from .engine.state import resolve_expected_base_branch
 from .engine import (
     FoldedIssue,
     UnitAttempt,
     compute_branch_lineage,
-    default_baseline_branch,
     default_work_branch,
     fold_issue,
     is_merge_unit,
@@ -38,8 +38,8 @@ from .schema import (
     ValidationError,
     is_fix_batch_unit,
     is_valid_mainline_targets,
-    parse_comment_record,
 )
+from .schema_core import parse_comment_record_readonly
 from .write_log import (
     WriteLogStore,
     canonical_issue_lock_key,
@@ -71,7 +71,7 @@ def _resolve_hydration_fold(
     if untrusted_void_cids is not None:
         untrusted_voids = set(untrusted_void_cids)
     elif any(
-        c.get("author") == owner and isinstance(r := parse_comment_record(c), dict) and r.get("kind") == "void"
+        c.get("author") == owner and isinstance(r := parse_comment_record_readonly(c), dict) and r.get("kind") == "void"
         for c in issue.get("comments", [])
     ):
         if entries is None and (write_log is not None or forge is not None):
@@ -103,14 +103,6 @@ def check_test_ancestry(
         raise ValidationError(f"仓库 {repo} 含测试分支 {test} 独有祖先 {proof['ancestor_sha']}，拒绝交付")
     if proof.get("status") != "absent":
         raise ValidationError(f"仓库 {repo} 无法核实与测试分支 {test} 的共同祖先，拒绝交付")
-
-
-def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
-    """Resolve the required `loop/*` demand baseline branch for an issue."""
-    explicit = issue.get("baseline_branch")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    return default_baseline_branch(issue)
 
 
 def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | None) -> str:
@@ -348,7 +340,7 @@ def _derive_merge_order(
             continue
         if cid in skip_voided:
             continue
-        parsed = parse_comment_record(c) if c.get("author") == owner else None
+        parsed = parse_comment_record_readonly(c) if c.get("author") == owner else None
         raw_ts = c.get("created_at") or (parsed.get("at") if isinstance(parsed, dict) else None)
         c_ts = _parse_iso_with_precision(raw_ts)
         if c_ts is None:
@@ -806,7 +798,7 @@ def _derive_mainline_pr_after_comment_id(
         cid = c.get("id")
         if not isinstance(cid, int) or isinstance(cid, bool) or cid in skip_voided:
             continue
-        parsed = parse_comment_record(c) if c.get("author") == owner else None
+        parsed = parse_comment_record_readonly(c) if c.get("author") == owner else None
         raw_ts = c.get("created_at") or (parsed.get("at") if isinstance(parsed, dict) else None)
         c_ts = _parse_iso_with_precision(raw_ts)
         if c_ts is None:
@@ -1021,20 +1013,20 @@ def _hydrate_mainline_landing(
     issue: dict[str, Any],
     owner: str,
     *,
+    folded: FoldedIssue,
     excluded_cids: set[int],
     w_store: MergeWitnessStore,
     write_log: WriteLogStore | None = None,
     force_mainline_check: bool = False,
 ) -> dict[str, Any]:
     """Unified D1-A mainline landing hydration for BOTH self-hydrated and real adapters (PR 3A)."""
-    folded, _ = _resolve_hydration_fold(
-        issue,
-        owner,
-        verified_dup_cids=excluded_cids,
-        untrusted_void_cids=(),
-    )
     if folded.intake is None or not requires_mainline_landing(folded):
         return issue
+    # Historical receipt replay depends on PR state, which hydration can change.
+    if any(issue.get(k) != folded.issue.get(k) for k in ("prs", "merged_prs")):
+        folded, _ = _resolve_hydration_fold(
+            issue, owner, verified_dup_cids=excluded_cids, untrusted_void_cids=(),
+        )
 
     has_close_complete = folded.close is not None and folded.close.get("result") == "完成"
     has_confirm = latest_valid_mainline_confirm(folded) is not None
@@ -1675,6 +1667,7 @@ def hydrate_issue_prs(
             forge,
             enriched_issue,
             owner,
+            folded=base_folded,
             excluded_cids=excluded_cids,
             w_store=w_store,
             write_log=write_log,
@@ -1887,6 +1880,7 @@ def hydrate_issue_prs(
         forge,
         guarded,
         owner,
+        folded=base_folded,
         excluded_cids=excluded_cids,
         w_store=w_store,
         write_log=write_log,

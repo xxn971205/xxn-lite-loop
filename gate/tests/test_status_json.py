@@ -482,6 +482,73 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
     # 1. Schema self-check & exports
     # ------------------------------------------------------------------
 
+    def test_receipt_uses_stop_state_at_its_own_prefix(self) -> None:
+        from xxn_lite_loop.engine import fold_issue
+        from xxn_lite_loop.engine.derived import derive_issue_state
+
+        patrol = {
+            "kind": "patrol", "key": "patrol:reconcile:对账不符:1", "by": "巡检",
+            "target": "write-log", "finding": "对账不符", "evidence": "缺本地日志",
+        }
+        receipt = {
+            "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+            "refs": ["brief:3.1#1"], "status": "卡住", "reason": "缺外部凭据",
+        }
+        for patrol_first in (False, True):
+            with self.subTest(patrol_first=patrol_first):
+                ref = self.forge.create_issue(REPO, "迟到判定", "body", OWNER, ["loop"])["ref"]
+                for rec in (_intake_rec(), _design_rec(1), _plan_rec(), _run_rec(), _brief_rec("3.1")):
+                    _add_rec(self.forge, ref, rec)
+                if patrol_first:
+                    _add_rec(self.forge, ref, patrol)
+                prefix = derive_issue_state(fold_issue(self.forge.get_issue(ref), OWNER))
+                self.assertEqual(prefix.unit("3.1").stop_reason is not None, patrol_first)
+                _add_rec(self.forge, ref, receipt)
+                if not patrol_first:
+                    _add_rec(self.forge, ref, patrol)
+                final = fold_issue(self.forge.get_issue(ref), OWNER)
+                self.assertFalse(final.corrupted)
+                self.assertEqual(final.effective_latest_attempt("3.1").late_delivery, patrol_first)
+
+    def test_mainline_conflict_probe_and_receipt_share_stuck_policy(self) -> None:
+        from xxn_lite_loop.engine import compute_labels, fold_issue
+
+        for stage, explicit, probe, stuck in (
+            ("5", False, True, False),
+            ("5", True, False, False),
+            ("5", False, False, True),
+            ("4", True, True, True),
+            ("4", False, True, False),
+            ("4", True, False, False),
+        ):
+            with self.subTest(stage=stage, explicit=explicit, probe=probe):
+                ref = self.forge.create_issue(REPO, "主干冲突", "body", OWNER, ["loop"])["ref"]
+                plan = _plan_rec(stages=[{"id": stage, "name": "验证或上线", "task": "检查", "done_when": ["C1"]}])
+                if stage == "4":
+                    plan["mainline_merge"] = True
+                receipt = {
+                    "kind": "receipt", "key": f"receipt:{stage}#1", "by": "阶段", "stage": stage,
+                    "attempt": 1, "refs": [f"brief:{stage}#1"], "status": "卡住", "reason": "卡住",
+                }
+                if stage == "4" and not stuck:
+                    receipt.pop("reason")
+                    receipt.update(status="完成", result="通过", checks=[{"id": "C1", "ok": True, "evidence": "验证通过"}])
+                if explicit:
+                    receipt["mainline_conflict"] = True
+                for rec in (_intake_rec(), _design_rec(1), plan, _run_rec(), _brief_rec(stage), receipt, _stopped_rec(stage)):
+                    _add_rec(self.forge, ref, rec)
+                issue = self.forge.get_issue(ref)
+                issue["mainline_targets"] = {REPO: {"base_branch": "main", "head": "a" * 40}}
+                if probe:
+                    issue["mainline_merge_probe"] = {REPO: {"merge_state": "conflict"}}
+                status = self._call_loop_status(issues=[issue])["issues"][0]
+                self.assertEqual("unit_stuck" in {b["kind"] for b in status["blockers"]}, stuck, status["blockers"])
+                self.assertEqual("loop:卡住" in compute_labels(fold_issue(issue, OWNER)), stuck)
+                if not stuck:
+                    self.assertEqual(loop_next([issue], self.config)["actions"][0]["topic"], "主干合并冲突")
+                if stage == "5" and not stuck:
+                    self.assertEqual(status["current_unit"]["status"], "waiting_confirm")
+
     def test_schema_file_valid_and_validator_rejects_bad_payloads(self) -> None:
         schema = load_status_v1_schema()
         self.assertEqual(schema["$schema"], "https://json-schema.org/draft/2020-12/schema")
@@ -598,6 +665,51 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         st_unk = json.loads(buf.getvalue())
         assert_valid_status_v1(st_unk)
         self.assertEqual(st_unk["issues"][0]["active_sessions"][0]["host_state"], "unknown")
+
+    def test_inflight_design_receipt_keeps_existing_merge_question(self) -> None:
+        ref = self.forge.create_issue(REPO, "在途设计与合并提问", "body", OWNER, ["loop"])["ref"]
+        plan = _plan_rec(stages=[{"id": "2", "name": "规划", "task": "规划", "done_when": ["C1"]},
+                                 {"id": "3.1", "name": "交付", "task": "实现", "done_when": ["C1"]}],
+                         confirm={"需求设计": "开", "合并进基线": "开", "确认开工": "关"})
+        unit = "3.修-B1"
+        pr, head = "team/api#99", "b" * 40
+        key = f"ask:合并进基线:{unit}#1:{pr_token(pr)}:{head[:8]}"
+        checks = [{"id": "C1", "ok": True, "evidence": "通过"}]
+        for record in (
+            _intake_rec(), _design_rec(1), plan, _run_rec(), _brief_rec("2"),
+            {"kind": "receipt", "key": "receipt:2#1", "by": "阶段", "stage": "2", "attempt": 1,
+             "refs": ["brief:2#1"], "status": "完成", "checks": checks},
+            {"kind": "ask", "key": "ask:需求设计:2#1", "by": "调度", "stage": "2", "attempt": 1,
+             "topic": "需求设计", "refs": ["receipt:2#1"]},
+            {"kind": "confirm", "key": "confirm:ask:需求设计:2#1", "by": "用户", "stage": "2", "attempt": 1,
+             "decision": "同意", "refs": ["ask:需求设计:2#1"]},
+            {"kind": "problem", "key": "problem:P1:1", "by": "搭档", "stage": "", "refs": [],
+             "pid": "P1", "triage": "修", "state": "待修", "baseline": "b1", "repro": "导出报错"},
+            _brief_rec(unit, session="修复", problems=["P1"], branch="loopwork/team+api-1-fix-r1"),
+            {"kind": "receipt", "key": f"receipt:{unit}#1", "by": "修复", "stage": unit, "attempt": 1,
+             "refs": [f"brief:{unit}#1"], "status": "完成", "checks": checks, "fixes": {"P1": "修好"},
+             "delivery_pr": {"pr": pr, "head": head}},
+            _stopped_rec(unit),
+            {"kind": "ask", "key": key, "by": "调度", "stage": unit, "attempt": 1, "topic": "合并进基线",
+             "pr": pr, "head": head, "refs": [f"receipt:{unit}#1"]},
+            _design_rec(2, dhash="d222"),
+        ):
+            _add_rec(self.forge, ref, record)
+        self.forge.set_pr(ref, f"{unit}#1", pr_id=pr, head=head, repo=REPO,
+                          base_branch=default_baseline_branch(self.forge.get_issue(ref)))
+        issues = [self.forge.get_issue(ref)]
+        inflight = {ref: {"inflight_briefs": ["brief:2#1"]}}
+        for active in (True, False):
+            with self.subTest(inflight=active):
+                context = inflight if active else {}
+                item = self._call_loop_status(issues=issues, inflight_by_issue=context)["issues"][0]
+                if active:
+                    self.assertEqual(item["blockers"], [])
+                self.assertEqual(item["design"]["reconfirm_needed"], [] if active else ["需求设计"])
+                self.assertEqual([a["key"] for a in item["unanswered_asks"]], [key] if active else [])
+                self.assertEqual("loop:等您" in item["derived_labels"], active)
+                actions = loop_next(issues, self.config, inflight_by_issue=context)["actions"]
+                self.assertFalse(any(a.get("topic") == "合并进基线" for a in actions), actions)
 
     def test_waiting_confirm_with_options_recommendation_and_merge_pr_head(self) -> None:
         iss = self.forge.create_issue(REPO, "合并确认", "body", OWNER, ["loop"])

@@ -424,6 +424,40 @@ def _validate_skill_links(md_path: Path, skills_root: Path, text: str, label: st
             errors.append(f"[{label}] 悬空相对链接或越界路径: {target!r}")
 
 
+def _method_table_rows(lines: list[str]) -> set[int]:
+    rows: set[int] = set()
+    for i, line in enumerate(lines):
+        if not i or "|" not in line or "|" not in lines[i - 1]:
+            continue
+        cells = line.strip().strip("|").split("|")
+        if not all(re.fullmatch(r":?-+:?", cell.strip()) for cell in cells):
+            continue
+        if len(lines[i - 1].strip().strip("|").split("|")) != len(cells):
+            continue
+        rows.update((i - 1, i))
+        for j in range(i + 1, len(lines)):
+            if "|" not in lines[j]:
+                break
+            rows.add(j)
+    return rows
+
+
+def _check_method_size(fname: str, text: str, errors: list[str]) -> None:
+    label = f"methods/{fname}"
+    budget = {"partner.md": 3400, "follow.md": 4600}.get(fname, 2800)
+    if len(text) > budget:
+        errors.append(f"{label} 超出字符上限（{len(text)} > {budget}）")
+    lines = text.splitlines()
+    if len(lines) > 80:
+        errors.append(f"{label} 超出行数上限（{len(lines)} > 80）")
+    prose = _iter_non_fenced_lines(text)
+    table_rows = _method_table_rows(prose)
+    for i, line in enumerate(lines):
+        limit = 240 if not prose[i] or i in table_rows else 160
+        if len(line) > limit:
+            errors.append(f"{label}:{i + 1} 超出行长上限（{len(line)} > {limit}）")
+
+
 def validate_bundled_skills_and_methods(
     *,
     require_native: bool = False,
@@ -439,6 +473,7 @@ def validate_bundled_skills_and_methods(
     present_native = [n for n in NATIVE_SKILLS if not require_native and (sdir / n / "SKILL.md").is_file()]
     expected_skills = tuple(list(BUNDLED_MIT_SKILLS) + (list(NATIVE_SKILLS) if require_native else present_native))
 
+    total_chars = 0
     for fname in EXPECTED_METHOD_FILES:
         mpath, label = mdir / fname, f"methods/{fname}"
         if not mpath.is_file():
@@ -446,15 +481,17 @@ def validate_bundled_skills_and_methods(
             continue
         checked_methods.append(fname)
         text = mpath.read_text(encoding="utf-8")
-        nlines = len(text.splitlines())
-        if fname != "follow.md" and nlines > 45:
-            errors.append(f"{label} 超出行数上限（{nlines} > 45）")
+        total_chars += len(text)
+        _check_method_size(fname, text, errors)
         _check_doc_hygiene(text, label, errors)
         for skill_ref in extract_method_skill_refs(text):
             if skill_ref not in SKILL_REGISTRY:
                 errors.append(f"[{label}] 引用了未登记或拼写错误的辅助 skill: {skill_ref!r}")
             elif not (sdir / skill_ref / "SKILL.md").is_file():
                 errors.append(f"[{label}] 引用的辅助 skill 缺失随包文件: skills/{skill_ref}/SKILL.md")
+
+    if total_chars > 24000:
+        errors.append(f"methods/ 超出总字符上限（{total_chars} > 24000）")
 
     if sdir.is_dir():
         for child in sorted(sdir.iterdir()):

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "lastCheckedSha": "94242b5ae9510478588439ca20492b15d0c98fd2",
   "lastCheckedDate": "2026-12-19",
-  "lastCheckedIssue": 252,
+  "lastCheckedIssue": 310,
   "lastCheckedMilestone": "v4.0",
   "nextRequiredMilestone": "v4.1",
-  "rulingCommentId": "7865528979",
+  "rulingCommentId": "7939699237",
   "thresholds": {
     "maxPrsSinceLastCheck": 25,
     "ciFastWarnSeconds": {

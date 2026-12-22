@@ -21,7 +21,8 @@ for entry in (REPO_ROOT, SRC_DIR):
     if str(entry) not in sys.path:
         sys.path.insert(0, str(entry))
 
-from gate.cli_worker import RotatingCliWorker, scrub_hermetic_env  # noqa: E402
+from gate.cli_worker import scrub_hermetic_env  # noqa: E402
+from gate.scenarios.run_scenarios import unit_cli_runner  # noqa: E402
 from xxn_lite_loop import follow as follow_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import schema as schema_mod  # noqa: E402
@@ -363,7 +364,7 @@ class TestFollowCLIRegressions(unittest.TestCase):
         JsonlWriteLogStore(path=self.home / "write-log.jsonl").append("o/r#1", c_init, intake_rec)
         cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["o/r"]}), encoding="utf-8")
         self.options = ["--store", str(store_path), "--config", str(cfg_path), "follow"]
-        self.worker = self.enterContext(RotatingCliWorker())
+        self.worker = unit_cli_runner()
         self.env = {
             **scrub_hermetic_env(os.environ),
             "XXN_LOOP_HOME": str(self.home),
@@ -373,7 +374,7 @@ class TestFollowCLIRegressions(unittest.TestCase):
         }
 
     def _run_follow(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return self.worker.run([*self.options, *args], cwd=self.root, env=self.env, timeout=10)
+        return self.worker.run([*self.options, *args], cwd=self.root, env=self.env)
 
     def _wait_for_marker(self, path: Path, proc: subprocess.Popen[str]) -> None:
         deadline = time.monotonic() + 10
@@ -460,7 +461,7 @@ raise SystemExit(main(sys.argv[3:]))
 
     def test_follow_template_and_live_reply_agree(self) -> None:
         def template(*args: str) -> subprocess.CompletedProcess[str]:
-            return self.worker.run(["template", "follow", *args], cwd=self.root, env=self.env, timeout=10)
+            return self.worker.run(["template", "follow", *args], cwd=self.root, env=self.env)
 
         sample = template()
         self.assertEqual(sample.returncode, 0, sample.stderr)
@@ -700,74 +701,51 @@ class TestFollowReplyCheckAndMethodDoc(unittest.TestCase):
             cfg_path.write_text(json.dumps({"owner": "alice", "repos": ["team/api"]}), encoding="utf-8")
             env = {**os.environ, "XXN_LOOP_HOME": str(home), "PYTHONUTF8": "1", "PYTHONDONTWRITEBYTECODE": "1"}
 
+            worker = unit_cli_runner()
             # Stage role blocked from --save-poll-cursor
-            p_stage = subprocess.run(
+            p_stage = worker.run(
                 [
-                    sys.executable, "-m", "xxn_lite_loop",
                     "--store", str(store_path), "--config", str(cfg_path),
                     "follow", "cursor", "--issue", "team/api#1", "--group", "G1",
                     "--expected-git-cursor", "", "--save-poll-cursor", "c1", "--json",
                 ],
-                cwd=str(stage_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
+                cwd=stage_dir, env=env,
             )
             self.assertEqual(p_stage.returncode, 1)
             self.assertIn("禁止执行 loop follow cursor --save-poll-cursor", p_stage.stderr)
 
             # Follow session for issue #2 blocked from saving poll cursor for issue #1
-            p_cross = subprocess.run(
+            p_cross = worker.run(
                 [
-                    sys.executable, "-m", "xxn_lite_loop",
                     "--store", str(store_path), "--config", str(cfg_path),
                     "follow", "cursor", "--issue", "team/api#1", "--group", "G1",
                     "--expected-git-cursor", "", "--save-poll-cursor", "c1", "--json",
                 ],
-                cwd=str(other_follow_dir),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
+                cwd=other_follow_dir, env=env,
             )
             self.assertEqual(p_cross.returncode, 1)
             self.assertIn("所属需求", p_cross.stderr)
             self.assertFalse((home / "state" / follow_mod.FOLLOW_POLL_CACHE_FILENAME).exists())
 
             # Missing --group or --expected-git-cursor with --save-poll-cursor rejected (B1)
-            p_nogrp = subprocess.run(
+            p_nogrp = worker.run(
                 [
-                    sys.executable, "-m", "xxn_lite_loop",
                     "--store", str(store_path), "--config", str(cfg_path),
                     "follow", "cursor", "--issue", "team/api#1",
                     "--expected-git-cursor", "", "--save-poll-cursor", "c1", "--json",
                 ],
-                cwd=str(tmp_path),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
+                cwd=tmp_path, env=env,
             )
             self.assertEqual(p_nogrp.returncode, 1)
             self.assertIn("--group", p_nogrp.stderr)
 
-            p_nocas = subprocess.run(
+            p_nocas = worker.run(
                 [
-                    sys.executable, "-m", "xxn_lite_loop",
                     "--store", str(store_path), "--config", str(cfg_path),
                     "follow", "cursor", "--issue", "team/api#1", "--group", "G1",
                     "--save-poll-cursor", "c1", "--json",
                 ],
-                cwd=str(tmp_path),
-                env=env,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                check=False,
+                cwd=tmp_path, env=env,
             )
             self.assertEqual(p_nocas.returncode, 1)
             self.assertIn("--expected-cursor", p_nocas.stderr)
@@ -850,7 +828,7 @@ class TestFollowExecutableResolution(unittest.TestCase):
 class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.worker = self.enterContext(RotatingCliWorker())
+        self.worker = unit_cli_runner()
         self.home = self.root / ".xxn-loop"
         self.partner_dir = self.home / "roles" / "搭档"
         self.stage_dir = self.home / "work" / "team+api-1" / "3.1#1" / "team+api"
@@ -949,7 +927,7 @@ class TestFollowAliasPrecheckAndControlledSend(unittest.TestCase):
             env.update(extra_env)
         return self.worker.run(
             ["--store", str(self.store_path), "--config", str(self.cfg_path), "follow", *args],
-            cwd=cwd, env=env, timeout=15,
+            cwd=cwd, env=env,
         )
 
     def test_group_aliases_yaml_loading_fallback_and_validation(self) -> None:

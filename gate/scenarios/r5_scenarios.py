@@ -28,6 +28,7 @@ from gate.scenarios.run_scenarios import (
     _run_md,
 )
 from xxn_lite_loop.engine import fold_issue, is_unit_done
+from xxn_lite_loop.engine.policies import is_merge_ask_superseded
 from xxn_lite_loop.paths import canonicalize_posix_path, to_windows_extended_path
 from xxn_lite_loop.schema import pr_token
 from xxn_lite_loop.write_log import reconcile_issue_write_log
@@ -1354,7 +1355,7 @@ def scenario_r5_patch_p1b_design_invalidation(h: Harness) -> None:
     assert ak_m4.startswith("ask:合并进基线:3.1#1:"), ak_m4
     h.record_design(iss4, design_v2)
     f4_pre = fold_issue(h.issue_data(iss4), OWNER)
-    assert f4_pre.is_merge_ask_superseded(ak_m4) is True
+    assert is_merge_ask_superseded(f4_pre, ak_m4) is True
     assert all(a["key"] != ak_m4 for a in f4_pre.active_unanswered_asks)
     out4_d = h.next(iss4)
     assert len(out4_d["actions"]) == 1 and out4_d["actions"][0]["ask_key"] == f"{iss4}:ask:需求设计:design:v2", out4_d
