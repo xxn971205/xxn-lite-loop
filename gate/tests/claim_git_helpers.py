@@ -97,8 +97,8 @@ def init_offline_repo(
     if repair:
         # Relocate both ends of the linked worktree created by Git in the template.
         wt = root / "fix"
-        shutil.copytree(template / "fix", wt)
+        shutil.copytree(template / "fix", wt, ignore=shutil.ignore_patterns(".git"))
         admin = main / ".git/worktrees/fix"
-        (wt / ".git").write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8")
-        (admin / "gitdir").write_text(f"{wt.as_posix()}/.git\n", encoding="utf-8")
+        (wt / ".git").write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8", newline="\n")
+        (admin / "gitdir").write_text(f"{wt.as_posix()}/.git\n", encoding="utf-8", newline="\n")
     return main, bare
