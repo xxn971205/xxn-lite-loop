@@ -92,6 +92,10 @@ jobs:
               --event "${GITHUB_EVENT_NAME}"
           fi
 
+      - name: Check source and checker isolation
+        if: github.event_name == 'pull_request'
+        run: python3 gate/run.py --lane boundary --base-sha HEAD^1 --head-sha HEAD
+
   fast-gate-macos:
     name: Fast Gate (macos-latest)
     needs: [changes]

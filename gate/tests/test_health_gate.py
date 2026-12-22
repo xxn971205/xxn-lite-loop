@@ -267,6 +267,17 @@ def _commit_files(work: Path, files: dict[str, str | None], message: str) -> str
 
 
 class TestPolicySchemaAndBoundaries(unittest.TestCase):
+    def test_health_standard_requires_state_and_method_reviews(self) -> None:
+        rows = (REPO_ROOT / "docs/testing-health-standard.md").read_text(encoding="utf-8").splitlines()
+        for dimension, required in (
+            (1, ("近 25 PR", "返工热点", "跨模块共改簇", "单一事实源", "JSON/台账契约保持兼容")),
+            (4, ("字符预算", "单行可读上限", "只删已代码硬化重复描述", "严禁无对照盲删")),
+        ):
+            with self.subTest(dimension=dimension):
+                row, = (line for line in rows if line.startswith(f"| {dimension}. "))
+                for term in required:
+                    self.assertIn(term, row)
+
     def test_real_repo_policy_passes_strict_schema(self) -> None:
         raw = (REPO_ROOT / "policy" / "health-check.json").read_text(encoding="utf-8")
         policy = health_gate.parse_policy_json(raw)
