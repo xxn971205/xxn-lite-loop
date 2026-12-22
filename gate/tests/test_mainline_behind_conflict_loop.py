@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Sequence
 from unittest import mock
@@ -25,9 +25,8 @@ for _p in (str(SRC_DIR), str(CHECKER_DIR)):
         sys.path.insert(0, _p)
 
 import indep_checker  # noqa: E402
-from gate.cli_worker import _sync_environ
 from gate.scenarios.run_scenarios import (
-    OWNER as HARNESS_OWNER, ROLE_PARTNER, ROLE_SCHED, Harness, _confirm_md,
+    OWNER as HARNESS_OWNER, ROLE_PARTNER, ROLE_SCHED, Harness, InProcessCliRunner, _confirm_md,
     _receipt_done_md, _receipt_fix_md, _receipt_stuck_md, _plan_md, _run_md,
 )
 from gate.tests.claim_git_helpers import init_offline_repo as _init_offline_repo, run_git as _git
@@ -306,28 +305,13 @@ def _seed_mainline_ready_issue(
     return ref, baseline, ask_key, ml_pr_id
 
 
-class _InProcessCli:
-    @staticmethod
-    def run(argv, *, cwd, env):
-        out, err = io.StringIO(), io.StringIO()
-        original = dict(os.environ)
-        try:
-            _sync_environ(env)
-            with (chdir(cwd), mock.patch.object(sys, "stdin", io.StringIO()),
-                  mock.patch.object(sys, "argv", ["loop", *argv]), redirect_stdout(out), redirect_stderr(err)):
-                rc = loop_mod.main(argv)
-        finally:
-            _sync_environ(original)
-        return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
-
-
 class TestConflictRepair(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "0"}))
 
     def prepare(self, route="45", *, multi=False, plan_only=False, cross_process=False):
         root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        h = Harness(root, cli_worker=None if cross_process else _InProcessCli())
+        h = Harness(root, cli_worker=None if cross_process else InProcessCliRunner())
         repos = [REPO, "o/lib"] if multi else [REPO]
         h.update_config(repos=repos, repos_config={r: {"allow_mainline_merge": True} for r in repos})
         h.require_mainline_evidence = True
@@ -473,12 +457,11 @@ class TestConflictRepair(unittest.TestCase):
         fq = brief["fq_key"]
         ua = brief["key"].removeprefix("brief:")
         root = h.dir / repo
-        main, _ = _init_offline_repo(root, "local", remote_url=f"https://github.com/{repo}.git", baseline_branch=self.base)
+        _init_offline_repo(root, "local", remote_url=f"https://github.com/{repo}.git",
+                           baseline_branch=self.base, repair=True)
         wt = root / "fix"
-        _git(main, "worktree", "add", "--detach", str(wt), "HEAD")
         claim = json.loads(h.cli("claim", "--brief", fq, "--json", real_cwd=wt).stdout)
         self.assertEqual(claim["repo"], repo)
-        _git(main, "commit", "--allow-empty", "-m", "advance main")
         _git(wt, "commit", "--allow-empty", "-m", "delivery")
         _git(wt, "merge", "--no-ff", "-m", "resolve", "main")
         self.assertEqual(len(_git(wt, "show", "-s", "--format=%P").stdout.split()), 2)

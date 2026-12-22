@@ -240,7 +240,7 @@ class FakeForge:
             raise RuntimeError("只读模拟账本不能写入磁盘")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-        tmp.write_text(json.dumps(self.data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(self.data, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
         tmp.replace(self.path)
 
     # ------------------------------------------------------------------

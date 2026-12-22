@@ -241,13 +241,24 @@ def _fast_jobs_payload(
     return {"total_count": len(jobs), "jobs": jobs}
 
 
-def _init_repo_with_origin(tmp: Path) -> tuple[Path, Path]:
+@functools.cache
+def _empty_repo_template() -> Path:
+    tmp = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
+    unittest.addModuleCleanup(_empty_repo_template.cache_clear)
     bare = tmp / "origin.git"
     work = tmp / "work"
     _git(tmp, "init", "--bare", str(bare))
     _git(tmp, "init", "-b", "main", str(work))
     disable_auto_maintenance(work)
     disable_auto_maintenance(bare)
+    return tmp
+
+
+def _init_repo_with_origin(tmp: Path) -> tuple[Path, Path]:
+    template = _empty_repo_template()
+    bare, work = tmp / "origin.git", tmp / "work"
+    shutil.copytree(template / "origin.git", bare, ignore=IGNORE_GIT_MAINTENANCE)
+    shutil.copytree(template / "work", work, ignore=IGNORE_GIT_MAINTENANCE)
     _git(work, "remote", "add", "origin", str(bare))
     return work, bare
 

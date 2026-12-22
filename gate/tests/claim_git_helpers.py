@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -62,7 +63,7 @@ def init_main_checkout(path: Path, label: str, origin_url: str | None) -> Path:
 
 
 @cache
-def _offline_template(remote_url: str, baseline_branch: str | None) -> Path:
+def _offline_template(remote_url: str, baseline_branch: str | None, repair: bool = False) -> Path:
     root = Path(unittest.enterModuleContext(tempfile.TemporaryDirectory()))
     unittest.addModuleCleanup(_offline_template.cache_clear)
     main = init_main_checkout(root / "main", remote_url, remote_url)
@@ -74,16 +75,30 @@ def _offline_template(remote_url: str, baseline_branch: str | None) -> Path:
         run_git(main, "branch", baseline_branch, "main")
         branches.append(baseline_branch)
     run_git(main, "-c", f"url.{bare.as_uri()}.insteadOf={remote_url}", "push", "origin", *branches)
+    if repair:
+        run_git(main, "worktree", "add", "--detach", str(root / "fix"), "HEAD")
+        run_git(main, "commit", "--allow-empty", "-m", "advance main")
     return root
 
 
 def init_offline_repo(
-    root: Path, name: str, *, remote_url: str, baseline_branch: str | None = None,
+    root: Path, name: str, *, remote_url: str, baseline_branch: str | None = None, repair: bool = False,
 ) -> tuple[Path, Path]:
-    template = _offline_template(remote_url, baseline_branch)
+    if repair:
+        template = _offline_template(remote_url, baseline_branch, repair=True)
+    else:
+        template = _offline_template(remote_url, baseline_branch)
     main = root / f"{name}-main"
     bare = root / f"{name}.bare.git"
     shutil.copytree(template / "main", main, ignore=IGNORE_GIT_MAINTENANCE)
     shutil.copytree(template / "bare.git", bare, ignore=IGNORE_GIT_MAINTENANCE)
-    run_git(main, "config", f"url.{bare.as_uri()}.insteadOf", remote_url)
+    with (main / ".git/config").open("a", encoding="utf-8") as config:
+        config.write(f'\n[url "{bare.as_uri()}"]\n\tinsteadOf = {json.dumps(remote_url, ensure_ascii=False)}\n')
+    if repair:
+        # Relocate both ends of the linked worktree created by Git in the template.
+        wt = root / "fix"
+        shutil.copytree(template / "fix", wt, ignore=shutil.ignore_patterns(".git"))
+        admin = main / ".git/worktrees/fix"
+        (wt / ".git").write_text(f"gitdir: {admin.as_posix()}\n", encoding="utf-8", newline="\n")
+        (admin / "gitdir").write_text(f"{wt.as_posix()}/.git\n", encoding="utf-8", newline="\n")
     return main, bare

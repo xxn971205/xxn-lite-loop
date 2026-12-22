@@ -1516,8 +1516,14 @@ class TestColdHydrationAndControlledReplay(unittest.TestCase):
                 finally:
                     cold_forge.in_write_session = False
 
+        from xxn_lite_loop.forge_factory import build_cli_runtime
+
+        def _cold_runtime(*args: Any, **kwargs: Any) -> Any:
+            kwargs["fake_forge_cls"] = lambda *a, **kw: cold_forge
+            return build_cli_runtime(*args, **kwargs)
+
         with (
-            mock.patch("xxn_lite_loop.store.FakeForge", side_effect=lambda *a, **kw: cold_forge),
+            mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", _cold_runtime),
             mock.patch.object(JsonlWriteLogStore, "write_session", _tracked_write_session),
         ):
             return _run_cli(cwd, store_path, config_path, argv, env_home=env_home)
