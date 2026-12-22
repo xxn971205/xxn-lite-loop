@@ -1124,8 +1124,23 @@ def _upstream_history(project, release, base, candidate):
     return _ancestors(graph, tip, base_tip, exclude=candidate)
 
 
-def _check_track_ancestry(state, step, *, brief=None):
+def _delivered_history(state, repo, graph, tip):
+    if tip:
+        return _ancestors(graph, tip)
+    merges = [info for name, info in _stage_merges(state) if name.casefold() == repo]
+    sources = [info.get("landed_sha") for info in merges]
+    evidence = state.issue.get("mainline_evidence")
+    for name, raw in evidence.items() if isinstance(evidence, dict) else ():
+        if (name.casefold() == repo and isinstance(raw, dict) and raw.get("baseline_deleted") is True
+                and _mainline_repo_landed(state, raw, merges, name)):
+            sources.append(raw.get("expected_baseline_tip"))
+    return _ancestors(graph, *sources)
+
+
+def _check_track_ancestry(state, step, *, brief=None, before=None):
     baseline = _expected_baseline_branch(state)
+    work_prefix = "loopwork/" + state.ref.replace("/", "+").replace("#", "-") + "-"
+    previous = {name.casefold(): heads for name, heads in (before or {}).items()}
     plan = state.effective_plan(brief["_id"] if brief else None)
     new_repos = set()
     if brief:
@@ -1150,12 +1165,25 @@ def _check_track_ancestry(state, step, *, brief=None):
         candidate = tip if tip not in (start, heads.get(release)) else None
         upstream = _upstream_history(project, release, binding["base_branch"], candidate)
         test_line = set(_first_parent_chain(graph, test)) - upstream
-        test_only = _ancestors(graph, test) - upstream - _ancestors(graph, tip)
+        test_only = _ancestors(graph, test) - upstream - _delivered_history(state, repo, graph, tip)
+        old = previous.get(repo, {})
+        old_test = _ancestors(graph, old.get(binding["test_branch"]))
+        prior_sources = [sha for name, sha in old.items() if name.startswith("loop/")]
+        prior_test_only = old_test - upstream - _ancestors(graph, *prior_sources)
         for branch, head in heads.items():
             if not branch.startswith(("loop/", "loopwork/")):
                 continue
-            forbidden = test_line if branch.startswith("loop/") else test_line | test_only
-            if forbidden & _ancestors(graph, head):
+            history = _ancestors(graph, head)
+            reverse = test_line & history
+            if prior_test_only:
+                reverse.update(prior_test_only & (history - _ancestors(graph, old.get(branch))))
+            if branch.startswith("loopwork/"):
+                match = re.fullmatch(r"loopwork/(.+-\d+)-(?:3\.\d+|修B\d+)-r\d+", branch)
+                if not match or branch.startswith(work_prefix):
+                    reverse.update(test_only & history)
+                elif source := heads.get(f"loop/{match[1]}-main"):
+                    reverse.update((test_only & history) - _ancestors(graph, source))
+            if reverse:
                 _fail("I2", step, f"{repo} 的测试分支独有提交反向进入 {branch}")
 
 
@@ -1805,7 +1833,7 @@ def _check_close_state(state, step, *, require_mainline_evidence=False):
             _fail("I1", step, f"{state.ref} 待复盘必须有有效收尾、已关闭且开启复盘")
 
 
-def _check_history(state, step):
+def _check_history(state, step, *, pre_branch_heads=None):
     plans = state.records_of("plan")
     if state.config.get("_tracks") or any("repo_tracks" in p for p in plans):
         active = state.effective_plan()
@@ -1814,7 +1842,7 @@ def _check_history(state, step):
         for rec in state.records:
             if rec["kind"] in {"ask", "confirm"}:
                 _check_track_targets(state, rec, step)
-        _check_track_ancestry(state, step)
+        _check_track_ancestry(state, step, before=pre_branch_heads)
     for intake in state.records_of("intake"):
         if "owner" in intake and intake["owner"] != state.owner:
             _fail("I5", step, f"{state.ref} 的 intake.owner 与仓库负责人不符")
@@ -5089,8 +5117,7 @@ def _check_test_row(state, repo, binding, required, row, before, step):
         _fail("I2", step, f"{repo} 测试合入须以原测试提交为首亲、基线为次亲")
 
 
-def _check_merge_to_test(scope, rest, result, rc, context, entries, step):
-    payload = _parse_stdout_json(result) or result.get("result", result)
+def _check_merge_to_test(scope, rest, result, payload, rc, context, entries, step):
     if (not isinstance(payload, dict) or result.get("log_delta") or payload.get("landed_comment_ids")
             or _platform_changed({**result, "git_changed": False})
             or any(_result_newly_merged_prs(scope.store, result, default_ref=_arg_value(rest, "--issue")))):
@@ -5113,18 +5140,19 @@ def _check_merge_to_test(scope, rest, result, rc, context, entries, step):
             or payload.get("conflict_files") and not (rc == 1 or rc == 4 and completed and not unverified)
             or payload.get("status") not in (None, {1: "拒绝", 3: "待重试", 4: "部分提交失败"}.get(rc))):
         _fail("I5", step, "测试合入结果与提交阶段或退出码不符")
-    if rc not in (1, 2) and (
+    rejected = rc == 2 or rc == 1 and "failed_repo" not in payload
+    if not rejected and (
             not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or not ref
             or "--mainline" in rest or "--update-branch" in rest
             or any(_arg_value(rest, k) is not None for k in ("--action", "--pr", "--merge-method"))):
         _fail("I5", step, "测试合入角色或参数越界")
-    if rc in (1, 2) or preflight:
+    if rejected or preflight:
         projects = _parse_data(scope.store).get("repos", {})
         if any(old != projects.get(repo, {}).get("branch_heads", {}) for repo, old in before.items()):
             _fail("I5", step, "前置拒绝不得推送分支")
         return
     issues = scope.select(ref)
-    if len(issues) != 1 or payload.get("issue") != ref:
+    if len(issues) != 1 or payload.get("issue", ref if rc == 1 else None) != ref:
         _fail("I2", step, "测试合入未绑定所选需求")
     state = _Issue(*issues[0], write_log_entries=entries, config=scope.config)
     targets, required = _test_targets(state, selected, step)
@@ -5140,7 +5168,7 @@ def _check_merge_to_test(scope, rest, result, rc, context, entries, step):
     else:
         failed = payload.get("failed_repo")
         recovery = str(payload.get("recovery", "")).split()
-        if (recovery[:3] != ["loop", "merge", "--to-test"] or _arg_value(recovery, "--issue") != ref
+        if rc != 1 and (recovery[:3] != ["loop", "merge", "--to-test"] or _arg_value(recovery, "--issue") != ref
                 or _arg_value(recovery, "--repo") != selected or "--json" not in recovery):
             _fail("I5", step, "测试合入恢复命令未绑定原需求和选仓范围")
         if (not isinstance(failed, str) or failed not in targets or failed in completed
@@ -5170,7 +5198,7 @@ def _check_merge_to_test(scope, rest, result, rc, context, entries, step):
         if old.get(test) in _first_parent_chain(graph, after.get(test)):
             if status == "already_up_to_date":
                 continue
-            if failed and payload.get("conflict_files") and after.get(baseline) not in _ancestors(graph, after.get(test)):
+            if failed and _is_sha(after.get(baseline)) and after[baseline] not in _ancestors(graph, after.get(test)):
                 continue
         _fail("I2", step, f"{repo} 的测试分支变更与重试结果不符")
     for repo, row in rows.items():
@@ -6071,7 +6099,7 @@ def _check_issue_write_scope(scope,argv,context,result,rc,entries,step):
     for ref,issue,login in scope.select(refs):
         records=writes.get(ref,[])
         state=_Issue(ref, issue, login, write_log_entries=before, config=scope.config)
-        _check_history(state, step)
+        _check_history(state, step, pre_branch_heads=result.get("pre_branch_heads"))
         intake_write=command=="record" and action=="intake"
         new_intake=any(r.get("kind")=="intake" for r in records)
         if not state.has_intake or new_intake or (before is not None and not any(
@@ -6553,14 +6581,20 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     readonly=_is_readonly_cli_invocation(args)
     action, flags = _cli_action_and_flags(rest)
     to_test = command == "merge" and "--to-test" in flags and not readonly
+    test_payload = None
+    if to_test:
+        if not isinstance(result, dict):
+            _fail("I5", step, "缺少测试合入结果")
+        test_payload = _parse_stdout_json(result) or result.get("result", result)
+    executed = rc in {0, 3, 4} or rc == 1 and isinstance(test_payload, dict) and "failed_repo" in test_payload
     mainline_merge = command == "merge" and "--mainline" in flags and not to_test
     if command == "merge" and rc in (0, 3, 4) and not readonly and "--update-branch" in flags and (
             not mainline_merge or _arg_value(rest, "--action") is not None):
         _fail("I5", step, "--update-branch 只能与 --mainline 单独使用")
-    cfg = _load_effective_config(store, config, home=home, step=step) if rc in {0, 3, 4} else {"repos_config": {}}
+    cfg = _load_effective_config(store, config, home=home, step=step) if executed else {"repos_config": {}}
     scope = _OwnedIssues(store, owner, cfg, step)
     context = None
-    if not readonly and rc in {0, 3, 4}:
+    if not readonly and executed:
         context = _path_context(home, cwd)
         if context is None:
             context = _registered_main_checkout_context(cfg, cwd, args)
@@ -6592,7 +6626,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     def _load_entries():
         return _load_raw_log() or []
 
-    if not readonly and (command == "claim" or rc in {0, 3, 4}):
+    if not readonly and (command == "claim" or executed):
         entries = _load_entries()
         pre = _pre_claim_context(cwd,result,step)
         if command == "claim":
@@ -6609,10 +6643,9 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             return
         context = _check_claim_context(scope,args,context,pre,entries,step)
     if to_test:
-        if not isinstance(result, dict):
-            _fail("I5", step, "缺少测试合入结果")
-        _check_write_identity(args, result, step, rc)
-        _check_merge_to_test(scope, rest, result, rc, context, _load_raw_log(), step)
+        if executed:
+            _check_write_identity(args, result, step, rc)
+        _check_merge_to_test(scope, rest, result, test_payload, rc, context, _load_raw_log(), step)
         return
     if command == "retro" and action == "notes" and not readonly and rc in (0, 3, 4):
         _check_write_identity(args, result, step, rc)
