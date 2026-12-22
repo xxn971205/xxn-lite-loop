@@ -387,6 +387,26 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                 self.assertEqual(r_miss_dj.returncode, 0)
                 self.assertEqual(json.loads(decode_utf8(r_miss_dj.stdout))["decision"], "deny")
 
+    def test_te5_short_pipe_and_embedded_nul(self):
+        import time
+
+        outside = self.dirs["outside"]
+        env = base_env(self.dirs["loop_home"], loop_bin="/nonexistent/loop", clear_path=True)
+        for name, shell in self.shells:
+            for tail, expected in ((b'b"}', 0), (b'\0b"}', 2),
+                                   (b'", "cwd":' + json.dumps(str(self.dirs["stage"])).encode() + b'}', 2)):
+                with self.subTest(shell=name, tail=tail), subprocess.Popen(
+                    [shell, str(POSIX_HOOK), "--protocol", "exit-code"], cwd=outside, env=env,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                ) as proc:
+                    proc.stdin.write(b'{"cmd":"a')
+                    proc.stdin.flush()
+                    time.sleep(0.03)
+                    _, err = proc.communicate(tail, timeout=10)
+                    self.assertEqual(proc.returncode, expected, err)
+                    if b"\0" in tail:
+                        self.assertIn(b"NUL", err)
+
     def test_posix_mandatory_fallback_matrix_and_over_64kb_untruncated_forwarding(self) -> None:
         wt = setup_worktree_fixtures(self.root)
         outside = self.dirs["outside"]

@@ -256,6 +256,24 @@ class TestMergeToTest(unittest.TestCase):
                     prepare.assert_called_once_with(f"https://{forge.host}/{REPO}.git", **params,
                                                     local_path=str(self.root), auth=mock.ANY)
 
+    @unittest.skipIf(os.name == "nt", "Windows home simulation on POSIX")
+    def test_te7_windows_home_anchor_lookup(self):
+        from xxn_lite_loop.baseline_integrity import BaselineAnchorStore, collect_issue_anchors
+
+        self.seed(REPO)
+        fallback = self.forge.local_fallback_dir()
+        with mock.patch("xxn_lite_loop.write_log.active_loop_home", return_value=r"C:\loop-sim"):
+            BaselineAnchorStore(fallback_dir=fallback).record_anchor_immutable(
+                self.args[3], "org/extra", self.base, ANCHOR)
+            def check(issue, folded, **kwargs):
+                anchors = collect_issue_anchors(issue, folded, **kwargs)
+                self.assertEqual(anchors.get("org/extra"), ANCHOR)
+                return anchors
+
+            with mock.patch("xxn_lite_loop.commands_merge_test.collect_issue_anchors", side_effect=check) as seen:
+                self.invoke(self.partner, 0)
+                seen.assert_called_once()
+
     def test_te7_role_and_direction(self):
         self.seed(REPO)
         checkout = init_main_checkout(self.root / "app", "app", f"https://github.com/{REPO}.git")

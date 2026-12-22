@@ -79,6 +79,17 @@ class TestFourGuardrailsAndWrappers(unittest.TestCase):
             GitContext(is_git_repo=True, current_branch="loopwork/team+api-1-3.1-r1", remote="origin")
         )
         cases: list[tuple[str, bool, str]] = [
+            ("阶段", False, "env -i -u OLD X=y command -p git push --force origin main"),
+            ("阶段", False, "exec -a demo git push --force origin main"),
+            ("阶段", False, "env command exec git push origin main"),
+            ("阶段", False, "git -calias.p=push p --force origin main"),
+            ("阶段", False, "git -c alias.p='push -f' p origin loopwork/example"),
+            ("阶段", False, "git -c alias.p='!git push --force origin main' p"),
+            ("阶段", True, "git -c alias.s=status s"),
+            ("阶段", True, "git -c alias.p=push status"),
+            ("阶段", True, "command -v git push"),
+            ("阶段", True, "command -V loop"),
+            ("阶段", True, "env -i command -p git status"),
             # Guardrail 1: git push force/delete/protected/loop/*
             ("阶段", False, "git push origin --delete feat"),
             ("阶段", False, "git push origin -d feat"),
@@ -407,6 +418,17 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
                 check(2, *prefix, op, f"origin/{target}")
             check(2, *prefix, "pull", "origin", target)
         check(2, "loop", "merge", "--to-test", "--issue", "team/api#1")
+        check(2, "git", "-c", "alias.m=merge", "m", "qa/one")
+        check(0, "git", "-c", "alias.m=merge", "m", "a/dev")
+        if os.name != "nt":
+            (b / "child").mkdir()
+            (wt / "link").symlink_to(b / "child", target_is_directory=True)
+            for option, allowed in (("-P", False), ("-L", True)):
+                with self.subTest(cd=option):
+                    ok, reason, _ = evaluate_guard_command(
+                        f"cd link && cd {option} .. && git merge test/one",
+                        role="阶段", cwd=str(wt), config_path=cfg)
+                    self.assertEqual(ok, allowed, reason)
         check(0, "git", "merge", "test/one")
         check(2, "git", "push", "origin", "HEAD:a/dev")
         for prefix in (["git", "-C", str(b)], ["git", "--git-dir", str(b / ".git")]):

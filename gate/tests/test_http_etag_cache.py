@@ -322,6 +322,44 @@ class _MockGitHubEtagServer:
         raise AssertionError(f"unexpected gh call: {method} {endpoint}")
 
 
+class TestEtagDiskLimits(unittest.TestCase):
+    def test_te6_size_and_interruption(self):
+        from xxn_lite_loop.http_etag_cache import CachedHttpEntry
+
+        with tempfile.TemporaryDirectory() as home, readonly_etag_cache_scope(loop_home=home) as scope:
+            key = "a" * 64
+            entry = CachedHttpEntry("large", b"x" * (12 * 1024 * 1024), {})
+            scope.put(key, entry)
+            self.assertEqual(scope.get(key), entry)
+            self.assertFalse((scope.cache_dir / f"{key}.json").exists())
+            with mock.patch("os.replace", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                scope.put(key, CachedHttpEntry("new", b"ok", {}))
+            self.assertFalse(list(scope.cache_dir.glob("*.tmp")))
+
+    def test_te6_expiry_count_and_total_bytes(self):
+        from xxn_lite_loop.http_etag_cache import CachedHttpEntry
+
+        with tempfile.TemporaryDirectory() as home, readonly_etag_cache_scope(loop_home=home) as scope:
+            cache = scope.cache_dir
+            cache.mkdir(parents=True)
+            other = cache / "unrelated.json"
+            other.touch()
+            files = [cache / f"{i:064x}.json" for i in range(513)]
+            for path in files:
+                path.write_bytes(b"x")
+            os.utime(files[0], (1, 1))
+            os.utime(files[1], (files[2].stat().st_mtime - 60,) * 2)
+            scope.put("e" * 64, CachedHttpEntry("one", b"ok", {}))
+            self.assertFalse(files[0].exists() or files[1].exists())
+            self.assertEqual(len(list(cache.glob("*.json"))), 513)
+            for path in files[2:7]:
+                with path.open("wb") as fp:
+                    fp.truncate(16 * 1024 * 1024)
+            scope.put("f" * 64, CachedHttpEntry("two", b"ok", {}))
+            self.assertLessEqual(sum(p.stat().st_size for p in cache.iterdir()), 64 * 1024 * 1024)
+            self.assertTrue(other.exists())
+
+
 class TestHttpEtagCache(unittest.TestCase):
     def test_reader_during_queued_refresh_handoff(self):
         key = ("github", "github.com", "user", "url")
