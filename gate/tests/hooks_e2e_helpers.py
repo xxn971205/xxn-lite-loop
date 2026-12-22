@@ -201,7 +201,7 @@ while ($null -ne ($line = [System.Console]::ReadLine())) {
         $desired = @{}
         foreach ($pair in $request.env) { $desired[$pair[0]] = $pair[1] }
         foreach ($key in [Environment]::GetEnvironmentVariables().Keys) {
-            if (!$desired.ContainsKey($key)) { [Environment]::SetEnvironmentVariable($key, $null) }
+            if (!$desired.ContainsKey($key)) { Remove-Item -LiteralPath "Env:$key" -ErrorAction Stop }
         }
         foreach ($key in $desired.Keys) {
             if ([Environment]::GetEnvironmentVariable($key) -cne $desired[$key]) {
