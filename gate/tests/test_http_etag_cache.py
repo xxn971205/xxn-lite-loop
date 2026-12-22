@@ -344,6 +344,11 @@ class TestEtagDiskLimits(unittest.TestCase):
             cache.mkdir(parents=True)
             other = cache / "unrelated.json"
             other.touch()
+            expired = cache / ("d" * 64 + ".json")
+            expired.touch()
+            os.utime(expired, (1, 1))
+            scope.put("e" * 64, CachedHttpEntry("one", b"ok", {}))
+            self.assertFalse(expired.exists())
             files = [cache / f"{i:064x}.json" for i in range(513)]
             for path in files:
                 path.write_bytes(b"x")

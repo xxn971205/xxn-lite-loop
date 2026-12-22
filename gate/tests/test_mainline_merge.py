@@ -265,6 +265,7 @@ class TestMergeToTest(unittest.TestCase):
         with mock.patch("xxn_lite_loop.write_log.active_loop_home", return_value=r"C:\loop-sim"):
             BaselineAnchorStore(fallback_dir=fallback).record_anchor_immutable(
                 self.args[3], "org/extra", self.base, ANCHOR)
+
             def check(issue, folded, **kwargs):
                 anchors = collect_issue_anchors(issue, folded, **kwargs)
                 self.assertEqual(anchors.get("org/extra"), ANCHOR)

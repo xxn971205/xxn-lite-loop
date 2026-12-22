@@ -645,6 +645,7 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
             "rc1 = main(['guard', '--shell', 'posix', '--', 'git status'])\n"
             "rc2 = main(['guard', '--shell', 'posix', '--', 'loop pr create --brief o/r#1:brief:3.1#1 --title t'])\n"
             "heavy = sorted(m for m in sys.modules if m in {\n"
+            "  'xxn_lite_loop.schema', 'xxn_lite_loop.patrol_probe',\n"
             "  'xxn_lite_loop.engine', 'xxn_lite_loop.forge_github', 'xxn_lite_loop.forge_gitlab',\n"
             "  'xxn_lite_loop.forge_factory', 'xxn_lite_loop.receipt', 'xxn_lite_loop.commands_partner',\n"
             "  'xxn_lite_loop.commands_pr', 'xxn_lite_loop.store', 'xxn_lite_loop.write_ops'\n"

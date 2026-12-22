@@ -225,13 +225,19 @@ check_dir_clean() {
 read_stdin_bounded() {
     [ "$_STDIN_READ" -eq 1 ] && return 0
     if [ -t 0 ]; then _STDIN_READ=1; _RAW_IN=""; return 0; fi
-    [ -n "$_DD_BIN" ] && [ -n "$_CAT_BIN" ] && [ -n "$_WC_BIN" ] && ensure_tmp_dir || return 1
-    _in_file="$_tmp_dir/in"; _in_to="$_tmp_dir/in.to"; _in_st="$_tmp_dir/in.st"; _in_done="$_tmp_dir/in.done"
-    exec 3<&0
-    "$_DD_BIN" bs=1 count=65537 of="$_in_file" <&3 2>"$_in_st" &
-    _rp=$!
-    exec 3<&-
-    _rwp=""
+    [ -n "$_DD_BIN" ] && [ -n "$_TR_BIN" ] && [ -n "$_CAT_BIN" ] && [ -n "$_WC_BIN" ] && ensure_tmp_dir || return 1
+    _in_file="$_tmp_dir/in"; _in_to="$_tmp_dir/in.to"; _in_done="$_tmp_dir/in.done"; exec 3<&0
+    # Short pipe reads count as records. Continue until EOF or the first excess byte.
+    (
+        _n=0
+        while [ "$_n" -lt 65537 ]; do
+            "$_DD_BIN" bs=$((65537 - _n)) count=1 >>"$_in_file" 2>/dev/null || exit 1
+            _size=$("$_WC_BIN" -c < "$_in_file") || exit 1
+            [ "$_size" -gt "$_n" ] || break
+            _n=$_size
+        done
+    ) <&3 &
+    _rp=$!; exec 3<&-; _rwp=""
     if [ -n "$_SLEEP_BIN" ]; then
         (
             _sp=""; trap '[ -n "$_sp" ] && kill -TERM "$_sp" 2>/dev/null || true; exit 0' TERM INT HUP
@@ -240,40 +246,19 @@ read_stdin_bounded() {
             _sp=$!; [ -f "$_in_done" ] && { kill -TERM "$_sp" 2>/dev/null || true; exit 0; }
             wait "$_sp" 2>/dev/null || exit 0
             [ -f "$_in_done" ] && exit 0; : >"$_in_to" 2>/dev/null || true
-            kill -TERM "$_rp" 2>/dev/null || true; kill -KILL "$_rp" 2>/dev/null || true
+            kill_tree "$_rp" KILL
         ) </dev/null >/dev/null 2>&1 &
         _rwp=$!
     fi
-    wait "$_rp" 2>/dev/null || true
+    _read_rc=0; wait "$_rp" 2>/dev/null || _read_rc=$?
     : >"$_in_done" 2>/dev/null || true; if [ -n "$_rwp" ]; then kill -TERM "$_rwp" 2>/dev/null || true; wait "$_rwp" 2>/dev/null || true; fi
-    _STDIN_READ=1
     [ -f "$_in_to" ] && _STDIN_TO=1
-    [ -f "$_in_file" ] || { _RAW_IN=""; return 0; }
-    _dd_r=""
-    [ -f "$_in_st" ] && IFS= read -r _dd_r < "$_in_st" 2>/dev/null || true
-    case "$_dd_r" in
-        [0-9]*+*) _sz=${_dd_r%%+*} ;;
-        *) _sz=$("$_WC_BIN" -c < "$_in_file" 2>/dev/null || echo 65537) ;;
-    esac
-    _sz=$((_sz + 0))
+    [ "$_read_rc" -eq 0 ] || [ "$_STDIN_TO" -eq 1 ] || emit_fail_closed "$REQ_PROTO" "stdin read failed"
+    _STDIN_READ=1; _sz=$("$_WC_BIN" -c < "$_in_file") || emit_fail_closed "$REQ_PROTO" "stdin size failed"
     [ "$_sz" -gt 65536 ] && _STDIN_OVER=1
-    _RAW_IN=""; _ln=""
-    while IFS= read -r _ln; do _RAW_IN="${_RAW_IN}${_ln}${LF}"; done < "$_in_file"
-    [ -n "$_ln" ] && _RAW_IN="${_RAW_IN}${_ln}"
-    if [ "$_sz" -gt 0 ]; then
-        if [ -n "${ZSH_VERSION:-}" ]; then
-            if [ -n "$_TR_BIN" ]; then
-                _nuls=$(LC_ALL=C "$_TR_BIN" -cd '\000' < "$_in_file" 2>/dev/null | "$_WC_BIN" -c 2>/dev/null || echo 1)
-                case "$_nuls" in *[!0\ ]*) _STDIN_NUL=1; return 0 ;; esac
-            fi
-        else
-            _had_lc=0; _old_lc=""
-            if [ "${LC_ALL+x}" = "x" ]; then _had_lc=1; _old_lc=$LC_ALL; fi
-            LC_ALL=C; _blen=${#_RAW_IN}
-            if [ "$_had_lc" -eq 1 ]; then LC_ALL=$_old_lc; else unset LC_ALL; fi
-            [ "$_blen" -eq "$_sz" ] || { _STDIN_NUL=1; return 0; }
-        fi
-    fi
+    # Keep the original file for replay. Shell variables cannot reliably hold NUL.
+    LC_ALL=C; _RAW_IN=$(LC_ALL=C "$_TR_BIN" -d '\000' < "$_in_file" && printf .) || emit_fail_closed "$REQ_PROTO" "stdin NUL check failed"
+    _RAW_IN=${_RAW_IN%.}; [ "${#_RAW_IN}" -eq "$_sz" ] || _STDIN_NUL=1
     return 0
 }
 
@@ -293,6 +278,23 @@ trim_lws() {
     while :; do case "$_s" in " "*|"$TAB"*|"$CR"*|"$LF"*) _s=${_s#?} ;; *) break ;; esac; done
 }
 
+# Read only the first field. A longest-suffix glob retries the entire payload at every byte.
+read_path_value() {
+    IFS='"' read -r _val _rest <<EOF_VALUE
+$_s
+EOF_VALUE
+    case "$_s" in "$_val"'"'*) return 0 ;; *) return 1 ;; esac
+}
+
+scan_after_key() {
+    if [ "${#_scan}" -le 4096 ]; then _s=${_scan#*"$1"}
+    else
+        sys_bin awk
+        _s=$(printf '%s.' "$_scan" | LC_ALL=C "$_sb" -v key="$1" 'seen {print; next} (p=index($0,key)) {seen=1; print substr($0,p+length(key))} END {if (!seen) exit 1}') || emit_fail_closed "$REQ_PROTO" "scope scan failed"
+        _s=${_s%.}
+    fi
+    _scan=$_s; trim_lws
+}
 inspect_payload_fast() {
     if [ "$_PAYLOAD_INSPECTED" -eq 1 ]; then
         [ "$_need_py" -eq 0 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_PAYLOAD_UNCERTAIN" -eq 0 ]
@@ -303,10 +305,9 @@ inspect_payload_fast() {
     case "$_RAW_IN" in *'\u'*|*'\"cwd\"'*|*'\"Cwd\"'*|*'\"workdir\"'*|*'\"working_directory\"'*|*'\"workspacePaths\"'*) _need_py=1; _exp_bad=1; _SCOPE_SIGNAL=1 ;; esac
     case "$_RAW_IN" in *'"tool_input"'*'"toolCall"'*|*'"toolCall"'*'"tool_input"'*) _need_py=1 ;; esac
     for _k in '"cwd"' '"Cwd"' '"workdir"' '"working_directory"'; do
-        _scan=$_RAW_IN
-        while :; do
+        _scan=$_RAW_IN; while :; do
             case "$_scan" in *"$_k"*) ;; *) break ;; esac
-            _s=${_scan#*"$_k"}; _scan=$_s; trim_lws
+            scan_after_key "$_k"
             case "$_s" in :*) _s=${_s#:}; _SCOPE_SIGNAL=1 ;; *) continue ;; esac
             trim_lws
             case "$_s" in
@@ -314,7 +315,7 @@ inspect_payload_fast() {
                 '"'*) _s=${_s#'"'} ;;
                 *) _need_py=1; _exp_bad=1; continue ;;
             esac
-            case "$_s" in *'"'*) _val=${_s%%'"'*} ;; *) _need_py=1; _exp_bad=1; continue ;; esac
+            read_path_value || { _need_py=1; _exp_bad=1; continue; }
             case "$_val" in
                 ""|*'\'*|*"$LF"*|*"$CR"*|*"$TAB"*|" "*|*" ") _need_py=1; _exp_bad=1; continue ;;
                 /*) ;;
@@ -323,7 +324,7 @@ inspect_payload_fast() {
             [ -d "$_val" ] || { _need_py=1; _exp_bad=1; continue; }
             if [ "$_k" = '"cwd"' ]; then
                 _cwd_count=$((_cwd_count + 1)); _cwd_val=$_val
-                case "${_RAW_IN%"$_scan"}" in *'"tool_input"'*|*'"toolCall"'*)
+                case "$_RAW_IN" in *'"tool_input"'*'"cwd"'*|*'"toolCall"'*'"cwd"'*)
                     case "${_s#*\"}" in *'}'*'}'*) _cwd_maybe_nested=1 ;; esac ;;
                 esac
             else _alias_val=$_val; fi
@@ -336,10 +337,9 @@ inspect_payload_fast() {
         2:1:1) [ "$_cwd_val" = "$_alias_val" ] || { _need_py=1; _exp_bad=1; } ;;
         *) _need_py=1; _exp_bad=1 ;;
     esac
-    _scan=$_RAW_IN
-    while :; do
+    _scan=$_RAW_IN; while :; do
         case "$_scan" in *'"workspacePaths"'*) ;; *) break ;; esac
-        _s=${_scan#*'"workspacePaths"'}; _scan=$_s; trim_lws
+        scan_after_key '"workspacePaths"'
         case "$_s" in :*) _s=${_s#:}; _SCOPE_SIGNAL=1 ;; *) continue ;; esac
         trim_lws
         case "$_s" in
@@ -355,7 +355,8 @@ inspect_payload_fast() {
                 '"'*) _s=${_s#'"'}; _wp_expect=0 ;;
                 *) _need_py=1; _WP_UNCERTAIN=1; break ;;
             esac
-            case "$_s" in *'"'*) _val=${_s%%'"'*}; _s=${_s#*'"'} ;; *) _need_py=1; _WP_UNCERTAIN=1; break ;; esac
+            read_path_value || { _need_py=1; _WP_UNCERTAIN=1; break; }
+            _s=${_s#*'"'}
             case "$_val" in
                 ""|*'\'*|*"$LF"*|*"$CR"*|*"$TAB"*|" "*|*" ") _need_py=1; _WP_UNCERTAIN=1 ;;
                 /*) if [ ! -d "$_val" ]; then _need_py=1; _WP_UNCERTAIN=1
@@ -402,6 +403,7 @@ fallback_decide() {
 
 [ "$TIMEOUT_INVALID" -eq 1 ] && fallback_decide "invalid XXN_LOOP_GUARD_TIMEOUT_SECONDS" 0
 
+_saved_lc=${LC_ALL-}; _had_lc=${LC_ALL+x}
 # 2. Fast-path: (1) pwd -> (2) bounded stdin -> (3) payload dirs, before locating `loop`.
 if [ "$USE_STDIN" -eq 1 ] && [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_SESSION_ROOT" -eq 0 ] && [ "$HAS_REQUIRE_SR" -eq 0 ] && [ "${XXN_LOOP_SESSION_ROOT+x}" != "x" ]; then
     _PWD_CHECKED=1
@@ -423,6 +425,7 @@ if [ "$USE_STDIN" -eq 1 ] && [ "$HAS_PRINT_PATHS" -eq 0 ] && [ "$HAS_SESSION_ROO
     fi
 fi
 
+if [ "$_had_lc" = x ]; then LC_ALL=$_saved_lc; else unset LC_ALL; fi
 # 3. Locate `loop` executable (XXN_LOOP_BIN > PATH > sibling repo .venv).
 LOOP_BIN=""
 if [ "${XXN_LOOP_BIN+x}" = "x" ]; then

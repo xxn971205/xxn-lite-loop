@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
-import ntpath
 import os
 import re
 import shlex
@@ -17,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .claim_marker import main_checkout_hint
-from .guard_git import GitContext, TrackConfig, evaluate_git_command, resolve_git_context
+from .guard_git import GitContext, TrackConfig, _join_dir, evaluate_git_command, resolve_git_context
 from .guard_hook import (
     EffectiveProtocol,
     GuardDecision,
@@ -37,8 +36,8 @@ from .guard_hook import (
     resolve_timeout_budgets,
 )
 from .hook_assets import BUNDLED_HOOKS, HOOK_NAMES, hook_matches
-from .paths import active_loop_home, is_merge_unit, is_windows_style_path
-from .schema import AUTO_CLOSE_RE
+from .paths import active_loop_home, is_merge_unit
+from .schema_core import AUTO_CLOSE_RE
 
 __all__ = [
     "GitContext",
@@ -167,15 +166,6 @@ def _normalize_exe_name(token: str) -> str:
     return base
 
 
-def _resolve_relative_dir(base: str | None, target: str) -> str:
-    if is_windows_style_path(target) or os.path.isabs(target):
-        return target
-    if base and is_windows_style_path(base):
-        return ntpath.normpath(ntpath.join(base, target))
-    origin = base if base else os.getcwd()
-    return os.path.normpath(os.path.join(origin, target))
-
-
 def _split_shell_segments(cmd_text: str, shell: str = "auto") -> list[str]:
     """Split a shell command line into simple pipeline/list segments, honoring quotes and `#` comments."""
     segments: list[str] = []
@@ -297,11 +287,11 @@ def _unwrap_uv_run(tokens: Sequence[str], cwd: str | None) -> tuple[list[str] | 
     while j < len(tokens) and tokens[j].startswith("-"):
         tok = tokens[j]
         if tok in {"--directory", "--project"} and j + 1 < len(tokens):
-            cur_cwd = _resolve_relative_dir(cur_cwd, tokens[j + 1])
+            cur_cwd = _join_dir(cur_cwd, tokens[j + 1])
             j += 2
             continue
         if tok.startswith(("--directory=", "--project=")):
-            cur_cwd = _resolve_relative_dir(cur_cwd, tok.split("=", 1)[1])
+            cur_cwd = _join_dir(cur_cwd, tok.split("=", 1)[1])
             j += 1
             continue
         if tok in _UV_RUN_VALUE_OPTS:
@@ -317,11 +307,11 @@ def _unwrap_uv_run(tokens: Sequence[str], cwd: str | None) -> tuple[list[str] | 
             j += 1
             break
         if tok in {"--directory", "--project"} and j + 1 < len(tokens):
-            cur_cwd = _resolve_relative_dir(cur_cwd, tokens[j + 1])
+            cur_cwd = _join_dir(cur_cwd, tokens[j + 1])
             j += 2
             continue
         if tok.startswith(("--directory=", "--project=")):
-            cur_cwd = _resolve_relative_dir(cur_cwd, tok.split("=", 1)[1])
+            cur_cwd = _join_dir(cur_cwd, tok.split("=", 1)[1])
             j += 1
             continue
         if tok in _UV_RUN_VALUE_OPTS:
@@ -799,6 +789,37 @@ def _evaluate_tokens(tokens: list[str], ctx: _EvalCtx) -> tuple[bool, str, str]:
 
     exe = _normalize_exe_name(tokens[0])
 
+    if exe in {"env", "command", "exec"}:
+        i = 1
+        cwd = ctx.cwd
+        while i < len(tokens) and tokens[i].startswith("-"):
+            arg = tokens[i]
+            i += 1
+            if arg == "--":
+                break
+            if exe == "command" and re.fullmatch(r"-[pvV]*[vV][pvV]*", arg):
+                return True, "放行", ""
+            if exe == "env":
+                if arg in {"-i", "-", "--ignore-environment", "--unset=GIT_DIR", "-uGIT_DIR"}:
+                    env_git_dir = None
+                elif arg in {"-u", "--unset", "-C", "--chdir", "-P"} and i < len(tokens):
+                    if arg in {"-C", "--chdir"}:
+                        cwd = _join_dir(cwd, tokens[i], physical=True)
+                    elif arg != "-P" and tokens[i] == "GIT_DIR":
+                        env_git_dir = None
+                    i += 1
+                elif arg.startswith("--chdir="):
+                    cwd = _join_dir(cwd, arg.partition("=")[2], physical=True)
+                elif arg.startswith("-C") and len(arg) > 2:
+                    cwd = _join_dir(cwd, arg[2:], physical=True)
+                elif arg.startswith(("-S", "--split-string")):
+                    return False, "无法静态检查 env 拆分命令", "请直接传入命令与参数"
+            elif exe == "exec" and arg == "-a":
+                i += 1
+        return _evaluate_tokens(tokens[i:], dataclasses.replace(
+            ctx, cwd=cwd, env_git_dir=env_git_dir, depth=ctx.depth + 1,
+        ))
+
     if exe == "rtk":
         rest = tokens[1:]
         if rest and rest[0] == "bypass":
@@ -861,9 +882,18 @@ def _evaluate_command(cmd_text: str, ctx: _EvalCtx) -> tuple[bool, str, str]:
         if not tokens:
             continue
         if _normalize_exe_name(tokens[0]) in {"cd", "set-location", "sl", "pushd"}:
-            target = next((t for t in tokens[1:] if not t.startswith("-")), None)
-            if target:
-                cur_ctx = dataclasses.replace(cur_ctx, cwd=_resolve_relative_dir(cur_ctx.cwd, target))
+            physical = False
+            args = iter(tokens[1:])
+            for arg in args:
+                if arg == "--":
+                    arg = next(args, "")
+                elif arg.startswith("-"):
+                    if re.fullmatch(r"-[LP]+", arg):
+                        physical = arg.endswith("P")
+                    continue
+                if arg:
+                    cur_ctx = dataclasses.replace(cur_ctx, cwd=_join_dir(cur_ctx.cwd, arg, physical=physical))
+                break
             continue
         ok, reason, hint = _evaluate_tokens(tokens, cur_ctx)
         if not ok:

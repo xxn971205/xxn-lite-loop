@@ -6,6 +6,7 @@ import dataclasses
 import ntpath
 import os
 import re
+import shlex
 import subprocess
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -14,12 +15,12 @@ from pathlib import Path
 from .forge_remote import parse_git_remote_url
 from .guard_hook import GuardTimeoutError, defer_deadline_alarm, get_remaining_deadline_seconds
 from .paths import is_windows_style_path
-from .schema import AUTO_CLOSE_RE
+from .schema_core import AUTO_CLOSE_RE
 from .session_context import classify_path_context
 from .track_rules import RepoTracks
 
 _GIT_GLOBAL_VALUE_OPTS = frozenset(
-    {"-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
+    {"--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"}
 )
 _GIT_FOLLOW_READONLY_SUBCMDS = frozenset({
     "status", "log", "diff", "show", "rev-parse", "rev-list", "describe",
@@ -58,7 +59,9 @@ def parse_git_bool(raw: str | None) -> bool | None:
     return None
 
 
-def _join_dir(base: str | None, target: str) -> str:
+def _join_dir(base: str | None, target: str, *, physical: bool = False) -> str:
+    if physical and (os.name == "nt" or not any(is_windows_style_path(p) for p in (base, target) if p)):
+        return os.path.realpath(os.path.join(base or os.getcwd(), target))
     if is_windows_style_path(target) or os.path.isabs(target):
         return target
     if base and is_windows_style_path(base):
@@ -75,6 +78,7 @@ def parse_git_global_options(
     tokens: Sequence[str],
     *,
     base_cwd: str | None = None,
+    aliases: dict[str, str] | None = None,
 ) -> tuple[int, str | None, str | None, bool]:
     """Parse `git` global options before the subcommand."""
     repo_dir = base_cwd
@@ -99,7 +103,15 @@ def parse_git_global_options(
             repo_dir = _join_dir(repo_dir, tok[2:])
             i += 1
             continue
-        if tok.startswith("-c") and len(tok) > 2:
+        if tok.startswith("-c"):
+            if tok == "-c" and i + 1 < n:
+                i += 1
+                value = tokens[i]
+            else:
+                value = tok[2:]
+            key, _, expansion = value.partition("=")
+            if aliases is not None and key.strip().lower().startswith("alias."):
+                aliases[key.strip()[6:].lower()] = expansion
             i += 1
             continue
         if tok in _GIT_GLOBAL_VALUE_OPTS:
@@ -550,8 +562,9 @@ def evaluate_git_command(
     load_tracks: Callable[[], TrackConfig | None] | None = None,
 ) -> tuple[bool, str, str]:
     """Evaluate a `git` command against role read-only rules, AUTO_CLOSE_RE, and `git push` policy."""
+    aliases: dict[str, str] = {}
     sub_idx, git_repo_dir, explicit_git_dir, has_explicit_repo_target = parse_git_global_options(
-        tokens, base_cwd=effective_cwd
+        tokens, base_cwd=effective_cwd, aliases=aliases
     )
     if explicit_git_dir is None:
         explicit_git_dir = env_git_dir
@@ -560,6 +573,18 @@ def evaluate_git_command(
 
     sub = tokens[sub_idx].lower()
     sub_args = list(tokens[sub_idx + 1 :])
+
+    while sub in aliases:
+        if sub in _VALUE_OPTIONS or sub in {"push", "commit", "tag"}:
+            return False, "禁止用临时别名覆盖受管 Git 命令", "请直接执行原命令"
+        expansion = aliases.pop(sub)
+        try:
+            parts = shlex.split(expansion)
+        except ValueError:
+            parts = []
+        if not parts or expansion.startswith("!") or parts[0].startswith("-"):
+            return False, "无法静态检查 Git 临时别名", "请直接执行原命令"
+        sub, sub_args = parts[0].lower(), parts[1:] + sub_args
 
     if role == "跟进" and sub not in _GIT_FOLLOW_READONLY_SUBCMDS:
         return False, f"跟进会话禁止执行写 Git 命令（git {sub}）", "跟进会话只允许只读 Git 查询（status/log/diff/show 等），严禁修改仓库或推送代码"

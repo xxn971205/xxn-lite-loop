@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,6 +42,9 @@ _CACHE_SCHEMA_VERSION: int = 1
 _DEFAULT_PER_PAGE: dict[str, int] = {"github": 30, "gitlab": 20}
 _REPO_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _MAX_CACHE_FILE_BYTES: int = 16 * 1024 * 1024
+_MAX_CACHE_BYTES = 64 * 1024 * 1024
+_MAX_CACHE_FILES = 512
+_CACHE_TTL_SECONDS = 7 * 86400
 
 
 @dataclass(frozen=True)
@@ -438,6 +441,28 @@ def _chmod_best_effort(path: Path, mode: int) -> None:
         pass
 
 
+def _prune_cache(cache_dir: Path) -> None:
+    cutoff = time.time() - _CACHE_TTL_SECONDS
+    entries = []
+    for path in cache_dir.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
+            continue
+        with suppress(OSError):
+            if path.is_symlink() or not path.is_file():
+                continue
+            stat = path.stat()
+            entries.append((stat.st_mtime_ns, path, stat.st_size))
+    total = sum(size for _, _, size in entries)
+    count = len(entries)
+    for mtime_ns, path, size in sorted(entries):
+        if mtime_ns >= cutoff * 1e9 and count <= _MAX_CACHE_FILES and total <= _MAX_CACHE_BYTES:
+            break
+        with suppress(OSError):
+            path.unlink(missing_ok=True)
+            total -= size
+            count -= 1
+
+
 def _atomic_write_entry(cache_dir: Path, key: str, entry: CachedHttpEntry) -> None:
     tmp_path: Path | None = None
     try:
@@ -446,12 +471,16 @@ def _atomic_write_entry(cache_dir: Path, key: str, entry: CachedHttpEntry) -> No
         cache_dir.parent.mkdir(mode=0o700, exist_ok=True)
         cache_dir.mkdir(mode=0o700, exist_ok=True)
         _chmod_best_effort(cache_dir, 0o700)
+        if len(entry.raw_bytes) > _MAX_CACHE_FILE_BYTES:
+            return
         serialized = _serialize_entry(entry).encode("utf-8")
+        if len(serialized) > _MAX_CACHE_FILE_BYTES:
+            return
         fd, raw_tmp = tempfile.mkstemp(prefix=f".{key[:12]}-", suffix=".tmp", dir=str(cache_dir))
         tmp_path = Path(raw_tmp)
         try:
             fp = os.fdopen(fd, "wb")
-        except Exception:
+        except BaseException:
             try:
                 os.close(fd)
             except OSError:
@@ -463,9 +492,10 @@ def _atomic_write_entry(cache_dir: Path, key: str, entry: CachedHttpEntry) -> No
         _chmod_best_effort(tmp_path, 0o600)
         os.replace(tmp_path, cache_dir / f"{key}.json")
         tmp_path = None
+        _prune_cache(cache_dir)
     except OSError:
+        pass
+    finally:
         if tmp_path is not None:
-            try:
+            with suppress(OSError):
                 tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass

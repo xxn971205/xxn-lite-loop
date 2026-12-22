@@ -517,7 +517,7 @@ def _resolve_uv_tool_bin_dir(
         return expand_user_path(raw_env_dir, eff_env)
     try:
         proc = exec_fn(
-            [uv_bin, "tool", "dir", "--bin"],
+            [uv_bin, "tool", "dir", "--bin"], timeout=15,
             env=dict(eff_env), capture_output=True, text=True, encoding="utf-8", check=False,
         )
     except OSError:
@@ -618,7 +618,7 @@ def _run_upgrade_mode(
 
     exec_fn = runner or subprocess.run
     uv_exec_cmd = [uv_bin, "tool", "install", "--force", "--reinstall", source]
-    uv_proc = exec_fn(uv_exec_cmd, env=dict(eff_env), capture_output=True, text=True, encoding="utf-8", check=False)
+    uv_proc = exec_fn(uv_exec_cmd, timeout=180, env=dict(eff_env), capture_output=True, text=True, encoding="utf-8", check=False)
     if uv_proc.returncode != 0:
         err_msg = (uv_proc.stderr or uv_proc.stdout or f"exit code {uv_proc.returncode}").strip()
         print(f"ERROR: uv 升级失败: {err_msg}", file=sys.stderr)
@@ -637,7 +637,7 @@ def _run_upgrade_mode(
 
     refreshed_cmd = _resolve_refreshed_installer_cmd(resolve_bin, uv_tool_bin_dir=uv_tool_bin_dir)
     sync_cmd = [*refreshed_cmd, *sync_flags, "--json"]
-    sync_proc = exec_fn(sync_cmd, env=dict(eff_env), capture_output=True, text=True, encoding="utf-8", check=False)
+    sync_proc = exec_fn(sync_cmd, timeout=180, env=dict(eff_env), capture_output=True, text=True, encoding="utf-8", check=False)
     if sync_proc.returncode != 0:
         err_msg = (sync_proc.stderr or sync_proc.stdout or f"exit code {sync_proc.returncode}").strip()
         print(f"ERROR: CLI 已升级，但技能同步失败: {err_msg}", file=sys.stderr)
@@ -745,6 +745,9 @@ def main(
             print(f"WARNING: {warn}", file=sys.stderr)
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) if args.json else _format_sync_text(report))
         return 0
+    except subprocess.TimeoutExpired as exc:
+        print(f"ERROR: 升级子进程超时（{exc.cmd[0]}，{exc.timeout} 秒）", file=sys.stderr)
+        return 1
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
