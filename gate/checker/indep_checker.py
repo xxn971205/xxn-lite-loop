@@ -1043,45 +1043,43 @@ def _check_frozen_bases(state, plan, step, live):
             _fail("I3", step, f"{repo} 已发交付或修复简报、已有锚点或远端基线，不能改起点")
 
 
-def _validate_plan_repo_tracks(state, plan, step, *, live=False):
+def _validate_plan_repo_tracks(state, plan, step, *, live=False, historical=False):
     tracks = state.config.get("_tracks", {})
     raw = plan.get("repo_tracks", {})
-    if not tracks and raw == {}:
-        return
     repos = _plan_repos(state, plan)
     if not isinstance(raw, dict):
         _fail("PLAN", step, "repo_tracks 必须为对象")
-    expected = repos.keys() & tracks.keys()
+    remaining = set(repos) if historical else repos.keys() & tracks.keys()
     fields = {"track", "base_branch", "test_branch", "release_branch"}
     for name, binding in raw.items():
-        if (not isinstance(name, str) or name.strip() != name or name.casefold() not in expected
+        if (not isinstance(name, str) or name.strip() != name or name.casefold() not in remaining
                 or not isinstance(binding, dict) or binding.keys() != fields):
             _fail("PLAN", step, f"{name!r} 必须是配置轨道的参与仓，并提供完整四元组")
         key = name.casefold()
-        expected.remove(key)
+        remaining.remove(key)
         track = binding["track"]
-        if not isinstance(track, str) or track not in tracks[key]:
+        if not isinstance(track, str) or not track.strip() or (not historical and track not in tracks[key]):
             _fail("PLAN", step, f"{name} 未声明轨道 {track!r}")
-        for field, pattern in tracks[key][track].items():
+        for field in _TRACK_FIELDS:
             branch = binding[field + "_branch"]
             if field == "test" and branch is None:
                 continue
-            if not _track_branch(branch) or not pattern.fullmatch(branch):
+            if not _track_branch(branch) or (not historical and not tracks[key][track][field].fullmatch(branch)):
                 _fail("PLAN", step, f"{name}.{field} 未命中轨道 {track}")
         if binding["test_branch"] in (binding["base_branch"], binding["release_branch"]):
             _fail("PLAN", step, f"{name} 测试分支与起点或发布分支同名")
-    if expected:
-        _fail("PLAN", step, f"缺少轨道快照: {sorted(expected)}")
+    if not historical and remaining:
+        _fail("PLAN", step, f"缺少轨道快照: {sorted(remaining)}")
     if "_id" in plan:
         _check_frozen_bases(state, plan, step, live)
 
 
-def _ancestors(graph, *tips):
+def _ancestors(graph, *tips, exclude=None):
     seen = set()
     pending = [tip for tip in tips if isinstance(tip, str)]
     while pending:
         sha = pending.pop()
-        if sha not in seen:
+        if sha != exclude and sha not in seen:
             seen.add(sha)
             parents = graph.get(sha, [])
             if isinstance(parents, list):
@@ -1089,14 +1087,52 @@ def _ancestors(graph, *tips):
     return seen
 
 
+def _baseline_repos(state, brief):
+    plan = state.effective_plan(brief["_id"]) or {}
+    if brief.get("repo") and _unit_role(brief["stage"]) == "修复":
+        return {r.casefold() for r in [brief["repo"], *(brief.get("repos") or [])] if isinstance(r, str)}
+    return set(_plan_repos(state, plan))
+
+
+def _first_parent_chain(graph, head):
+    seen = set()
+    while isinstance(head, str) and head not in seen:
+        yield head
+        seen.add(head)
+        parents = graph.get(head)
+        head = parents[0] if isinstance(parents, list) and parents else None
+
+
+def _platform_default(project):
+    return (project.get("mainline") or {}).get("default_branch") or project.get("default_branch")
+
+
+def _upstream_history(project, release, base, candidate):
+    heads = project.get("branch_heads") or {}
+    tip = heads.get(release)
+    if not tip and release == (_platform_default(project) or "main"):
+        tip = (project.get("mainline") or {}).get("default_branch_head") or project.get("default_branch_head")
+    if not isinstance(project.get("branch_heads"), dict) and not tip:
+        return None
+    graph = project["ancestry"]
+    for sha in _first_parent_chain(graph, tip):
+        parents = graph.get(sha)
+        if candidate and isinstance(parents, list) and len(parents) == 2 and parents[1] == candidate:
+            tip = parents[0]
+            break
+    base_tip = heads.get(base) if base and base != release else None
+    return _ancestors(graph, tip, base_tip, exclude=candidate)
+
+
 def _check_track_ancestry(state, step, *, brief=None):
     baseline = _expected_baseline_branch(state)
     plan = state.effective_plan(brief["_id"] if brief else None)
-    prior_repos = set()
+    new_repos = set()
     if brief:
+        new_repos = _baseline_repos(state, brief)
         for prior in state.records_of("brief", brief["_id"] - 1):
             if _is_delivery_pr_unit(prior.get("stage")):
-                prior_repos.update(_plan_repos(state, state.effective_plan(prior["_id"]) or {}))
+                new_repos.difference_update(_baseline_repos(state, prior))
     for repo, binding in _bindings(plan).items():
         project = state.project(repo)
         heads = project.get("branch_heads")
@@ -1105,19 +1141,21 @@ def _check_track_ancestry(state, step, *, brief=None):
         graph = project.get("ancestry")
         start = heads.get(binding["base_branch"])
         tip = heads.get(baseline)
-        if brief and repo not in prior_repos and (not _is_sha(start) or tip != start):
+        if repo in new_repos and (not _is_sha(start) or tip != start):
             _fail("I2", step, f"{repo} 基线未从 {binding['base_branch']} 切出")
         test = heads.get(binding["test_branch"])
         if not test or not isinstance(graph, dict):
             continue
-        upstream = _ancestors(graph, start, heads.get(binding["release_branch"]))
-        test_first_parents = set()
-        while isinstance(test, str) and test not in test_first_parents and test not in upstream:
-            test_first_parents.add(test)
-            parents = graph.get(test)
-            test = parents[0] if isinstance(parents, list) and parents else None
+        release = binding["release_branch"]
+        candidate = tip if tip not in (start, heads.get(release)) else None
+        upstream = _upstream_history(project, release, binding["base_branch"], candidate)
+        test_line = set(_first_parent_chain(graph, test)) - upstream
+        test_only = _ancestors(graph, test) - upstream - _ancestors(graph, tip)
         for branch, head in heads.items():
-            if branch.startswith(("loop/", "loopwork/")) and test_first_parents & _ancestors(graph, head):
+            if not branch.startswith(("loop/", "loopwork/")):
+                continue
+            forbidden = test_line if branch.startswith("loop/") else test_line | test_only
+            if forbidden & _ancestors(graph, head):
                 _fail("I2", step, f"{repo} 的测试分支独有提交反向进入 {branch}")
 
 
@@ -1126,7 +1164,7 @@ def _expected_release_branch(state, repo, raw, until=None):
     if binding:
         return binding["release_branch"]
     project = state.project(repo)
-    return project.get("default_branch") or raw.get("default_branch")
+    return _platform_default(project) or raw.get("default_branch")
 
 
 def _check_track_targets(state, rec, step):
@@ -1156,16 +1194,18 @@ def _promoted_tip(state, repo, raw, stage_tip):
             targets.get(repo) != {"head": head, "base_branch": raw.get("default_branch")}):
         return False
     project = state.project(repo)
-    graph, heads = project.get("ancestry"), project.get("branch_heads")
-    if not isinstance(graph, dict) or not isinstance(heads, dict):
+    graph = project.get("ancestry")
+    if not isinstance(graph, dict):
         return True
     binding = _bindings(state.effective_plan()).get(repo.casefold(), {})
-    upstream = _ancestors(graph, heads.get(raw["default_branch"]), heads.get(binding.get("base_branch")))
+    upstream = _upstream_history(project, raw["default_branch"], binding.get("base_branch"), head)
+    if upstream is None:
+        return True
     seen = set()
     while head != stage_tip:
         parents = graph.get(head)
         if (head in seen or len(seen) >= 256 or not isinstance(parents, list) or len(parents) != 2
-                or not all(_is_sha(p) for p in parents) or parents[1] not in upstream):
+                or not all(_is_sha(p) for p in parents) or parents[0] == parents[1] or parents[1] not in upstream):
             return False
         seen.add(head)
         head = parents[0]
@@ -1768,8 +1808,9 @@ def _check_close_state(state, step, *, require_mainline_evidence=False):
 def _check_history(state, step):
     plans = state.records_of("plan")
     if state.config.get("_tracks") or any("repo_tracks" in p for p in plans):
+        active = state.effective_plan()
         for plan in plans:
-            _validate_plan_repo_tracks(state, plan, step)
+            _validate_plan_repo_tracks(state, plan, step, historical=plan is not active)
         for rec in state.records:
             if rec["kind"] in {"ask", "confirm"}:
                 _check_track_targets(state, rec, step)
@@ -2636,7 +2677,7 @@ def _load_effective_config(store, config, *, home, step):
     cfg["_projects"] = {k.casefold(): v for k, v in cfg["_store_repos"].items()}
     cfg["_tracks"] = {k: rules for k, entry in normalized.items()
                       if (rules := _parse_repo_tracks_config(entry, step))}
-    if home and cfg["_tracks"]:
+    if home:
         anchors = Path(home) / "state" / "baseline-anchors.json"
         if anchors.is_file():
             cfg["_anchors"] = json.loads(anchors.read_text(encoding="utf-8")).get("anchors", {})
@@ -5043,7 +5084,7 @@ def _check_test_row(state, repo, binding, required, row, before, step):
         return
     parents = graph.get(target)
     if (not isinstance(parents, list) or len(parents) != 2 or parents[1] != source
-            or not _is_sha(parents[0]) or parents[0] != before.get(test, parents[0])
+            or not _is_sha(parents[0]) or (test in before and before[test] not in _first_parent_chain(graph, parents[0]))
             or target in parents or source in _ancestors(graph, parents[0])):
         _fail("I2", step, f"{repo} 测试合入须以原测试提交为首亲、基线为次亲")
 
@@ -5060,24 +5101,28 @@ def _check_merge_to_test(scope, rest, result, rc, context, entries, step):
     error = str(payload.get("error", ""))
     unverified = (payload.get("push_unverified") is True or "PushUnverified" in error
                   or "测试分支已推送，远端回读失败" in error or "已推送但远端测试分支未包含需求基线" in error)
-    if (rc not in (0, 1, 3, 4) or not isinstance(completed, list) or not all(isinstance(x, str) for x in completed)
+    preflight = rc == 3 and not str(result.get("stdout", "")).strip() and not any(
+        field in payload for field in ("stage", "failed_repo", "completed_repos", "recovery", "results"))
+    if (rc not in (0, 1, 2, 3, 4) or not isinstance(completed, list) or not all(isinstance(x, str) for x in completed)
             or len(set(completed)) != len(completed) or payload.get("exit_code", rc) != rc
             or (rc == 4) != bool(completed or unverified)
             or rc != 0 and ("results" in payload or result.get("git_changed") and rc != 4)
-            or rc == 1 and (payload.get("stage") == "B" or payload.get("retryable") is True)
+            or rc in (1, 2) and (payload.get("stage") == "B" or payload.get("retryable") is True)
             or rc == 3 and payload.get("retryable") is False
-            or rc in (3, 4) and (payload.get("stage") != "B" or payload.get("conflict_files"))
+            or rc in (3, 4) and not preflight and payload.get("stage") != "B"
+            or payload.get("conflict_files") and not (rc == 1 or rc == 4 and completed and not unverified)
             or payload.get("status") not in (None, {1: "拒绝", 3: "待重试", 4: "部分提交失败"}.get(rc))):
         _fail("I5", step, "测试合入结果与提交阶段或退出码不符")
-    if rc == 1:
+    if rc not in (1, 2) and (
+            not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or not ref
+            or "--mainline" in rest or "--update-branch" in rest
+            or any(_arg_value(rest, k) is not None for k in ("--action", "--pr", "--merge-method"))):
+        _fail("I5", step, "测试合入角色或参数越界")
+    if rc in (1, 2) or preflight:
         projects = _parse_data(scope.store).get("repos", {})
         if any(old != projects.get(repo, {}).get("branch_heads", {}) for repo, old in before.items()):
             _fail("I5", step, "前置拒绝不得推送分支")
         return
-    if (not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or not ref
-            or "--mainline" in rest or "--update-branch" in rest
-            or any(_arg_value(rest, k) is not None for k in ("--action", "--pr", "--merge-method"))):
-        _fail("I5", step, "测试合入角色或参数越界")
     issues = scope.select(ref)
     if len(issues) != 1 or payload.get("issue") != ref:
         _fail("I2", step, "测试合入未绑定所选需求")
@@ -5112,11 +5157,22 @@ def _check_merge_to_test(scope, rest, result, rc, context, entries, step):
     for repo, old in before.items():
         after = state.project(repo).get("branch_heads", {})
         changed = {key for key in old.keys() | after.keys() if old.get(key) != after.get(key)}
-        pushed = rows.get(repo, {}).get("status") == "merged"
-        uncertain = unverified and repo == payload.get("failed_repo")
-        allowed = {targets[repo]["test_branch"]} if pushed or (uncertain and changed) else set()
-        if changed != allowed:
+        status = rows.get(repo, {}).get("status")
+        if not changed and status != "merged":
+            continue
+        test = targets.get(repo, {}).get("test_branch")
+        if not test or changed != {test}:
             _fail("I2", step, f"{repo} 发生未授权的分支变更")
+        failed = repo == payload.get("failed_repo")
+        if status == "merged" or (failed and unverified):
+            continue
+        graph = state.project(repo).get("ancestry", {})
+        if old.get(test) in _first_parent_chain(graph, after.get(test)):
+            if status == "already_up_to_date":
+                continue
+            if failed and payload.get("conflict_files") and after.get(baseline) not in _ancestors(graph, after.get(test)):
+                continue
+        _fail("I2", step, f"{repo} 的测试分支变更与重试结果不符")
     for repo, row in rows.items():
         _check_test_row(state, repo, targets[repo], repo.casefold() in required, row, before.get(repo, {}), step)
 

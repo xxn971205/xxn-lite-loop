@@ -9818,6 +9818,141 @@ class RepoTracksContract(unittest.TestCase):
             with self.assertRaisesRegex(CheckerViolation, "I5"):
                 self.to_test(f, [row], **side)
 
+    def test_N292_5_test_side_parent_and_retained_landed_baseline(self):
+        f = self.seed()
+        side, work = "8" * 40, "9" * 40
+        self.heads["qa"] = self.MERGE
+        self.graph[self.MERGE] = [self.TEST, side]
+        self.heads["loopwork/o+repo-1-3.1-r1"] = work
+        self.graph[work] = [self.STAGE, side]
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.final(f)
+        self.graph[work] = [self.STAGE, self.START]
+        self.final(f)
+        self.heads[self.BASE] = self.SYNC
+        self.graph[self.SYNC] = [self.STAGE, self.TEST]
+        self.heads["stable"] = "7" * 40
+        self.graph[self.heads["stable"]] = [self.START, self.SYNC]
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.final(f)
+
+    def test_P292_4_preflight_rejection_and_network_failure(self):
+        f = self.seed()
+        args = ["merge", "--to-test", "--issue", f.ref]
+        for rc, flags in ((2, ["--bad-flag"]), (3, [])):
+            self.write(f, [*args, *flags], rc=rc, stdout="", stderr="ERROR")
+            with self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.write(f, args, rc=rc, stdout="", log_delta=[{"issue": f.ref}])
+            with self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.write(f, args, rc=rc, stdout="", pre_branch_heads={f.repo: dict(self.heads, qa=self.START)})
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, args, rc=3, result={"failed_repo": f.repo, "completed_repos": []})
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, args, rc=3, stdout="", role="巡检")
+
+    def test_P292_2_N292_3_targeted_repair_does_not_cut_other_baselines(self):
+        f = self.seed(mixed=True, done=False, stages=("4",))
+        fix = f.add("brief", "brief:3.修-B1#1", "3.修-B1", 1, session="修复", repos=[f.repo], repo=f.repo)
+        self.heads[self.BASE] = self.START
+        self.write(f, ["brief", "--action", f"open:{f.ref}:3.修-B1#1"], role="调度", record=fix)
+        self.plan(f)
+        self.heads[self.BASE] = self.STAGE
+        f.data["repos"]["o/null"]["branch_heads"][self.BASE] = self.START
+        aux = f.data["repos"]["o/aux"]["branch_heads"]
+        aux[self.BASE] = "0" * 40
+        brief = f.brief("3.1")
+        args = ["brief", "--action", f"open:{f.ref}:3.1#1"]
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, args, role="调度", record=brief)
+        aux[self.BASE] = self.START
+        self.write(f, args, role="调度", record=brief)
+
+    def test_P292_5_N292_2_config_changes_do_not_rewrite_history_or_remove_anchor(self):
+        f = self.seed(done=False)
+        f.remove_last_logged_record()
+        f.plan(["1"])
+        self.replan(f)
+        self.final(f)
+        self.entries[f.repo].update(tracks={"next": self.SPEC}, default_track="next")
+        self.tracks[f.repo]["track"] = "next"
+        self.write(f, ["record", "plan", "--issue", f.ref], record=self.plan(f, version=3))
+        self.final(f)
+        self.entries.clear()
+        (f.home / "state").mkdir()
+        anchor = {"baseline_branch": self.BASE, "anchor_sha": self.START}
+        (f.home / "state" / "baseline-anchors.json").write_text(
+            json.dumps({"anchors": {f.ref: {f.repo: anchor}}}), encoding="utf-8")
+        with self.assertRaisesRegex(CheckerViolation, "I3"):
+            self.write(f, ["record", "plan", "--issue", f.ref], record=f.plan(["3.1"], n=4))
+
+    def test_P292_3_N292_6_platform_default_and_deleted_head_fallback(self):
+        for nested in (False, True):
+            f = self.seed(done=False)
+            f.remove_last_logged_record()
+            self.entries.clear()
+            f.add("plan", "plan:v1", version=1, mainline_merge=True, stages=[{"id": "3.1"}])
+            self.deliver(f)
+            raw = self.landing(f, deleted=True, target="trunk" if nested else "main")
+            landed = raw["prs"][0]["landed_sha"]
+            self.heads.clear()
+            default = self.project.setdefault("mainline", {}) if nested else self.project
+            default.update(default_branch=raw["default_branch"], default_branch_head=landed)
+            self.graph[landed] = [self.START, self.SYNC]
+            self.final(f)
+            del self.project["branch_heads"]
+            self.final(f)
+            self.graph[self.SYNC] = [self.STAGE, self.TEST]
+            with self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.final(f)
+
+    def test_P292_1_N292_5_retry_after_test_branch_advanced(self):
+        f = self.seed()
+        before = {f.repo: self.heads.copy()}
+        row = self.merged_row(f)
+        concurrent = "9" * 40
+        self.graph[concurrent] = [self.TEST]
+        self.graph[self.MERGE] = [concurrent, self.STAGE]
+        self.to_test(f, [row], pre_branch_heads=before)
+        current = dict(row, status="already_up_to_date")
+        del current["merge_sha"]
+        self.to_test(f, [current], pre_branch_heads=before)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.to_test(f, [current], pre_branch_heads={f.repo: dict(before[f.repo], qa="8" * 40)})
+        for parents in ([self.START], [self.START, self.TEST], [concurrent], [self.TEST, self.STAGE]):
+            self.graph[concurrent] = parents
+            with self.subTest(parents=parents), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.to_test(f, [row], pre_branch_heads=before)
+
+    def test_P292_2_partial_push_then_conflict_on_retry(self):
+        f = self.seed(mixed=True)
+        aux = f.data["repos"]["o/aux"]
+        aux["branch_heads"][self.BASE] = self.STAGE
+        before = {f.repo: self.heads.copy(), "o/aux": aux["branch_heads"].copy()}
+        self.merged_row(f)
+        args = ["merge", "--to-test", "--issue", f.ref, "--json"]
+        failure = dict(issue=f.ref, stage="B", exit_code=4, status="部分提交失败",
+                       completed_repos=[f.repo], failed_repo="o/aux", test_branch="qa",
+                       conflict_files=["f.txt"], recovery="loop " + " ".join(args))
+        self.write(f, args, rc=4, stdout=json.dumps(failure), pre_branch_heads=before)
+        aux["branch_heads"]["qa"] = "9" * 40
+        aux["ancestry"] = {"9" * 40: [self.TEST]}
+        self.write(f, args, rc=4, stdout=json.dumps(failure), pre_branch_heads=before)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, args, rc=4, result=dict(failure, completed_repos=[], push_unverified=True))
+
+    def test_N292_6_release_merge_cannot_prove_its_own_sync_origin(self):
+        f = self.seed(stages=("3.1",))
+        raw = self.landing(f, deleted=True)
+        landed = raw["prs"][0]["landed_sha"]
+        self.heads["stable"] = landed
+        self.graph[landed] = ["9" * 40, self.SYNC]
+        self.graph[self.SYNC] = [self.STAGE, "9" * 40]
+        self.final(f)
+        for second in (self.TEST, "8" * 40, landed):
+            self.graph[self.SYNC] = [self.STAGE, second]
+            with self.subTest(second=second), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.final(f)
+
     def test_N292_5_failure_stages(self):
         f = self.seed(mixed=True)
         args = ["merge", "--to-test", "--issue", f.ref]
