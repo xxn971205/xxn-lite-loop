@@ -85,7 +85,7 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
         plans = unit_runner.plan_buckets(sorted(modules), jobs=4, weights=weights, dynamic=True)
         self.assertIn("test_mainline_behind_conflict_loop", [p.modules[0] for p in plans])
 
-        self.assertEqual(len(unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES), 21)
+        self.assertEqual(len(unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES), 20)
         self.assertIn("test_mainline_merge", unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES)
         self.assertEqual({p.modules[0] for p in plans}, {
             "test_mainline_behind_conflict_loop", "test_hooks_powershell_e2e",

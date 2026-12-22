@@ -1024,7 +1024,9 @@ def _hydrate_mainline_landing(
         return issue
     # Historical receipt replay depends on PR state, which hydration can change.
     if any(issue.get(k) != folded.issue.get(k) for k in ("prs", "merged_prs")):
-        folded = fold_issue(issue, owner, exclude_comment_ids=excluded_cids)
+        folded, _ = _resolve_hydration_fold(
+            issue, owner, verified_dup_cids=excluded_cids, untrusted_void_cids=(),
+        )
 
     has_close_complete = folded.close is not None and folded.close.get("result") == "完成"
     has_confirm = latest_valid_mainline_confirm(folded) is not None
