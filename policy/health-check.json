@@ -1,11 +1,11 @@
 {
   "schemaVersion": 1,
-  "lastCheckedSha": "94242b5ae9510478588439ca20492b15d0c98fd2",
-  "lastCheckedDate": "2026-12-19",
+  "lastCheckedSha": "9f577257e7c66893304bbb02a4669aae90d894a4",
+  "lastCheckedDate": "2026-12-23",
   "lastCheckedIssue": 310,
-  "lastCheckedMilestone": "v4.0",
-  "nextRequiredMilestone": "v4.1",
-  "rulingCommentId": "7939699237",
+  "lastCheckedMilestone": "v4.1",
+  "nextRequiredMilestone": "v4.2",
+  "rulingCommentId": "7964121776",
   "thresholds": {
     "maxPrsSinceLastCheck": 25,
     "ciFastWarnSeconds": {
