@@ -683,8 +683,10 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
              "topic": "需求设计", "refs": ["receipt:2#1"]},
             {"kind": "confirm", "key": "confirm:ask:需求设计:2#1", "by": "用户", "stage": "2", "attempt": 1,
              "decision": "同意", "refs": ["ask:需求设计:2#1"]},
+            {"kind": "problem", "key": "problem:P1:1", "by": "搭档", "stage": "", "refs": [],
+             "pid": "P1", "triage": "修", "state": "待修", "baseline": "b1", "repro": "导出报错"},
             _brief_rec(unit, session="修复", problems=["P1"], branch="loopwork/team+api-1-fix-r1"),
-            {"kind": "receipt", "key": f"receipt:{unit}#1", "by": "阶段", "stage": unit, "attempt": 1,
+            {"kind": "receipt", "key": f"receipt:{unit}#1", "by": "修复", "stage": unit, "attempt": 1,
              "refs": [f"brief:{unit}#1"], "status": "完成", "checks": checks, "fixes": {"P1": "修好"},
              "delivery_pr": {"pr": pr, "head": head}},
             _stopped_rec(unit),
@@ -701,6 +703,8 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
             with self.subTest(inflight=active):
                 context = inflight if active else {}
                 item = self._call_loop_status(issues=issues, inflight_by_issue=context)["issues"][0]
+                if active:
+                    self.assertEqual(item["blockers"], [])
                 self.assertEqual(item["design"]["reconfirm_needed"], [] if active else ["需求设计"])
                 self.assertEqual([a["key"] for a in item["unanswered_asks"]], [key] if active else [])
                 self.assertEqual("loop:等您" in item["derived_labels"], active)
