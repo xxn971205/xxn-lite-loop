@@ -122,7 +122,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
         from xxn_lite_loop.design_validate import check_no_host_call_table
 
         partner = (METHODS_REPO_DIR / "partner.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(partner.splitlines()), 45)
+        self.assertLessEqual(len(partner.splitlines()), 80)
         self.assertNotRegex(partner, r"\bloop\s+(?:help|retro)\b")
         for token in ("xxn-lite-loop-retro", "preferences.yaml", "models.retro", "独立复盘会话",
                       "只读盘点", "逐项", "子任务代跑", "跳过"):
@@ -201,7 +201,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
             self.assertTrue(path.is_file(), f"Missing {path}")
             text = path.read_text(encoding="utf-8")
             lines = text.splitlines()
-            self.assertLessEqual(len(lines), 45, f"{fname} has {len(lines)} lines")
+            self.assertLessEqual(len(lines), 80, f"{fname} has {len(lines)} lines")
             if fname == "common.md":
                 self.assertIn("非作者", text)
                 self.assertIn("独立实证", text)
@@ -227,6 +227,9 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("loop follow check-reply", text)
                 self.assertIn("五不红线", text)
                 self.assertIn("pending_high_priority_commitments", text)
+                self.assertIn("仅允许只读排查命令", text)
+                self.assertIn("只读数据库 `SELECT`", text)
+                self.assertIn("严禁直接调用 `lark-cli im +messages-resources-download`", text)
                 self.assertIn("收到，这件事需要负责人确认，确认后在群里回复。", text)
             else:
                 if fname == "patrol.md":
@@ -290,8 +293,11 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     for anchor in ("0 轮对抗", "最多执行 1 轮", "严禁第 2 轮及以上文字复审循环"):
                         self.assertIn(anchor, text, f"methods/planning.md missing required clause: {anchor}")
                 elif fname == "delivery.md":
+                    self.assertIn("本地自毁、合成极限常量与风格偏好禁入阻断项", text)
                     for anchor in ("tempfile.TemporaryDirectory", "git init", "单路非作者独立实证", "第 2 轮仅复核缺陷修复与回归", "fix-merge-conflicts", "单向合入", "严禁反向合入"):
                         self.assertIn(anchor, text, f"methods/delivery.md missing required clause: {anchor}")
+                elif fname == "ruling.md":
+                    self.assertIn("历次失败共享的隐含前提，给出直接证伪依据", text)
                 elif fname == "fix.md":
                     for anchor in ("fix-merge-conflicts", "单向合入", "严禁反向合入", "留痕通知"):
                         self.assertIn(anchor, text, f"methods/fix.md missing required clause: {anchor}")
@@ -747,6 +753,45 @@ class TestNegativeViolationDetection(unittest.TestCase):
                 self.assertIn("workspace_mode=light", act["then"])
                 self.assertIn("禁止自造多余 worktree", act["then"])
 
+    def test_te8_method_line_widths_and_follow_line_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in EXPECTED_METHOD_FILES:
+                (root / name).write_text("# 方法\n", encoding="utf-8")
+            path = root / "follow.md"
+            lines = ["# " + "字" * 158, "````json", "x" * 240, "```", "````",
+                     "| 名称 | 内容 |", "| --- | --- |", "| a |" + "字" * 234 + "|", "字" * 160]
+            path.write_text("\n".join(lines) + "\n" * 72, encoding="utf-8")
+            report = validate_bundled_skills_and_methods(methods_dir=root)
+            self.assertTrue(report.ok, report.errors)
+
+            for i in (0, 2, 7, 8):
+                lines[i] = " " + lines[i]
+            path.write_text("\n".join(lines) + "\n" * 73, encoding="utf-8")
+            errors = validate_bundled_skills_and_methods(methods_dir=root).errors
+            self.assertIn("methods/follow.md 超出行数上限（81 > 80）", errors)
+            for number, limit in ((1, 160), (3, 240), (8, 240), (9, 160)):
+                self.assertIn(f"methods/follow.md:{number} 超出行长上限（{limit + 1} > {limit}）", errors)
+
+    def test_te8_file_and_total_character_budgets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            limits = {"common.md": 2800, "partner.md": 3400, "follow.md": 4600}
+            for name in EXPECTED_METHOD_FILES:
+                size = limits.get(name, 1320)
+                (root / name).write_text(("字" * 99 + "\n") * (size // 100) + "字" * (size % 100), encoding="utf-8")
+            report = validate_bundled_skills_and_methods(methods_dir=root)
+            self.assertTrue(report.ok, report.errors)
+
+            for name, limit in limits.items():
+                path = root / name
+                original = path.read_text(encoding="utf-8")
+                path.write_text(original + "字", encoding="utf-8")
+                errors = validate_bundled_skills_and_methods(methods_dir=root).errors
+                self.assertIn(f"methods/{name} 超出字符上限（{limit + 1} > {limit}）", errors)
+                self.assertIn("methods/ 超出总字符上限（24001 > 24000）", errors)
+                path.write_text(original, encoding="utf-8")
+
     def test_validator_catches_dangling_links_mjs_missing_license_and_line_overflow(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = Path(tmp)
@@ -765,7 +810,7 @@ class TestNegativeViolationDetection(unittest.TestCase):
                 encoding="utf-8",
             )
             (tmp_skills / "reflect" / "bad.mjs").write_text("console.log(1)\n", encoding="utf-8")
-            (tmp_methods / "ruling.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(45)), encoding="utf-8")
+            (tmp_methods / "ruling.md").write_text("# 裁决\n" + "\n".join(f"- line {i}" for i in range(80)), encoding="utf-8")
             (tmp_skills / "xxn-lite-loop-help" / "SKILL.md").unlink()
             (tmp_methods / "intake.md").write_text("# 需求承接\n- 用 `xxn-lite-loop-help` 和 `how`\n", encoding="utf-8")
 
@@ -776,7 +821,7 @@ class TestNegativeViolationDetection(unittest.TestCase):
             self.assertIn("悬空相对链接", joined)
             self.assertIn(".mjs", joined)
             self.assertIn("引用了未随包附带的上游 skill: 'automate-me'", joined)
-            self.assertIn("methods/ruling.md 超出行数上限（46 > 45）", joined)
+            self.assertIn("methods/ruling.md 超出行数上限（81 > 80）", joined)
             self.assertIn("skills/xxn-lite-loop-help/SKILL.md", joined)
 
 

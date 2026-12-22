@@ -670,7 +670,7 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         self.assertIn("65 轮", rems_both[0]["message"])
 
         partner_text = (METHODS_REPO_DIR / "partner.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(partner_text.splitlines()), 45)
+        self.assertLessEqual(len(partner_text.splitlines()), 80)
         self.assertEqual(check_no_host_or_model_binding(partner_text, label="methods/partner.md"), [])
         for phrase in ("loop status --json", "管理会话满量交接", "默认省略阶段", "plan.md", "design.md"):
             self.assertIn(phrase, partner_text)

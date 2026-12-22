@@ -240,6 +240,7 @@ class TestOnboardingDocsContract(unittest.TestCase):
 
     def test_te_c2_docs_pass_strong_host_and_model_binding_check(self) -> None:
         targets = (
+            ("README.md", README_PATH),
             ("SKILL.md", SKILL_PATH),
             ("docs/try-it.md", TRY_IT_PATH),
             ("src/xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", HELP_SKILL_PATH),
