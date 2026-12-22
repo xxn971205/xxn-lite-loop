@@ -5117,8 +5117,29 @@ def _check_test_row(state, repo, binding, required, row, before, step):
         _fail("I2", step, f"{repo} 测试合入须以原测试提交为首亲、基线为次亲")
 
 
+def _test_merge_payload(result, rc, step):
+    if not isinstance(result, dict):
+        _fail("I5", step, "缺少测试合入结果")
+    stdout = _parse_stdout_json(result)
+    payload = stdout if stdout is not None else result.get("result", result)
+    if rc in (1, 2):
+        execution_fields = {"status", "stage", "issue", "source_branch", "test_branch", "failed_repo",
+                            "completed_repos", "conflict_files", "recovery", "results", "push_unverified"}
+        if (stdout is None and not result.get("result") and not execution_fields.intersection(result)
+                and not result.get("loop_cwd_used")):
+            return None
+        if rc == 2 or not isinstance(payload, dict) or not payload.get("failed_repo"):
+            _fail("I5", step, "测试合入执行结果与拒绝退出码或失败仓不符")
+    if not isinstance(payload, dict):
+        _fail("I5", step, "测试合入结果必须为对象")
+    return payload
+
+
 def _check_merge_to_test(scope, rest, result, payload, rc, context, entries, step):
-    if (not isinstance(payload, dict) or result.get("log_delta") or payload.get("landed_comment_ids")
+    rejected = payload is None
+    if rejected:
+        payload = result
+    if (result.get("log_delta") or payload.get("landed_comment_ids")
             or _platform_changed({**result, "git_changed": False})
             or any(_result_newly_merged_prs(scope.store, result, default_ref=_arg_value(rest, "--issue")))):
         _fail("I5", step, "测试合入不得修改台账、写入日志或 PR")
@@ -5140,7 +5161,6 @@ def _check_merge_to_test(scope, rest, result, payload, rc, context, entries, ste
             or payload.get("conflict_files") and not (rc == 1 or rc == 4 and completed and not unverified)
             or payload.get("status") not in (None, {1: "拒绝", 3: "待重试", 4: "部分提交失败"}.get(rc))):
         _fail("I5", step, "测试合入结果与提交阶段或退出码不符")
-    rejected = rc == 2 or rc == 1 and "failed_repo" not in payload
     if not rejected and (
             not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or not ref
             or "--mainline" in rest or "--update-branch" in rest
@@ -6581,12 +6601,8 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     readonly=_is_readonly_cli_invocation(args)
     action, flags = _cli_action_and_flags(rest)
     to_test = command == "merge" and "--to-test" in flags and not readonly
-    test_payload = None
-    if to_test:
-        if not isinstance(result, dict):
-            _fail("I5", step, "缺少测试合入结果")
-        test_payload = _parse_stdout_json(result) or result.get("result", result)
-    executed = rc in {0, 3, 4} or rc == 1 and isinstance(test_payload, dict) and "failed_repo" in test_payload
+    test_payload = _test_merge_payload(result, rc, step) if to_test else None
+    executed = rc in {0, 3, 4} or test_payload is not None
     mainline_merge = command == "merge" and "--mainline" in flags and not to_test
     if command == "merge" and rc in (0, 3, 4) and not readonly and "--update-branch" in flags and (
             not mainline_merge or _arg_value(rest, "--action") is not None):
