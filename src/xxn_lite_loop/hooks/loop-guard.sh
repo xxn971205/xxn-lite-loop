@@ -232,7 +232,8 @@ read_stdin_bounded() {
         _n=0
         while [ "$_n" -lt 65537 ]; do
             "$_DD_BIN" bs=$((65537 - _n)) count=1 >>"$_in_file" 2>/dev/null || exit 1
-            _size=$("$_WC_BIN" -c < "$_in_file") || exit 1
+            "$_WC_BIN" -c < "$_in_file" >"$_tmp_dir/size" || exit 1
+            read -r _size <"$_tmp_dir/size" || exit 1
             [ "$_size" -gt "$_n" ] || break
             _n=$_size
         done
@@ -254,11 +255,19 @@ read_stdin_bounded() {
     : >"$_in_done" 2>/dev/null || true; if [ -n "$_rwp" ]; then kill -TERM "$_rwp" 2>/dev/null || true; wait "$_rwp" 2>/dev/null || true; fi
     [ -f "$_in_to" ] && _STDIN_TO=1
     [ "$_read_rc" -eq 0 ] || [ "$_STDIN_TO" -eq 1 ] || emit_fail_closed "$REQ_PROTO" "stdin read failed"
-    _STDIN_READ=1; _sz=$("$_WC_BIN" -c < "$_in_file") || emit_fail_closed "$REQ_PROTO" "stdin size failed"
+    _STDIN_READ=1; LC_ALL=C
+    if [ "$_STDIN_TO" -eq 1 ]; then _sz=$("$_WC_BIN" -c < "$_in_file") || emit_fail_closed "$REQ_PROTO" "stdin size failed"
+    else read -r _sz <"$_tmp_dir/size" || emit_fail_closed "$REQ_PROTO" "stdin size failed"; fi
     [ "$_sz" -gt 65536 ] && _STDIN_OVER=1
-    # Keep the original file for replay. Shell variables cannot reliably hold NUL.
-    LC_ALL=C; _RAW_IN=$(LC_ALL=C "$_TR_BIN" -d '\000' < "$_in_file" && printf .) || emit_fail_closed "$REQ_PROTO" "stdin NUL check failed"
-    _RAW_IN=${_RAW_IN%.}; [ "${#_RAW_IN}" -eq "$_sz" ] || _STDIN_NUL=1
+    # Count before shortening quoted non-path fields. The final dot preserves trailing newlines.
+    sys_bin awk
+    _view=$( (LC_ALL=C "$_TR_BIN" -d '\000' <"$_in_file" && printf .) | LC_ALL=C "$_sb" -F '"' '
+        {OFS=FS; n+=length($0)+1; for (i=2; i<NF; i+=2)
+            if (length($i)>512 && $(i-1) ~ /:[[:space:]]*$/ && $i !~ /^\/|[\\}]|session_root/) $i="#"
+         print}
+        END {print n-2}') || emit_fail_closed "$REQ_PROTO" "scope scan failed"
+    [ "${_view##*"$LF"}" -eq "$_sz" ] || _STDIN_NUL=1
+    _RAW_IN=${_view%"$LF"*}; _RAW_IN=${_RAW_IN%.}
     return 0
 }
 
@@ -286,15 +295,6 @@ EOF_VALUE
     case "$_s" in "$_val"'"'*) return 0 ;; *) return 1 ;; esac
 }
 
-scan_after_key() {
-    if [ "${#_scan}" -le 4096 ]; then _s=${_scan#*"$1"}
-    else
-        sys_bin awk
-        _s=$(printf '%s.' "$_scan" | LC_ALL=C "$_sb" -v key="$1" 'seen {print; next} (p=index($0,key)) {seen=1; print substr($0,p+length(key))} END {if (!seen) exit 1}') || emit_fail_closed "$REQ_PROTO" "scope scan failed"
-        _s=${_s%.}
-    fi
-    _scan=$_s; trim_lws
-}
 inspect_payload_fast() {
     if [ "$_PAYLOAD_INSPECTED" -eq 1 ]; then
         [ "$_need_py" -eq 0 ] && [ "$_PAYLOAD_MANAGED" -eq 0 ] && [ "$_PAYLOAD_UNCERTAIN" -eq 0 ]
@@ -307,7 +307,7 @@ inspect_payload_fast() {
     for _k in '"cwd"' '"Cwd"' '"workdir"' '"working_directory"'; do
         _scan=$_RAW_IN; while :; do
             case "$_scan" in *"$_k"*) ;; *) break ;; esac
-            scan_after_key "$_k"
+            _s=${_scan#*"$_k"}; _scan=$_s; trim_lws
             case "$_s" in :*) _s=${_s#:}; _SCOPE_SIGNAL=1 ;; *) continue ;; esac
             trim_lws
             case "$_s" in
@@ -339,7 +339,7 @@ inspect_payload_fast() {
     esac
     _scan=$_RAW_IN; while :; do
         case "$_scan" in *'"workspacePaths"'*) ;; *) break ;; esac
-        scan_after_key '"workspacePaths"'
+        _s=${_scan#*'"workspacePaths"'}; _scan=$_s; trim_lws
         case "$_s" in :*) _s=${_s#:}; _SCOPE_SIGNAL=1 ;; *) continue ;; esac
         trim_lws
         case "$_s" in
