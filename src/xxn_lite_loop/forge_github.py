@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from .http_etag_cache import current_etag_cache_scope
 from .forge import (
+    TestMerge,
     is_valid_git_branch_name, resolve_mainline_branch,
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
@@ -949,6 +950,16 @@ class GitHubForge:
     ) -> list[dict[str, Any]]:
         return self._find_prs_internal(
             repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state, hydrate_queued=True,
+        )
+
+    def merge_branch_to_test(
+        self, repo: str, *, source_branch: str, test_branch: str, expected_source_sha: str,
+    ) -> TestMerge:
+        from .forge_test_merge import prepare_remote_merge
+
+        return prepare_remote_merge(
+            self._client, self._repos_config, self._ensure_write_owner_with_token, repo,
+            source_branch=source_branch, test_branch=test_branch, expected_source_sha=expected_source_sha,
         )
 
     def get_branch_head(self, repo: str, branch: str) -> str | None:

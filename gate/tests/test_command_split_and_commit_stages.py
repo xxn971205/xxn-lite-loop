@@ -86,6 +86,11 @@ class _NoAttrForgeWrapper:
     def terminate_session(self, fq_brief_key: str) -> bool:
         return self._inner.terminate_session(fq_brief_key)
 
+    def merge_branch_to_test(self, repo, *, source_branch, test_branch, expected_source_sha):
+        return self._inner.merge_branch_to_test(
+            repo, source_branch=source_branch, test_branch=test_branch, expected_source_sha=expected_source_sha
+        )
+
     def get_branch_head(self, repo: str, branch: str) -> str | None:
         return self._inner.get_branch_head(repo, branch)
 

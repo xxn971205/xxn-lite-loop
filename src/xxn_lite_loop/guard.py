@@ -426,6 +426,13 @@ def _evaluate_loop_cli(
     if _is_pure_loop_help_or_version_invocation(subcmd, rest):
         return True, "放行", ""
 
+    if subcmd == "merge" and _has_flag_token(rest, "--to-test"):
+        if role not in {"调度", "搭档"}:
+            return False, "单元会话与非管理角色禁止合入测试分支（I5）", "请由调度或搭档执行"
+        if any(_has_flag_token(rest, flag) for flag in ("--mainline", "--action", "--update-branch", "--pr", "--merge-method")):
+            return False, "--to-test 与其他合并参数互斥", "请单独执行 loop merge --to-test --issue <仓#号>"
+        return True, "放行", ""
+
     if subcmd == "follow":
         return _evaluate_loop_follow_cli(rest, role)
 

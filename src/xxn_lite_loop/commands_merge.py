@@ -286,6 +286,10 @@ def cmd_merge(
     host_store: Any | None = None,
 ) -> int:
     """5.1, 5.2 B10, 5.10, B2 & B4: Atomic loop merge (`--action` stage merge or `--mainline` controlled mainline merge)."""
+    if getattr(args, "to_test", False):
+        from .commands_merge_test import cmd_merge_to_test
+
+        return cmd_merge_to_test(args, forge, config, write_log=write_log)
     if getattr(args, "update_branch", False):
         if not getattr(args, "mainline", False) or getattr(args, "action", None):
             raise ValidationError("loop merge --update-branch 必须与 --mainline 同用，且与 --action 互斥")
@@ -294,7 +298,7 @@ def cmd_merge(
 
         return cmd_merge_mainline(args, forge, config, write_log=write_log, host_store=host_store)
     if not getattr(args, "action", None):
-        raise ValidationError("loop merge 必须指定 --action <动作 key> 或 --mainline")
+        raise ValidationError("loop merge 必须指定 --action <动作 key>、--to-test 或 --mainline")
 
     cli_merge_method = getattr(args, "merge_method", None)
     if cli_merge_method is not None:
