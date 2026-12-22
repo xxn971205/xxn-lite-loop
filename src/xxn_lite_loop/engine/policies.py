@@ -11,6 +11,7 @@ from ..forge import HostSessionSnapshot, format_fq_key
 from ..record_validate import evaluate_reviews_against_limit
 from ..schema import (
     MAINLINE_ASK_KEY_RE,
+    MERGE_ASK_KEY_RE,
     ValidationError,
     expected_done_when_ids,
     is_fix_batch_unit,
@@ -1509,6 +1510,33 @@ def is_unit_done(folded: FoldedIssue, unit_id: str) -> bool:
     return completion_is_visible(folded, att, attempt_completion(folded, unit_id, att).done_order)
 
 
+def is_merge_ask_superseded(folded: FoldedIssue, ask_key: str) -> bool:
+    """R5-R6 & P-1 (Opus Note 5): Superseded if platform PR id or head SHA differs from ask,
+    OR if the unmerged delivery attempt is blocked/invalidated by a newer design change."""
+    m = MERGE_ASK_KEY_RE.match(ask_key)
+    if not m:
+        return False
+    ua_key, ptok, h8 = m.group(1), m.group(2), m.group(3)
+    uid, attempt = ua_key.rsplit("#", 1)
+    att = folded.unit_attempts.get(uid, {}).get(int(attempt))
+    if _is_attempt_design_blocked(folded, uid, att):
+        return True
+    ask_rec = folded.asks.get(ask_key)
+    pr_info = (folded.issue.get("prs") or {}).get(ua_key)
+    if isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head"):
+        cur_pr = str(pr_info["pr"])
+        cur_head = str(pr_info["head"])
+        if pr_token(cur_pr) != ptok:
+            return True
+        if ask_rec and ask_rec.get("pr") and str(ask_rec["pr"]) != cur_pr:
+            return True
+        if cur_head[:8] != h8:
+            return True
+        if ask_rec and ask_rec.get("head") and str(ask_rec["head"]) != cur_head:
+            return True
+    return False
+
+
 def active_unanswered_asks(folded: FoldedIssue) -> list[dict[str, Any]]:
     latest_ml = latest_valid_mainline_ask(folded)
     out = []
@@ -1517,7 +1545,7 @@ def active_unanswered_asks(folded: FoldedIssue) -> list[dict[str, Any]]:
             continue
         if folded.is_ask_voided_by_redo(a):
             continue
-        if folded.is_merge_ask_superseded(k):
+        if is_merge_ask_superseded(folded, k):
             continue
         if MAINLINE_ASK_KEY_RE.fullmatch(k):
             if latest_ml is None or latest_ml.get("key") != k:
@@ -1619,7 +1647,7 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
     if not att.late_delivery:
         unit_asks = [
             a for a in att.asks.values()
-            if not folded.is_ask_voided_by_redo(a) and not folded.is_merge_ask_superseded(a["key"])
+            if not folded.is_ask_voided_by_redo(a) and not is_merge_ask_superseded(folded, a["key"])
         ]
         all_unit_asks_answered = all(_ask_has_any_confirm(folded, a) for a in unit_asks)
         if all_unit_asks_answered:
@@ -1631,7 +1659,7 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
                     continue
                 if node == "合并进基线":
                     for ask_rec in att.merge_asks.values():
-                        if folded.is_merge_ask_superseded(ask_rec["key"]):
+                        if is_merge_ask_superseded(folded, ask_rec["key"]):
                             continue
                         conf = _latest_unit_ask_answer(folded, ask_rec, unit_id, att.attempt)
                         if _is_formal_rejection(conf):

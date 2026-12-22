@@ -42,6 +42,7 @@ from .policies import (
     _review_limit_trigger_key,
     _session_waiting_item,
     _unit_node_confirmed_record,
+    is_merge_ask_superseded,
     mainline_targets_drifted,
     next_mainline_ask_key,
     ruling_policy_for_unit,
@@ -71,7 +72,7 @@ def _has_unanswered_node_ask(
     node: str,
 ) -> bool:
     for a in att.asks.values():
-        if folded.is_ask_voided_by_redo(a) or folded.is_merge_ask_superseded(a["key"]):
+        if folded.is_ask_voided_by_redo(a) or is_merge_ask_superseded(folded, a["key"]):
             continue
         if not _ask_matches_confirm_node(a, node, unit_id, att.attempt):
             continue
@@ -807,7 +808,7 @@ def _evaluate_unit(
             for a in att.asks.values()
             if not _ask_has_any_confirm(folded, a)
             and not folded.is_ask_voided_by_redo(a)
-            and not folded.is_merge_ask_superseded(a["key"])
+            and not is_merge_ask_superseded(folded, a["key"])
             and not (pr_problem and a.get("topic") == "合并进基线")
             and not (
                 unit_id == "5"

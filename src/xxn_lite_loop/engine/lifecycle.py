@@ -14,6 +14,7 @@ from .policies import (
     _review_limit_trigger_key,
     _attempt_done_order,
     _completion_basis_info,
+    _conflict_repair_confirm,
     _conflict_replans,
     _consecutive_lost_streak,
     review_limit_exceeded,
@@ -314,6 +315,33 @@ def pending_conflict_repair(folded: FoldedIssue) -> bool:
     return bool(conflicts)
 
 
+def _conflict_needs_ruling(folded: FoldedIssue, stage: str, att: UnitAttempt) -> bool:
+    assert att.receipt is not None
+    return (att.receipt.get("reason") in {"争议", "失败"} or review_limit_exceeded(folded.plan, att)
+            or _pending_ruling_unit_for_parent(folded, stage, att.attempt) is not None
+            or _latest_ruling_for_parent(folded, stage, att.attempt) is not None
+            or _consecutive_lost_streak(folded, stage) >= 2
+            or sum(p["finding"] in {"偏离", "轮数过多"} for p in _valid_patrols_for_attempt(stage, att)) >= 2)
+
+
+def unit_stuck(folded: FoldedIssue, uid: str, att: UnitAttempt | None,
+               conflict: MainlineConflict | None, pending_choice: dict[str, Any] | None) -> bool:
+    if not att or att.late_delivery or not att.receipt or att.receipt["status"] != "卡住":
+        return False
+    if _latest_ruling_for_parent(folded, uid, att.attempt) is not None:
+        return False
+    if conflict and conflict.stage == uid and conflict.source is att:
+        return False
+    if uid != "5" or _conflict_needs_ruling(folded, uid, att):
+        return True
+    # Dispatch asks only after stop and until disposition. The receipt outlives that window.
+    if not att.stopped and att.receipt.get("mainline_conflict") is True:
+        return False
+    if pending_choice and pending_choice["key"] in att.asks:
+        return False
+    return not (_conflict_repair_confirm(folded, att) or _conflict_replans(folded, att))
+
+
 def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
     if not requires_mainline_landing(folded) or folded.pending_problems():
         return None
@@ -326,11 +354,7 @@ def mainline_conflict(folded: FoldedIssue) -> MainlineConflict | None:
     if not att or not att.receipt or att.late_delivery or not att.stopped:
         return None
     rec = att.receipt
-    if (rec.get("reason") in {"争议", "失败"} or review_limit_exceeded(folded.plan, att)
-            or _pending_ruling_unit_for_parent(folded, stage, att.attempt)
-            or _latest_ruling_for_parent(folded, stage, att.attempt)
-            or _consecutive_lost_streak(folded, stage) >= 2
-            or sum(p["finding"] in {"偏离", "轮数过多"} for p in _valid_patrols_for_attempt(stage, att)) >= 2
+    if (_conflict_needs_ruling(folded, stage, att)
             or _has_fix_batch_done_after(folded, folded.record_order(rec["key"]))):
         return None
     if stage == "5" and rec.get("status") != "卡住" and not _completion_basis_info(folded, stage, att):

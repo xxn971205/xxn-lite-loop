@@ -153,7 +153,7 @@ class TestBriefReplayFullBody(unittest.TestCase):
         folded = FoldedIssue({"repo": REPO, "number": 1, "title": "上线"}, f"{REPO}#1", OWNER)
         folded.issue["mainline_targets"] = {REPO: {"base_branch": "main", "head": "a" * 40}}
         for stage, conflict, stopped, stuck in (
-            ("5", True, True, False), ("5", True, False, True),
+            ("5", True, True, False), ("5", True, False, False),
             ("5", False, True, True), ("4", True, True, True),
         ):
             folded.plan = {"key": "plan:v1", "version": 1, "stages": [{"id": stage}]}

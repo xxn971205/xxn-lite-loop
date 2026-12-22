@@ -19,6 +19,7 @@ from .lifecycle import (
     pending_conflict_choice,
     pending_conflict_repair,
     running_session_stop_reason,
+    unit_stuck,
 )
 from .policies import (
     attempt_completion,
@@ -33,7 +34,7 @@ from .policies import (
 )
 from .state import (
     ENTRY_ASK_RE, FoldedIssue, FoldedProblem, UnitAttempt, _entry_stage_group,
-    _latest_ruling_for_parent, _pid_sort_key, all_unstopped_briefs, is_merge_unit,
+    _pid_sort_key, all_unstopped_briefs, is_merge_unit,
 )
 
 Record = dict[str, Any]
@@ -196,7 +197,8 @@ def _trigger(value: tuple[str, str, list[str]] | None) -> Trigger | None:
     return (value[0], value[1], tuple(value[2])) if value else None
 
 
-def _unit(folded: FoldedIssue, uid: str, conflict: MainlineConflict | None) -> UnitDerivedState:
+def _unit(folded: FoldedIssue, uid: str, conflict: MainlineConflict | None,
+          pending_choice: Record | None) -> UnitDerivedState:
     attempts = folded.unit_attempts[uid]
     att = folded.effective_latest_attempt(uid)
     completion = attempt_completion(folded, uid, att)
@@ -217,9 +219,7 @@ def _unit(folded: FoldedIssue, uid: str, conflict: MainlineConflict | None) -> U
         is_obsolete_ruling=uid.startswith("裁决:") and _is_obsolete_ruling_unit(folded, uid),
         stop_reason=_trigger(running_session_stop_reason(folded, uid, att)),
         stage4_needs_fix_or_retest=uid == "4" and _stage4_needs_fix_or_retest(folded, att),
-        stuck=bool(att and att.receipt and not att.late_delivery and att.receipt["status"] == "卡住"
-                   and not (conflict and conflict.stage == uid and conflict.source is att)
-                   and _latest_ruling_for_parent(folded, uid, att.attempt) is None),
+        stuck=unit_stuck(folded, uid, att, conflict, pending_choice),
         batch_pids=next((tuple(a.brief["problems"]) for _, a in sorted(attempts.items())
                          if a.brief and a.brief.get("problems")), ()),
         prior_keys=tuple(r["key"] for a in attempts.values() for r in (a.stopped, a.receipt) if r),
@@ -245,13 +245,14 @@ class DerivedIssueState:
 
 def derive_issue_state(folded: FoldedIssue, *, host_sessions: Any = None) -> DerivedIssueState:
     conflict = mainline_conflict(folded)
-    units = {uid: _unit(folded, uid, conflict) for uid in folded.unit_attempts}
+    pending_choice = pending_conflict_choice(folded)
+    units = {uid: _unit(folded, uid, conflict, pending_choice) for uid in folded.unit_attempts}
     active = tuple(uid for uid, unit in sorted(units.items())
                    if is_fix_batch_unit(uid) and unit.latest_attempt and not unit.done)
     stage2 = units.get("2")
     asks, history = _history(folded, bool(stage2 and "测试期望" in stage2.effective_confirm_nodes))
     return DerivedIssueState(
-        ConflictSnapshot(conflict, pending_conflict_choice(folded), pending_conflict_repair(folded), active),
+        ConflictSnapshot(conflict, pending_choice, pending_conflict_repair(folded), active),
         derive_problems(folded), asks, MappingProxyType(units), history,
         issue_lifecycle(folded), current_stage_obj(folded),
         tuple(check_d1_completion_conditions(folded, host_sessions)),

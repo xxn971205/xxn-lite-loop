@@ -18,9 +18,7 @@ from ..schema import (
     CorruptedRecord,
     DOWNGRADE_ASK_KEY_RE,
     LOOP_BLOCK_RE,
-    MERGE_ASK_KEY_RE,
     TIER_ORDER,
-    pr_token,
 )
 
 STAGE_GROUP_LABEL: dict[str, str] = {
@@ -382,7 +380,6 @@ class FoldedIssue:
     problems: dict[str, FoldedProblem] = field(default_factory=dict)
     asks: dict[str, dict[str, Any]] = field(default_factory=dict)
     active_unanswered_asks: list[dict[str, Any]] = field(default_factory=list)
-    design_blocked_merges: set[str] = field(default_factory=set)
     confirms: list[dict[str, Any]] = field(default_factory=list)
     confirms_by_ask: dict[str, dict[str, Any]] = field(default_factory=dict)
     patrols: list[dict[str, Any]] = field(default_factory=list)
@@ -522,30 +519,6 @@ class FoldedIssue:
         st = ask.get("stage") or ""
         if st:
             return ask_idx <= self.cutoff_for(st)
-        return False
-
-    def is_merge_ask_superseded(self, ask_key: str) -> bool:
-        """R5-R6 & P-1 (Opus Note 5): Superseded if platform PR id or head SHA differs from ask,
-        OR if the unmerged delivery attempt is blocked/invalidated by a newer design change."""
-        m = MERGE_ASK_KEY_RE.match(ask_key)
-        if not m:
-            return False
-        ua_key, ptok, h8 = m.group(1), m.group(2), m.group(3)
-        if ua_key in self.design_blocked_merges:
-            return True
-        ask_rec = self.asks.get(ask_key)
-        pr_info = (self.issue.get("prs") or {}).get(ua_key)
-        if isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head"):
-            cur_pr = str(pr_info["pr"])
-            cur_head = str(pr_info["head"])
-            if pr_token(cur_pr) != ptok:
-                return True
-            if ask_rec and ask_rec.get("pr") and str(ask_rec["pr"]) != cur_pr:
-                return True
-            if cur_head[:8] != h8:
-                return True
-            if ask_rec and ask_rec.get("head") and str(ask_rec["head"]) != cur_head:
-                return True
         return False
 
     def record(self, key: str) -> dict[str, Any] | None:

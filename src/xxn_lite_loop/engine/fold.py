@@ -48,7 +48,6 @@ from .state import (
 from .policies import (
     _UNIT_AUTO_CONFIRM_TARGET_RE,
     _recompute_design_baseline_state,
-    _is_attempt_design_blocked,
     active_unanswered_asks,
     evaluate_reviews_against_limit,
 )
@@ -175,6 +174,7 @@ def fold_issue(
     owner: str,
     *,
     exclude_comment_ids: Collection[int] | None = None,
+    inflight_briefs: Collection[str] | None = None,
     write_log_entries: Collection[dict[str, Any]] | None = None,
 ) -> FoldedIssue:
     """Fold an issue's comments into structured state per 5.1 & 5.2 (R5)."""
@@ -432,7 +432,7 @@ def fold_issue(
     clean_records = _filter_orphan_unit_records(folded)
     latest_root_keys = {ua_key: info[2] for ua_key, info in latest_root_claim_all.items()}
 
-    return _fold_clean_records(
+    result = _fold_clean_records(
         issue=issue,
         owner=owner,
         records=clean_records,
@@ -447,6 +447,10 @@ def fold_issue(
         claim_latest_root_key=latest_root_keys,
         attempts_with_any_claim=attempts_with_any_claim,
     )
+    # In-flight writes affect current confirmations, never historical receipt prefixes.
+    result.inflight_briefs = set(inflight_briefs or ())
+    result.active_unanswered_asks = active_unanswered_asks(result)
+    return result
 
 
 def _fold_clean_records(
@@ -960,11 +964,5 @@ def _fold_clean_records(
                             if p_local == latest_root_key:
                                 ua_obj.active_claims[str(c_rec["key"])] = c_rec
 
-    for uid, attempts in folded.unit_attempts.items():
-        for att in attempts.values():
-            if att.merge_asks and _is_attempt_design_blocked(folded, uid, att):
-                folded.design_blocked_merges.add(f"{uid}#{att.attempt}")
-    if as_of_max_cid is None:
-        folded.active_unanswered_asks = active_unanswered_asks(folded)
     folded.merge_evidence_errors = collect_merge_evidence_errors(folded)
     return folded

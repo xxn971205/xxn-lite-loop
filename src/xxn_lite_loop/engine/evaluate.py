@@ -911,9 +911,9 @@ def evaluate_all_issues(
             continue
         ordered_refs.append(ref)
         exclude_cids = inf_entry.get("exclude_cids") if isinstance(inf_entry, dict) else None
-        folded = fold_issue(issue, owner, exclude_comment_ids=exclude_cids)
+        inflight = inf_entry.get("inflight_briefs") if isinstance(inf_entry, dict) else None
+        folded = fold_issue(issue, owner, exclude_comment_ids=exclude_cids, inflight_briefs=inflight)
         if isinstance(inf_entry, dict):
-            folded.inflight_briefs = set(inf_entry.get("inflight_briefs") or ())
             folded.takeover_pending = bool(inf_entry.get("takeover_pending", False))
             existing_bad = {c.comment_id for c in folded.corrupted}
             comments_by_cid = {c.get("id"): c for c in issue.get("comments", []) if isinstance(c.get("id"), int)}

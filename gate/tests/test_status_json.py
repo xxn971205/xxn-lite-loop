@@ -666,6 +666,47 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
         assert_valid_status_v1(st_unk)
         self.assertEqual(st_unk["issues"][0]["active_sessions"][0]["host_state"], "unknown")
 
+    def test_inflight_design_receipt_keeps_existing_merge_question(self) -> None:
+        ref = self.forge.create_issue(REPO, "在途设计与合并提问", "body", OWNER, ["loop"])["ref"]
+        plan = _plan_rec(stages=[{"id": "2", "name": "规划", "task": "规划", "done_when": ["C1"]},
+                                 {"id": "3.1", "name": "交付", "task": "实现", "done_when": ["C1"]}],
+                         confirm={"需求设计": "开", "合并进基线": "开", "确认开工": "关"})
+        unit = "3.修-B1"
+        pr, head = "team/api#99", "b" * 40
+        key = f"ask:合并进基线:{unit}#1:{pr_token(pr)}:{head[:8]}"
+        checks = [{"id": "C1", "ok": True, "evidence": "通过"}]
+        for record in (
+            _intake_rec(), _design_rec(1), plan, _run_rec(), _brief_rec("2"),
+            {"kind": "receipt", "key": "receipt:2#1", "by": "阶段", "stage": "2", "attempt": 1,
+             "refs": ["brief:2#1"], "status": "完成", "checks": checks},
+            {"kind": "ask", "key": "ask:需求设计:2#1", "by": "调度", "stage": "2", "attempt": 1,
+             "topic": "需求设计", "refs": ["receipt:2#1"]},
+            {"kind": "confirm", "key": "confirm:ask:需求设计:2#1", "by": "用户", "stage": "2", "attempt": 1,
+             "decision": "同意", "refs": ["ask:需求设计:2#1"]},
+            _brief_rec(unit, session="修复", problems=["P1"], branch="loopwork/team+api-1-fix-r1"),
+            {"kind": "receipt", "key": f"receipt:{unit}#1", "by": "阶段", "stage": unit, "attempt": 1,
+             "refs": [f"brief:{unit}#1"], "status": "完成", "checks": checks, "fixes": {"P1": "修好"},
+             "delivery_pr": {"pr": pr, "head": head}},
+            _stopped_rec(unit),
+            {"kind": "ask", "key": key, "by": "调度", "stage": unit, "attempt": 1, "topic": "合并进基线",
+             "pr": pr, "head": head, "refs": [f"receipt:{unit}#1"]},
+            _design_rec(2, dhash="d222"),
+        ):
+            _add_rec(self.forge, ref, record)
+        self.forge.set_pr(ref, f"{unit}#1", pr_id=pr, head=head, repo=REPO,
+                          base_branch=default_baseline_branch(self.forge.get_issue(ref)))
+        issues = [self.forge.get_issue(ref)]
+        inflight = {ref: {"inflight_briefs": ["brief:2#1"]}}
+        for active in (True, False):
+            with self.subTest(inflight=active):
+                context = inflight if active else {}
+                item = self._call_loop_status(issues=issues, inflight_by_issue=context)["issues"][0]
+                self.assertEqual(item["design"]["reconfirm_needed"], [] if active else ["需求设计"])
+                self.assertEqual([a["key"] for a in item["unanswered_asks"]], [key] if active else [])
+                self.assertEqual("loop:等您" in item["derived_labels"], active)
+                actions = loop_next(issues, self.config, inflight_by_issue=context)["actions"]
+                self.assertFalse(any(a.get("topic") == "合并进基线" for a in actions), actions)
+
     def test_waiting_confirm_with_options_recommendation_and_merge_pr_head(self) -> None:
         iss = self.forge.create_issue(REPO, "合并确认", "body", OWNER, ["loop"])
         ref = iss["ref"]
