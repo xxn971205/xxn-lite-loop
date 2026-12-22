@@ -15,7 +15,7 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-from gate import unit_runner
+from gate import cli_worker, unit_runner
 
 BENCHMARK_MODULES = ("test_control_plane_read_perf_and_retry", "test_hooks_fastpath_bench")
 
@@ -85,7 +85,8 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
         plans = unit_runner.plan_buckets(sorted(modules), jobs=4, weights=weights, dynamic=True)
         self.assertIn("test_mainline_behind_conflict_loop", [p.modules[0] for p in plans])
 
-        self.assertEqual(len(unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES), 23)
+        self.assertEqual(len(unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES), 24)
+        self.assertIn("test_req6_templates_and_design", unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES)
         self.assertIn("test_mainline_merge", unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES)
         self.assertEqual({p.modules[0] for p in plans}, {
             "test_mainline_behind_conflict_loop", "test_hooks_powershell_e2e",
@@ -176,7 +177,55 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
                 unit_runner.discover_test_modules(root)
 
 
+def _probe_fsync(argv: list[str]) -> int:
+    print(os.fsync is __import__(os.name).fsync)
+    return 0
+
+
 class TestWorkerEnvIsolation(unittest.TestCase):
+    def test_shared_worker_switches_fsync_per_request(self) -> None:
+        with cli_worker.RotatingCliWorker(
+            entrypoint="gate.tests.test_unit_runner:_probe_fsync", cold_spawn=False,
+        ) as worker:
+            env = dict(os.environ)
+            env.pop("LOOP_TEST_NO_FSYNC", None)
+            skipped = worker.run([], env={**env, "LOOP_TEST_NO_FSYNC": "1"})
+            pid = worker.last_pid
+            real = worker.run([], env=env)
+            self.assertEqual(pid, worker.last_pid)
+            self.assertEqual((skipped.stdout.strip(), real.stdout.strip()), ("False", "True"))
+
+    def test_fsync_restored_on_exception(self) -> None:
+        original = os.fsync
+        with mock.patch.dict(os.environ, LOOP_TEST_NO_FSYNC="prior"):
+            with self.assertRaisesRegex(RuntimeError, "failed module"):
+                with cli_worker.temporary_fsync_mode(skip=True):
+                    self.assertIsNot(os.fsync, original)
+                    raise RuntimeError("failed module")
+            self.assertIs(os.fsync, original)
+            self.assertEqual(os.getenv("LOOP_TEST_NO_FSYNC"), "prior")
+
+    def test_real_fsync_modules(self) -> None:
+        required = {
+            "test_write_log", "test_file_locks", "test_reconcile", "test_installer_and_update_check",
+            "test_self_host_upgrade", "test_packaging_and_installers", "test_cli_worker",
+            "test_unit_runner", "test_gate_local_and_jobs", "test_follow_v3", "test_init_and_config_template",
+        }
+        self.assertTrue(required <= unit_runner.FSYNC_REAL_MODULES)
+        for name in unit_runner.discover_test_modules():
+            if name.startswith(("test_write_log", "test_file_locks")):
+                self.assertIn(name, unit_runner.FSYNC_REAL_MODULES)
+
+    def test_git_fsync_default_respects_explicit_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            env = unit_runner.build_worker_env({}, Path(tmp))
+            self.assertEqual(env["GIT_CONFIG_COUNT"], "1")
+            self.assertEqual(env["GIT_CONFIG_KEY_0"], "core.fsync")
+            self.assertEqual(env["GIT_CONFIG_VALUE_0"], "none")
+            explicit = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.fsync", "GIT_CONFIG_VALUE_0": "all"}
+            env = unit_runner.build_worker_env(explicit, Path(tmp))
+            self.assertEqual({k: env[k] for k in explicit}, explicit)
+
     def test_build_worker_env_preserves_os_and_uv_caches_while_isolating_bucket_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -241,6 +290,23 @@ class TestWorkerEnvIsolation(unittest.TestCase):
 class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
     def _write_module(self, tests_dir: Path, name: str, source: str) -> None:
         (tests_dir / f"{name}.py").write_text(source, encoding="utf-8")
+
+    def test_fsync_restored_between_modules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tests_dir = Path(tmp)
+            for name, real in (("test_a", False), ("test_reconcile", True), ("test_z", False)):
+                self._write_module(tests_dir, name, (
+                    "import os, unittest\n"
+                    "class Probe(unittest.TestCase):\n"
+                    "    def test_mode(self):\n"
+                    f"        self.assertEqual(os.fsync is __import__(os.name).fsync, {real})\n"
+                    f"        self.assertEqual(os.getenv('LOOP_TEST_NO_FSYNC'), {None if real else '1'!r})\n"
+                ))
+            out = io.StringIO()
+            env = {**os.environ, "LOOP_TEST_NO_FSYNC": "1", "LOOP_GATE_COLD_SPAWN": "0"}
+            summary = unit_runner.run_unit_suite(jobs=1, tests_dir=tests_dir, base_env=env, stream=out)
+            self.assertTrue(summary.passed, out.getvalue())
+            self.assertEqual(len(summary.started), 3)
 
     def test_serial_vs_parallel_parity_unknown_file_and_cold_spawn_passthrough(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

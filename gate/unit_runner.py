@@ -27,9 +27,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gate.cli_worker import scrub_hermetic_env
+from gate.cli_worker import is_cold_spawn_enabled, scrub_hermetic_env, temporary_fsync_mode
 
 DEFAULT_TESTS_DIR = REPO_ROOT / "gate" / "tests"
+
+# Durability, file locking, installation and process isolation keep real flushes.
+FSYNC_REAL_MODULES = frozenset({
+    "test_write_log", "test_write_log_cache_and_r1_regressions", "test_file_locks",
+    "test_reconcile", "test_installer_and_update_check", "test_self_host_upgrade",
+    "test_packaging_and_installers", "test_cli_worker", "test_unit_runner",
+    "test_gate_local_and_jobs", "test_hooks_e2e", "test_hooks_powershell_e2e",
+    "test_hooks_protocol_e2e", "test_hooks_fastpath_bench", "test_scenario_budget_guard",
+    "test_command_split_and_commit_stages", "test_pr_create", "test_receipt_resume",
+    "test_follow_v3", "test_init_and_config_template", "test_external_first_order",
+    "test_host_sessions_and_baseline_reconcile", "test_patrol_v3", "test_http_etag_cache",
+    "test_cold_machine_takeover",
+})
 
 MIN_UNIT_JOBS = 1
 CI_DEFAULT_MAX_UNIT_JOBS = 4
@@ -143,7 +156,8 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
 WINDOWS_REMAINING_MODULE_SCALE = 5.47
 WINDOWS_MODULE_WEIGHT_OVERRIDES = {
     "test_mainline_behind_conflict_loop": 125.000,
-    "test_init_and_config_template": 71.726,
+    # Estimates after switching ordinary CLI calls in init, follow and req6 to in-process.
+    "test_init_and_config_template": 68.0,
     "test_cli_worker": 66.640,
     "test_hooks_powershell_e2e": 62.855,
     "test_atomic_merge_and_hydration": 53.338,
@@ -160,7 +174,8 @@ WINDOWS_MODULE_WEIGHT_OVERRIDES = {
     "test_mainline_merge": 21.821,
     "test_receipt_resume": 21.341,
     "test_hooks_protocol_e2e": 20.355,
-    "test_follow_v3": 19.110,
+    "test_follow_v3": 16.0,
+    "test_req6_templates_and_design": 10.0,
     "test_guard_matrix": 18.644,
     "test_d5_wakeup_and_bootstrap": 18.463,
     "test_scenario_budget_guard": 16.493,
@@ -524,6 +539,8 @@ def build_worker_env(
 ) -> dict[str, str]:
     """Construct an isolated per-bucket subprocess environment while preserving OS and UV essentials."""
     env = scrub_hermetic_env(base_env)
+    if "GIT_CONFIG_COUNT" not in env:
+        env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="core.fsync", GIT_CONFIG_VALUE_0="none")
 
     bucket_home = bucket_root / "home"
     bucket_tmp = bucket_root / "tmp"
@@ -933,17 +950,19 @@ def run_worker_plan(plan_file: Path) -> int:
     for name in chain(plan["modules"], pending):
         modules.append(name)
         t0 = time.perf_counter()
-        try:
-            suite = loader.loadTestsFromName(name)
-        except BaseException as exc:
-            loader_errors.append(f"{name}: {type(exc).__name__}: {exc}")
-            continue
-        for leaf in _iter_leaf_tests(suite):
-            if _is_loader_failed_test(leaf):
-                failed_tests.append(leaf.id())
-            else:
-                discovered_ids.append(leaf.id())
-        result = runner.run(suite)
+        real = name in FSYNC_REAL_MODULES or name.startswith(("test_write_log", "test_file_locks"))
+        with temporary_fsync_mode(skip=not real and not is_cold_spawn_enabled()):
+            try:
+                suite = loader.loadTestsFromName(name)
+            except BaseException as exc:
+                loader_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+                continue
+            for leaf in _iter_leaf_tests(suite):
+                if _is_loader_failed_test(leaf):
+                    failed_tests.append(leaf.id())
+                else:
+                    discovered_ids.append(leaf.id())
+            result = runner.run(suite)
         assert isinstance(result, RecordingTestResult)
         results.append(result)
         module_seconds[name] = time.perf_counter() - t0

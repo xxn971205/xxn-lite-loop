@@ -23,7 +23,7 @@ import threading
 import time
 import traceback
 import weakref
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,26 @@ _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
 _GRACEFUL_SHUTDOWN_TIMEOUT_S = 2.0
 HERMETIC_EXACT_ENV_KEYS = frozenset({"LOOP_STORE", "LOOP_CONFIG", "LOOP_FORGE", "LOOP_CWD"})
 HERMETIC_ENV_PREFIX = "XXN_LOOP_"
+
+
+@contextlib.contextmanager
+def temporary_fsync_mode(*, skip: bool) -> Iterator[None]:
+    """Scope the temporary-file shortcut to one module, scenario run or worker request."""
+    original = os.fsync
+    previous = os.environ.get("LOOP_TEST_NO_FSYNC")
+    try:
+        if skip:
+            os.fsync = lambda fd: None
+            os.environ["LOOP_TEST_NO_FSYNC"] = "1"
+        else:
+            os.environ.pop("LOOP_TEST_NO_FSYNC", None)
+        yield
+    finally:
+        os.fsync = original
+        if previous is None:
+            os.environ.pop("LOOP_TEST_NO_FSYNC", None)
+        else:
+            os.environ["LOOP_TEST_NO_FSYNC"] = previous
 
 
 def scrub_hermetic_env(env: Mapping[str, str]) -> dict[str, str]:
@@ -244,7 +264,9 @@ def serve(entrypoint_spec: str = DEFAULT_ENTRYPOINT) -> int:
                     sys.stdout = out_buf
                     sys.stderr = err_buf
                     try:
-                        ret = entrypoint(list(req_argv))
+                        # A persistent process can serve both ordinary and durability tests.
+                        with temporary_fsync_mode(skip=os.getenv("LOOP_TEST_NO_FSYNC") == "1"):
+                            ret = entrypoint(list(req_argv))
                         rc = _normalize_exit_code(ret, err_buf)
                     except SystemExit as exc:
                         rc = _normalize_exit_code(exc.code, err_buf)

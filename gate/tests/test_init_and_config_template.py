@@ -19,7 +19,7 @@ if str(SRC_DIR) not in sys.path:
 
 from gate.checker.indep_checker import check_after_write
 from xxn_lite_loop.store import FakeForge
-from gate.cli_worker import RotatingCliWorker
+from gate.scenarios.run_scenarios import unit_cli_runner
 from gate.tests.claim_git_helpers import IGNORE_GIT_MAINTENANCE, disable_auto_maintenance, run_git
 from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from xxn_lite_loop.config_schema import (
@@ -120,7 +120,6 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
         self.assertIn("repos_config", parsed)
         self.assertIs(parsed["repos_config"]["<owner>/<repo>"]["allow_mainline_merge"], False)
 
-        loop_exe = _resolve_loop_exe()
         with tempfile.TemporaryDirectory() as tmp:
             env = {
                 **os.environ,
@@ -129,15 +128,7 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 "PYTHONIOENCODING": "utf-8",
             }
             for scope in ("personal", "repo", "json"):
-                res = subprocess.run(
-                    [loop_exe, "config", "template", "--scope", scope, "--json"],
-                    cwd=tmp,
-                    env=env,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    check=False,
-                )
+                res = unit_cli_runner().run(["config", "template", "--scope", scope, "--json"], cwd=Path(tmp), env=env)
                 self.assertEqual(res.returncode, 0, res.stderr)
                 payload = json.loads(res.stdout)
                 self.assertTrue(payload["ok"])
@@ -160,7 +151,7 @@ class TestLoopInitWizard(unittest.TestCase):
             gh.write_text("#!/bin/sh\necho 'gh version 2.0.0'\nexit 0\n", encoding="utf-8")
             gh.chmod(0o755)
         cls.enterClassContext(mock.patch.dict(os.environ, PATH=f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"))
-        cls.worker = cls.enterClassContext(RotatingCliWorker())
+        cls.worker = unit_cli_runner()
 
     def _init_git_repo(self, repo_dir: Path, *, remote_url: str, with_ci: bool = False) -> None:
         git_dir = repo_dir / ".git"
@@ -287,7 +278,7 @@ class TestLoopInitWizard(unittest.TestCase):
 
             def check(*args, ready=False, rc=0):
                 for suffix in (["--json"], []):
-                    result = self.worker.run(["init", *args, *suffix], cwd=str(repo), env=env)
+                    result = self.worker.run(["init", *args, *suffix], cwd=repo, env=env)
                     self.assertEqual(result.returncode, rc, result.stderr)
                     if suffix:
                         payload = json.loads(result.stdout)
@@ -621,7 +612,7 @@ class TestLoopInitWizard(unittest.TestCase):
 
             res_no_confirm = self.worker.run(
                 ["init", "--repo-dir", str(repo_dir), "--mode", "single", "--allow-no-ci", "no", "--json"],
-                cwd=str(repo_dir), env=env,
+                cwd=repo_dir, env=env,
             )
             self.assertEqual(res_no_confirm.returncode, 1)
             payload_nc = json.loads(res_no_confirm.stdout)
@@ -643,7 +634,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     "--dry-run",
                     "--json",
                 ],
-                cwd=str(repo_dir), env=env,
+                cwd=repo_dir, env=env,
             )
             self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
             payload_dry = json.loads(res_dry.stdout)
@@ -688,7 +679,7 @@ class TestLoopInitWizard(unittest.TestCase):
                 "--confirm",
                 "--json",
             ]
-            res1 = self.worker.run(cmd_a, cwd=str(repo_a), env=env)
+            res1 = self.worker.run(cmd_a, cwd=repo_a, env=env)
             self.assertEqual(res1.returncode, 0, f"stderr={res1.stderr}\nstdout={res1.stdout}")
             p1 = json.loads(res1.stdout)
             self.assertTrue(p1["ok"])
@@ -701,7 +692,7 @@ class TestLoopInitWizard(unittest.TestCase):
             cfg_before = cfg_path.read_text(encoding="utf-8")
             hints_before = (repo_a / ".xxn-loop" / "hints.md").read_text(encoding="utf-8")
 
-            res2 = self.worker.run(cmd_a, cwd=str(repo_a), env=env)
+            res2 = self.worker.run(cmd_a, cwd=repo_a, env=env)
             self.assertEqual(res2.returncode, 0, res2.stderr)
             p2 = json.loads(res2.stdout)
             self.assertEqual(cfg_path.read_text(encoding="utf-8"), cfg_before)
@@ -723,7 +714,7 @@ class TestLoopInitWizard(unittest.TestCase):
                     "--confirm",
                     "--json",
                 ],
-                cwd=str(repo_b), env=env,
+                cwd=repo_b, env=env,
             )
             self.assertEqual(res_b.returncode, 0, res_b.stderr)
             cfg_after = json.loads(cfg_path.read_text(encoding="utf-8"))
@@ -734,7 +725,7 @@ class TestLoopInitWizard(unittest.TestCase):
             self.assertFalse(cfg_after["repos_config"]["grp/beta"]["allow_no_ci"])
             self.assertEqual(cfg_after["repos_config"]["grp/beta"]["scheme"], "http")
 
-            chk = self.worker.run(["config", "check", "--json"], cwd=str(repo_a), env=env)
+            chk = self.worker.run(["config", "check", "--json"], cwd=repo_a, env=env)
             self.assertEqual(chk.returncode, 0, chk.stdout)
             self.assertTrue(json.loads(chk.stdout)["ok"])
 
@@ -801,19 +792,19 @@ class TestLoopInitWizard(unittest.TestCase):
 
             res_sched = self.worker.run(
                 ["init", "--repo-dir", str(repo_cred), "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
-                cwd=str(sched_dir), env=env,
+                cwd=sched_dir, env=env,
             )
             self.assertEqual(res_sched.returncode, 1)
             self.assertFalse((loop_home / ".loop-config.json").exists())
 
-            res_dry = self.worker.run(["init", "--repo-dir", str(repo_cred), "--dry-run", "--json"], cwd=str(repo_cred), env=env)
+            res_dry = self.worker.run(["init", "--repo-dir", str(repo_cred), "--dry-run", "--json"], cwd=repo_cred, env=env)
             self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
             self.assertNotIn("tok_super_secret", res_dry.stdout)
             self.assertEqual(json.loads(res_dry.stdout)["scan"]["origin_url"], "https://github.com/team/sec.git")
 
             res_bad_gh = self.worker.run(
                 ["init", "--forge", "github", "--repo", "team/group/project", "--confirm", "--json"],
-                cwd=str(root), env=env,
+                cwd=root, env=env,
             )
             self.assertEqual(res_bad_gh.returncode, 1)
             self.assertFalse((loop_home / ".loop-config.json").exists())
@@ -825,19 +816,19 @@ class TestLoopInitWizard(unittest.TestCase):
 
             r1 = self.worker.run(
                 ["init", "--repo-dir", str(repo_gh), "--owner", "alice", "--mode", "single", "--allow-no-ci", "no", "--verify-cmd", r"pytest tests\test_demo.py", "--confirm", "--json"],
-                cwd=str(repo_gh), env=env,
+                cwd=repo_gh, env=env,
             )
             self.assertEqual(r1.returncode, 0, r1.stderr)
             r1_repeat = self.worker.run(
                 ["init", "--repo-dir", str(repo_gh), "--owner", "alice", "--mode", "single", "--allow-no-ci", "no", "--verify-cmd", r".\scripts\verify.ps1", "--confirm", "--json"],
-                cwd=str(repo_gh), env=env,
+                cwd=repo_gh, env=env,
             )
             self.assertEqual(r1_repeat.returncode, 0, r1_repeat.stderr)
             self.assertIn(r".\scripts\verify.ps1", (repo_gh / ".xxn-loop" / "hints.md").read_text(encoding="utf-8"))
 
             r2_no_owner = self.worker.run(
                 ["init", "--repo-dir", str(repo_gl), "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
-                cwd=str(repo_gl), env=env,
+                cwd=repo_gl, env=env,
             )
             self.assertEqual(r2_no_owner.returncode, 0, r2_no_owner.stderr)
             cfg2 = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
@@ -849,7 +840,7 @@ class TestLoopInitWizard(unittest.TestCase):
             run_git(repo_gl, "remote", "set-url", "origin", "https://gitlab.corp.local:8443/grp/gl-app.git")
             r2_bob = self.worker.run(
                 ["init", "--repo-dir", str(repo_gl), "--owner", "bob", "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
-                cwd=str(repo_gl), env=env,
+                cwd=repo_gl, env=env,
             )
             self.assertEqual(r2_bob.returncode, 0, r2_bob.stderr)
             cfg3 = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
@@ -862,7 +853,7 @@ class TestLoopInitWizard(unittest.TestCase):
             (repo_bad_hints / ".xxn-loop").write_text("file-blocking-dir\n", encoding="utf-8")
             r_pre = self.worker.run(
                 ["init", "--repo-dir", str(repo_bad_hints), "--mode", "single", "--allow-no-ci", "no", "--verify-cmd", "pytest", "--confirm", "--json"],
-                cwd=str(repo_bad_hints), env=env,
+                cwd=repo_bad_hints, env=env,
             )
             self.assertEqual(r_pre.returncode, 1)
             cfg_after_pre = json.loads((loop_home / ".loop-config.json").read_text(encoding="utf-8"))
@@ -964,7 +955,7 @@ class TestLoopInitWizard(unittest.TestCase):
 
             r_bad_pref = self.worker.run(
                 ["init", "--repo-dir", str(repo), "--mode", "single", "--allow-no-ci", "no", "--confirm", "--json"],
-                cwd=str(repo), env=env,
+                cwd=repo, env=env,
             )
             self.assertEqual(r_bad_pref.returncode, 1)
             self.assertEqual(json.loads(r_bad_pref.stdout)["wrote_files"], [])
@@ -1104,7 +1095,7 @@ class TestLoopInitWizard(unittest.TestCase):
             env.pop("LOOP_CONFIG", None)
 
             def cli(*args):
-                result = self.worker.run(args, cwd=str(repo), env=env)
+                result = self.worker.run(args, cwd=repo, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
                 return json.loads(result.stdout)
 
@@ -1157,7 +1148,7 @@ class TestLoopInitWizard(unittest.TestCase):
             env.pop("LOOP_CONFIG", None)
 
             def _cli(*argv: str, cwd: Path = repo_a) -> subprocess.CompletedProcess[str]:
-                return self.worker.run(argv, cwd=str(cwd), env=env)
+                return self.worker.run(list(argv), cwd=cwd, env=env)
 
             # G4: --env-only sets registration=None, needs_answers=[], confirm_argv starts with loop init --env-only
             r_env = _cli("init", "--env-only", "--dry-run", "--json")
@@ -1336,7 +1327,7 @@ class TestLoopInitWizard(unittest.TestCase):
             env.pop("LOOP_CONFIG", None)
 
             def _cli(*argv: str) -> subprocess.CompletedProcess[str]:
-                return self.worker.run(argv, cwd=str(repo_a), env=env)
+                return self.worker.run(list(argv), cwd=repo_a, env=env)
 
             r_init = _cli(
                 "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
@@ -1407,7 +1398,7 @@ class TestLoopInitWizard(unittest.TestCase):
             env.pop("LOOP_CONFIG", None)
 
             def _cli(*argv: str, cwd: Path = repo_a) -> subprocess.CompletedProcess[str]:
-                return self.worker.run(argv, cwd=str(cwd), env=env)
+                return self.worker.run(list(argv), cwd=cwd, env=env)
 
             r_init = _cli(
                 "init", "--repo-dir", str(repo_a), "--mode", "single", "--allow-no-ci", "yes",
