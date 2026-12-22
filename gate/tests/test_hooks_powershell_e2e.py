@@ -17,7 +17,7 @@ from hooks_e2e_helpers import (  # noqa: E402
     ARGV_ECHO_CASES,
     B1_BLOCKED_COMMANDS,
     PS_HOOK,
-    available_powershell_shells,
+    PowerShellHostMixin,
     base_env,
     create_counting_loop_spy,
     create_windows_argv_echo_stub,
@@ -31,7 +31,7 @@ from hooks_e2e_helpers import (  # noqa: E402
 )
 
 
-class TestPowerShellHookEndToEnd(unittest.TestCase):
+class TestPowerShellHookEndToEnd(PowerShellHostMixin, unittest.TestCase):
     """End-to-end subprocess verification of thin `loop-guard.ps1` on powershell.exe and/or pwsh."""
 
     _class_tmp: tempfile.TemporaryDirectory[str] | None = None
@@ -40,7 +40,7 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls._shells = available_powershell_shells()
+        super().setUpClass()
         if not cls._shells:
             return
         cls._class_tmp = tempfile.TemporaryDirectory()
@@ -71,11 +71,11 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
 
         for name, ps_exe in self.shells:
             with self.subTest(shell=name):
-                r1 = run_ps_hook(ps_exe, PS_HOOK, ["--", "gh pr merge 1"], cwd=self.dirs["outside"], env=env)
+                r1 = self.run_ps_hook(ps_exe, PS_HOOK, ["--", "gh pr merge 1"], cwd=self.dirs["outside"], env=env)
                 self.assertEqual(r1.returncode, 0, decode_utf8(r1.stderr))
                 self.assertTrue(json.loads(decode_utf8(r1.stdout))["outside_loop_home"])
 
-                r2 = run_ps_hook(ps_exe, PS_HOOK, [], cwd=self.dirs["outside"], env={**env, "XXN_LOOP_GUARD_COMMAND": "gh pr merge 1"})
+                r2 = self.run_ps_hook(ps_exe, PS_HOOK, [], cwd=self.dirs["outside"], env={**env, "XXN_LOOP_GUARD_COMMAND": "gh pr merge 1"})
                 self.assertEqual(r2.returncode, 0, decode_utf8(r2.stderr))
                 self.assertTrue(json.loads(decode_utf8(r2.stdout))["outside_loop_home"])
 
@@ -84,12 +84,12 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                 self.assertTrue(json.loads(decode_utf8(r3.stdout))["outside_loop_home"])
 
                 # Bare flag (`-f`) is not hijacked by PowerShell parameter binding
-                r4 = run_ps_hook(ps_exe, PS_HOOK, ["git", "push", "-f", "origin", "loopwork/a"], cwd=self.dirs["stage"], env=env)
+                r4 = self.run_ps_hook(ps_exe, PS_HOOK, ["git", "push", "-f", "origin", "loopwork/a"], cwd=self.dirs["stage"], env=env)
                 self.assertEqual(r4.returncode, 2, decode_utf8(r4.stderr))
                 self.assertFalse(json.loads(decode_utf8(r4.stdout))["allowed"])
 
                 # Explicit empty command arg does not consume broken stdin
-                r5 = run_ps_hook(ps_exe, PS_HOOK, ["--", ""], cwd=self.dirs["stage"], env=env, stdin_bytes=b"{broken")
+                r5 = self.run_ps_hook(ps_exe, PS_HOOK, ["--", ""], cwd=self.dirs["stage"], env=env, stdin_bytes=b"{broken")
                 self.assertEqual(r5.returncode, 0, decode_utf8(r5.stderr))
                 self.assertTrue(json.loads(decode_utf8(r5.stdout))["allowed"])
 
@@ -101,20 +101,20 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
 
         for cmd in B1_BLOCKED_COMMANDS:
             with self.subTest(shell=ps_name, cmd=cmd):
-                r_env = run_ps_hook(ps_exe, PS_HOOK, ["--", cmd], cwd=outside, env={**env, "XXN_LOOP_SESSION_ROOT": stage_str})
+                r_env = self.run_ps_hook(ps_exe, PS_HOOK, ["--", cmd], cwd=outside, env={**env, "XXN_LOOP_SESSION_ROOT": stage_str})
                 self.assertEqual(r_env.returncode, 2, decode_utf8(r_env.stderr))
                 self.assertEqual(json.loads(decode_utf8(r_env.stdout))["session_root_source"], "env")
 
-                r_arg = run_ps_hook(ps_exe, PS_HOOK, ["--session-root", stage_str, "--", cmd], cwd=outside, env=env)
+                r_arg = self.run_ps_hook(ps_exe, PS_HOOK, ["--session-root", stage_str, "--", cmd], cwd=outside, env=env)
                 self.assertEqual(r_arg.returncode, 2, decode_utf8(r_arg.stderr))
                 self.assertEqual(json.loads(decode_utf8(r_arg.stdout))["session_root_source"], "arg")
 
         zh_payload = json.dumps({"command": 'git commit -m "Closes #1"', "session_root": str(self.dirs["follow"])}, ensure_ascii=False).encode("utf-8")
-        r_zh = run_ps_hook(ps_exe, PS_HOOK, [], cwd=outside, env=env, stdin_bytes=zh_payload)
+        r_zh = self.run_ps_hook(ps_exe, PS_HOOK, [], cwd=outside, env=env, stdin_bytes=zh_payload)
         self.assertEqual(r_zh.returncode, 2)
         self.assertEqual(json.loads(decode_utf8(r_zh.stdout))["role"], "跟进")
 
-        r_ok = run_ps_hook(ps_exe, PS_HOOK, ["--", "git push origin HEAD:refs/heads/loopwork/a"], cwd=self.dirs["stage"], env=env)
+        r_ok = self.run_ps_hook(ps_exe, PS_HOOK, ["--", "git push origin HEAD:refs/heads/loopwork/a"], cwd=self.dirs["stage"], env=env)
         self.assertEqual(r_ok.returncode, 0, decode_utf8(r_ok.stderr))
         self.assertTrue(json.loads(decode_utf8(r_ok.stdout))["allowed"])
 
@@ -144,33 +144,33 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             with self.subTest(shell=name):
                 # Outside & similar-prefix dir allow across all 3 protocols
                 for out_dir in (self.dirs["outside"], self.dirs["similar_outside"]):
-                    r_ec = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=out_dir, env=miss_env, stdin_bytes=ec_in)
+                    r_ec = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=out_dir, env=miss_env, stdin_bytes=ec_in)
                     self.assertEqual((r_ec.returncode, r_ec.stdout, r_ec.stderr), (0, b"", b""))
 
-                    r_dj = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=out_dir, env=miss_env, stdin_bytes=dj_in)
+                    r_dj = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=out_dir, env=miss_env, stdin_bytes=dj_in)
                     self.assertEqual(r_dj.returncode, 0)
                     self.assertEqual(decode_utf8(r_dj.stdout).strip(), '{"decision":"allow"}')
                     self.assertEqual(r_dj.stderr, b"")
 
-                    r_cli = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli", "--", "git status"], cwd=out_dir, env=miss_env)
+                    r_cli = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli", "--", "git status"], cwd=out_dir, env=miss_env)
                     self.assertEqual(r_cli.returncode, 0)
                     self.assertTrue(json.loads(decode_utf8(r_cli.stdout))["allowed"])
 
                 # Inside Loop home fails closed across all 3 protocols
-                r_in_ec = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["stage"], env=miss_env, stdin_bytes=ec_in)
+                r_in_ec = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["stage"], env=miss_env, stdin_bytes=ec_in)
                 self.assertEqual((r_in_ec.returncode, r_in_ec.stdout), (2, b""))
                 self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_in_ec.stderr))
 
-                r_in_dj = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=self.dirs["stage"], env=miss_env, stdin_bytes=dj_in)
+                r_in_dj = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=self.dirs["stage"], env=miss_env, stdin_bytes=dj_in)
                 self.assertEqual(r_in_dj.returncode, 0)
                 self.assertEqual(json.loads(decode_utf8(r_in_dj.stdout))["decision"], "deny")
 
-                r_in_cli = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli", "--", "git status"], cwd=self.dirs["stage"], env=miss_env)
+                r_in_cli = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli", "--", "git status"], cwd=self.dirs["stage"], env=miss_env)
                 self.assertEqual(r_in_cli.returncode, 2)
                 self.assertFalse(json.loads(decode_utf8(r_in_cli.stdout))["allowed"])
 
                 # Explicit session root in outside dir still fails closed
-                r_sr = run_ps_hook(
+                r_sr = self.run_ps_hook(
                     ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=self.dirs["outside"],
                     env={**miss_env, "XXN_LOOP_SESSION_ROOT": str(self.dirs["stage"])}, stdin_bytes=ec_in,
                 )
@@ -200,23 +200,23 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                 cli_in = json.dumps({"command": "gh pr merge 1", "cwd": str(work_dir)}).encode("utf-8")
 
                 with self.subTest(shell=name, dir=dir_label):
-                    r_ec = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=work_dir, env=env, stdin_bytes=ec_in)
+                    r_ec = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=work_dir, env=env, stdin_bytes=ec_in)
                     self.assertEqual((r_ec.returncode, r_ec.stdout, r_ec.stderr), (0, b"", b""))
 
-                    r_dj = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=work_dir, env=env, stdin_bytes=dj_in)
+                    r_dj = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=work_dir, env=env, stdin_bytes=dj_in)
                     self.assertEqual((r_dj.returncode, decode_utf8(r_dj.stdout).strip(), r_dj.stderr), (0, '{"decision":"allow"}', b""))
 
-                    r_cli = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli"], cwd=work_dir, env=env, stdin_bytes=cli_in)
+                    r_cli = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli"], cwd=work_dir, env=env, stdin_bytes=cli_in)
                     self.assertEqual((r_cli.returncode, r_cli.stderr), (0, b""))
                     self.assertTrue(json.loads(decode_utf8(r_cli.stdout))["outside_loop_home"])
 
-                    r_auto_ec = run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=ec_in)
+                    r_auto_ec = self.run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=ec_in)
                     self.assertEqual((r_auto_ec.returncode, r_auto_ec.stdout, r_auto_ec.stderr), (0, b"", b""))
 
-                    r_auto_dj = run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=dj_in)
+                    r_auto_dj = self.run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=dj_in)
                     self.assertEqual((r_auto_dj.returncode, decode_utf8(r_auto_dj.stdout).strip(), r_auto_dj.stderr), (0, '{"decision":"allow"}', b""))
 
-                    r_auto_cli = run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=cli_in)
+                    r_auto_cli = self.run_ps_hook(ps_exe, PS_HOOK, [], cwd=work_dir, env=env, stdin_bytes=cli_in)
                     self.assertEqual((r_auto_cli.returncode, r_auto_cli.stderr), (0, b""))
                     self.assertTrue(json.loads(decode_utf8(r_auto_cli.stdout))["outside_loop_home"])
 
@@ -241,7 +241,7 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
         ):
             with self.subTest(key=key, command=command, loop=loop):
                 raw = json.dumps({"cwd": str(outside), "tool_input": {key: str(target), "command": command}}).encode()
-                result = run_ps_hook(self.shells[0][1], PS_HOOK, ["--protocol", "exit-code"], cwd=outside,
+                result = self.run_ps_hook(self.shells[0][1], PS_HOOK, ["--protocol", "exit-code"], cwd=outside,
                                      env=base_env(self.dirs["loop_home"], loop_bin=loop), stdin_bytes=raw)
                 self.assertEqual((result.returncode, result.stdout), (expected, b""), result.stderr)
 
@@ -278,7 +278,7 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                     if binary == slow:
                         env["XXN_LOOP_GUARD_TIMEOUT_SECONDS"] = "0.5"
                     before = read_spy_count(counter)
-                    result = run_ps_hook(self.shells[0][1], PS_HOOK, ["--protocol", "exit-code"],
+                    result = self.run_ps_hook(self.shells[0][1], PS_HOOK, ["--protocol", "exit-code"],
                                          cwd=outside, env=env, stdin_bytes=raw)
                     self.assertEqual((result.returncode, result.stdout), (expected, b""), result.stderr)
                     if binary == spy:
@@ -304,11 +304,11 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             target = wt[label]
             before = read_spy_count(counter)
             with self.subTest(marker_dir=label):
-                r_live = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=target, env=live_env, stdin_bytes=ec_cmd)
+                r_live = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=target, env=live_env, stdin_bytes=ec_cmd)
                 self.assertEqual(r_live.returncode, 2, decode_utf8(r_live.stderr))
                 self.assertEqual(read_spy_count(counter), before + 1)
 
-                r_miss = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=target, env=miss_env, stdin_bytes=ec_cmd)
+                r_miss = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=target, env=miss_env, stdin_bytes=ec_cmd)
                 self.assertEqual(r_miss.returncode, 2)
                 self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_miss.stderr))
 
@@ -329,8 +329,8 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
         )
         for label, proto_args, payload, is_ec in payload_cases:
             with self.subTest(payload_case=label):
-                r_live = run_ps_hook(ps_exe, PS_HOOK, proto_args, cwd=outside, env=live_env, stdin_bytes=payload)
-                r_miss = run_ps_hook(ps_exe, PS_HOOK, proto_args, cwd=outside, env=miss_env, stdin_bytes=payload)
+                r_live = self.run_ps_hook(ps_exe, PS_HOOK, proto_args, cwd=outside, env=live_env, stdin_bytes=payload)
+                r_miss = self.run_ps_hook(ps_exe, PS_HOOK, proto_args, cwd=outside, env=miss_env, stdin_bytes=payload)
                 if is_ec:
                     self.assertEqual(r_live.returncode, 2)
                     self.assertEqual(r_miss.returncode, 2)
@@ -339,9 +339,9 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
                     self.assertEqual(json.loads(decode_utf8(r_miss.stdout))["decision"], "deny")
 
         # Malformed JSON: live loop fails closed (Python authoritative); missing loop outside allows (D3 #6)
-        r_bad_miss = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=miss_env, stdin_bytes=b"{broken")
+        r_bad_miss = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=miss_env, stdin_bytes=b"{broken")
         self.assertEqual((r_bad_miss.returncode, r_bad_miss.stdout, r_bad_miss.stderr), (0, b"", b""))
-        r_bad_live = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=b"{broken")
+        r_bad_live = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=b"{broken")
         self.assertEqual(r_bad_live.returncode, 2)
 
         # > 64KB payload: verbatim untruncated forwarding + real Python block on tail claimed cwd
@@ -355,11 +355,11 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             "cwd": str(wt["claimed_wt"]),
         }).encode("utf-8")
         self.assertGreater(len(big_payload), 65536)
-        r_dump = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=dump_env, stdin_bytes=big_payload)
+        r_dump = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=dump_env, stdin_bytes=big_payload)
         self.assertEqual(r_dump.returncode, 0, decode_utf8(r_dump.stderr))
         self.assertEqual(dump_file.read_bytes(), big_payload, "PowerShell over-64KB stdin was truncated")
 
-        r_big_live = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=big_payload)
+        r_big_live = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code"], cwd=outside, env=live_env, stdin_bytes=big_payload)
         self.assertEqual(r_big_live.returncode, 2, decode_utf8(r_big_live.stderr))
 
         # Regression (verifier FF1): >64KB claimed-cwd payload under missing/invalid-timeout AND small payload under invalid-timeout MUST fail closed
@@ -378,7 +378,7 @@ class TestPowerShellHookEndToEnd(unittest.TestCase):
             ("big_invalid_timeout", big_dj, {**live_env, "XXN_LOOP_GUARD_TIMEOUT_SECONDS": "0"}),
         ):
             with self.subTest(fallback_fail_closed=label):
-                r_fc = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=outside, env=env_override, stdin_bytes=pay)
+                r_fc = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "decision-json"], cwd=outside, env=env_override, stdin_bytes=pay)
                 self.assertEqual(r_fc.returncode, 0, decode_utf8(r_fc.stderr))
                 self.assertEqual(json.loads(decode_utf8(r_fc.stdout))["decision"], "deny")
                 self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_fc.stderr))

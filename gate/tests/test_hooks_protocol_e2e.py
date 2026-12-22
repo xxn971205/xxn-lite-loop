@@ -26,14 +26,13 @@ from hooks_e2e_helpers import (  # noqa: E402
     PS_HOOK,
     REPO_ROOT,
     available_posix_shells,
-    available_powershell_shells,
+    PowerShellHostMixin,
     base_env,
     create_counting_loop_spy,
     decode_utf8,
     read_spy_count,
     resolve_loop_exe,
     run_posix_hook,
-    run_ps_hook,
     setup_workspace_dirs,
     setup_worktree_fixtures,
 )
@@ -222,7 +221,7 @@ class TestC1PayloadClassificationAndC8Scope(unittest.TestCase):
         self.assertIn("ERROR:", err_dj)
 
 
-class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
+class TestWrapperProtocolsAndInternalDeadline(PowerShellHostMixin, unittest.TestCase):
     """End-to-end verification of POSIX & PowerShell thin wrappers across 3 protocols and C6 deadline."""
 
     def setUp(self) -> None:
@@ -231,7 +230,7 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
         self.dirs = setup_workspace_dirs(self.root)
         self.loop_exe = resolve_loop_exe()
         self.posix_shells = available_posix_shells()
-        self.ps_shells = available_powershell_shells()
+        self.ps_shells = self._shells
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -261,7 +260,7 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             ({"tool_input": {**cmd, "cwd": other}, "toolCall": {"args": {"workdir": str(outside)}}}, 1, 2),
         ]
         wrappers = [(run_posix_hook, POSIX_HOOK, *shell) for shell in self.posix_shells[:1]]
-        wrappers.extend((run_ps_hook, PS_HOOK, *shell) for shell in self.ps_shells[:1])
+        wrappers.extend((self.run_ps_hook, PS_HOOK, *shell) for shell in self.ps_shells[:1])
         self.assertTrue(wrappers)
         for run, hook, name, exe in wrappers:
             for i, (obj, calls, code) in enumerate(cases):
@@ -628,7 +627,7 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
         if not self.ps_shells:
             self.skipTest("No PowerShell runtime available on this host")
         ps_name, ps_exe = self.ps_shells[0]
-        self._run_wrapper_matrix(lambda hp, args, **kw: run_ps_hook(ps_exe, hp, args, **kw), PS_HOOK, ps_name)
+        self._run_wrapper_matrix(lambda hp, args, **kw: self.run_ps_hook(ps_exe, hp, args, **kw), PS_HOOK, ps_name)
 
         # 1. Partial stdout/stderr then rc=7 crash x inside/outside x 3 protocols
         noisy_py = self.root / "ps_noisy_crash.py"
@@ -642,7 +641,7 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             noisy_stub.chmod(noisy_stub.stat().st_mode | stat.S_IXUSR)
         noisy_env = base_env(self.dirs["loop_home"], loop_bin=str(noisy_stub))
         for proto in ("exit-code", "decision-json", "cli"):
-            r_out = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", proto, "--", "git status"], cwd=self.dirs["outside"], env=noisy_env)
+            r_out = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", proto, "--", "git status"], cwd=self.dirs["outside"], env=noisy_env)
             self.assertEqual((r_out.returncode, r_out.stderr), (0, b""), f"ps crash outside {proto}")
             if proto == "exit-code":
                 self.assertEqual(r_out.stdout, b"")
@@ -651,7 +650,7 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             else:
                 self.assertTrue(json.loads(decode_utf8(r_out.stdout))["allowed"])
 
-            r_in = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", proto, "--", "git status"], cwd=self.dirs["stage"], env=noisy_env)
+            r_in = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", proto, "--", "git status"], cwd=self.dirs["stage"], env=noisy_env)
             self.assertNotIn("partial output", decode_utf8(r_in.stdout))
             self.assertIn("LOOP GUARD FAIL-CLOSED:", decode_utf8(r_in.stderr))
             if proto == "exit-code":
@@ -673,13 +672,13 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
             hd_stub = self.root / "ps-hd"
             hd_stub.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{hd_py}"\n', encoding="utf-8")
             hd_stub.chmod(hd_stub.stat().st_mode | stat.S_IXUSR)
-        r_hd = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli", "--", "git status"], cwd=self.dirs["outside"], env=base_env(self.dirs["loop_home"], loop_bin=str(hd_stub)))
+        r_hd = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "cli", "--", "git status"], cwd=self.dirs["outside"], env=base_env(self.dirs["loop_home"], loop_bin=str(hd_stub)))
         self.assertEqual(r_hd.returncode, 0)
         self.assertEqual(json.loads(decode_utf8(r_hd.stdout))["hard"], "1")
 
         bad_to_env = base_env(self.dirs["loop_home"], loop_bin=self.loop_exe, extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "bad"})
-        self.assertEqual(run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code", "--", "git status"], cwd=self.dirs["stage"], env=bad_to_env).returncode, 2)
-        self.assertEqual(run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code", "--", "git status"], cwd=self.dirs["outside"], env=bad_to_env).returncode, 0)
+        self.assertEqual(self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code", "--", "git status"], cwd=self.dirs["stage"], env=bad_to_env).returncode, 2)
+        self.assertEqual(self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", "exit-code", "--", "git status"], cwd=self.dirs["outside"], env=bad_to_env).returncode, 0)
 
         # 3. Layer-2 outer timeout + grandchild tree reaping x inside (deny) & outside (allow) x 3 protocols
         gc_pid_file = self.root / "ps-grandchild.pid"
@@ -705,7 +704,7 @@ class TestWrapperProtocolsAndInternalDeadline(unittest.TestCase):
                 if gc_pid_file.exists():
                     gc_pid_file.unlink()
                 to_env = base_env(self.dirs["loop_home"], loop_bin=str(hang_stub), extra={"XXN_LOOP_GUARD_TIMEOUT_SECONDS": "1.2"})
-                r_to = run_ps_hook(ps_exe, PS_HOOK, ["--protocol", proto, "--", "git status"], cwd=work_dir, env=to_env)
+                r_to = self.run_ps_hook(ps_exe, PS_HOOK, ["--protocol", proto, "--", "git status"], cwd=work_dir, env=to_env)
                 self.assertNotIn("partial hang", decode_utf8(r_to.stdout))
                 if scope_name == "inside":
                     if proto == "exit-code":

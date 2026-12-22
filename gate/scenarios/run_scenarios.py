@@ -33,7 +33,7 @@ import traceback
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -594,6 +594,10 @@ def _diff_written_records(pre_snap: dict[str, dict[int, str]], forge: FakeForge)
     return written
 
 
+class CliRunner(Protocol):
+    def run(self, argv: list[str], *, cwd: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]: ...
+
+
 class Harness:
     """Isolated temp workspace invoking loop.py as a real CLI using real os.getcwd() & XXN_LOOP_HOME,
     with unconditional framework-level checker hooks."""
@@ -602,7 +606,7 @@ class Harness:
         self,
         tmpdir: Path,
         scenario_id: str = "",
-        cli_worker: RotatingCliWorker | None = None,
+        cli_worker: CliRunner | None = None,
     ) -> None:
         self.dir = tmpdir
         self.scenario_id = scenario_id
@@ -622,6 +626,8 @@ class Harness:
         self._close_seq = 0
         self._head_seq = 0
         self.cli_call_count = 0
+        self._checker_version: tuple[Any, ...] | None = None
+        self._checker_snapshot: dict[str, Any] = {}
         self.require_mainline_evidence = False
         self.config.write_text(
             json.dumps(
@@ -815,9 +821,25 @@ class Harness:
     def _checker_store_snapshot(self, home_raw: str) -> Any:
         if not self.require_mainline_evidence:
             return self.forge
+        home = Path(home_raw)
+        wl_path = home / "write-log.jsonl"
+
+        def digest(path: Path) -> bytes | None:
+            try:
+                return hashlib.sha256(path.read_bytes()).digest()
+            except FileNotFoundError:
+                return None
+
+        def directory_version(name: str):
+            return tuple((p.name, digest(p)) for p in sorted((home / name).glob("*.json")))
+
+        version = (home, digest(self.store), digest(wl_path),
+                   directory_version("merge-witness"), directory_version("merge-pending"))
+        if version == self._checker_version:
+            return self._checker_snapshot
+
         self.forge.reload()
         data_copy = copy.deepcopy(self.forge.data)
-        wl_path = Path(home_raw) / "write-log.jsonl"
         wl = JsonlWriteLogStore(path=wl_path)
         with self._with_loop_home(home_raw):
             w_store = MergeWitnessStore(fallback_dir=Path(home_raw))
@@ -843,6 +865,8 @@ class Harness:
                         iss["mainline_status"] = hydrated["mainline_status"]
                     if isinstance(hydrated.get("merged_prs"), dict):
                         iss["merged_prs"] = hydrated["merged_prs"]
+        self._checker_version = version
+        self._checker_snapshot = data_copy
         return data_copy
 
     def cli(

@@ -140,22 +140,35 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_hooks_powershell_e2e": 0.004,
 }
 
-# Relative scheduling estimates in local seconds, adjusted for platform skips and process startup.
+WINDOWS_REMAINING_MODULE_SCALE = 5.47
 WINDOWS_MODULE_WEIGHT_OVERRIDES = {
-    "test_hooks_e2e": 0.8,
-    "test_hooks_powershell_e2e": 32.0,
-    "test_hooks_protocol_e2e": 13.0,
-    "test_init_and_config_template": 23.0,
-    "test_health_gate": 17.0,
-    "test_cli_worker": 17.0,
-    "test_self_host_upgrade": 6.0,
+    "test_mainline_behind_conflict_loop": 194.333,
+    "test_hooks_powershell_e2e": 146.434,
+    "test_record_schema_hardening": 89.721,
+    "test_cli_worker": 85.044,
+    "test_cold_machine_takeover": 71.150,
+    "test_hooks_protocol_e2e": 67.581,
+    "test_init_and_config_template": 65.356,
+    "test_health_gate": 63.821,
+    "test_delivery_handoff": 51.045,
+    "test_worktree_gc": 46.222,
+    "test_d4_ade_reconcile_and_stop_release": 38.417,
+    "test_packaging_and_installers": 38.145,
+    "test_self_host_upgrade": 34.310,
+    "test_claim_and_unit_auth": 31.433,
+    "test_guard_matrix": 24.076,
+    "test_receipt_resume": 23.141,
+    "test_scenario_budget_guard": 21.664,
+    "test_follow_v3": 19.981,
+    "test_hooks_e2e": 0.424,
 }
 
 
 def default_module_weights(*, is_windows: bool | None = None) -> dict[str, float]:
     windows = os.name == "nt" if is_windows is None else is_windows
     if windows:
-        return MODULE_WEIGHT_SECONDS | WINDOWS_MODULE_WEIGHT_OVERRIDES
+        scaled = {k: v * WINDOWS_REMAINING_MODULE_SCALE for k, v in MODULE_WEIGHT_SECONDS.items()}
+        return scaled | WINDOWS_MODULE_WEIGHT_OVERRIDES
     if shutil.which("pwsh"):
         return MODULE_WEIGHT_SECONDS | {"test_hooks_powershell_e2e": 35.0}
     return MODULE_WEIGHT_SECONDS.copy()
@@ -188,6 +201,7 @@ class BucketResult:
     returncode: int
     log_text: str
     protocol_errors: tuple[str, ...] = ()
+    module_seconds: tuple[tuple[str, float], ...] = ()
 
     @property
     def passed(self) -> bool:
@@ -342,6 +356,31 @@ def discover_test_modules(tests_dir: Path = DEFAULT_TESTS_DIR, pattern: str = "t
     return modules
 
 
+def _module_costs(modules: Sequence[str], weights: Mapping[str, float]) -> dict[str, float]:
+    positive = [float(v) for v in weights.values() if v > 0.0]
+    fallback = statistics.median(positive) if positive else 1.0
+    return {m: float(weights.get(m, fallback)) for m in modules}
+
+
+def weight_drift_warnings(
+    elapsed: Mapping[str, float], weights: Mapping[str, float], first_wave: set[str], bucket_wall: float,
+) -> list[str]:
+    ranked = sorted(elapsed, key=lambda m: (-elapsed[m], m))
+    costs = _module_costs(ranked, weights)
+    total, estimated = sum(elapsed.values()), sum(costs.values())
+    if total <= 0 or estimated <= 0:
+        return []
+    warnings = []
+    for index, name in enumerate(ranked):
+        seconds = elapsed[name]
+        ratio = seconds * estimated / (total * max(costs[name], 1e-6 * estimated))
+        late = index < len(first_wave) and name not in first_wave and seconds >= 0.15 * bucket_wall
+        if (seconds >= 15 and ratio >= 3) or late:
+            warnings.append(f"[WEIGHT-DRIFT-WARN] {name} elapsed={seconds:.2f}s "
+                            f"share_ratio={ratio:.2f} first_wave={name in first_wave}")
+    return warnings
+
+
 def plan_buckets(
     modules: Sequence[str],
     jobs: int,
@@ -358,9 +397,7 @@ def plan_buckets(
         raise ValueError(f"jobs must be an integer in {MIN_UNIT_JOBS}..{MAX_UNIT_JOBS}, got: {jobs!r}")
 
     weight_map = default_module_weights() if weights is None else weights
-    positive_weights = [float(v) for v in weight_map.values() if v > 0.0]
-    fallback = statistics.median(positive_weights) if positive_weights else 1.0
-    costs = {m: float(weight_map.get(m, fallback)) for m in modules}
+    costs = _module_costs(modules, weight_map)
     bucket_count = min(jobs, len(modules))
     if bucket_count == 1:
         ordered = tuple(sorted(modules))
@@ -888,6 +925,7 @@ def run_worker_plan(plan_file: Path) -> int:
     # A separate top-level run closes all fixtures before the next module is imported.
     results: list[RecordingTestResult] = []
     pending = _take_pending(plan_file.parent, plan.get("pending", ()))
+    module_seconds = {}
     for name in chain(plan["modules"], pending):
         modules.append(name)
         t0 = time.perf_counter()
@@ -904,7 +942,8 @@ def run_worker_plan(plan_file: Path) -> int:
         result = runner.run(suite)
         assert isinstance(result, RecordingTestResult)
         results.append(result)
-        print(f"[unit module] {name} elapsed={time.perf_counter() - t0:.3f}s", flush=True)
+        module_seconds[name] = time.perf_counter() - t0
+        print(f"[unit module] {name} elapsed={module_seconds[name]:.3f}s", flush=True)
 
     loader_errors.extend(loader.errors)
     elapsed_s = time.perf_counter() - start
@@ -924,6 +963,7 @@ def run_worker_plan(plan_file: Path) -> int:
         "failed_tests": failed_tests,
         "tests_run": sum(r.testsRun for r in results),
         "elapsed_s": elapsed_s,
+        "module_seconds": module_seconds,
     }
     _write_json_atomic(result_file, payload)
 
@@ -1025,6 +1065,7 @@ def _parse_bucket_result(
         failed_tests=tuple(str(x) for x in data.get("failed_tests", ())),
         tests_run=int(data.get("tests_run", 0)),
         elapsed_s=float(data.get("elapsed_s", wall_elapsed_s)),
+        module_seconds=tuple(data.get("module_seconds", {}).items()),
         returncode=returncode,
         log_text=log_text,
         protocol_errors=tuple(protocol_errors),
@@ -1358,6 +1399,15 @@ def run_unit_suite(
             file=out,
             flush=True,
         )
+    if parallel_bucket_count > 1:
+        parallel = ordered_buckets[:parallel_bucket_count]
+        for warning in weight_drift_warnings(
+            dict(chain.from_iterable(b.module_seconds for b in parallel)),
+            default_module_weights() if weights is None else weights,
+            {b.modules[0] for b in parallel if b.modules},
+            max(b.elapsed_s for b in parallel),
+        ):
+            print(warning, file=out, flush=True)
     if integrity_errors:
         print("[unit-runner] INTEGRITY / EXECUTION ERRORS:", file=err_out, flush=True)
         for err in integrity_errors:

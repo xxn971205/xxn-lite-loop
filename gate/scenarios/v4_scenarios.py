@@ -6,11 +6,10 @@ Imported and executed by run_scenarios.py under the unconditional independent ch
 from __future__ import annotations
 
 import json
-import os
-import subprocess
 from pathlib import Path
 from typing import Any
 
+from gate.tests.claim_git_helpers import init_offline_repo as _init_offline_repo, run_git as _git
 from gate.scenarios.run_scenarios import (
     FULL_DESIGN_MD,
     REPO,
@@ -53,42 +52,6 @@ MULTI_REPO_DESIGN_MD = f"""# 双仓 ADE Worktree 测试需求
 - 主仓：{REPO}
 - 协作仓：{SEC_REPO}
 """
-
-
-def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "Tester",
-        "GIT_AUTHOR_EMAIL": "tester@example.com",
-        "GIT_COMMITTER_NAME": "Tester",
-        "GIT_COMMITTER_EMAIL": "tester@example.com",
-    }
-    return subprocess.run(
-        ["git", *args],
-        cwd=str(cwd),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=True,
-    )
-
-
-def _init_offline_repo(root: Path, name: str, *, remote_url: str, baseline_branch: str) -> tuple[Path, Path]:
-    bare = root / f"{name}.bare.git"
-    bare.mkdir(parents=True, exist_ok=True)
-    _git(bare, "init", "--bare", "-b", "main")
-
-    main_repo = root / f"{name}-main"
-    main_repo.mkdir(parents=True, exist_ok=True)
-    _git(main_repo, "init", "-b", "main")
-    (main_repo / "README.md").write_text(f"# {name}\n", encoding="utf-8")
-    _git(main_repo, "add", "README.md")
-    _git(main_repo, "commit", "-m", "init")
-    _git(main_repo, "remote", "add", "origin", remote_url)
-    _git(main_repo, "config", f"url.{bare.as_uri()}.insteadOf", remote_url)
-    _git(main_repo, "push", "origin", "HEAD:refs/heads/main", f"HEAD:refs/heads/{baseline_branch}")
-    return main_repo, bare
 
 
 def scenario_v4_claim_1(h: Harness) -> None:
