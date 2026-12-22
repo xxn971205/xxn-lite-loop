@@ -398,13 +398,14 @@ class TestCheckerBoundary(unittest.TestCase):
             self.assertIn("AGENTS.md §2", " ".join(check_src_checker_cochange(iter(paths))))
 
     def test_boundary_branch_worktree_pr_and_shallow_clone(self) -> None:
-        def boundary(repo: Path, *args: str, mixed: bool = False) -> None:
+        def boundary(repo: Path, *args: str, expected: int = 0) -> None:
             proc = subprocess.run(
                 [sys.executable, "-B", "gate/run.py", "--lane", "boundary", *args],
+                env={**os.environ, "TMPDIR": tmp},
                 cwd=repo, capture_output=True, encoding="utf-8",
             )
-            self.assertEqual(proc.returncode, int(mixed), proc.stdout + proc.stderr)
-            if mixed:
+            self.assertEqual(proc.returncode, expected, proc.stdout + proc.stderr)
+            if expected == 1:
                 self.assertIn("AGENTS.md §2", proc.stderr)
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -426,22 +427,25 @@ class TestCheckerBoundary(unittest.TestCase):
             run_git(repo, "commit", "-m", "source only")
             boundary(repo)
             (checker / "indep_checker.py").write_text("import json\n", encoding="utf-8")
-            boundary(repo, mixed=True)
+            boundary(repo, expected=1)
             run_git(repo, "commit", "-am", "checker only")
             boundary(repo, "--base-sha", "HEAD^1", "--head-sha", "HEAD")
-            boundary(repo, "--base-sha", "HEAD~2", "--head-sha", "HEAD", mixed=True)
+            boundary(repo, "--base-sha", "HEAD~2", "--head-sha", "HEAD", expected=1)
 
             run_git(root, "clone", "--depth=1", repo.as_uri(), "shallow")
             shallow = root / "shallow"
             self.assertEqual(run_git(shallow, "rev-parse", "--is-shallow-repository").stdout.strip(), "true")
             boundary(shallow)
+            for args in (("--base-sha", ""), ("--base-sha=-p",), ("--base-sha", "HEAD", "--head-sha", "")):
+                with self.subTest(args=args):
+                    boundary(shallow, *args, expected=2)
             (shallow / "src/untracked.py").touch()
             (shallow / "gate/checker/fixture.txt").touch()
-            boundary(shallow, mixed=True)
+            boundary(shallow, expected=1)
             (shallow / "src/untracked.py").unlink()
             (shallow / "gate/checker/fixture.txt").unlink()
             run_git(shallow, "mv", "src/foo.py", "gate/checker/moved.txt")
-            boundary(shallow, mixed=True)
+            boundary(shallow, expected=1)
 
     def _write_checker_pair(self, root: Path, indep_src: str, test_src: str) -> None:
         (root / "indep_checker.py").write_text(indep_src, encoding="utf-8")

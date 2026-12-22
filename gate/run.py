@@ -647,6 +647,12 @@ def _print_summary(results: list[LaneResult]) -> float:
     return total_s
 
 
+def _git_revision(value: str) -> str:
+    if not value.strip() or value.startswith("-"):
+        raise argparse.ArgumentTypeError("expected a non-empty Git revision that does not start with '-'")
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python gate/run.py",
@@ -664,8 +670,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=LANES,
         help="Run one or more gate lanes in order (repeatable)",
     )
-    parser.add_argument("--base-sha", help="Compare committed paths from this base instead of local changes")
-    parser.add_argument("--head-sha", help="Commit to compare against --base-sha (default: HEAD)")
+    parser.add_argument("--base-sha", type=_git_revision, help="Compare committed paths from this base instead of local changes")
+    parser.add_argument("--head-sha", type=_git_revision, help="Commit to compare against --base-sha (default: HEAD)")
     parser.add_argument(
         "--list",
         action="store_true",
