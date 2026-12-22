@@ -28,22 +28,23 @@ COUNTS = Counter()
 
 
 class Fixture:
-    def __init__(self, test, repo="o/repo", number=1, *, intake=True, auto_log=True, home=None):
+    def __init__(self, test, repo="o/repo", number=1, *, intake=True, auto_log=True, home=None, owner=OWNER):
         if home is None:
             tmp = tempfile.TemporaryDirectory(prefix="loop-checker-")
             test.addCleanup(tmp.cleanup)
             home = Path(tmp.name) / "home"
         self.home = home
+        self.owner = owner
         self.auto_log = auto_log
         self.repo, self.number = repo, number
         self.ref = f"{repo}#{number}"
-        self.issue = {"repo":repo, "number":number, "ref":self.ref, "assignee":OWNER,
-                      "assignees":[OWNER], "labels":["loop"], "state":"open",
+        self.issue = {"repo":repo, "number":number, "ref":self.ref, "assignee":owner,
+                      "assignees":[owner], "labels":["loop"], "state":"open",
                       "comments":[], "prs":{}, "merged_prs":{}}
         self.data = {"repos":{repo:{"issues":{str(number):self.issue}}}}
         self.i = 0
         if intake:
-            self.add("intake", "intake")
+            self.add("intake", "intake", owner=owner)
 
     def add(self, kind, key, stage="", attempt=0, by=None, refs=None, **fields):
         self.i += 1
@@ -54,7 +55,7 @@ class Fixture:
            "stage":stage,"attempt":attempt,"refs":refs or [],"at":"2026-12-05T10:00:00Z"}
         r.update(fields)
         body = "<!-- loop:v1 " + json.dumps(r, ensure_ascii=False) + " -->"
-        comment = {"id": self.i, "author": OWNER, "body": body}
+        comment = {"id": self.i, "author": self.owner, "body": body}
         self.issue["comments"].append(comment)
         if self.auto_log and kind != "ledger":
             self.home.mkdir(parents=True, exist_ok=True)
@@ -214,7 +215,7 @@ class Counterexamples(unittest.TestCase):
             f.data, f.home, OWNER, send, f.directory(role="搭档"), {"rc": 0}, "test",
         ))
         self.assertIn("缺少有效 intake", error.detail)
-        intake = f.add("intake", "intake")
+        intake = f.add("intake", "intake", owner=OWNER)
         cmd = ["loop", "record", "intake", "--issue", REF]
         error = self.violation("I5", lambda: f.write(intake, cmd, f.directory(role="调度")))
         self.assertIn("不能写 intake", error.detail)
@@ -384,7 +385,7 @@ class Counterexamples(unittest.TestCase):
 
     def test_retro_apply_intake_exception_requires_a_new_issue(self):
         f = Fixture(self, number=2, intake=False, auto_log=False)
-        intake = f.add("intake", "intake")
+        intake = f.add("intake", "intake", owner=OWNER)
         argv = ["loop", "retro", "apply", "--issue", REF]
         cwd = f.directory(role="搭档")
 
@@ -2208,7 +2209,7 @@ class R5Contract(unittest.TestCase):
                 f=self.fixture(); f.plan(["4"] if unit.startswith("3.修") else [unit]); f.brief(unit)
                 if unit in {"1","2"}:
                     component=f.add("design","design:v1",unit,1,by="阶段",refs=[f"brief:{unit}#1"],hash="h",missing=[])
-                    receipt=f.add("receipt",f"receipt:{unit}#1",unit,1,refs=[f"brief:{unit}#1",component["key"]],status="完成",checks=[{"id":"C1","ok":True}])
+                    receipt=f.add("receipt",f"receipt:{unit}#1",unit,1,refs=[f"brief:{unit}#1",component["key"]],status="完成",checks=[{"id":"C1","ok":True,"evidence":"已核对设计"}])
                 elif unit=="4":
                     component=f.add("problem","problem:BUG-1:1",unit,1,refs=[f"brief:{unit}#1"],pid="BUG-1",triage="修",state="待修")
                     receipt=f.receipt(unit,result="有问题")
@@ -7360,7 +7361,7 @@ class Phase1MainlineContract(unittest.TestCase):
         self.write(f, args, rc=4, result=waiting, **kwargs)
         with self.assertRaisesRegex(CheckerViolation, "I2"):
             self.write(f, args, rc=3, result=waiting, **kwargs,
-                       config={"repos_config": {f.repo: {"merge_method": "merge"}}})
+                       config={"repos_config": {f.repo.upper(): {"merge_method": "merge"}}})
         for change in ({"head": self.ANCHOR}, {"base_branch": "other"}, {"same_repo": False}):
             with self.subTest(change=change), self.assertRaisesRegex(CheckerViolation, "I2"):
                 self.write(f, args, rc=3, result=waiting, pre_prs=kwargs["pre_prs"],
@@ -9212,6 +9213,347 @@ class ConfirmNodeWriteTimeAndFormalRejectContract(unittest.TestCase):
         g_ev = checker._completion_evidence(g_state, g_state.session_for("2", 1))
         self.assertIsNone(checker._confirm_node(g_state, "需求设计", "2", 1, g_ev))
         self.bad("I5", lambda: g.write(g_rec, ["loop", "confirm", "--issue", g.ref], g.directory(role="调度")))
+
+
+
+class RepoOwnerContract(unittest.TestCase):
+    def setUp(self):
+        self.main = Fixture(self, owner="alice")
+        self.sub = Fixture(self, "o/sub", owner="alice.smith", home=self.main.home)
+        self.main.data["repos"].update(self.sub.data["repos"])
+        self.config = {"repos": ["o/repo"], "repos_config": {
+            " O/REPO ": {"forge": "github", "owner": " alice "},
+            "O/Sub": {"forge": "gitlab", "owner": "alice.smith"},
+        }}
+
+    def test_two_logins_share_capacity_and_are_both_audited(self):
+        a, b = self.main, self.sub
+        a.plan(["1"])
+        a.brief("1")
+        record = b.plan(["1"])
+        check_after_write(a.data, a.home, "alice", ["loop", "record", "plan", "--issue", b.ref],
+                          b.directory(role="搭档"), {"rc": 0, "record": record}, config=self.config)
+        checker.check_final_state(a.data, a.home, OWNER, config=self.config)
+        out = b.out([b.action("1")], [a.wait("brief:1#1", "会话")])
+        check_after_next(a.data, a.home, OWNER, None, out, config=self.config)
+        with self.assertRaisesRegex(CheckerViolation, "I1"):
+            check_after_next(a.data, a.home, OWNER, None, out, config=dict(self.config, max_mainline_sessions=1))
+        b.issue["comments"][-1]["body"] += "tamper"
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            checker.check_final_state(a.data, a.home, "alice", config=self.config)
+
+    def test_cross_repo_delivery_keeps_issue_login(self):
+        f = self.main
+        f.add("plan", "plan:v1", version=1, stages=[{"id": "3.1", "repo": self.sub.repo}, {"id": "4"}])
+        f.brief("3.1")
+        f.receipt("3.1", stop=True)
+        f.confirm("合并进基线", "3.1", by="偏好", head="sha1")
+        f.merged("3.1")
+        f.next(f.out([f.action("4")]), config=self.config)
+
+    def test_dict_config_sandbox_and_legacy_intake(self):
+        f = Fixture(self, "o/same", owner="alice", intake=False)
+        f.add("intake", "intake")
+        entries = self.config["repos_config"]
+        entries[" O/REPO "]["host"] = "https://GITHUB.COM:443/"
+        entries["O/SAME"] = {"host": "github.com:443"}
+        out = f.out(waiting=[f.wait("intake")])
+        path = f.home.parent / ".loop-config.json"
+        path.write_text(json.dumps(self.config))
+        with self.assertRaises(CheckerViolation):
+            f.next(out)
+        (f.home.parent / "fake-forge.json").touch()
+        f.next(out)
+        path.rename(f.home / path.name)
+        f.next(out)
+        for key in ("owner", "fallback"):
+            entries[" O/REPO "].pop("owner", None)
+            self.config["owner"] = "alice" if key == "owner" else None
+            check_after_next(f.data, f.home, "alice" if key == "fallback" else OWNER, None, out, config=self.config)
+
+    def test_new_intake_checks_platform_not_reported_owner(self):
+        for fields in ({}, {"owner": "Alice"}, {"owner": "alice.smith"}, {"owner": "alice"}):
+            with self.subTest(fields=fields):
+                f = Fixture(self, intake=False, owner="alice")
+                rec = f.add("intake", "intake", **fields)
+                result = {"rc": 0, "written_records": [dict(rec, issue=f.ref, comment_id=f.i, owner="alice")]}
+                args = (f.data, f.home, OWNER, ["loop", "new", "--repo", f.repo], f.directory(role="搭档"), result)
+                if fields.get("owner") == "alice":
+                    check_after_write(*args, config=self.config)
+                else:
+                    with self.assertRaisesRegex(CheckerViolation, "I5"):
+                        check_after_write(*args, config=self.config)
+                    if fields:
+                        with self.assertRaisesRegex(CheckerViolation, "I5"):
+                            checker.check_final_state(f.data, f.home, OWNER, config=self.config)
+
+    def test_wrong_author_for_write_claim_or_close(self):
+        for kind in ("plan", "claim", "close"):
+            with self.subTest(kind=kind):
+                f = Fixture(self, self.sub.repo, owner="alice.smith")
+                rec = f.add(kind, kind, by="阶段" if kind == "claim" else "搭档")
+                f.issue["comments"][-1]["author"] = "alice"
+                args = ["record", "plan"] if kind == "plan" else [kind]
+                with self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
+                    check_after_write(f.data, f.home, "alice", ["loop", *args, "--issue", f.ref], f.directory(role="搭档"),
+                                      {"rc": 0, "written_records": [dict(rec, issue=f.ref, comment_id=f.i)]},
+                                      config=self.config)
+
+    def test_other_forge_or_host_never_inherits_even_fallback(self):
+        f = self.sub
+        for entry in ({"forge": "gitlab"}, {"host": "other.example"}, {"host": "github.com:444"}):
+            self.config["repos_config"]["O/Sub"] = entry
+            with self.subTest(entry=entry), self.assertRaisesRegex(CheckerViolation, "I5"):
+                checker.check_final_state(f.data, f.home, f.owner, config=self.config)
+
+    def test_invalid_owners_and_ambiguous_keys(self):
+        for entry in ({"o/sub": {}}, {"o/new": {"owner": " "}}, {"o/new": {"owner": 5}}):
+            cfg = {"repos_config": {**self.config["repos_config"], **entry}}
+            with self.subTest(entry=entry), self.assertRaisesRegex(CheckerViolation, "I5"):
+                checker.check_final_state(self.main.data, self.main.home, OWNER, config=cfg)
+
+    def test_duplicate_delivery_checks_author_without_log_author(self):
+        f = self.main
+        f.brief("1")
+        f.receipt("1")
+        f.receipt("1")
+        entries = checker._write_log_entries(f.home)
+        primary, duplicate = entries[-2:]
+        primary.update(semantic_hash="same", pre_write_max_comment_id=2)
+        duplicate.update(duplicate_delivery=True, primary_comment_id=primary["comment_id"], semantic_hash="same")
+
+        def audit():
+            check_after_write(f.data, f.home, OWNER, ["loop", "receipt", "--brief", f"{f.ref}:brief:1#1"],
+                              f.directory("1"), {"rc": 0, "written_records": [primary]},
+                              config=self.config, write_log_entries=entries)
+
+        audit()
+        f.issue["comments"][-1]["author"] = self.sub.owner
+        with self.assertRaisesRegex(CheckerViolation, "I4"):
+            audit()
+
+
+class QuotaContract(unittest.TestCase):
+    def setUp(self):
+        self.cfg = {"max_group_mainline_sessions": 1, "max_mainline_sessions": 2,
+                    "groups": {"A": ["o/a", "o/shared"], "B": ["o/b", "O/SHARED"]}}
+        self.data = {"repos": {}}
+        self.home = None
+
+    def ready(self, name, number=1, stages=("1",)):
+        f = Fixture(self, "o/" + name, number, home=self.home)
+        self.home = f.home
+        repo = self.data["repos"].setdefault(f.repo, {"issues": {}})
+        repo["issues"][str(number)] = f.issue
+        f.data = self.data
+        f.i = 10 * sum(len(r["issues"]) for r in self.data["repos"].values())
+        f.plan(stages)
+        f.add("run", "run:on", state="on")
+        return f
+
+    def queued(self, f, reason="工程组 A 并发已达上限 1/1"):
+        return dict(f.wait("run:on", "会话"), why=f"等名额（{reason}）", session="阶段")
+
+    def test_full_group_skipped_without_using_global_seat_in_all_projections(self):
+        a, shared, b, last = (self.ready(name) for name in ("a", "shared", "b", "last"))
+        out = a.out([a.action("1"), b.action("1")],
+                    [self.queued(shared), self.queued(last, "全机主线并发已达上限 2/2")])
+        for refs in (None, shared.ref, {b.ref}, {shared.ref, a.ref}, {last.ref, shared.ref}):
+            with self.subTest(refs=refs):
+                projection = dict(out)
+                for key in ("actions", "waiting"):
+                    projection[key] = [item for item in out[key] if not refs or item["issue"] in refs]
+                check_after_next(self.data, self.home, OWNER, refs, projection, config=self.cfg)
+        with self.assertRaisesRegex(CheckerViolation, "I1"):
+            shared.next(shared.out([shared.action("1")]), config=self.cfg)
+        with self.assertRaisesRegex(CheckerViolation, "I1"):
+            b.next(b.out(waiting=[self.queued(b)]), config=self.cfg)
+
+    def test_running_shared_and_prior_plan_retain_all_buckets(self):
+        active = self.ready("other")
+        active.add("plan", "plan:v2", version=2, stages=[{"id": "1", "repo": "o/shared"}])
+        active.brief("1")
+        active.plan(["1"], n=3)
+        for name in ("a", "b"):
+            f = self.ready(name)
+            f.next(f.out(waiting=[self.queued(f, f"工程组 {name.upper()} 并发已达上限 1/1")]), config=self.cfg)
+            with self.assertRaisesRegex(CheckerViolation, "I1"):
+                f.next(f.out([f.action("1")]), config=self.cfg)
+
+    def test_ungrouped_fifo_preferences_and_independent_follow(self):
+        first = self.ready("tools")
+        second = self.ready("tools", 2)
+        first.add("follow", "follow:1", action="开始")
+        first.brief("跟进")
+        second.add("follow", "follow:2", action="开始")
+        follow = dict(second.wait("follow:2", "会话", "跟进"), why="等名额", session="跟进")
+        (self.home / "preferences.yaml").write_text(
+            "concurrency:\n  max_group_mainline_sessions: 1 # per repo\n  max_follow_sessions: 1\n")
+        wait = self.queued(second, "单仓 o/tools 并发已达上限 1/1")
+        second.next(second.out(waiting=[wait, follow]))
+        with self.assertRaisesRegex(CheckerViolation, "I1"):
+            second.next(second.out([second.action("1")], [follow]))
+        second.next(second.out([second.action("1")], [follow]), config={"max_group_mainline_sessions": 2})
+        with self.assertRaisesRegex(CheckerViolation, "I1"):
+            first.next(first.out(waiting=[self.queued(first)]), config=self.cfg)
+
+    def test_bad_group_limit_and_partial_scan(self):
+        f = self.ready("a")
+        out = f.out([f.action("1")])
+        for value in (0, -1, True, "1", 3):
+            with self.subTest(value=value), self.assertRaisesRegex(CheckerViolation, "I1"):
+                f.next(out, config=dict(self.cfg, max_group_mainline_sessions=value))
+        cfg = {"max_group_mainline_sessions": 1}
+        with self.assertRaisesRegex(CheckerViolation, "B2"):
+            f.next(out, config=cfg, incomplete_repos=["o/b"])
+        f.next(f.out(waiting=[dict(f.wait("run:on"), why="兄弟仓（o/b）查询失败，并发名额暂不可核实")]),
+               config=cfg, incomplete_repos=["o/b"])
+
+    def test_stage_five_conflict_does_not_queue_a_ruling(self):
+        for flag in (True, False):
+            f = self.ready("a", 1 if flag else 2, ("5",))
+            f.brief("5")
+            f.receipt("5", status="卡住", mainline_conflict=flag, stop=True)
+            if not flag:
+                f.add("ask", "ask:主干合并冲突:5#1:o+a:12345678", "5", 1,
+                      topic="主干合并冲突", refs=["receipt:5#1"])
+            other = self.ready("b", 1 if flag else 2)
+            other.next(other.out([other.action("1")]), config={"max_mainline_sessions": 1})
+            other.add("run", "run:off", state="off")
+
+    def test_merged_repair_queues_retest(self):
+        f = self.ready("a", stages=("4",))
+        f.brief("4")
+        f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修")
+        f.receipt("4", result="有问题", stop=True)
+        fix = "3.修-B1"
+        f.brief(fix, problems=["P1"])
+        f.receipt(fix, fixes={"P1": "修好"}, stop=True)
+        f.confirm("合并进基线", fix, by="偏好", head="sha1")
+        f.merged(fix)
+        other = self.ready("b")
+        other.next(other.out(waiting=[dict(other.wait("run:on", "会话"), why="等名额")]),
+                   config={"max_mainline_sessions": 1})
+
+
+class HandoffContract(unittest.TestCase):
+    def test_bare_stop_arguments_still_enforce_stale_contract(self):
+        f = Fixture(self)
+        f.brief("1")
+        f.receipt("1")
+        with self.assertRaisesRegex(CheckerViolation, "I4"):
+            check_after_write(f.data, f.home, OWNER, ["stop", "--action", f"stop:{f.ref}:1#1"],
+                              f.directory(role="调度"), {"rc": 3, "stdout": '{"snapshot_stale":true,"stopped":true}'})
+
+    def test_history_rejects_review_after_receipt(self):
+        f = Fixture(self)
+        f.plan(["3.1"])
+        f.brief("3.1")
+        f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=0,
+              at="2026-12-05T10:00:01Z", **{"pass": True})
+        f.receipt("3.1")
+        with self.assertRaisesRegex(CheckerViolation, "I3"):
+            checker.check_final_state(f.data, f.home, OWNER)
+
+    def test_review_order_and_timezone_on_platform(self):
+        start = "2026-12-05T10:00:00Z"
+        end = "2026-12-05T10:01:00Z"
+        for first, second, extra, accepted in (
+            (start, "2026-12-05T18:00:30+08:00", {}, True), (end, end, {}, True),
+            (end, start, {}, False), (start[:-1], end, {}, False),
+            ("2026-12-05T09:59:59Z", start, {}, False),
+            (start, "2026-12-05T10:01:01Z", {}, False), (start, end, {"completed_at": start}, False),
+        ):
+            with self.subTest(first=first, second=second, extra=extra):
+                f = Fixture(self)
+                f.plan(["3.1"])
+                f.brief("3.1")
+                one = f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=1, at=first,
+                            **{"pass": False}, **extra)
+                two = f.add("review", "review:3.1#1-r2", "3.1", 1, round=2, blocking=0, at=second, **{"pass": True})
+                receipt = f.receipt("3.1", at=end)
+                if accepted:
+                    R5Contract.batch(self, f, "3.1", [one, two], receipt)
+                else:
+                    with self.assertRaisesRegex(CheckerViolation, "I3"):
+                        R5Contract.batch(self, f, "3.1", [one, two], receipt)
+
+    def test_handoff_json_requires_consistent_signals(self):
+        for kind in ("receipt", "ruling"):
+            for late in (True, False):
+                with self.subTest(kind=kind, late=late):
+                    f = Fixture(self)
+                    f.plan(["1"])
+                    f.brief("1")
+                    unit = "1"
+                    if kind == "ruling":
+                        f.receipt("1", status="卡住", stop=True)
+                        unit = "裁决:receipt:1#1"
+                        f.brief(unit)
+                    if late:
+                        f.issue["state"] = "closed"
+                    rec = R5PatchContract.deliver(self, f, unit, kind, late=late)
+                    cmd = ["loop", kind, "--brief", f"{f.ref}:brief:{unit}#1", "--json"]
+                    wakeup = V4CheckerContract.wakeup(self)
+                    wakeup["scheduler"]["needed"] = not late
+                    payload = {"late": late, "wakeup": wakeup, "wakeup_warning": "提醒失败"}
+                    def write(body):
+                        f.write(rec, cmd, f.directory(unit), {"stdout": json.dumps(body)})
+                    write(payload)
+                    for bad in (None, dict(wakeup, scheduler=dict(wakeup["scheduler"], needed=late)),
+                                dict(wakeup, patrol=dict(wakeup["patrol"], needed=True)),
+                                dict(wakeup, scheduler=dict(wakeup["scheduler"], model="wrong"))):
+                        with self.assertRaisesRegex(CheckerViolation, "I5.*wakeup"):
+                            write(dict(payload, wakeup=bad))
+
+    def test_live_evidence_and_log_only_recovery(self):
+        for unit in ("1", "4", "5"):
+            for evidence in ("", "- [ ] **待补充**\n2. > TODO\n+ ...", "- TODO\n- 实测通过"):
+                with self.subTest(unit=unit, evidence=evidence):
+                    f = Fixture(self)
+                    f.plan([unit])
+                    f.brief(unit)
+                    children, fields = [], {}
+                    if unit == "4":
+                        children.append(f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修"))
+                        fields["result"] = "有问题"
+                    rec = f.receipt(unit, checks=[{"id": "C1", "ok": True, "evidence": evidence}], **fields)
+                    if "实测" in evidence:
+                        R5Contract.batch(self, f, unit, children, rec)
+                        continue
+                    with self.assertRaisesRegex(CheckerViolation, "RECEIPT"):
+                        R5Contract.batch(self, f, unit, children, rec)
+                    if unit != "4":
+                        checker.check_final_state(f.data, f.home, OWNER)
+                        entry = f.log_entry(f.issue["comments"][-1], rec)
+                        check_after_write(f.data, f.home, OWNER, ["loop", "receipt", "--brief", f"{f.ref}:brief:{unit}#1"],
+                                          f.directory(unit), {"rc": 0, "written_records": [], "log_delta": [entry]})
+
+    def test_stale_stop_requires_retry_without_mutation_or_existing_stop(self):
+        f = Fixture(self)
+        f.plan(["1"])
+        f.brief("1")
+        f.receipt("1")
+        cmd = ["loop", "stop", "--action", f"stop:{f.ref}:1#1"]
+        payload = dict(snapshot_stale=True, retryable=True, stopped=False, host_verified=False, authority_revoked=False)
+        def audit(body, rc=3, **changes):
+            check_after_write(f.data, f.home, OWNER, cmd, f.directory(role="调度"),
+                              {"rc": rc, "stdout": json.dumps(body), **changes})
+        audit(payload)
+        for key in ("retryable", "stopped", "authority_revoked", "host_verified"):
+            with self.subTest(key=key), self.assertRaisesRegex(CheckerViolation, "I4"):
+                audit(dict(payload, **{key: not payload[key]}))
+        for rc in (0, 1, 4):
+            with self.assertRaisesRegex(CheckerViolation, "I4"):
+                audit(payload, rc)
+        with self.assertRaisesRegex(CheckerViolation, "I4"):
+            audit(payload, log_delta=[{"issue": f.ref}])
+        existing = dict(snapshot_stale=True, status="已存在", stopped=True, authority_revoked=True,
+                        host_verified=False, key="stopped:brief:1#1")
+        with self.assertRaisesRegex(CheckerViolation, "I4"):
+            audit(existing, 0)
+        f.stopped("1")
+        audit(existing, 0)
 
 
 if __name__ == "__main__":
