@@ -9848,6 +9848,9 @@ class RepoTracksContract(unittest.TestCase):
         self.heads["qa"] = self.SYNC
         with self.subTest("shared"):
             self.final(f)
+        for branch in ("loop/o+repo-2-main", "loopwork/o+repo-2-3.1-r1"):
+            with mock.patch.dict(self.heads, {branch: self.TEST}), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.final(f)
         self.heads["qa"] = self.MERGE
         raw = self.landing(f, deleted=True)
         self.heads["stable"] = raw["prs"][0]["landed_sha"]
@@ -9895,6 +9898,23 @@ class RepoTracksContract(unittest.TestCase):
         row = self.merged_row(f)
         with self.assertRaisesRegex(CheckerViolation, "I5"):
             self.to_test(f, [row], "--cwd=/tmp")
+
+    def test_P292_1_N292_4_conflict_after_concurrent_push_is_an_execution(self):
+        f = self.seed()
+        args = ["merge", "--to-test", "--issue", f.ref]
+        before = {f.repo: self.heads.copy()}
+        self.heads["qa"] = self.SYNC
+        self.graph[self.SYNC] = [self.TEST]
+        conflict = dict(status="拒绝", error="测试分支预合入冲突", failed_repo=f.repo,
+                        test_branch="qa", completed_repos=[], conflict_files=["a.py"])
+        self.write(f, args, rc=1, stdout=json.dumps(conflict), pre_branch_heads=before)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, [*args, "--cwd=/tmp"], rc=1, result=conflict)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, args, role="巡检", rc=1, result=conflict)
+        self.graph[self.SYNC].append(self.STAGE)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, args, rc=1, result=conflict, pre_branch_heads=before)
 
     def test_P292_4_preflight_rejection_and_network_failure(self):
         f = self.seed()
@@ -10024,7 +10044,7 @@ class RepoTracksContract(unittest.TestCase):
                 with mock.patch.dict(graph, {heads["qa"]: parents}), self.assertRaisesRegex(CheckerViolation, "I2"):
                     self.write(f, args, rc=rc, result=failure, pre_branch_heads=before)
             with self.assertRaisesRegex(CheckerViolation, "I5"):
-                self.write(f, args, rc=7-rc, result=failure, pre_branch_heads=before)
+                self.write(f, args, rc=4 if rc == 3 else 3, result=failure, pre_branch_heads=before)
 
     def test_N292_6_release_merge_cannot_prove_its_own_sync_origin(self):
         f = self.seed(stages=("3.1",))
