@@ -1517,9 +1517,13 @@ def _check_history(state, step):
     reviews = {}
     for review in state.records_of("review"):
         reviews.setdefault(_unit_attempt(review), []).append(review)
+    if not reviews:
+        return
+    logged = {str(entry.get("comment_id")) for entry in state._write_log_entries or ()
+              if _log_issue(entry) == state.ref}
     for key, batch in reviews.items():
         session = state.session_for(*key)
-        if session and session.delivery:
+        if session and session.delivery and str(session.delivery["_id"]) in logged:
             _check_review_timestamps(session.brief, batch, session.delivery, step)
 
 
