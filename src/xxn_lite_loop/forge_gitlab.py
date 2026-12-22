@@ -11,6 +11,8 @@ from urllib.parse import quote
 
 from .http_etag_cache import current_etag_cache_scope
 from .forge import (
+    TestMerge,
+    is_valid_git_branch_name, resolve_mainline_branch,
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ClosePrStatus, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     MergeResult, MergeStatus, extract_pr_repo, find_pr_auto_close_match, is_owned_loop_issue,
@@ -767,14 +769,35 @@ class GitLabForge:
                     matches.append(norm)
         return matches
 
-    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
+    def merge_branch_to_test(
+        self, repo: str, *, source_branch: str, test_branch: str, expected_source_sha: str,
+    ) -> TestMerge:
+        from .forge_test_merge import prepare_remote_merge
+
+        return prepare_remote_merge(
+            self._client, self._repos_config, self._ensure_write_owner_with_token, repo,
+            source_branch=source_branch, test_branch=test_branch, expected_source_sha=expected_source_sha,
+        )
+
+    def get_branch_head(self, repo: str, branch: str) -> str | None:
+        if not is_valid_git_branch_name(branch):
+            raise ValueError(f"非法分支 {branch!r}")
+        validate_repo_slug("gitlab", repo)
+        return read_branch_head(self._client, f"projects/{_encode_project(repo)}/repository/branches/{quote(branch, safe='')}", "id")
+
+    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
         validate_baseline_branch(branch)
         project = f"projects/{_encode_project(repo)}"
         branches = f"{project}/repository/branches"
         lookup = f"{branches}/{quote(branch, safe='')}"
         if read_branch_head(self._client, lookup, "id") is not None:
             return False
-        sha = read_default_branch_head(self._client, project, branches, "id")
+        if base_branch is None:
+            sha = read_default_branch_head(self._client, project, branches, "id")
+        else:
+            sha = self.get_branch_head(repo, base_branch)
+            if sha is None:
+                raise ForgeNotFoundError(f"仓库 {repo} 起点分支 {base_branch!r} 不存在")
         _, write_tok = self._ensure_write_owner_with_token()
         return create_baseline_ref(
             self._client, branches, {"branch": branch, "ref": sha},
@@ -985,12 +1008,16 @@ class GitLabForge:
         base_branch: str,
         title: str,
         body: str = "",
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         enc = _encode_project(repo)
         validate_create_mainline_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
         self._ensure_write_owner()
         proj_meta = self._client.get_json(f"projects/{enc}")
-        default_branch = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+        platform_default = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+        default_branch = run_stage1_read(
+            lambda: resolve_mainline_branch(self, repo, platform_default, allowed_base_branch)
+        )
         if not default_branch or base_branch != default_branch:
             raise ForgeConflictError(
                 f"GitLab create_mainline_pr 目标分支 {base_branch!r} 必须等于仓库默认分支 {default_branch!r}"
@@ -1095,12 +1122,14 @@ class GitLabForge:
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (), expected_landed_commits: Sequence[str] = (),
         require_anchor: bool = True, target_ref: str | None = None,
+        base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_gitlab_baseline_integrity
         return inspect_gitlab_baseline_integrity(
             self._client, repo, baseline_branch, anchor_sha=anchor_sha,
             expected_commits=expected_commits, expected_landed_commits=expected_landed_commits,
             max_pages=self._max_pages, require_anchor=require_anchor, target_ref=target_ref,
+            base_branch=base_branch, release_branch=release_branch,
         )
 
     def inspect_mainline_landing(
@@ -1112,6 +1141,7 @@ class GitLabForge:
         required_stage_commits: Sequence[str] = (),
         latest_stage_merged_at: str | None = None,
         expected_baseline_tip: str | None = None,
+        target_branch: str | None = None,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_gitlab_mainline_landing
         return inspect_gitlab_mainline_landing(
@@ -1123,6 +1153,7 @@ class GitLabForge:
             latest_stage_merged_at=latest_stage_merged_at,
             expected_baseline_tip=expected_baseline_tip,
             max_pages=self._max_pages,
+            target_branch=target_branch,
         )
 
     def _probe_server_date_for_mr(self, repo: str, iid: int) -> tuple[int | None, bool]:
@@ -1147,9 +1178,13 @@ class GitLabForge:
 
     def inspect_unmerged_default_branch_ancestor(
         self, repo: str, *, head_sha: str, base_branch: str,
+        upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_remote_default_ancestor
-        return inspect_remote_default_ancestor(self._client, repo, head_sha, base_branch, gitlab=True)
+        return inspect_remote_default_ancestor(
+            self._client, repo, head_sha, base_branch, gitlab=True,
+            upstream_branches=upstream_branches, accepted_branches=accepted_branches,
+        )
 
     def merge_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
@@ -1308,6 +1343,7 @@ class GitLabForge:
         *,
         expected_head: str,
         expected_base_branch: str,
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         validate_repo_slug("gitlab", repo)
         clean_head = (expected_head or "").strip()
@@ -1316,6 +1352,8 @@ class GitLabForge:
         clean_base = (expected_base_branch or "").strip()
         if not clean_base or clean_base.startswith("loop/"):
             raise ValueError(f"expected_base_branch 必须为非 loop/* 默认主干分支，收到 {expected_base_branch!r}")
+        if allowed_base_branch is not None and clean_base != resolve_mainline_branch(self, repo, "", allowed_base_branch):
+            raise ForgeConflictError(f"目标分支 {clean_base!r} 与授权发布分支不一致")
         raise ForgeError(
             f"GitLab REST API 无非变基双亲 MR update-branch 接口（严禁调用改写 loop/* 历史的 /rebase，{pr_id}）；"
             "请由搭档记问题（triage: 修）转入 3.修 独立工作树正向合并最新默认主干，并以 --merge-method merge 合回 loop/*",
@@ -1335,6 +1373,7 @@ class GitLabForge:
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
         confirm_cid: int | None = None,
+        allowed_base_branch: str | None = None,
     ) -> MergeResult:
         iid, local_err = validate_mainline_merge_local_invariants(
             "gitlab", repo=repo, pr_id=pr_id, expected_head=expected_head,
@@ -1354,7 +1393,10 @@ class GitLabForge:
         recheck_merge_owner = self._make_merge_owner_recheck(owner, active_token)
         enc_proj = _encode_project(repo)
         proj_meta = run_stage1_read(lambda: self._client.get_json(f"projects/{enc_proj}"))
-        default_branch = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+        platform_default = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+        default_branch = run_stage1_read(
+            lambda: resolve_mainline_branch(self, repo, platform_default, allowed_base_branch)
+        )
         if not default_branch or expected_base_branch != default_branch:
             return _res("base_mismatch", f"主干目标分支 {expected_base_branch!r} != 默认分支 {default_branch!r}")
         max_critical_sec, exists = prepare_mainline_merge_server_date_window(

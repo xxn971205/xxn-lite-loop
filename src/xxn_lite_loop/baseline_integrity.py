@@ -617,6 +617,8 @@ def evaluate_issue_baseline_integrity(
             "expected_commits": tuple(exp_commits),
             "require_anchor": not pre_first_merge,
         }
+        if binding := folded.repo_track(repo):
+            inspect_kwargs.update(base_branch=binding["base_branch"], release_branch=binding["release_branch"])
         if landed_commits:
             inspect_kwargs["expected_landed_commits"] = tuple(landed_commits)
         if target_ref is not None:

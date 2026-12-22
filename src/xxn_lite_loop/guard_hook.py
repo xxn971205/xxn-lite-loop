@@ -132,6 +132,7 @@ class GuardScope:
     claim_id: str | None = None
     error: str | None = None
     main_checkout: str | None = None
+    part_repo: str | None = None
 
 
 @dataclass(frozen=True)
@@ -533,6 +534,7 @@ def _scope_from_context(
             state="claimed_worktree",
             claim_id=ctx.claim_id,
             main_checkout=ctx.main_checkout,
+            part_repo=ctx.part_repo,
         )
     if ctx.kind == "corrupt_claim_marker":
         return GuardScope(
@@ -545,7 +547,8 @@ def _scope_from_context(
             error=ctx.error,
         )
     if ctx.kind in {"legacy_role", "legacy_unit"}:
-        return GuardScope(effective_root, source, False, ctx.role, ctx.unit_id, ctx.attempt, ctx.issue_ref, "valid_role")
+        return GuardScope(effective_root, source, False, ctx.role, ctx.unit_id, ctx.attempt, ctx.issue_ref, "valid_role",
+                          part_repo=ctx.part_repo)
     return GuardScope(effective_root, source, False, None, None, state="in_loop_home_invalid_role")
 
 

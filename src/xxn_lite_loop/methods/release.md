@@ -10,4 +10,4 @@
 
 ## 默认内环实践（零配置开箱基线）
 
-- 用 `make-pr-easy-to-review` 与 `blast-radius` 整理面向默认分支的审稿指引、核心改动与真实波及面、发布步骤、观测点及可执行的回滚预案。
+- 用 `make-pr-easy-to-review` 与 `blast-radius` 整理面向各仓发布目标 `release_branch`（未配置轨道时为平台默认分支）的审稿指引、核心改动与真实波及面、发布步骤、观测点及可执行的回滚预案。

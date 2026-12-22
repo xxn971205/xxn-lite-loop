@@ -42,6 +42,7 @@ from .paths import (
     workdir_matches_attempt,
 )
 from .pr_hydration import (
+    check_test_ancestry,
     resolve_expected_base_branch,
     resolve_target_repo,
 )
@@ -703,6 +704,7 @@ def cmd_pr_create(
             )
             if not own.ok:
                 raise ValidationError(f"已存在的 open PR {cand.get('pr')!r} 归属核验失败，拒绝复用：{own.reason}")
+            check_test_ancestry(forge, folded, target_repo, base_branch, head=cand.get("head"))
             res = _format_pr_result(
                 cand,
                 status="已存在",
@@ -717,6 +719,8 @@ def cmd_pr_create(
             )
             _emit_pr_result(res, as_json=as_json)
             return 0
+
+        check_test_ancestry(forge, folded, target_repo, base_branch, branch=head_branch)
 
         # Stage B: Issue create_pr request with conflict / lost-response reread convergence (C3)
         try:

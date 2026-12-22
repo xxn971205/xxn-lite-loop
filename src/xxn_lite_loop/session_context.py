@@ -649,6 +649,8 @@ def resolve_management_caller_ctx(
 
     if ctx.kind in _WORKTREE_KINDS:
         raise error_cls(format_worktree_refusal(ctx, action_label=action_label))
+    if command == "merge" and variant == "to-test" and ctx.kind == "legacy_unit":
+        raise error_cls("单元会话禁止合入测试分支（I5）")
     if ctx.kind in {"legacy_role", "legacy_unit"} and ctx.workdir_ctx is not None:
         return ctx.workdir_ctx, ctx
     if ctx.kind == "registered_main_checkout":

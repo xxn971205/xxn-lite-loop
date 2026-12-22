@@ -647,8 +647,11 @@ class _DelayedControlPlaneForge:
     def inspect_mainline_landing(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         required_stage_commits: Any = (), latest_stage_merged_at: str | None = None,
-        expected_baseline_tip: str | None = None,
+        expected_baseline_tip: str | None = None, target_branch: str | None = None,
     ) -> dict[str, Any]:
+        expected_target = self.mainline_by_repo.get(repo, {}).get("default_branch")
+        if target_branch is not None and target_branch != expected_target:
+            raise AssertionError(f"unexpected mainline target {repo}:{target_branch}")
         del baseline_branch, anchor_sha, required_stage_commits, latest_stage_merged_at, expected_baseline_tip
         with self._lock:
             self.mainline_calls += 1

@@ -443,6 +443,12 @@ class TestCliSubcommandInventory(unittest.TestCase):
             if role != "搭档":
                 self.assertFalse(guard._evaluate_loop_cli(["init", "--env-only", "--confirm"], 0, role)[0])
 
+        for role in ALL_GUARD_ROLES:
+            args = ["merge", "--to-test", "--issue", "o/r#1"]
+            self.assertEqual(guard._evaluate_loop_cli(args, 0, role)[0], role in {"搭档", "调度"})
+            for option in ("--mainline", "--action=x", "--update-branch", "--pr=1", "--merge-method=merge"):
+                self.assertFalse(guard._evaluate_loop_cli([*args, option], 0, role)[0])
+
         # PR 3B: `loop merge --mainline` allowed for 搭档/调度, denied for 巡检/unit roles;
         # `loop merge --action` remains 调度-only; `--mainline` + `--action` mutually exclusive.
         for role in ALL_GUARD_ROLES:
@@ -567,6 +573,9 @@ class TestCliSubcommandInventory(unittest.TestCase):
         # Exact D2.3 role assertions: 调度
         self.assertEqual(resolve_main_checkout_command_role("brief"), "调度")
         self.assertEqual(resolve_main_checkout_command_role("stop"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("merge", variant="to-test"), "调度")
+        self.assertEqual(resolve_main_checkout_command_role("merge", to_test=True), "调度")
+        self.assertIsNone(resolve_main_checkout_command_role("merge", to_test=True, mainline=True))
         self.assertEqual(resolve_main_checkout_command_role("merge"), "调度")
         self.assertEqual(resolve_main_checkout_command_role("merge", action="merge:o/r#1:3.1#1"), "调度")
         self.assertEqual(resolve_main_checkout_command_role("merge", mainline=True), "搭档")
@@ -1520,6 +1529,8 @@ class TestForgeProtocolSignatureInventory(unittest.TestCase):
         proto_methods = self._protocol_methods(forge.Forge)
         self.assertGreaterEqual(len(proto_methods), 20, "Forge Protocol method inventory unexpectedly shrank")
         self.assertIn("create_pr", proto_methods)
+        self.assertIn("merge_branch_to_test", proto_methods)
+        self.assertIn("get_branch_head", proto_methods)
         self.assertIn("ensure_baseline_branch", proto_methods)
         self.assertIn("inspect_mainline_landing", proto_methods)
         self.assertIn("inspect_unmerged_default_branch_ancestor", proto_methods)

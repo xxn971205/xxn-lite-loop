@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -334,6 +335,25 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
             os.chdir(prev_cwd)
         payload = json.loads(out_buf.getvalue()) if out_buf.getvalue().strip() else {}
         return rc, payload, err_buf.getvalue()
+
+    def test_track_merge_blocks_test_only_ancestor(self) -> None:
+        binding = {"track": "dev", "base_branch": "dev", "release_branch": "release", "test_branch": "qa"}
+        ref, base, _, key = _seed_merge_ready_issue(
+            self.forge, self.home, plan_fields={"repo_tracks": {"o/r": binding}})
+        head, test, root = (ch * 40 for ch in "abc")
+        project = self.forge.data["repos"]["o/r"]
+        project.update(branch_heads={base: root, "qa": test, "dev": root, "release": root},
+                       ancestry={head: [test], test: [root]})
+        self.forge.save()
+        err = io.StringIO()
+        with contextlib.chdir(self.sched_dir), redirect_stderr(err), mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            rc = loop_mod.main(["--store", str(self.store_path), "--config", str(self.config_path),
+                                "merge", "--action", key])
+        self.assertEqual(rc, 1, err.getvalue())
+        self.assertIn("qa", err.getvalue())
+        self.forge.reload()
+        self.assertFalse(self.forge.is_pr_merged(ref, "3.1#1"))
+        self.assertEqual(self.forge.data["repos"]["o/r"]["branch_heads"][base], root)
 
     def test_legacy_receipt_without_delivery_binding_requires_new_attempt(self) -> None:
         issue_ref, _, _, action_key = _seed_merge_ready_issue(self.forge, self.home, bound_delivery=False)

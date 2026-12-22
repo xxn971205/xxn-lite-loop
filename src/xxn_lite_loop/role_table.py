@@ -19,6 +19,7 @@ MAIN_CHECKOUT_COMMAND_ROLE_TABLE: dict[tuple[str, str | None], ManagementRole] =
     ("stop", None): "调度",
     ("merge", None): "调度",
     ("merge", "action"): "调度",
+    ("merge", "to-test"): "调度",
     ("close", "action"): "调度",
     ("record", "action"): "调度",
     ("record", "ask"): "调度",
@@ -81,6 +82,7 @@ def resolve_main_checkout_command_role(
     variant: str | None = None,
     action: str | None = None,
     mainline: bool = False,
+    to_test: bool = False,
     update_branch: bool = False,
     kind: str | None = None,
     result: str | None = None,
@@ -103,6 +105,11 @@ def resolve_main_checkout_command_role(
     if claim is not None and str(claim).strip():
         # `--claim` is unit-claim authorization, never main-checkout management role inference.
         return None
+
+    if cmd == "merge" and (to_test or variant == "to-test"):
+        if mainline or action or update_branch or variant not in (None, "to-test"):
+            return None
+        return MAIN_CHECKOUT_COMMAND_ROLE_TABLE.get(("merge", "to-test"))
 
     if variant is not None:
         return MAIN_CHECKOUT_COMMAND_ROLE_TABLE.get((cmd, variant))

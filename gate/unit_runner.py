@@ -43,6 +43,7 @@ SERIAL_MODULES: tuple[str, ...] = ("test_control_plane_read_perf_and_retry", "te
 
 # Measured local seconds. Unregistered files still run with the median weight.
 MODULE_WEIGHT_SECONDS: dict[str, float] = {
+    "test_mainline_behind_conflict_loop": 35.295,
     "test_hooks_e2e": 33.537,
     "test_hooks_protocol_e2e": 24.105,
     "test_cli_worker": 20.756,
@@ -113,7 +114,6 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_brief_replay_full_body": 0.281,
     "test_issue_and_pr_ownership": 0.278,
     "test_baseline_branch_creation": 0.261,
-    "test_mainline_behind_conflict_loop": 0.248,
     "test_patrol_perf_and_d2": 0.247,
     "test_forge_gitlab": 0.236,
     "test_portable_protocol": 0.233,

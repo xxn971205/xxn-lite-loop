@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Literal, Protocol, Sequence, runtime_checkable
@@ -56,6 +56,16 @@ def find_pr_auto_close_match(text: str) -> str | None:
         return None
     m = PR_AUTO_CLOSE_RE.search(text)
     return m.group(0) if m else None
+
+
+def resolve_mainline_branch(forge: Forge, repo: str, default: str, allowed: str | None) -> str:
+    if allowed is None:
+        return default
+    if not is_valid_git_branch_name(allowed) or allowed.startswith(("loop/", "loopwork/")):
+        raise ValueError(f"非法发布分支 {allowed!r}")
+    if forge.get_branch_head(repo, allowed) is None:
+        raise ForgeNotFoundError(f"仓库 {repo} 发布分支 {allowed!r} 不存在")
+    return allowed
 
 
 def validate_baseline_branch(branch: str) -> None:
@@ -315,6 +325,15 @@ class ForgeConflictError(ForgeError):
         super().__init__(message, code="conflict", retryable=False, cause=cause)
 
 
+TestMerge = AbstractContextManager[Callable[[], str | None]]
+
+
+def validate_test_merge(source: str, target: str, sha: str) -> None:
+    validate_baseline_branch(source)
+    if not is_full_commit_sha(sha) or not is_valid_git_branch_name(target) or target.lower().startswith(("loop/", "loopwork/")):
+        raise ValueError("测试合入必须指定精确基线提交及合法测试分支")
+
+
 MergeStatus = Literal[
     "merged",
     "head_mismatch",
@@ -433,8 +452,17 @@ class Forge(Protocol):
         state: Literal["open", "closed", "merged", "all"] = "all",
     ) -> list[dict[str, Any]]: ...
 
-    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
-        """Create a missing Loop branch from the default HEAD. Report whether a write landed."""
+    def merge_branch_to_test(
+        self, repo: str, *, source_branch: str, test_branch: str, expected_source_sha: str,
+    ) -> TestMerge:
+        """Prepare without pushing. The yielded operation pushes once or returns None if already included."""
+        ...
+
+    def get_branch_head(self, repo: str, branch: str) -> str | None:
+        ...
+
+    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+        """Create a missing Loop branch from the selected or default branch tip. Report whether a write landed."""
         ...
 
     def create_pr(
@@ -477,6 +505,7 @@ class Forge(Protocol):
         base_branch: str,
         title: str,
         body: str = "",
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]: ...
 
     def update_mainline_pr_branch(
@@ -486,6 +515,7 @@ class Forge(Protocol):
         *,
         expected_head: str,
         expected_base_branch: str,
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]: ...
 
     def merge_mainline_pr(
@@ -500,10 +530,12 @@ class Forge(Protocol):
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
         confirm_cid: int | None = None,
+        allowed_base_branch: str | None = None,
     ) -> MergeResult: ...
 
     def inspect_unmerged_default_branch_ancestor(
         self, repo: str, *, head_sha: str, base_branch: str,
+        upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
     ) -> dict[str, Any]: ...
 
     def merge_pr(
@@ -562,6 +594,7 @@ class Forge(Protocol):
         expected_landed_commits: Sequence[str] = (),
         require_anchor: bool = True,
         target_ref: str | None = None,
+        base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
         """Read-only baseline integrity check from immutable `anchor_sha...(target_ref or baseline_branch)`."""
         ...
@@ -575,8 +608,9 @@ class Forge(Protocol):
         required_stage_commits: Sequence[str] = (),
         latest_stage_merged_at: str | None = None,
         expected_baseline_tip: str | None = None,
+        target_branch: str | None = None,
     ) -> dict[str, Any]:
-        """Read-only verification that `baseline_branch` landed on `repo`'s default branch."""
+        """Read-only verification that `baseline_branch` landed on the selected release branch."""
         ...
 
 

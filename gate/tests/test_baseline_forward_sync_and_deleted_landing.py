@@ -442,6 +442,220 @@ class _MockGitRepo:
 
 
 class TestTE1AndTE2ForwardSyncPositive(unittest.TestCase):
+    def _track_graph(self, repo, baseline, adapter):
+        remote = _MockGitRepo(repo)
+        root = remote.add_commit(_sha("root"), [], {})
+        stage = remote.add_commit(_sha("stage"), [root], {"stage": "s"})
+        upstream = remote.add_commit(_sha("up"), [root], {"up": "u"})
+        sync = remote.add_commit(_sha("sync"), [stage, upstream], {"stage": "s", "up": "u"})
+        if adapter is GitHubForge:
+            remote.link_github_pr(stage, number=10, base_branch=baseline)
+            runner = remote.github_runner()
+        else:
+            remote.link_gitlab_mr(stage, iid=10, target_branch=baseline)
+            runner = remote.gitlab_runner()
+        remote.set_branch("main", root)
+        remote.set_branch("dev/v1", upstream)
+        remote.set_branch(baseline, stage)
+        remote.set_branch("qa", upstream)
+        return remote, runner, root, stage, upstream, sync
+
+    def test_track_sync_unavailable_or_truncated_base(self) -> None:
+        for repo, baseline, adapter in ((GH_REPO, BASELINE_GH, GitHubForge), (GL_REPO, BASELINE_GL, GitLabForge)):
+            remote, runner, root, stage, upstream, sync = self._track_graph(repo, baseline, adapter)
+            remote.set_branch(baseline, sync)
+            for broken_sha in (upstream, sync):
+                for fault in ("unavailable", "truncated"):
+                    with self.subTest(repo=repo, broken_sha=broken_sha, fault=fault):
+                        def broken(cmd, **kwargs):
+                            endpoint = cmd[-1]
+                            if "dev%2Fv1" in endpoint and endpoint.endswith(broken_sha):
+                                if fault == "unavailable":
+                                    return _http_resp(cmd, 503, {"message": "unavailable"})
+                                return _http_resp(cmd, 200, {"commits": [], "total_commits": 300, "overflow": True})
+                            return runner(cmd, **kwargs)
+
+                        forge = adapter(owner=OWNER, pinned_token="tok", runner=broken, retry_sleep=lambda _: None)
+                        def inspect():
+                            return forge.inspect_baseline_integrity(
+                                repo, baseline, anchor_sha=root, expected_landed_commits=(stage,),
+                                base_branch="dev/v1", release_branch="prod/v1")
+
+                        remote.set_branch("prod/v1", root)
+                        result = inspect()
+                        if fault == "unavailable":
+                            self.assertEqual(result["status"], "unavailable", result)
+                            self.assertIn("dev/v1", result["error"])
+                            self.assertEqual(result["unlinked_commits"], [])
+                        else:
+                            self.assertTrue(result["truncated"], result)
+                        remote.set_branch("prod/v1", upstream)
+                        self.assertEqual(inspect()["status"], "ok")
+
+    def test_track_gitlab_missing_release_with_merge_base_400(self) -> None:
+        remote, runner, _, stage, upstream, sync = self._track_graph(GL_REPO, BASELINE_GL, GitLabForge)
+        clean = remote.add_commit(_sha("clean"), [stage], {"stage": "s", "fix": "f"})
+        test = remote.add_commit(_sha("test"), [upstream], {"up": "u", "test": "x"})
+        remote.set_branch("qa", test)
+        sources = ("prod/v1", "dev/v1")
+
+        def gitlab(cmd, **kwargs):
+            if "merge_base?refs[]=prod%2Fv1" in cmd[-1]:
+                return _http_resp(cmd, 400, {"message": "Could not find ref"})
+            if "compare?from=prod%2Fv1" in cmd[-1]:
+                return _http_resp(cmd, 200, {"commit": None, "commits": []})
+            return runner(cmd, **kwargs)
+
+        forge = GitLabForge(owner=OWNER, pinned_token="tok", runner=gitlab, retry_sleep=lambda _: None)
+        probe = forge.inspect_unmerged_default_branch_ancestor
+        for head, status, ancestor in ((clean, "absent", ""), (sync, "confirmed", upstream)):
+            with self.subTest(repair=head):
+                result = probe(GL_REPO, head_sha=head, base_branch=BASELINE_GL, upstream_branches=sources)
+                self.assertEqual((result["status"], result["ancestor_sha"]), (status, ancestor))
+        with self.subTest(delivery=test):
+            result = probe(GL_REPO, head_sha=test, base_branch=BASELINE_GL,
+                           upstream_branches=("qa",), accepted_branches=sources)
+            self.assertEqual((result["status"], result["ancestor_sha"]), ("confirmed", test))
+
+        remote.set_branch("prod/v1", upstream)
+        result = probe(GL_REPO, head_sha=clean, base_branch=BASELINE_GL, upstream_branches=sources)
+        self.assertEqual(result["status"], "inconclusive")
+
+    def test_track_gitlab_missing_branches_cannot_prove_ancestry_or_landing(self) -> None:
+        remote, runner, root, stage, upstream, sync = self._track_graph(GL_REPO, BASELINE_GL, GitLabForge)
+        test = remote.add_commit(_sha("test"), [upstream], {"up": "u", "test": "x"})
+        remote.set_branch("qa", test)
+        remote.delete_branch("dev/v1")
+        sources = ("prod/v1", "dev/v1")
+
+        fault = None
+
+        def empty_compare(cmd, **kwargs):
+            if fault and fault in cmd[-1]:
+                return _http_resp(cmd, 503, {"message": "unavailable"})
+            if any(f"compare?from={quote(branch, safe='')}&" in cmd[-1] for branch in sources):
+                return _http_resp(cmd, 200, {"commit": None, "commits": []})
+            return runner(cmd, **kwargs)
+
+        forge = GitLabForge(owner=OWNER, pinned_token="tok", runner=empty_compare, retry_sleep=lambda _: None)
+
+        def delivery(head, branches):
+            return forge.inspect_unmerged_default_branch_ancestor(
+                GL_REPO, head_sha=head, base_branch=BASELINE_GL, upstream_branches=("qa",),
+                accepted_branches=branches)["status"]
+
+        def landing():
+            return forge.inspect_mainline_landing(GL_REPO, BASELINE_GL, anchor_sha=root,
+                                                  required_stage_commits=(stage,), target_branch="prod/v1")
+
+        for branches in (("dev/v1",), sources):
+            with self.subTest(missing=branches):
+                self.assertEqual(delivery(test, branches), "inconclusive")
+        with self.subTest(release="missing"):
+            result = landing()
+            self.assertFalse(result["verified"], result)
+            self.assertEqual(result["baseline_tip"], stage)
+
+        remote.set_branch("prod/v1", upstream)
+        with self.subTest(release="independent"):
+            self.assertEqual(delivery(sync, sources), "absent")
+            self.assertEqual(delivery(test, sources), "inconclusive")
+        with self.subTest(release="before landing"):
+            self.assertFalse(landing()["verified"])
+        remote.set_branch("prod/v1", sync)
+        self.assertTrue(landing()["verified"])
+        for fault in ("branches/prod%2Fv1", f"compare?from={sync}&"):
+            with self.subTest(fault=fault):
+                self.assertEqual(delivery(sync, sources), "inconclusive")
+                self.assertFalse(landing()["verified"])
+
+    def test_track_missing_release_and_uncertain_comparisons(self) -> None:
+        sources = ("prod/v1", "dev/v1")
+        for repo, baseline, adapter in ((GH_REPO, BASELINE_GH, GitHubForge), (GL_REPO, BASELINE_GL, GitLabForge)):
+            remote, runner, root, stage, upstream, sync = self._track_graph(repo, baseline, adapter)
+            clean = remote.add_commit(_sha("clean"), [stage], {"stage": "s", "fix": "f"})
+            test = remote.add_commit(_sha("test"), [upstream], {"up": "u", "test": "x"})
+
+            def check(forge):
+                probe = forge.inspect_unmerged_default_branch_ancestor
+                def repair(head):
+                    return probe(repo, head_sha=head, base_branch=baseline, upstream_branches=sources)
+                def delivery(head):
+                    return probe(repo, head_sha=head, base_branch=baseline,
+                                 upstream_branches=("qa",), accepted_branches=sources)
+                self.assertEqual(repair(clean)["status"], "absent")
+                self.assertEqual(repair(sync)["ancestor_sha"], upstream)
+                self.assertEqual(delivery(sync)["status"], "absent")
+                self.assertEqual(delivery(test)["ancestor_sha"], test)
+
+            remote.set_branch("qa", test)
+            with self.subTest(repo=repo, release="missing"):
+                check(adapter(owner=OWNER, pinned_token="tok", runner=runner, retry_sleep=lambda _: None))
+            with self.subTest(repo=repo, release="fake"), tempfile.TemporaryDirectory() as td:
+                fake = FakeForge(Path(td) / "fake.json")
+                fake._ensure_repo(repo).update(branch_heads=dict(remote.branches),
+                                               ancestry={sha: c["parents"] for sha, c in remote.commits.items()})
+                check(fake)
+
+            remote.set_branch("prod/v1", root)
+
+            def ambiguous(cmd, **kwargs):
+                if "prod%2Fv1" in cmd[-1] and "/branches/" not in cmd[-1]:
+                    return _http_resp(cmd, 404, {"message": "no merge base"})
+                return runner(cmd, **kwargs)
+
+            with self.subTest(repo=repo, release="present but comparison missing"):
+                probe = adapter(owner=OWNER, pinned_token="tok", runner=ambiguous,
+                                retry_sleep=lambda _: None).inspect_unmerged_default_branch_ancestor
+                self.assertEqual(probe(repo, head_sha=clean, base_branch=baseline,
+                                       upstream_branches=sources)["status"], "inconclusive")
+
+            def broken(cmd, **kwargs):
+                if "prod%2Fv1" in cmd[-1]:
+                    return _http_resp(cmd, 503, {"message": "unavailable"})
+                return runner(cmd, **kwargs)
+
+            with self.subTest(repo=repo, release="unavailable"):
+                probe = adapter(owner=OWNER, pinned_token="tok", runner=broken,
+                                retry_sleep=lambda _: None).inspect_unmerged_default_branch_ancestor
+                self.assertEqual(probe(repo, head_sha=clean, base_branch=baseline,
+                                       upstream_branches=sources)["status"], "inconclusive")
+                for head, expected in ((sync, "absent"), (test, "inconclusive")):
+                    result = probe(repo, head_sha=head, base_branch=baseline,
+                                   upstream_branches=("qa",), accepted_branches=sources)
+                    self.assertEqual(result["status"], expected, result)
+
+    def test_track_dual_upstream_and_test_ancestry(self) -> None:
+        for repo, baseline, adapter in ((GH_REPO, BASELINE_GH, GitHubForge), (GL_REPO, BASELINE_GL, GitLabForge)):
+            for source in ("dev/v1", "prod/v1"):
+                with self.subTest(repo=repo, source=source):
+                    remote, runner, root, stage, upstream, sync = self._track_graph(repo, baseline, adapter)
+                    forge = adapter(owner=OWNER, pinned_token="tok", runner=runner, retry_sleep=lambda _: None)
+                    sources = ("prod/v1", "dev/v1")
+                    for branch in sources:
+                        remote.set_branch(branch, root)
+                    proof = forge.inspect_unmerged_default_branch_ancestor(
+                        repo, head_sha=sync, base_branch=baseline, upstream_branches=("qa",), accepted_branches=sources)
+                    self.assertEqual(proof["ancestor_sha"], upstream, proof)
+                    remote.set_branch(source, upstream)
+                    dual = forge.inspect_unmerged_default_branch_ancestor(
+                        repo, head_sha=sync, base_branch=baseline, upstream_branches=sources)
+                    self.assertEqual(dual["ancestor_sha"], upstream, dual)
+                    proof = forge.inspect_unmerged_default_branch_ancestor(
+                        repo, head_sha=sync, base_branch=baseline, upstream_branches=("qa",), accepted_branches=sources)
+                    self.assertEqual(proof["status"], "absent", proof)
+                    remote.set_branch(baseline, sync)
+                    result = forge.inspect_baseline_integrity(
+                        repo, baseline, anchor_sha=root, expected_landed_commits=(stage,),
+                        base_branch="dev/v1", release_branch="prod/v1")
+                    self.assertEqual(result["unlinked_commits"], [], result)
+                    self.assertEqual(result["sync_merges"][sync]["second_parent"], upstream)
+                    self.assertEqual(result["default_branch"], "prod/v1")
+                    remote.set_branch("prod/v1", sync)
+                    landing = forge.inspect_mainline_landing(repo, baseline, anchor_sha=root, target_branch="prod/v1",
+                                                             required_stage_commits=(stage,), expected_baseline_tip=sync)
+                    self.assertTrue(landing["verified"], landing)
+
     def test_te1_github_forward_sync_pr197_topology_consecutive_syncs_and_reconcile(self) -> None:
         mock_repo = _MockGitRepo(GH_REPO)
         a = mock_repo.add_commit(_sha("A"), [], {"base.txt": "v0\n"})

@@ -14,7 +14,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -86,26 +86,50 @@ class _NoAttrForgeWrapper:
     def terminate_session(self, fq_brief_key: str) -> bool:
         return self._inner.terminate_session(fq_brief_key)
 
+    def merge_branch_to_test(self, repo, *, source_branch, test_branch, expected_source_sha):
+        return self._inner.merge_branch_to_test(
+            repo, source_branch=source_branch, test_branch=test_branch, expected_source_sha=expected_source_sha
+        )
+
+    def get_branch_head(self, repo: str, branch: str) -> str | None:
+        return self._inner.get_branch_head(repo, branch)
+
+    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+        return self._inner.ensure_baseline_branch(repo, branch, base_branch=base_branch)
+
+    def inspect_unmerged_default_branch_ancestor(
+        self, repo: str, *, head_sha: str, base_branch: str,
+        upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._inner.inspect_unmerged_default_branch_ancestor(
+            repo, head_sha=head_sha, base_branch=base_branch,
+            upstream_branches=upstream_branches, accepted_branches=accepted_branches,
+        )
+
     def inspect_baseline_integrity(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         expected_commits: Any = (), expected_landed_commits: Any = (),
         require_anchor: bool = True, target_ref: str | None = None,
+        base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.inspect_baseline_integrity(
             repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits,
             expected_landed_commits=expected_landed_commits, require_anchor=require_anchor, target_ref=target_ref,
+            base_branch=base_branch, release_branch=release_branch,
         )
 
     def inspect_mainline_landing(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         required_stage_commits: Any = (), latest_stage_merged_at: str | None = None,
         expected_baseline_tip: str | None = None,
+        target_branch: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.inspect_mainline_landing(
             repo, baseline_branch, anchor_sha=anchor_sha,
             required_stage_commits=required_stage_commits,
             latest_stage_merged_at=latest_stage_merged_at,
             expected_baseline_tip=expected_baseline_tip,
+            target_branch=target_branch,
         )
 
     def check_pr_required_ci(
@@ -118,27 +142,33 @@ class _NoAttrForgeWrapper:
 
     def create_mainline_pr(
         self, repo: str, *, head_branch: str, base_branch: str, title: str, body: str = "",
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.create_mainline_pr(
             repo, head_branch=head_branch, base_branch=base_branch, title=title, body=body,
+            allowed_base_branch=allowed_base_branch,
         )
 
     def update_mainline_pr_branch(
         self, repo: str, pr_id: str, *, expected_head: str, expected_base_branch: str,
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.update_mainline_pr_branch(
             repo, pr_id, expected_head=expected_head, expected_base_branch=expected_base_branch,
+            allowed_base_branch=allowed_base_branch,
         )
 
     def merge_mainline_pr(
         self, issue_ref: str, *, repo: str, pr_id: str, expected_head: str, expected_base_branch: str,
         allow_auto_merge: bool = False, allow_merge_queue: bool = False,
         merge_method: str | None = None, confirm_cid: int | None = None,
+        allowed_base_branch: str | None = None,
     ) -> Any:
         return self._inner.merge_mainline_pr(
             issue_ref, repo=repo, pr_id=pr_id, expected_head=expected_head,
             expected_base_branch=expected_base_branch, allow_auto_merge=allow_auto_merge,
             allow_merge_queue=allow_merge_queue, merge_method=merge_method, confirm_cid=confirm_cid,
+            allowed_base_branch=allowed_base_branch,
         )
 
 
@@ -324,6 +354,188 @@ class TestPR2CCommitStagesLocksAndStopLoss(unittest.TestCase):
         )
         self.assertEqual(rc, 0, f"cmd_new failed: {err}")
         return json.loads(out)["issue"]
+
+    def _track_plan(self, ref, bindings=None, *, version=1, stage_repo=None, error=None):
+        stage = {"id": "3.1", "name": "实现", "task": "交付功能", "done_when": ["验证通过"]}
+        if stage_repo:
+            stage["repo"] = stage_repo
+        plan = {"version": version, "gates": {}, "stages": [stage]}
+        if bindings is not None:
+            plan["repo_tracks"] = bindings
+        path = self.root / "plan.json"
+        path.write_text(json.dumps(plan), encoding="utf-8")
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        before = self.store_path.read_bytes(), self.wl_path.read_bytes()
+        rc, out, err = self._run_cli(
+            ["record", "plan", "--issue", ref, "--file", str(path), "--json"], cwd=self.home / "roles" / "搭档"
+        )
+        if error:
+            self.assertEqual(rc, 1, err)
+            self.assertIn(error, err)
+            self.assertEqual(before, (self.store_path.read_bytes(), self.wl_path.read_bytes()))
+            return
+        self.assertEqual(rc, 0, err)
+        self.forge.refresh()
+        folded = fold_issue(self.forge.get_issue(ref), "alice")
+        self.assertEqual(folded.plan["version"], version)
+        self.assertEqual(json.loads(out).get("repo_tracks"), folded.plan.get("repo_tracks"))
+        return folded.plan.get("repo_tracks")
+
+    def test_te3_single_defaults_and_disabled_test(self):
+        ref = self._create_issue()
+        self.config["repos_config"] = {"o/r": {"tracks": {"stable": {
+            "base": "src/v1", "test": "qa/*", "default_test": "qa/v1",
+        }}}}
+        self.assertEqual(self._track_plan(ref), {"o/r": {
+            "track": "stable", "base_branch": "src/v1", "test_branch": "qa/v1", "release_branch": "src/v1",
+        }})
+        self.assertIsNone(self._track_plan(ref, {"o/r": {"test_branch": None}}, version=2)["o/r"]["test_branch"])
+
+    def test_te3_mixed_repos_and_cross_track_rejection(self):
+        self.config["repos"] = ["o/r", "o/b", "o/plain"]
+        self.config["repos_config"] = {
+            "o/r": {"tracks": {"a": {"base": "src/*", "test": ["qa/*", "src/*", "out/*"],
+                                      "release": "out/*", "default_release": "out/v1"},
+                               "b": {"base": "alt", "test": "other", "release": "other-out"}}},
+            "o/b": {"tracks": {"dev": {"base": "work"}}},
+        }
+        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
+        intake = self.root / "multi.md"
+        intake.write_text("---\nsource: 用户\nrepos: [o/r, o/plain]\n---\n多仓需求\n", encoding="utf-8")
+        rc, out, err = self._run_cli(
+            ["new", "--repo", "o/r", "--title", "multi", "--file", str(intake)], cwd=self.home / "roles" / "搭档"
+        )
+        self.assertEqual(rc, 0, err)
+        ref = json.loads(out)["issue"]
+        good = {"track": "a", "base_branch": "src/v1", "test_branch": "qa/v1"}
+        for bad in [
+            {}, {"o/r": good, "o/typo": {}}, {"o/r": good, "o/plain": {"track": "a"}}, {"o/r": {"track": "a"}},
+            {"o/r": {"track": "missing"}}, {"o/r": {**good, "typo": True}},
+            *({"o/r": {**good, key: value}} for key, value in [
+                ("base_branch", "alt"), ("test_branch", "other"), ("release_branch", "other-out"),
+                ("test_branch", "src/v1"), ("test_branch", "out/v1"), ("test_branch", []),
+                ("base_branch", "src/*"), ("release_branch", None),
+            ]),
+        ]:
+            with self.subTest(bad=bad):
+                self._track_plan(ref, bad, stage_repo="o/b", error="repo_tracks")
+        self.assertEqual(self._track_plan(ref, {"o/r": good}, stage_repo="o/b"), {
+            "o/r": {**good, "release_branch": "out/v1"},
+            "o/b": {"track": "dev", "base_branch": "work", "test_branch": None, "release_branch": "work"},
+        })
+
+    def test_te3_anchor_locks_only_start_even_on_config_drift(self):
+        from xxn_lite_loop.baseline_integrity import BaselineAnchorStore
+        from xxn_lite_loop.engine import default_baseline_branch
+
+        ref = self._create_issue()
+        spec = {"base": "src/*", "default_base": "src/v1", "test": "qa/*"}
+        self.config["repos_config"] = {"o/r": {"tracks": {"a": spec}}}
+        self._track_plan(ref)
+        branch = default_baseline_branch(self.forge.get_issue(ref))
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            BaselineAnchorStore().record_anchor_immutable(ref, "o/r", branch, "1" * 40)
+        self._track_plan(ref, {"o/r": {"base_branch": "src/v2"}}, version=2, error="已切基线")
+        spec["default_base"] = "src/v2"
+        self._track_plan(ref, version=2, error="已切基线")
+        revised = {"base_branch": "src/v1", "test_branch": "qa/v2", "release_branch": "src/v3"}
+        self.assertEqual(self._track_plan(ref, {"o/r": revised}, version=2)["o/r"], {"track": "a", **revised})
+        self.config.pop("repos_config")
+        self._track_plan(ref, version=3, error="已切基线")
+
+    def test_te3_remote_baseline_and_read_failure(self):
+        from xxn_lite_loop.forge import ForgeNotFoundError
+
+        ref = self._create_issue()
+        self.config["repos_config"] = {"o/r": {"tracks": {"a": {"base": "src/*", "default_base": "src/a"}}}}
+        self._track_plan(ref)
+        changed = {"o/r": {"base_branch": "src/b"}}
+        for platform, endpoint, key in (
+            ("github", "repos/o/r/branches/loop%2F", "sha"),
+            ("gitlab", "projects/o%2Fr/repository/branches/loop%2F", "id"),
+        ):
+            with self.subTest(platform=platform), mock.patch.object(FakeForge, "_client", create=True) as client:
+                client.platform = platform
+                client.get_json.return_value = {"commit": {key: "a" * 40}}
+                self._track_plan(ref, changed, version=2, error="已切基线")
+                self.assertTrue(client.get_json.call_args.args[0].startswith(endpoint))
+                client.get_json.side_effect = ForgeNetworkError("offline")
+                self._track_plan(ref, changed, version=2, error="无法核验")
+        with mock.patch.object(FakeForge, "_client", create=True) as client:
+            client.platform = "github"
+            client.get_json.side_effect = [ForgeNotFoundError("no branch"), {"default_branch": "trunk"}]
+            self.assertEqual(self._track_plan(ref, changed, version=2)["o/r"]["base_branch"], "src/b")
+
+    def _seed_delivery_brief(self, ref, repos):
+        from xxn_lite_loop.forge import now_iso
+        from xxn_lite_loop.schema import render_record_comment
+
+        brief = {
+            "v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+            "refs": [], "title": "交付", "session": "阶段", "repos": repos, "done_when": ["验证通过"], "at": now_iso(),
+        }
+        comment = self.forge.add_comment(ref, render_record_comment("Demo", brief, "交付"), author="alice")
+        self.wl.append(ref, comment, brief)
+
+    def test_te3_issued_brief_locks_start_without_anchor(self):
+        ref = self._create_issue()
+        self.config["repos_config"] = {"o/r": {"tracks": {"a": {"base": "src/*", "default_base": "src/a"}}}}
+        self._track_plan(ref)
+        self._seed_delivery_brief(ref, ["o/r"])
+        self._track_plan(ref, {"o/r": {"base_branch": "src/b"}}, version=2, error="已切基线或发出")
+
+    def test_te3_repo_case_aliases_share_one_binding_and_lock(self):
+        from xxn_lite_loop.baseline_integrity import BaselineAnchorStore
+        from xxn_lite_loop.engine import default_baseline_branch
+
+        ref = self._create_issue()
+        self.config["repos_config"] = {"O/R": {"tracks": {"dev": {"base": "src/*", "default_base": "src/a"}}}}
+        for bindings in ({"o/r": {}, "O/R": {}}, {"o/r ": {}}):
+            with self.subTest(bindings=bindings):
+                self._track_plan(ref, bindings, stage_repo="O/R", error="repo_tracks")
+        tracks = self._track_plan(ref, {"O/R": {"base_branch": "src/b"}}, stage_repo="O/R")
+        self.assertEqual(list(tracks), ["o/r"])
+        self.assertEqual(tracks["o/r"]["base_branch"], "src/b")
+        branch = default_baseline_branch(self.forge.get_issue(ref))
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.home)}):
+            BaselineAnchorStore().record_anchor_immutable(ref, "O/R", branch, "1" * 40)
+        self._track_plan(ref, {"o/r": {"base_branch": "src/c"}}, version=2, error="已切基线")
+
+    def test_te3_reassigned_stage_keeps_history_when_repo_returns(self):
+        from xxn_lite_loop.forge import ForgeNotFoundError
+
+        ref = self._create_issue()
+        self.config["repos_config"] = {
+            "o/b": {"tracks": {"dev": {"base": "src/*", "default_base": "src/a"}}},
+            "o/c": {"tracks": {"dev": {"base": "work"}}},
+        }
+        original = self._track_plan(ref, stage_repo="o/b")
+        self._seed_delivery_brief(ref, ["o/r", "o/b"])
+        self._track_plan(ref, original, version=2, stage_repo="o/c", error="非参与仓")
+        with mock.patch.object(FakeForge, "_client", create=True) as client:
+            client.platform = "github"
+            client.get_json.return_value = {"commit": {"sha": "a" * 40}}
+            self._track_plan(ref, version=2, stage_repo="o/c", error="已切基线")
+            client.get_json.side_effect = [ForgeNotFoundError("no branch"), {"default_branch": "trunk"}]
+            self.assertEqual(list(self._track_plan(ref, version=2, stage_repo="o/c")), ["o/c"])
+        self._track_plan(ref, {"O/B": {"base_branch": "src/b"}}, version=3, stage_repo="O/B", error="已切基线")
+        self.assertEqual(self._track_plan(ref, version=3, stage_repo="o/b"), original)
+
+    def test_te3_unregistered_repo_does_not_use_default_adapter(self):
+        from xxn_lite_loop.forge import ForgeNotFoundError
+        from xxn_lite_loop.forge_factory import MultiRepoForge
+        from xxn_lite_loop.schema import ValidationError
+
+        default = mock.Mock()
+        default._client.platform = "github"
+        default._client.get_json.side_effect = [ForgeNotFoundError("no branch"), {"default_branch": "trunk"}]
+        router = MultiRepoForge(main_repo="o/r", default_adapter=default,
+                                repo_adapters={"o/r": default}, repo_targets={})
+        with self.assertRaises(ValidationError):
+            write_ops_mod._remote_baseline_exists(router, "o/b", "loop/demo")
+        default._client.get_json.assert_not_called()
+        self.assertFalse(write_ops_mod._remote_baseline_exists(router, "O/R", "loop/demo"))
+        self.assertEqual(default._client.get_json.call_args_list[0].args[0], "repos/o/r/branches/loop%2Fdemo")
 
     def test_three_stage_exit_codes_stage_a_guard_stage_b_retryable_stage_b_rc4_and_stage_c_nonfatal(self) -> None:
         issue_ref = self._create_issue("StageTest")

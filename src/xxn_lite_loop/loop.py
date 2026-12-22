@@ -314,20 +314,23 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
         sub,
         "merge",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        description="受控原子合并：阶段 PR 合进需求基线（--action，仅调度）或受控合进主干默认分支（--mainline，搭档/调度，与 --action 互斥）",
+        description="受控原子合并：阶段 PR 合进需求基线（--action，仅调度）、合入测试分支（--to-test）或发布分支（--mainline）",
         epilog=(
-            "两种模式示例：\n"
+            "三种互斥模式示例：\n"
             "  1) 阶段 PR 合进 loop/* 基线（仅调度，动作 key 来自 loop next --json）：\n"
             "     loop merge --action merge:<仓#号>:<单元>#<尝试> [--merge-method merge|squash|rebase] --json\n"
-            "  2) 受控合进主干默认分支（须先落账含 delegate_merge: true 与完整 targets 快照的主干 confirm）：\n"
-            "     loop merge --mainline --issue <仓#号> [--repo <owner/repo>] [--pr <PR号或URL>] [--merge-method merge|squash|rebase] --json"
+            "  2) 受控合进发布分支（须先落账含 delegate_merge: true 与完整 targets 快照的主干 confirm）：\n"
+            "     loop merge --mainline --issue <仓#号> [--repo <owner/repo>] [--pr <PR号或URL>] [--merge-method merge|squash|rebase] --json\n"
+            "  3) 需求基线单向合入路线绑定的测试分支（调度/搭档）：\n"
+            "     loop merge --to-test --issue <仓#号> [--repo <owner/repo>] --json"
         ),
     )
+    p_mg.add_argument("--to-test", action="store_true", help="预合入全部选中仓，再逐仓快进推送测试分支")
     p_mg.add_argument("--action", help="阶段合基线动作 key（来自 loop next --json，仅调度，与 --mainline 互斥）")
     p_mg.add_argument("--mainline", action="store_true", help="执行受控主干合并（搭档/调度，须配合 --issue 且需有效 delegate_merge=true 主干确认）")
     p_mg.add_argument("--update-branch", dest="update_branch", action="store_true", help="主干 PR 仅落后（behind）无冲突时执行受控双亲正向同步，触发 CI 重跑并返回 rc=3（须与 --mainline 同用，与 --action 互斥）")
-    p_mg.add_argument("--issue", help="全限定需求号（--mainline 模式必填）")
-    p_mg.add_argument("--repo", help="目标仓库 slug（多仓或显式指定主干合并目标仓）")
+    p_mg.add_argument("--issue", help="全限定需求号（--mainline 或 --to-test 必填）")
+    p_mg.add_argument("--repo", help="目标仓库 slug（--to-test 省略时按路线批量合入）")
     p_mg.add_argument("--pr", help="已有主干 PR 编号或 URL（按需精确复用或恢复待决合并）")
     p_mg.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None, help="合并方式（默认遵循仓库配置）")
     p_mg.add_argument("--json", action="store_true")

@@ -11,6 +11,8 @@ from urllib.parse import quote
 
 from .http_etag_cache import current_etag_cache_scope
 from .forge import (
+    TestMerge,
+    is_valid_git_branch_name, resolve_mainline_branch,
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError,
     ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, MergeResult, MergeStatus, extract_pr_repo, find_pr_auto_close_match,
@@ -950,7 +952,23 @@ class GitHubForge:
             repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state, hydrate_queued=True,
         )
 
-    def ensure_baseline_branch(self, repo: str, branch: str) -> bool:
+    def merge_branch_to_test(
+        self, repo: str, *, source_branch: str, test_branch: str, expected_source_sha: str,
+    ) -> TestMerge:
+        from .forge_test_merge import prepare_remote_merge
+
+        return prepare_remote_merge(
+            self._client, self._repos_config, self._ensure_write_owner_with_token, repo,
+            source_branch=source_branch, test_branch=test_branch, expected_source_sha=expected_source_sha,
+        )
+
+    def get_branch_head(self, repo: str, branch: str) -> str | None:
+        if not is_valid_git_branch_name(branch):
+            raise ValueError(f"非法分支 {branch!r}")
+        validate_repo_slug("github", repo)
+        return read_branch_head(self._client, f"repos/{repo}/branches/{quote(branch, safe='')}", "sha")
+
+    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
         validate_repo_slug("github", repo)
         validate_baseline_branch(branch)
         project = f"repos/{repo}"
@@ -958,7 +976,12 @@ class GitHubForge:
         lookup = f"{branches}/{quote(branch, safe='')}"
         if read_branch_head(self._client, lookup, "sha") is not None:
             return False
-        sha = read_default_branch_head(self._client, project, branches, "sha")
+        if base_branch is None:
+            sha = read_default_branch_head(self._client, project, branches, "sha")
+        else:
+            sha = self.get_branch_head(repo, base_branch)
+            if sha is None:
+                raise ForgeNotFoundError(f"仓库 {repo} 起点分支 {base_branch!r} 不存在")
         _, write_tok = self._ensure_write_owner_with_token()
         ref = f"refs/heads/{branch}"
         return create_baseline_ref(
@@ -1248,12 +1271,16 @@ class GitHubForge:
         base_branch: str,
         title: str,
         body: str = "",
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         validate_repo_slug("github", repo)
         validate_create_mainline_pr_args(head_branch=head_branch, base_branch=base_branch, title=title, body=body)
         self._ensure_write_owner()
         repo_meta = self._client.get_json(f"repos/{repo}")
-        default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        platform_default = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        default_branch = run_stage1_read(
+            lambda: resolve_mainline_branch(self, repo, platform_default, allowed_base_branch)
+        )
         if not default_branch or base_branch != default_branch:
             raise ForgeConflictError(
                 f"GitHub create_mainline_pr 目标分支 {base_branch!r} 必须等于仓库默认分支 {default_branch!r}"
@@ -1289,6 +1316,7 @@ class GitHubForge:
         *,
         expected_head: str,
         expected_base_branch: str,
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         validate_repo_slug("github", repo)
         parsed = _try_parse_github_pr_id(pr_id)
@@ -1306,7 +1334,10 @@ class GitHubForge:
         active_token: list[str | None] = [verified_tok]
         recheck_owner = self._make_merge_owner_recheck(owner, active_token)
         repo_meta = run_stage1_read(lambda: self._client.get_json(f"repos/{repo}", pinned_token_override=active_token[0]))
-        default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        platform_default = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        default_branch = run_stage1_read(
+            lambda: resolve_mainline_branch(self, repo, platform_default, allowed_base_branch)
+        )
         if not default_branch or clean_base != default_branch:
             raise ForgeConflictError(
                 f"GitHub update_mainline_pr_branch 目标分支 {clean_base!r} != 默认分支 {default_branch!r}"
@@ -1474,6 +1505,7 @@ class GitHubForge:
         allow_merge_queue: bool = False,
         merge_method: str | None = None,
         confirm_cid: int | None = None,
+        allowed_base_branch: str | None = None,
     ) -> MergeResult:
         pr_num, local_err = validate_mainline_merge_local_invariants(
             "github", repo=repo, pr_id=pr_id, expected_head=expected_head,
@@ -1495,7 +1527,10 @@ class GitHubForge:
             lambda: self._resolve_merge_method(repo, requested_merge_method=merge_method)
         )
         repo_meta = run_stage1_read(lambda: self._client.get_json(f"repos/{repo}"))
-        default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        platform_default = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+        default_branch = run_stage1_read(
+            lambda: resolve_mainline_branch(self, repo, platform_default, allowed_base_branch)
+        )
         if not default_branch or expected_base_branch != default_branch:
             return _res("base_mismatch", f"主干目标分支 {expected_base_branch!r} != 默认分支 {default_branch!r}")
         switches = {"merge": "allow_merge_commit", "squash": "allow_squash_merge", "rebase": "allow_rebase_merge"}
@@ -1686,9 +1721,13 @@ class GitHubForge:
 
     def inspect_unmerged_default_branch_ancestor(
         self, repo: str, *, head_sha: str, base_branch: str,
+        upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_remote_default_ancestor
-        return inspect_remote_default_ancestor(self._client, repo, head_sha, base_branch, gitlab=False)
+        return inspect_remote_default_ancestor(
+            self._client, repo, head_sha, base_branch, gitlab=False,
+            upstream_branches=upstream_branches, accepted_branches=accepted_branches,
+        )
 
     def merge_pr(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str, pr_id: str,
@@ -1898,12 +1937,14 @@ class GitHubForge:
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (), expected_landed_commits: Sequence[str] = (),
         require_anchor: bool = True, target_ref: str | None = None,
+        base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_github_baseline_integrity
         return inspect_github_baseline_integrity(
             self._client, repo, baseline_branch, anchor_sha=anchor_sha,
             expected_commits=expected_commits, expected_landed_commits=expected_landed_commits,
             max_pages=self._max_pages, require_anchor=require_anchor, target_ref=target_ref,
+            base_branch=base_branch, release_branch=release_branch,
         )
 
     def inspect_mainline_landing(
@@ -1915,6 +1956,7 @@ class GitHubForge:
         required_stage_commits: Sequence[str] = (),
         latest_stage_merged_at: str | None = None,
         expected_baseline_tip: str | None = None,
+        target_branch: str | None = None,
     ) -> dict[str, Any]:
         from .baseline_probe import inspect_github_mainline_landing
         return inspect_github_mainline_landing(
@@ -1926,4 +1968,5 @@ class GitHubForge:
             latest_stage_merged_at=latest_stage_merged_at,
             expected_baseline_tip=expected_baseline_tip,
             max_pages=self._max_pages,
+            target_branch=target_branch,
         )

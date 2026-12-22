@@ -681,7 +681,9 @@ def _is_healthy_mainline_wait_issue(folded: FoldedIssue) -> bool:
             return False
         if ev.get("baseline_deleted") is True or ev.get("baseline_covers_required") is not True:
             return False
-        live_default = str(ev.get("default_branch") or "").strip()
+        live_default = str(ev.get("target_branch") or ev.get("default_branch") or "").strip()
+        if live_default != folded.repo_track(repo).get("release_branch", live_default):
+            return False
         live_tip = str(ev.get("baseline_tip") or "").strip()
         if live_default != str(spec.get("base_branch") or "").strip():
             return False
