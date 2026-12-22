@@ -53,6 +53,7 @@ from gate.cli_worker import (
     _normalize_exit_code,
     _sync_environ,
     scrub_hermetic_env,
+    temporary_fsync_mode,
     is_cold_spawn_enabled,
     resolve_max_calls,
 )
@@ -624,6 +625,10 @@ class InProcessCliRunner:
             sys.stdin, sys.argv = stdin, args
             _sync_environ(original)
         return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
+
+
+def unit_cli_runner() -> CliRunner:
+    return get_shared_worker() if is_cold_spawn_enabled() else InProcessCliRunner()
 
 
 class Harness:
@@ -3858,7 +3863,8 @@ def main(argv: list[str] | None = None) -> int:
     original = dict(os.environ)
     try:
         _sync_environ(scrub_hermetic_env(original))
-        return _run_selected(args, cold_spawn, max_calls, budget_scale)
+        with temporary_fsync_mode(skip=not cold_spawn):
+            return _run_selected(args, cold_spawn, max_calls, budget_scale)
     finally:
         _sync_environ(original)
 

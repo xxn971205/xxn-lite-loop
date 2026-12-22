@@ -11,7 +11,7 @@ import unittest
 from functools import cache
 from pathlib import Path
 
-GIT_COMMAND = ("git", "-c", "maintenance.auto=false", "-c", "gc.auto=0")
+GIT_COMMAND = ("git", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.fsync=none")
 IGNORE_GIT_MAINTENANCE = shutil.ignore_patterns("maintenance.lock", "gc.pid")
 TEST_GIT_IDENTITY_ENV: dict[str, str] = {
     "GIT_AUTHOR_NAME": "Tester",
