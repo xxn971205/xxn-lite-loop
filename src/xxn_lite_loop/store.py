@@ -5,19 +5,21 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 from .config_schema import _owner_for_entry, resolve_repo_owner
 from .forge import (
+    TestMerge,
     is_full_commit_sha, is_valid_git_branch_name, resolve_mainline_branch,
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
     ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
     ForgeRateLimitError, HostSessionSnapshot, MergeResult, MergeStatus,
     extract_pr_repo, find_pr_auto_close_match, format_fq_key, format_issue_ref, is_owned_loop_issue,
     issue_visible_to_owner, now_iso, parse_fq_key, parse_issue_ref, pr_identity,
-    validate_baseline_branch, validate_create_mainline_pr_args, validate_create_pr_args,
+    validate_test_merge, validate_baseline_branch, validate_create_mainline_pr_args, validate_create_pr_args,
 )
 from .forge_http import is_loop_label
 from .forge_merge import classify_mainline_pr_merge_state, lookup_repo_config, make_merge_result, required_ci_names
@@ -623,6 +625,33 @@ class FakeForge:
         num = max(cur, existing_max + 1, 1)
         repo_obj["next_pr_number"] = num + 1
         return num
+
+    def merge_branch_to_test(
+        self, repo: str, *, source_branch: str, test_branch: str, expected_source_sha: str,
+    ) -> TestMerge:
+        from .baseline_probe import _fake_ancestry_contains
+
+        validate_test_merge(source_branch, test_branch, expected_source_sha)
+        if self.get_branch_head(repo, source_branch) != expected_source_sha:
+            raise ForgeConflictError(f"{repo} 需求基线已变更")
+        target = self.get_branch_head(repo, test_branch)
+        if not target:
+            raise ForgeNotFoundError(f"{repo} 测试分支 {test_branch} 不存在")
+        project = self.data["repos"][repo]
+        if _fake_ancestry_contains(project.get("ancestry", {}), target, expected_source_sha):
+            return nullcontext(lambda: None)
+        sha = hashlib.sha1(f"{repo}:{target}:{expected_source_sha}".encode()).hexdigest()
+
+        def push() -> str:
+            self._raise_if_fault("merge_branch_to_test", target=f"{repo}:{test_branch}")
+            if self.get_branch_head(repo, test_branch) != target:
+                raise ForgeConflictError(f"{repo} 测试分支已变更")
+            project.setdefault("ancestry", {})[sha] = [target, expected_source_sha]
+            project["branch_heads"][test_branch] = sha
+            self.save()
+            return sha
+
+        return nullcontext(push)
 
     def get_branch_head(self, repo: str, branch: str) -> str | None:
         if not is_valid_git_branch_name(branch):

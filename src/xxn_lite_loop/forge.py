@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Iterator, Literal, Protocol, Sequence, runtime_checkable
@@ -325,6 +325,15 @@ class ForgeConflictError(ForgeError):
         super().__init__(message, code="conflict", retryable=False, cause=cause)
 
 
+TestMerge = AbstractContextManager[Callable[[], str | None]]
+
+
+def validate_test_merge(source: str, target: str, sha: str) -> None:
+    validate_baseline_branch(source)
+    if not is_full_commit_sha(sha) or not is_valid_git_branch_name(target) or target.lower().startswith(("loop/", "loopwork/")):
+        raise ValueError("测试合入必须指定精确基线提交及合法测试分支")
+
+
 MergeStatus = Literal[
     "merged",
     "head_mismatch",
@@ -442,6 +451,12 @@ class Forge(Protocol):
         pr_id: str | None = None,
         state: Literal["open", "closed", "merged", "all"] = "all",
     ) -> list[dict[str, Any]]: ...
+
+    def merge_branch_to_test(
+        self, repo: str, *, source_branch: str, test_branch: str, expected_source_sha: str,
+    ) -> TestMerge:
+        """Prepare without pushing. The yielded operation pushes once or returns None if already included."""
+        ...
 
     def get_branch_head(self, repo: str, branch: str) -> str | None:
         ...

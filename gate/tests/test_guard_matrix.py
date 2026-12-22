@@ -401,7 +401,12 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
                 if expected and "push" in args:
                     self.assertIn("保护", out + err)
 
-        check(2, "git", "merge", "origin/qa/one")
+        for prefix, target in ((["git"], "qa/one"), (["git", "-C", str(b)], "test/one"),
+                               (["git", "--git-dir", str(b / ".git")], "test/one")):
+            for op in ("merge", "rebase", "cherry-pick"):
+                check(2, *prefix, op, f"origin/{target}")
+            check(2, *prefix, "pull", "origin", target)
+        check(2, "loop", "merge", "--to-test", "--issue", "team/api#1")
         check(0, "git", "merge", "test/one")
         check(2, "git", "push", "origin", "HEAD:a/dev")
         for prefix in (["git", "-C", str(b)], ["git", "--git-dir", str(b / ".git")]):

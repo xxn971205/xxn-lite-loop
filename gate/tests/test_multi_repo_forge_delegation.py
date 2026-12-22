@@ -119,6 +119,10 @@ class _RecordingForgeAdapter:
         )
         return [{"adapter": self.name, "repo": repo, "pr": pr_id or f"{repo}#1"}]
 
+    def merge_branch_to_test(self, repo, **kwargs):
+        self._record("merge_branch_to_test", (repo,), kwargs)
+        return self.name
+
     def get_branch_head(self, repo: str, branch: str) -> str | None:
         self._record("get_branch_head", (repo, branch), {})
         return "a" * 40
@@ -523,6 +527,14 @@ class TestMultiRepoForgeDelegation(unittest.TestCase):
         self.assertEqual(router.get_branch_head(sub_repo, "dev/v1"), "a" * 40)
         exercised.add("get_branch_head")
         self.assertEqual(gl_sub.calls[-1], ("get_branch_head", (sub_repo, "dev/v1"), {}))
+
+        merge_args = dict(source_branch="loop/Team+Main-1-main", test_branch="qa/v1", expected_source_sha="a" * 40)
+        self.assertEqual(router.merge_branch_to_test(sub_repo, **merge_args), "gl-sub")
+        self.assertEqual(gl_sub.calls[-1], ("merge_branch_to_test", (sub_repo,), merge_args))
+        for bad_repo in (unowned_repo, "evil/unknown"):
+            with self.assertRaises(ForgeAuthError):
+                router.merge_branch_to_test(bad_repo, **merge_args)
+        exercised.add("merge_branch_to_test")
 
         pr_res = router.create_pr(sub_repo, head_branch="loopwork/Team+Main-1-3.1-r1", base_branch="loop/Team+Main-1-main", title="t", body="Loop: Team/Main#1")
         exercised.add("create_pr")

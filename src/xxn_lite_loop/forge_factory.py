@@ -13,6 +13,7 @@ from .config_schema import (
     CONFIG_LOCATION_HINT, _normalize_host_key, _unique_config_repos, resolve_issue_owner, validate_repos_config_flags,
 )
 from .forge import (
+    TestMerge,
     ClosePrResult,
     ForgeAuthError,
     HostSessionStore,
@@ -328,6 +329,14 @@ class MultiRepoForge:
     ) -> list[dict[str, Any]]:
         return self.adapter_for_repo(repo).find_prs(
             repo, head_branch=head_branch, base_branch=base_branch, pr_id=pr_id, state=state
+        )
+
+    def merge_branch_to_test(
+        self, repo: str, *, source_branch: str, test_branch: str, expected_source_sha: str,
+    ) -> TestMerge:
+        canonical = self.assert_configured_write_repo(repo, "merge_branch_to_test")
+        return self._repo_adapters[canonical].merge_branch_to_test(
+            canonical, source_branch=source_branch, test_branch=test_branch, expected_source_sha=expected_source_sha,
         )
 
     def get_branch_head(self, repo: str, branch: str) -> str | None:
