@@ -2573,13 +2573,15 @@ def _other_ready_candidate(state,pool):
     """Infer an unambiguous pending open without importing the scheduler."""
     if state.issue.get("state")!="open" or "loop:已结束" in state.issue.get("labels",[]) or state.corrupt:
         return None
+    # 未关单的收尾仍需先关单，不能提前给复盘预留名额。
+    if not state.has_intake or state.takeover_pending or state.records_of("close"): return None
     if any(_reconcile_mismatch(state)): return None
     if _orphan_host_sessions(state) or any(s.stop and _host_running(state,s) for s in state.sessions): return None
     if any(_running(state,s) and (s.role=="跟进")==(pool=="follow") for s in state.sessions): return None
     runs=state.records_of("run")
-    if runs and runs[-1].get("state")=="off" and not state.records_of("close"): return None
+    plan=state.effective_plan()
+    if not runs or runs[-1].get("state")!="on" or not plan: return None
     if pool=="follow":
-        if state.records_of("close"): return None
         for ask in state.records_of("ask"):
             unit,_=_unit_attempt(ask)
             if not state.confirm_for(ask["key"]) and (unit=="跟进" or _trigger(state,unit)[0]=="follow"):
@@ -2611,15 +2613,9 @@ def _other_ready_candidate(state,pool):
         except CheckerViolation:
             return None
         return item
-    plan=state.effective_plan()
-    if not runs or runs[-1].get("state")!="on" or not plan: return None
     stages=[str(s.get("id")) for s in plan.get("stages",[]) if isinstance(s,dict)]
     unit=None; trigger=None; problems=None
-    if state.records_of("close"):
-        if plan.get("retro",plan.get("复盘")) not in (True,"开","on") or any(s.unit=="6" for s in state.sessions):
-            return None
-        unit="6"
-    if unit is None and _design_changes(state):
+    if _design_changes(state):
         return None
     for session in reversed(state.sessions):
         if unit is not None: break
@@ -3906,6 +3902,8 @@ def _check_i5(scope, home, argv, cwd, result, records, step, *, write_log_entrie
                             if (session.stop is None and
                                     not raw_written and not duplicate and
                                     _terminal_receipt_log_recovery_allowed(state,session,dc,ddigest,log_delta,entries)):
+                                # 纯补日志没有新评论，按补齐后的日志核对历史评审。
+                                _check_history(state, step)
                                 recovered=True
                             elif duplicate and session.stop is None and terminal["key"] in written_keys:
                                 recovered=True
@@ -4184,7 +4182,9 @@ def _check_review_timestamps(brief, reviews, receipt, step):
         return
     if any("completed_at" in r for r in reviews):
         _fail("I3", step, "评审落盘只允许 at，不能保留 completed_at")
-    times = [_aware_time(r.get("at")) for r in (brief, *reviews, receipt)]
+    times = [_aware_time(r.get("at")) for r in (brief, *reviews)]
+    if receipt is not None:
+        times.append(_aware_time(receipt.get("at")))
     if None in times or any(a > b for a, b in zip(times, times[1:])):
         _fail("I3", step, f"{brief['key']} 简报、评审和回执时间必须带时区且依次不减")
 
@@ -5919,15 +5919,14 @@ def _check_interrupted_write(scope, home,argv,cwd,result,step,*,
         if own_session is None:
             _fail("I5",step,"该目录没有对应的简报")
 
-    prior_reviews=0
+    reviews=[]
     if own_session is not None and full_state is not None:
         unit,attempt=own_session.unit,own_session.attempt
-        prior_reviews=sum(
-            1 for r in full_state.raw_records
+        reviews=[
+            r for r in full_state.raw_records
             if r.get("_id") not in written_cids and r.get("kind")=="review"
             and r.get("by")==role and _unit_attempt(r)==(unit,attempt)
-        )
-    review_index=prior_reviews
+        ]
     seen_keys=set()
     seen_terminal=False
     for item,state,rec in resolved_items:
@@ -5962,9 +5961,11 @@ def _check_interrupted_write(scope, home,argv,cwd,result,step,*,
                 elif kind=="review":
                     if not (re.fullmatch(r"3\.\d+",unit) or unit.startswith("3.修-")):
                         _fail("I5",step,"只有交付或修复回执可写 review")
-                    review_index+=1
+                    reviews.append(rec)
+                    review_index=len(reviews)
                     if type(rec.get("round")) is not int or rec.get("round")!=review_index:
                         _fail("I3",step,f"{unit}#{attempt} 评审轮次顺序非法: 期望 {review_index}，实际 {rec.get('round')}")
+                    _check_review_timestamps(own_session.brief, reviews, None, step)
                 elif kind=="problem":
                     if unit!="4":
                         _fail("I5",step,"只有阶段 4 的回执可写 problem")

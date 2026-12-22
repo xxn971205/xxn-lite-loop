@@ -9369,6 +9369,30 @@ class QuotaContract(unittest.TestCase):
         with self.assertRaisesRegex(CheckerViolation, "I1"):
             b.next(b.out(waiting=[self.queued(b)]), config=self.cfg)
 
+    def test_filtered_ineligible_issues_do_not_reserve_seats(self):
+        cfg = dict(self.cfg, max_mainline_sessions=1, max_follow_sessions=1)
+        for case in ("pending", "no_intake", "closing", "no_run", "no_plan"):
+            with self.subTest(case=case):
+                early = Fixture(self, "o/a", intake=case != "no_intake", auto_log=case != "pending")
+                if case != "no_plan":
+                    early.add("plan", "plan:v1", version=1, retro=True, stages=[{"id": "1"}])
+                if case != "no_run":
+                    early.add("run", "run:on", state="on")
+                if case == "closing":
+                    early.add("close", "close:1", result="暂停")
+                self.home = early.home
+                target = self.ready("a", 2)
+                target.data["repos"][target.repo]["issues"]["1"] = early.issue
+                unit, wait = "1", self.queued(target)
+                if case in {"no_run", "no_plan"}:
+                    for f in (early, target):
+                        f.add("follow", "follow:start", action="开始")
+                    unit = "跟进"
+                    wait = dict(target.wait("follow:start", "会话", unit), why="等名额", session=unit)
+                target.next(target.out([target.action(unit)]), config=cfg)
+                with self.assertRaisesRegex(CheckerViolation, "I1"):
+                    target.next(target.out(waiting=[wait]), config=cfg)
+
     def test_running_shared_and_prior_plan_retain_all_buckets(self):
         active = self.ready("other")
         active.add("plan", "plan:v2", version=2, stages=[{"id": "1", "repo": "o/shared"}])
@@ -9477,6 +9501,52 @@ class HandoffContract(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(CheckerViolation, "I3"):
                         R5Contract.batch(self, f, "3.1", [one, two], receipt)
+
+    def test_review_timestamps_before_interrupted_receipt(self):
+        start = "2026-12-05T10:00:00Z"
+        later = "2026-12-05T10:01:00Z"
+        for rc in (3, 4):
+            for prior, stamp, extra, accepted in (
+                (None, start, {}, True), (start, later, {}, True),
+                (None, start[:-1], {}, False), (None, "2026-12-05T09:59:59Z", {}, False),
+                (None, start, {"completed_at": start}, False), (later, start, {}, False),
+            ):
+                with self.subTest(rc=rc, prior=prior, stamp=stamp, extra=extra):
+                    f = Fixture(self)
+                    f.plan(["3.1"])
+                    f.brief("3.1")
+                    if prior:
+                        f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=1,
+                              at=prior, **{"pass": False})
+                    n = 2 if prior else 1
+                    r = f.add("review", f"review:3.1#1-r{n}", "3.1", 1, round=n, blocking=0,
+                              at=stamp, **{"pass": True}, **extra)
+                    cmd = ["loop", "receipt", "--brief", f"{f.ref}:brief:3.1#1"]
+                    result = {"rc": rc, "written_records": [dict(r, issue=f.ref, comment_id=f.i)]}
+                    if accepted:
+                        check_after_write(f.data, f.home, OWNER, cmd, f.directory("3.1"), result)
+                    else:
+                        with self.assertRaisesRegex(CheckerViolation, "I3"):
+                            check_after_write(f.data, f.home, OWNER, cmd, f.directory("3.1"), result)
+
+    def test_log_recovery_checks_review_times_but_keeps_old_evidence(self):
+        start = "2026-12-05T10:00:00Z"
+        for stamp, extra in ((start, {}), ("2026-12-05T10:00:01Z", {}), (start, {"completed_at": start})):
+            with self.subTest(stamp=stamp, extra=extra):
+                f = Fixture(self)
+                f.plan(["3.1"])
+                f.brief("3.1")
+                f.add("review", "review:3.1#1-r1", "3.1", 1, round=1, blocking=0,
+                      at=stamp, **{"pass": True}, **extra)
+                rec = f.receipt("3.1", at=start, checks=[{"id": "C1", "ok": True, "evidence": "1. TODO"}])
+                entry = f.log_entry(f.issue["comments"][-1], rec)
+                cmd = ["loop", "receipt", "--brief", f"{f.ref}:brief:3.1#1"]
+                result = {"rc": 0, "written_records": [], "log_delta": [entry]}
+                if stamp == start and not extra:
+                    check_after_write(f.data, f.home, OWNER, cmd, f.directory("3.1"), result)
+                else:
+                    with self.assertRaisesRegex(CheckerViolation, "I3"):
+                        check_after_write(f.data, f.home, OWNER, cmd, f.directory("3.1"), result)
 
     def test_handoff_json_requires_consistent_signals(self):
         for kind in ("receipt", "ruling"):
