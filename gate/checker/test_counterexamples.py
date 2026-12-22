@@ -9899,6 +9899,22 @@ class RepoTracksContract(unittest.TestCase):
         with self.assertRaisesRegex(CheckerViolation, "I5"):
             self.to_test(f, [row], "--cwd=/tmp")
 
+    def test_N292_4_execution_payload_cannot_claim_preflight_rejection(self):
+        f = self.seed()
+        args = ["merge", "--to-test", "--issue", f.ref]
+        missing = dict(status="拒绝", error="测试分支预合入冲突", test_branch="stable",
+                       completed_repos=[], conflict_files=["a.py"])
+        wrong_rc = dict(failed_repo=f.repo, test_branch="qa", completed_repos=[])
+        for rc, payload in ((1, missing), (2, wrong_rc), (1, {"conflict_files": []}), (2, {"test_branch": "qa"})):
+            for observation in (dict(stdout=json.dumps(payload)), dict(result=payload), payload):
+                with self.subTest(rc=rc, observation=observation), self.assertRaisesRegex(CheckerViolation, "I5"):
+                    self.write(f, args, rc=rc, **observation)
+        f = self.seed(done=False)
+        f.brief("3.1")
+        for rc, payload in ((1, missing), (2, wrong_rc)):
+            with self.subTest(rc=rc), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.write(f, [*args, "--cwd=/tmp", "--mainline"], role="巡检", rc=rc, stdout=json.dumps(payload))
+
     def test_P292_1_N292_4_conflict_after_concurrent_push_is_an_execution(self):
         f = self.seed()
         args = ["merge", "--to-test", "--issue", f.ref]
