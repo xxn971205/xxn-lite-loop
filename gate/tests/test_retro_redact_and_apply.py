@@ -128,6 +128,28 @@ class TestRetroCliOwner(unittest.TestCase):
 
 
 class TestRetroRedactSecurity(unittest.TestCase):
+    def test_te7_tracks_and_config_outbound(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            forge = FakeForge(Path(tmp) / "store.json")
+            ref = _seed_source_issue(forge, "team/app", "订单处理", "研发群", "internal.test")
+            folded = fold_issue_for_command(forge.get_issue(ref), "alice", forge=forge)
+            folded.plan["repo_tracks"] = {"team/app": {"test_branch": "int/atlas"}}
+            vocab = extract_sensitive_terms([folded], config={
+                "groups": {"north-group": ["team/app"]}, "ssh_host": "ssh.private.test",
+                "tracks": {"g": {"base": "main", "release": ["rel/north", "master"]}},
+                "repo_dirs": {"team/app": "/mnt/private/project"},
+                "repos_config": {"team/app": {"local_path": "/opt/private/app", "ssh_host": "build.private.test",
+                    "tracks": {"r": {"base": "develop", "test": "qa/blue"}}}},
+            })
+            for value in ("int/atlas", "north-group", "ssh.private.test", "rel/north", "qa/blue",
+                          "/opt/private/app", "/mnt/private/project", "build.private.test"):
+                with self.subTest(value=value):
+                    self.assertFalse(verify_redacted_for_outbound(value, vocab).ok)
+                    self.assertNotIn(value, redact_text(value, vocab).redacted_text)
+            self.assertTrue(verify_redacted_for_outbound("main master develop", vocab).ok)
+            for value in ("t3_thread_read", "gpt-example"):
+                self.assertFalse(verify_redacted_for_outbound(value, vocab).ok)
+
     def test_six_category_extraction_multi_source_union_and_deterministic_redaction(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1133,6 +1155,15 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                     p3, a3, forge=forge, config=cfg, cwd=str(partner_root), env=env,
                     cli_issues=[ref], repo_dirs={"team/api": repo_a},
                 )
+
+            for field in ("outbound_body", "outbound_title", "counterexample_summary"):
+                plan, approval = self._make_plan_and_approval(
+                    ref, [dict(base_loop, **{field: "gpt-example"})],
+                    [{"id": "R-L1", "approved": True, "user_reviewed_redacted": True}],
+                )
+                with self.subTest(field=field), self.assertRaises(RedactionBlockedError):
+                    apply_retro_plan(plan, approval, forge=forge, config=cfg, cwd=str(partner_root),
+                                     env=env, cli_issues=[ref], repo_dirs={"team/api": repo_a})
 
             # 4) Directory coverage and input shapes are checked before outbound delivery.
             p4, a4 = self._make_plan_and_approval(

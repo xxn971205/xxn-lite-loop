@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from .forge import is_valid_git_branch_name
@@ -373,24 +375,25 @@ def parse_comment_record(comment: dict[str, Any]) -> dict[str, Any] | CorruptedR
     body = comment.get("body", "")
     if not isinstance(body, str):
         return None
+    parsed = _parse_comment_body(body)
+    if isinstance(parsed, str):
+        return CorruptedRecord(comment_id=comment.get("id", -1), url=comment.get("url", ""), error=parsed)
+    return copy.deepcopy(parsed) if parsed is not None else None
+
+
+@lru_cache(maxsize=4096)
+def _parse_comment_body(body: str) -> dict[str, Any] | str | None:
+    """Cache only body-derived data or error text, never the comment identity."""
     m = LOOP_BLOCK_RE.search(body)
     if not m:
         if LOOP_BLOCK_OPEN_RE.search(body):
-            return CorruptedRecord(
-                comment_id=comment.get("id", -1),
-                url=comment.get("url", ""),
-                error="unclosed loop:v1 block (missing closing -->)",
-            )
+            return "unclosed loop:v1 block (missing closing -->)"
         return None
     raw_json = m.group(1).strip()
     try:
         data = json.loads(raw_json)
     except json.JSONDecodeError as exc:
-        return CorruptedRecord(
-            comment_id=comment.get("id", -1),
-            url=comment.get("url", ""),
-            error=f"invalid JSON in loop:v1 block: {exc}",
-        )
+        return f"invalid JSON in loop:v1 block: {exc}"
     v_val = data.get("v") if isinstance(data, dict) else None
     kind_val = data.get("kind") if isinstance(data, dict) else None
     key_val = data.get("key") if isinstance(data, dict) else None
@@ -403,11 +406,7 @@ def parse_comment_record(comment: dict[str, Any]) -> dict[str, Any] | CorruptedR
         or not isinstance(key_val, str)
         or not key_val.strip()
     ):
-        return CorruptedRecord(
-            comment_id=comment.get("id", -1),
-            url=comment.get("url", ""),
-            error="loop:v1 payload missing required v/kind/key",
-        )
+        return "loop:v1 payload missing required v/kind/key"
     return data
 
 

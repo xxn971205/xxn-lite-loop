@@ -721,6 +721,23 @@ class TestLoopInstallCLI(unittest.TestCase):
             finally:
                 old_file.chmod(0o644)
 
+    def test_te6_upgrade_timeouts(self):
+        for step in range(3):
+            calls = []
+
+            def run(cmd, **kwargs):
+                calls.append(kwargs.get("timeout"))
+                if len(calls) == step + 1:
+                    raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with self.subTest(step=step), tempfile.TemporaryDirectory() as home:
+                rc, _, err = _run_installer(["--upgrade"], env={"HOME": home}, runner=run,
+                                            which_fn=lambda name: name)
+                self.assertEqual(calls, [180, 15, 180][:step + 1])
+                self.assertEqual(rc, 1)
+                self.assertIn("超时", err)
+
     def test_check_changelog_and_upgrade_modes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1063,6 +1080,17 @@ class TestLoopInstallCLI(unittest.TestCase):
 
 
 class TestLoopVersionAndHelpUpdateSummary(unittest.TestCase):
+    def test_te5_version_skips_patrol_probe(self):
+        with tempfile.TemporaryDirectory() as home:
+            proc = subprocess.run(
+                [sys.executable, "-X", "importtime", "-m", "xxn_lite_loop", "--version"],
+                cwd=home, env={**os.environ, "PYTHONPATH": str(SRC_DIR), "XXN_LOOP_HOME": home},
+                capture_output=True, timeout=15,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn(b"xxn_lite_loop.loop", proc.stderr)
+            self.assertNotIn(b"xxn_lite_loop.patrol_probe", proc.stderr)
+
     def test_loop_version_and_loop_help_readonly_update_summary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

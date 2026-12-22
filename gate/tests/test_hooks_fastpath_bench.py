@@ -73,6 +73,26 @@ class TestPosixHookFastpathBench(unittest.TestCase):
         spy_env = {**miss_env, "PATH": f"{spy_dir}{os.pathsep}{miss_env.get('PATH', '')}"}
         return spy_env, spy_marker
 
+    def test_te5_large_clean_payload(self):
+        outside = self.dirs["outside"]
+        env, marker = self._create_fake_python_env("large-bin", "large.marker")
+        for obj in ({"cwd": str(outside), "tool_input": {"command": ""}},
+                    {"tool_input": {"command": ""}, "cwd": str(outside)},
+                    {"tool_input": {"command": 'printf "a"\n{}'}, "cwd": str(outside)}):
+            size = len(json.dumps(obj).encode())
+            obj["tool_input"]["command"] += "a" * (63995 - size)
+            payload = json.dumps(obj).encode()
+            self.assertEqual(len(payload), 63995)
+            times = []
+            for _ in range(6):
+                start = time.perf_counter()
+                proc = run_posix_hook(self.shells[0][1], POSIX_HOOK, ["--protocol", "exit-code"],
+                                      cwd=outside, env=env, stdin_bytes=payload)
+                times.append((time.perf_counter() - start) * 1000)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(marker.exists())
+            self.assertLess(sorted(times[1:])[2], _fastpath_budget_ms(), times)
+
     def test_outside_thin_shell_dry_run_zero_python_and_under_50ms(self) -> None:
         sh_exe = self.shells[0][1]
         spy_env, spy_marker = self._create_fake_python_env("spy-python-bin", "outside-python-invoked.marker")

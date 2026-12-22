@@ -20,6 +20,7 @@ from .retro_domains import (
 )
 from .schema import ValidationError, parse_yaml_document
 from .session_context import resolve_retro_redact_session
+from .skills_catalog import check_no_host_or_model_binding
 
 ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset(
     {"v", "terms", "regex", "domains", "people", "replacements"}
@@ -393,10 +394,39 @@ def extract_sensitive_terms(
         if host := private_host(raw):
             domains.append(host)
 
+    def _add_tracks(tracks: Any) -> None:
+        if not isinstance(tracks, Mapping):
+            return
+        for track in tracks.values():
+            if not isinstance(track, Mapping):
+                continue
+            for field in ("base", "test", "release", "default_base", "default_test", "default_release",
+                          "base_branch", "test_branch", "release_branch"):
+                value = track.get(field)
+                for name in value if isinstance(value, list) else [value]:
+                    if isinstance(name, str) and name.strip().lower() not in {"main", "master", "develop"}:
+                        _add_nonempty(extra_terms, name)
+
+    def _add_config_terms(entry: Mapping[str, Any]) -> None:
+        _add_tracks(entry.get("tracks"))
+        ssh = entry.get("ssh_host")
+        if isinstance(ssh, str) and not normalize_host(ssh):
+            _add_nonempty(extra_terms, ssh)
+        else:
+            _add_private_host(ssh)
+        for key in ("local_path", "path", "dir"):
+            _add_nonempty(extra_terms, entry.get(key))
+
     for eh in extra_hosts:
         _add_private_host(eh)
 
     if isinstance(config, Mapping):
+        _add_config_terms(config)
+        for group in config.get("groups") or ():
+            _add_nonempty(groups, group)
+        if isinstance(config.get("repo_dirs"), Mapping):
+            for path in config["repo_dirs"].values():
+                _add_nonempty(extra_terms, path)
         _add_nonempty(people, config.get("owner"))
         _add_private_host(config.get("host"))
         for r in config.get("repos") or []:
@@ -406,6 +436,7 @@ def extract_sensitive_terms(
             for rname, rinfo in rcfg.items():
                 _add_repo_slug(rname)
                 if isinstance(rinfo, Mapping):
+                    _add_config_terms(rinfo)
                     _add_private_host(rinfo.get("host"))
                     _add_nonempty(people, rinfo.get("owner"))
 
@@ -442,6 +473,7 @@ def extract_sensitive_terms(
                     titles.append(tok)
 
         if folded.plan:
+            _add_tracks(folded.plan.get("repo_tracks"))
             _add_nonempty(groups, folded.plan.get("follow_group"))
         for f_rec in folded.follows:
             _add_nonempty(groups, f_rec.get("group"))
@@ -620,6 +652,16 @@ def _find_bare_select_sql_line(text: str) -> int | None:
     return None
 
 
+def _binding_violations(text: str) -> list[str]:
+    # The catalog's file-extension search retries at every punctuation mark.
+    # Bound long unbroken log tokens, overlapping to keep identifiers across cuts.
+    def windows(match: re.Match[str]) -> str:
+        token = match.group()
+        return 'x"x'.join(token[i:i + 320] for i in range(0, len(token), 256))
+
+    return check_no_host_or_model_binding(re.sub(r"\S{512,}", windows, text))
+
+
 def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> OutboundCheckResult:
     """Independent fail-closed scan on final outbound payload (terms, secrets, fenced & inline code/SQL)."""
     violations: list[dict[str, Any]] = []
@@ -629,6 +671,9 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
 
     def _add(rule: str, detail: str, *, line: int) -> None:
         violations.append({"rule": rule, "detail": detail, "line": line})
+
+    if _binding_violations(text):
+        _add("host_or_model_binding", "包含宿主工具或模型绑定", line=1)
 
     # 1. Built-in high-risk secret / path / private network checks
     for rule, pat in (
