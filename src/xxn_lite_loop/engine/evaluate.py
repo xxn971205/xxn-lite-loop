@@ -9,16 +9,16 @@ from typing import Any
 
 from ..config_schema import ConcurrencyPreferences, resolve_issue_owner
 from ..body_hash import issue_body_matches_hash, issue_body_sha256
-from ..schema import CorruptedRecord, is_fix_batch_unit
+from ..schema import CorruptedRecord
 from ..repo_scope import QuotaBucket, RepoScope, resolve_quota_buckets
 from ..forge import format_fq_key, issue_assignees
 
+from .derived import DerivedIssueState, derive_issue_state
 from .state import (
     FoldedIssue,
     UnitAttempt,
     _latest_ruling_for_parent,
     _ruling_unit_parent,
-    all_unstopped_briefs,
     is_confirm_node_off,
     is_delivered_unstopped,
     is_inflight_delivered,
@@ -29,19 +29,14 @@ from .state import (
 from .policies import (
     _host_contradictions_for_issue,
     _host_running_briefs_for_issue,
-    design_reconfirm_needed,
-    is_unit_done,
 )
 from .lifecycle import (
     _follow_needs_stop_record,
     _follow_needs_stop_session,
     _has_active_stop_fail,
-    _is_obsolete_ruling_unit,
     _is_retro_ended,
     _non_current_running_stop_reason,
     _unresolved_reconcile_bell,
-    current_stage_obj,
-    issue_lifecycle,
 )
 from .actions import (
     _apply_i8_mainline_gate,
@@ -79,11 +74,11 @@ def _append_inflight_delivered_wait(
 
 
 def _stop_all_unstopped_first(
-    folded: FoldedIssue, reason: str, trigger_refs: list[str],
+    folded: FoldedIssue, derived: DerivedIssueState, reason: str, trigger_refs: list[str],
     actions: list[dict[str, Any]], waiting: list[dict[str, Any]], host_sessions: dict[str, Any] | None,
 ) -> bool:
     """I4 & D2=A: Stop all unstopped sessions one by one (or wait if all remaining have stop-fail)."""
-    unstopped = all_unstopped_briefs(folded)
+    unstopped = derived.unstopped_briefs
     if not unstopped:
         return False
     for unit_id, att in unstopped:
@@ -103,13 +98,15 @@ def evaluate_issue(
     host_sessions: dict[str, Any] | None = None,
     *,
     takeover_pending: bool = False,
+    derived: DerivedIssueState | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Evaluate a single issue strictly following 5.2 Table A (A1–A9) & Invariants I1–I8 & R5 rules."""
     ref = folded.ref
     actions: list[dict[str, Any]] = []
     waiting: list[dict[str, Any]] = []
 
-    lifecycle = issue_lifecycle(folded)
+    derived = derived or derive_issue_state(folded, host_sessions=host_sessions)
+    lifecycle = derived.lifecycle
 
     # Ruling D1.1: 除「已结束」外，takeover_pending 高于一切（包括坏记录、外部关单、正文摘要不符和宿主矛盾）
     if lifecycle != "已结束" and (takeover_pending or getattr(folded, "takeover_pending", False)):
@@ -156,7 +153,7 @@ def evaluate_issue(
     if folded.corrupted:
         first_bad = folded.corrupted[0]
         if _stop_all_unstopped_first(
-            folded, f"发现坏记录（评论 #{first_bad.comment_id}），需求暂停，结束会话", [], actions, waiting, host_sessions
+            folded, derived, f"发现坏记录（评论 #{first_bad.comment_id}），需求暂停，结束会话", [], actions, waiting, host_sessions
         ):
             return actions, waiting
         act_key = f"corrupt:{ref}:{first_bad.comment_id}"
@@ -181,7 +178,7 @@ def evaluate_issue(
     if lifecycle == "被外部关闭":
         closed_at = folded.issue.get("closed_at") or "unknown"
         if _stop_all_unstopped_first(
-            folded, "需求已被外部关闭（对账不符），结束会话", [], actions, waiting, host_sessions
+            folded, derived, "需求已被外部关闭（对账不符），结束会话", [], actions, waiting, host_sessions
         ):
             return actions, waiting
         act_key = f"external-close:{ref}:{closed_at}"
@@ -233,7 +230,7 @@ def evaluate_issue(
                     to="搭档",
                     unit_id=c_u,
                     attempt=c_a,
-                    refs=[bkey] if bkey in folded.by_key else [],
+                    refs=[bkey] if folded.record(bkey) is not None else [],
                     message=f"宿主状态与 Git 记录矛盾：{c_msg}，已暂停推进，请搭档排查处理",
                 )
             )
@@ -243,7 +240,7 @@ def evaluate_issue(
     if folded.reconcile_patrols:
         latest_rp = folded.reconcile_patrols[-1]
         if _stop_all_unstopped_first(
-            folded, f"对账不符（{latest_rp['key']}），需求暂停，结束会话", [latest_rp["key"]], actions, waiting, host_sessions
+            folded, derived, f"对账不符（{latest_rp['key']}），需求暂停，结束会话", [latest_rp["key"]], actions, waiting, host_sessions
         ):
             return actions, waiting
         act_key = f"reconcile-mismatch:{ref}:{latest_rp['key']}"
@@ -260,7 +257,7 @@ def evaluate_issue(
     rec_bell_top = _unresolved_reconcile_bell(folded)
     if rec_bell_top is not None:
         if _stop_all_unstopped_first(
-            folded, f"对账不符（{rec_bell_top['key']}），需求暂停，结束会话", [rec_bell_top["key"]], actions, waiting, host_sessions
+            folded, derived, f"对账不符（{rec_bell_top['key']}），需求暂停，结束会话", [rec_bell_top["key"]], actions, waiting, host_sessions
         ):
             return actions, waiting
         waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, rec_bell_top["key"]), "why": "本机写入日志对账不符，已敲搭档"})
@@ -293,7 +290,7 @@ def evaluate_issue(
                     to="搭档",
                     unit_id=first_err.get("unit", ""),
                     attempt=first_err.get("attempt"),
-                    refs=[bkey] if bkey in folded.by_key else [],
+                    refs=[bkey] if folded.record(bkey) is not None else [],
                     message=f"拿不准就停（{err_ua}）：{first_err['reason']}，已暂停推进，请搭档核查 PR 与合并证据后处理",
                 )
             )
@@ -327,7 +324,7 @@ def evaluate_issue(
     if lifecycle == "收尾中":
         retro_ended = _is_retro_ended(folded)
         target_unstopped: list[tuple[str, UnitAttempt]] = []
-        for unit_id, att in all_unstopped_briefs(folded):
+        for unit_id, att in derived.unstopped_briefs:
             assert att.brief is not None
             if is_inflight_delivered(folded, unit_id, att):
                 _append_inflight_delivered_wait(waiting, ref, unit_id, att)
@@ -397,7 +394,7 @@ def evaluate_issue(
                 return actions, waiting
 
         # Step ④: Still have sessions unstopped on Git OR running on host -> wait (I4)
-        unstopped_now = all_unstopped_briefs(folded)
+        unstopped_now = derived.unstopped_briefs
         host_running = _host_running_briefs_for_issue(folded, host_sessions)
         if unstopped_now or host_running:
             _ensure_running_sessions_in_waiting(folded, waiting, host_sessions=host_sessions)
@@ -434,7 +431,7 @@ def evaluate_issue(
     if lifecycle == "复盘中":
         retro_stops: list[dict[str, Any]] = []
         has_stop_fail = False
-        for unit_id, att in all_unstopped_briefs(folded):
+        for unit_id, att in derived.unstopped_briefs:
             if is_inflight_delivered(folded, unit_id, att):
                 _append_inflight_delivered_wait(waiting, ref, unit_id, att)
                 continue
@@ -462,9 +459,9 @@ def evaluate_issue(
             return actions, waiting
         if has_stop_fail or has_active_stop_fail:
             dummy_ru_retro: list[tuple[str, str]] = []
-            for uid in sorted(folded.unit_attempts.keys()):
+            for uid in sorted(derived.units):
                 au, wu = _evaluate_unit(
-                    folded,
+                    folded, derived,
                     config,
                     uid,
                     paused=True,
@@ -479,17 +476,17 @@ def evaluate_issue(
 
         spawned_ru: list[tuple[str, str]] = []
         a6, w6 = _evaluate_unit(
-            folded, config, "6", paused=False, spawned_ruling_units=spawned_ru, in_retro=True, host_sessions=host_sessions
+            folded, derived, config, "6", paused=False, spawned_ruling_units=spawned_ru, in_retro=True, host_sessions=host_sessions
         )
         actions.extend(a6)
         waiting.extend(w6)
         ru_seen: set[str] = set()
-        for ru_id in _collect_ruling_units_for_stage(folded, "6", spawned_ru):
+        for ru_id in _collect_ruling_units_for_stage(folded, derived, "6", spawned_ru):
             if ru_id in ru_seen:
                 continue
             ru_seen.add(ru_id)
             ar, wr = _evaluate_unit(
-                folded, config, ru_id, paused=False, spawned_ruling_units=spawned_ru, in_retro=True, host_sessions=host_sessions
+                folded, derived, config, ru_id, paused=False, spawned_ruling_units=spawned_ru, in_retro=True, host_sessions=host_sessions
             )
             actions.extend(ar)
             waiting.extend(wr)
@@ -513,7 +510,7 @@ def evaluate_issue(
         )
         # First stop any delivered-unstopped or non-current (deleted stage / redo / superseded) unstopped sessions!
         paused_stops: list[dict[str, Any]] = []
-        for unit_id, att in all_unstopped_briefs(folded):
+        for unit_id, att in derived.unstopped_briefs:
             if is_inflight_delivered(folded, unit_id, att):
                 _append_inflight_delivered_wait(waiting, ref, unit_id, att)
                 continue
@@ -539,9 +536,9 @@ def evaluate_issue(
             return actions, waiting
 
         dummy_ru: list[tuple[str, str]] = []
-        for uid in sorted(folded.unit_attempts.keys()):
+        for uid in sorted(derived.units):
             au, wu = _evaluate_unit(
-                folded, config, uid, paused=True, spawned_ruling_units=dummy_ru, host_sessions=host_sessions
+                folded, derived, config, uid, paused=True, spawned_ruling_units=dummy_ru, host_sessions=host_sessions
             )
             actions.extend(au)
             waiting.extend(wu)
@@ -583,7 +580,7 @@ def evaluate_issue(
     # 2) 不再属于当前单元仍在跑的会话（含 R5-R11 旧设计会话）-> 先结束会话
     i4_stop_actions: list[dict[str, Any]] = []
     blocking_stop_fail = False
-    for unit_id, att in all_unstopped_briefs(folded):
+    for unit_id, att in derived.unstopped_briefs:
         if is_inflight_delivered(folded, unit_id, att):
             _append_inflight_delivered_wait(waiting, ref, unit_id, att)
             continue
@@ -622,9 +619,9 @@ def evaluate_issue(
     # 仅允许对本需求其他尚未失败的待停会话发出「结束会话」，严禁发出开会话（含跟进）/合并/确认/收尾等动作。
     if blocking_stop_fail or has_active_stop_fail:
         dummy_ru_sf: list[tuple[str, str]] = []
-        for uid in sorted(folded.unit_attempts.keys()):
+        for uid in sorted(derived.units):
             au, wu = _evaluate_unit(
-                folded,
+                folded, derived,
                 config,
                 uid,
                 paused=True,
@@ -637,13 +634,13 @@ def evaluate_issue(
         return actions, waiting
 
     # Second (R5-R11): 基准已建后新版设计改了 design_hash 或 te_hash -> 按开关发重新确认或自动确认，未通过前暂停推进
-    reconf_nodes = design_reconfirm_needed(folded)
+    reconf_nodes = derived.confirmations.design_reconfirm_nodes
     if reconf_nodes and folded.design is not None:
         dkey = folded.design["key"]
         for node in reconf_nodes:
             if is_confirm_node_off(folded.plan, node):
                 auto_key = f"confirm:自动:{node}:{dkey}"
-                if auto_key not in folded.by_key:
+                if folded.record(auto_key) is None:
                     actions.append(
                         _auto_confirm_action(
                             folded,
@@ -656,7 +653,7 @@ def evaluate_issue(
                     )
             else:
                 ask_key = f"ask:{node}:{dkey}"
-                if ask_key not in folded.asks:
+                if ask_key not in derived.confirmations.ask_keys:
                     actions.append(
                         _ask_action(
                             folded,
@@ -671,7 +668,7 @@ def evaluate_issue(
                         )
                     )
                 else:
-                    conf = folded.confirms_by_ask.get(ask_key)
+                    conf = derived.confirmations.answers_by_ask.get(ask_key)
                     if conf is None:
                         waiting.append(
                             {
@@ -696,7 +693,7 @@ def evaluate_issue(
     spawned_ru = []
 
     # 1. Mainline (Table D)
-    ad, wd = _evaluate_mainline(folded, config, spawned_ru, host_sessions=host_sessions)
+    ad, wd = _evaluate_mainline(folded, derived, config, spawned_ru)
     actions.extend(ad)
     waiting.extend(wd)
 
@@ -710,16 +707,12 @@ def evaluate_issue(
             units_to_eval.append(uid)
 
     plan_stage_ids = {str(s.get("id", "")) for s in (folded.plan.get("stages") or [])} if folded.plan else set()
-    unfinished_fix_batches = [
-        uid
-        for uid in sorted(folded.unit_attempts.keys())
-        if is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid) is not None and not is_unit_done(folded, uid)
-    ]
+    unfinished_fix_batches = derived.conflicts.active_fix_batches
     suppress_stage_for_nostage4_fix = ("4" not in plan_stage_ids) and (
-        bool(folded.pending_problems()) or bool(unfinished_fix_batches)
+        bool(derived.problems.pending) or bool(unfinished_fix_batches)
     )
 
-    cur_st = current_stage_obj(folded)
+    cur_st = derived.current_stage
     if cur_st is not None and not suppress_stage_for_nostage4_fix:
         _add_unit(cur_st["id"])
 
@@ -731,13 +724,13 @@ def evaluate_issue(
         _add_unit("跟进")
     else:
         # Also evaluate follow if its latest attempt has a ruling unit (e.g., 2nd lost -> 待您裁决 停跟)
-        f_att = folded.effective_latest_attempt("跟进")
+        f_att = derived.unit("跟进").latest_attempt
         if f_att is not None and _latest_ruling_for_parent(folded, "跟进", f_att.attempt) is not None:
             _add_unit("跟进")
 
     for uid in list(units_to_eval):
         au, wu = _evaluate_unit(
-            folded, config, uid, paused=False, spawned_ruling_units=spawned_ru, host_sessions=host_sessions
+            folded, derived, config, uid, paused=False, spawned_ruling_units=spawned_ru, host_sessions=host_sessions
         )
         actions.extend(au)
         waiting.extend(wu)
@@ -745,16 +738,16 @@ def evaluate_issue(
     # Collect all active (non-obsolete) ruling units to evaluate
     ruling_units_to_eval: list[str] = []
     seen_ru: set[str] = set()
-    for uid in sorted(folded.unit_attempts.keys()):
+    for uid in sorted(derived.units):
         if not uid.startswith("裁决:"):
             continue
-        ru_att = folded.effective_latest_attempt(uid)
+        ru_att = derived.unit(uid).latest_attempt
         if ru_att is None:
             continue
-        if _is_obsolete_ruling_unit(folded, uid):
+        if derived.unit(uid).is_obsolete_ruling:
             continue
         is_standalone = _ruling_unit_parent(folded, uid) is None
-        if not is_unit_done(folded, uid) or (is_standalone and ru_att.ruling is not None and not ru_att.late_delivery and ru_att.ruling.get("outcome") == "超出授权"):
+        if not derived.unit(uid).done or (is_standalone and ru_att.ruling is not None and not ru_att.late_delivery and ru_att.ruling.get("outcome") == "超出授权"):
             if uid not in seen_ru:
                 seen_ru.add(uid)
                 ruling_units_to_eval.append(uid)
@@ -765,7 +758,7 @@ def evaluate_issue(
 
     for ru_id in ruling_units_to_eval:
         ar, wr = _evaluate_unit(
-            folded, config, ru_id, paused=False, spawned_ruling_units=spawned_ru, host_sessions=host_sessions
+            folded, derived, config, ru_id, paused=False, spawned_ruling_units=spawned_ru, host_sessions=host_sessions
         )
         actions.extend(ar)
         waiting.extend(wr)
@@ -781,10 +774,10 @@ def evaluate_issue(
 
     # I1 self-check: non-已结束 issue MUST NOT have both actions and waiting empty!
     if not actions and not waiting:
-        state_summary = f"{ref}:{lifecycle}:{len(folded.records)}:{folded.records[-1]['key'] if folded.records else 'empty'}"
+        state_summary = f"{ref}:{lifecycle}:{derived.history.total_records}:{derived.history.last_key or 'empty'}"
         digest = hashlib.sha256(state_summary.encode("utf-8")).hexdigest()[:8]
         ru_id = f"裁决:认不出:{digest}"
-        existing_ru = folded.effective_latest_attempt(ru_id)
+        existing_ru = derived.unit(ru_id).latest_attempt
         if existing_ru is None:
             actions.append(_open_unit_action(folded, config, ru_id, 1, refs=[], reason_label=f"认不出 {digest}"))
             actions = _apply_i8_mainline_gate(folded, actions, host_sessions=host_sessions)
@@ -820,16 +813,16 @@ def _is_open_session_action(act: dict[str, Any]) -> bool:
     return act.get("type") == "开会话" or str(act.get("key", "")).startswith("open:")
 
 
-def _resolve_valid_record_key(folded: FoldedIssue, act: dict[str, Any]) -> str:
-    _, trig_key = _open_action_readiness(folded, act)
-    if trig_key in folded.by_key:
+def _resolve_valid_record_key(folded: FoldedIssue, derived: DerivedIssueState, act: dict[str, Any]) -> str:
+    _, trig_key = _open_action_readiness(folded, act, derived=derived)
+    if folded.record(trig_key) is not None:
         return trig_key
     if folded.intake is not None:
         intake_key = str(folded.intake.get("key") or "")
-        if intake_key in folded.by_key:
+        if folded.record(intake_key) is not None:
             return intake_key
-    if folded.records:
-        return str(folded.records[-1]["key"])
+    if derived.history.last_key:
+        return derived.history.last_key
     return trig_key
 
 
@@ -886,6 +879,7 @@ def evaluate_all_issues(
     host_sessions: dict[str, Any] | None = None,
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     incomplete_repos: Collection[str] | None = None,
+    snapshots: dict[str, DerivedIssueState] | None = None,
 ) -> tuple[
     list[str],
     dict[str, FoldedIssue],
@@ -897,6 +891,8 @@ def evaluate_all_issues(
     limits = parse_concurrency_limits(config)
     max_follow = limits.max_follow_sessions
 
+    if snapshots is None:
+        snapshots = {}
     folded_map: dict[str, FoldedIssue] = {}
     lc_map: dict[str, str] = {}
     eval_actions: dict[str, list[dict[str, Any]]] = {}
@@ -931,10 +927,11 @@ def evaluate_all_issues(
                             error="在途评论标记或语义内容被篡改",
                         )
                     )
-        lc = issue_lifecycle(folded)
+        derived = derive_issue_state(folded, host_sessions=host_sessions)
+        snapshots[ref] = derived
         folded_map[ref] = folded
-        lc_map[ref] = lc
-        iss_actions, iss_waiting = evaluate_issue(folded, config, host_sessions=host_sessions)
+        lc_map[ref] = derived.lifecycle
+        iss_actions, iss_waiting = evaluate_issue(folded, config, host_sessions=host_sessions, derived=derived)
         eval_actions[ref] = iss_actions
         eval_waiting[ref] = iss_waiting
 
@@ -954,7 +951,7 @@ def evaluate_all_issues(
                 kept_actions: list[dict[str, Any]] = []
                 for act in eval_actions[ref]:
                     if _is_open_session_action(act):
-                        valid_rec_key = _resolve_valid_record_key(folded, act)
+                        valid_rec_key = _resolve_valid_record_key(folded, snapshots[ref], act)
                         eval_waiting[ref].append(
                             {
                                 "issue": ref,
@@ -977,7 +974,7 @@ def evaluate_all_issues(
                 folded = folded_map[ref]
                 if folded.intake is None:
                     continue
-                for u_id, att in all_unstopped_briefs(folded):
+                for u_id, att in snapshots[ref].unstopped_briefs:
                     if is_mainline_unit(u_id):
                         used_mainline_keys.add((ref, u_id, att.attempt))
                     else:
@@ -996,7 +993,7 @@ def evaluate_all_issues(
                 for act in eval_actions[ref]:
                     if act.get("type") != "开会话":
                         continue
-                    ready_cid, trig_key = _open_action_readiness(folded, act)
+                    ready_cid, trig_key = _open_action_readiness(folded, act, derived=snapshots[ref])
                     item = (ready_cid, ref, str(act.get("unit", "")), int(act.get("attempt", 1)), trig_key, act)
                     if is_mainline_unit(str(act.get("unit", ""))):
                         mainline_candidates.append(item)
@@ -1047,12 +1044,14 @@ def loop_next(
     scope: RepoScope = RepoScope(),
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> 5.2 JSON output (with R5-R10 concurrency limits)."""
+    snapshots: dict[str, DerivedIssueState] = {}
     ordered_refs, folded_map, lc_map, eval_actions, eval_waiting = evaluate_all_issues(
         issues,
         config,
         host_sessions=host_sessions,
         inflight_by_issue=inflight_by_issue,
         incomplete_repos=incomplete_repos,
+        snapshots=snapshots,
     )
 
     target_refs = [ref for ref in ordered_refs if (issue_filter is None or ref == issue_filter) and scope.contains(ref)]
@@ -1072,7 +1071,7 @@ def loop_next(
         if lc != "已结束" and folded.intake is not None:
             if iss_actions:
                 any_non_ended_has_action = True
-            if all_unstopped_briefs(folded):
+            if snapshots[ref].unstopped_briefs:
                 any_session_running = True
             elif host_sessions is not None and _host_running_briefs_for_issue(folded, host_sessions):
                 any_session_running = True

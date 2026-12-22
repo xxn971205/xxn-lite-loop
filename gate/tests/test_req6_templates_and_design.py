@@ -321,11 +321,14 @@ class TestTemplatesMessagesAndOfflineCLI(unittest.TestCase):
             with self.assertRaises(schema.ValidationError):
                 messages.load_template("brief", repo_dir=repo, loop_home=home)
 
+            from xxn_lite_loop.config_layers import _load_hints_safely
+
             # Hints loading: empty -> [], present -> both repo & personal
-            self.assertEqual(messages.load_hints(repo_dir=repo, loop_home=home), [])
+            self.assertEqual(_load_hints_safely(repo_dir=repo, loop_home=home), ([], []))
             (home / "hints.md").write_text("个人提示", encoding="utf-8")
             (repo / ".xxn-loop" / "hints.md").write_text("工程提示", encoding="utf-8")
-            hints = messages.load_hints(repo_dir=repo, loop_home=home)
+            hints, errors = _load_hints_safely(repo_dir=repo, loop_home=home)
+            self.assertEqual(errors, [])
             self.assertEqual([h["source"] for h in hints], ["仓库", "个人"])
 
     def test_receipt_ruling_and_bell_render_and_validate(self) -> None:

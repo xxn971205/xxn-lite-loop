@@ -13,30 +13,24 @@ from ..messages import COMPACTION_REREAD_CLAUSE, GLOBAL_YIELD_DECLARATION, PRIOR
 from ..paths import is_delivery_substage, is_fix_batch_unit
 from ..skills_catalog import EXPECTED_METHOD_FILES, METHODS_REPO_DIR
 
+from .derived import DerivedIssueState, derive_issue_state
 from .state import (
     MERGE_RELEASE_NOTICE,
     FoldedIssue,
     UnitAttempt,
     _branch_reset_requested,
-    _expected_issue_base_branch,
-    _latest_ruling_for_parent,
+    resolve_expected_base_branch,
     is_merge_unit,
     resolve_brief_repos,
     session_title,
     stage_to_label,
 )
-from .policies import (
-    is_unit_done,
-    ruling_policy_for_unit,
-)
-from .lifecycle import (
-    current_stage_obj,
-    issue_lifecycle,
-)
+from .policies import ruling_policy_for_unit
 from .actions import mainline_routes, _batch_problems_for_unit, _batch_target_repo, _format_bell_text, _unit_task_and_done_when
 
-def compute_labels(folded: FoldedIssue) -> list[str]:
+def compute_labels(folded: FoldedIssue, *, derived: DerivedIssueState | None = None) -> list[str]:
     """Compute synchronized labels per 5.1 Labels table, preserving non-loop business labels."""
+    derived = derived or derive_issue_state(folded)
     existing = set(folded.issue.get("labels", []))
     preserved = {lb for lb in existing if lb != "loop" and not lb.startswith("loop:")}
     labels: set[str] = preserved | {"loop"}
@@ -47,36 +41,31 @@ def compute_labels(folded: FoldedIssue) -> list[str]:
     if "loop:待复盘" in existing:
         labels.add("loop:待复盘")
         labels.add("loop:采集分析复盘")
-        att6 = folded.effective_latest_attempt("6")
-        if att6 and att6.receipt and not att6.late_delivery and att6.receipt["status"] == "卡住" and _latest_ruling_for_parent(folded, "6", att6.attempt) is None:
+        if derived.unit("6").stuck:
             labels.add("loop:卡住")
-        if any(a.get("stage") == "6" for a in folded.active_unanswered_asks):
+        if any(a.get("stage") == "6" for a in derived.confirmations.active_unanswered):
             labels.add("loop:等您")
         return sorted(labels)
 
     if folded.run is not None and folded.run["state"] == "off":
         labels.add("loop:已停")
 
-    if folded.active_unanswered_asks:
+    if derived.confirmations.active_unanswered:
         labels.add("loop:等您")
 
-    st_obj = current_stage_obj(folded)
+    st_obj = derived.current_stage
     if st_obj is not None:
         labels.add(f"loop:{stage_to_label(st_obj['id'])}")
-        att = folded.effective_latest_attempt(st_obj["id"])
-        if (
-            att and att.receipt and not att.late_delivery and att.receipt["status"] == "卡住"
-            and not (st_obj["id"] == "5" and att.receipt.get("mainline_conflict") is True)
-            and _latest_ruling_for_parent(folded, st_obj["id"], att.attempt) is None
-        ):
+        if derived.unit(st_obj["id"]).stuck:
             labels.add("loop:卡住")
 
     return sorted(labels)
 
 
 def render_ledger_body(folded: FoldedIssue) -> str:
-    lc = issue_lifecycle(folded)
-    st_obj = current_stage_obj(folded)
+    derived = derive_issue_state(folded)
+    lc = derived.lifecycle
+    st_obj = derived.current_stage
     run_str = "已停" if (folded.run is None or folded.run["state"] == "off") else "开工"
     plan_v = f"v{folded.plan['version']}" if folded.plan else "无"
     if lc == "复盘中":
@@ -86,17 +75,17 @@ def render_ledger_body(folded: FoldedIssue) -> str:
     else:
         cur_stage_str = "全部完成"
 
-    open_probs = len(folded.pending_problems())
+    open_probs = len(derived.problems.pending)
     lines = [
         f"- 生命周期：{lc} | 开关：{run_str} | 计划：{plan_v} | 当前阶段：{cur_stage_str}",
-        f"- 未答待您确认：{len(folded.active_unanswered_asks)} | 未结问题：{open_probs}",
+        f"- 未答待您确认：{len(derived.confirmations.active_unanswered)} | 未结问题：{open_probs}",
     ]
     for pl, waiting_asks in folded.ineffective_plans:
         lines.append(f"- 路线 v{pl['version']} 未生效，等 {', '.join(waiting_asks)} 的答复")
     if folded.plan:
         lines.append("- 阶段进度：")
         for st in folded.plan["stages"]:
-            mark = "已完成" if is_unit_done(folded, st["id"]) else "未完成"
+            mark = "已完成" if derived.unit(st["id"]).done else "未完成"
             lines.append(f"  - `{st['id']}` {st['name']}：{mark}")
     return "\n".join(lines)
 
@@ -340,11 +329,12 @@ def render_brief_body(
     """Render 5.3 brief with R5-S1, R5-P1, R5-P3, R5-R5, R5-R8 rules. Returns (title, body, done_when_list)."""
     issue_title = folded.issue["title"]
     issue_ref = folded.ref
-    batch_problems = _batch_problems_for_unit(folded, unit_id, problems) if is_fix_batch_unit(unit_id) else None
+    derived = derive_issue_state(folded) if is_fix_batch_unit(unit_id) else None
+    batch_problems = _batch_problems_for_unit(folded, unit_id, problems, derived=derived) if derived else None
     target_repo = _batch_target_repo(folded, batch_problems)
     brief_repos = [target_repo] if target_repo else resolve_brief_repos(folded)
     repos_str = "、".join(brief_repos)
-    task, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems)
+    task, done_when, st_name = _unit_task_and_done_when(folded, unit_id, problems_override=batch_problems, derived=derived)
     brief_key = f"brief:{unit_id}#{attempt}"
     fq_brief_key = format_fq_key(issue_ref, brief_key)
     workspace_mode = "worktree" if is_merge_unit(unit_id) else "light"
@@ -450,7 +440,7 @@ def render_brief_body(
     if batch_problems:
         prob_lines: list[str] = []
         for pid in batch_problems:
-            prob = folded.problems.get(pid)
+            prob = folded.problem(pid)
             if prob is None:
                 prob_lines.append(f"  - {pid}")
                 continue
@@ -464,11 +454,11 @@ def render_brief_body(
         dw_lines += "\n  冻结待修问题清单：\n" + "\n".join(prob_lines)
 
     if deferred:
-        retest = folded.max_attempt_num("4") + 1
+        retest = derived.unit("4").max_attempt + 1
         full_repros = "、".join(f"{pid} repro={cmd}" for pid, cmd in deferred.items())
         ref_notes.append(f"全量复现留给阶段 4#{retest} 复测：{full_repros}")
     for rk in refs:
-        rec = folded.by_key.get(rk)
+        rec = folded.record(rk)
         if not rec:
             continue
         if rec["kind"] == "confirm":
@@ -524,7 +514,7 @@ def render_brief_body(
     if branch and is_merge_unit(unit_id):
         ref_notes.append(f"干活分支：{branch}")
     if is_merge_unit(unit_id):
-        ref_notes.append(f"需求基线分支：{_expected_issue_base_branch(folded.issue)}")
+        ref_notes.append(f"需求基线分支：{resolve_expected_base_branch(folded.issue)}")
     if unit_id == "5" and folded.plan and folded.plan.get("repo_tracks"):
         ref_notes.append(mainline_routes(folded, list(folded.plan_repos(folded.plan).values())))
     if carried_over_pr is not None:

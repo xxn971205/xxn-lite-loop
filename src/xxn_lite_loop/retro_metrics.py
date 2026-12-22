@@ -15,6 +15,7 @@ from typing import Any, Mapping, Sequence
 from .action_recheck import fold_issue_for_command, hydrate_and_fold_issue
 from .engine import (
     BRIEF_KEY_RE, FoldedIssue, UnitAttempt, _valid_patrols_for_attempt,
+    is_attempt_invalidated_by_design,
     default_work_branch, has_release_override, is_merge_unit, is_valid_issue_baseline_branch,
 )
 from .forge import (
@@ -668,7 +669,6 @@ def _collect_cost_efficiency(
         }
 
     wasted_attempts: set[tuple[str, int]] = set()
-    design_inv_fn = FoldedIssue._design_invalidated_policy
     for unit_id, by_att in folded.unit_attempts.items():
         cutoff = folded.cutoff_for(unit_id)
         for att_n, att in by_att.items():
@@ -680,7 +680,7 @@ def _collect_cost_efficiency(
             if (
                 att.late_delivery
                 or (is_merge_unit(unit_id) and not is_merged and att.first_idx <= cutoff)
-                or (is_merge_unit(unit_id) and not is_merged and design_inv_fn is not None and design_inv_fn(folded, unit_id, att))
+                or (is_merge_unit(unit_id) and not is_merged and is_attempt_invalidated_by_design(folded, unit_id, att))
                 or (
                     att.stopped is not None and not is_merged
                     and bool(_valid_patrols_for_attempt(unit_id, att))

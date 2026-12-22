@@ -221,6 +221,25 @@ class TestCliInvocationIsolation(unittest.TestCase):
 
 
 class TestPR2CArchitectureAndStaticGuards(unittest.TestCase):
+    def test_engine_consumers_do_not_read_folded_history(self) -> None:
+        pkg = SRC_DIR / "xxn_lite_loop"
+        controlled = {
+            "records", "asks", "confirms", "confirms_by_ask", "problems", "unit_attempts",
+            "by_key", "redo_cutoff", "plans", "active_unanswered_asks",
+        }
+        allowed = {("att", "asks"), ("derived", "problems")}
+        violations = []
+        for module in ("mainline", "unit_eval", "status", "actions", "render", "evaluate"):
+            path = pkg / "engine" / f"{module}.py"
+            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Attribute) and node.attr in controlled:
+                    if (ast.unparse(node.value), node.attr) not in allowed:
+                        violations.append(f"{path.name}:{node.lineno} {ast.unparse(node)}")
+        self.assertEqual(violations, [])
+        for file, name in (("messages.py", "load_hints"), ("engine/state.py", "bind_design_policies")):
+            tree = ast.parse((pkg / file).read_text(encoding="utf-8"))
+            self.assertNotIn(name, [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)])
+
     def test_ast_zero_cycles_no_reverse_loop_imports_and_zero_forge_internals(self) -> None:
         pkg_root = SRC_DIR / "xxn_lite_loop"
         py_files = sorted(pkg_root.rglob("*.py"))

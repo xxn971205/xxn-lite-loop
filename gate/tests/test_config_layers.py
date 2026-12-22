@@ -1604,7 +1604,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
                 self.assertIn("COM\u00b9.txt", joined)
 
     def test_r2_blocker1_utf16_hints_md_allows_brief_action_and_fails_config_check(self) -> None:
-        from xxn_lite_loop import messages as messages_mod
+        from xxn_lite_loop.config_layers import _load_hints_safely
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1616,7 +1616,7 @@ class TestR1BlockerRegressions(unittest.TestCase):
             (home / "hints.md").write_text("个人提示词 UTF-16\n", encoding="utf-16")
             (biz_repo / ".xxn-loop" / "hints.md").write_text("工程提示词 UTF-16\n", encoding="utf-16")
 
-            self.assertEqual(messages_mod.load_hints(repo_dir=biz_repo, loop_home=home), [])
+            self.assertEqual(_load_hints_safely(repo_dir=biz_repo, loop_home=home)[0], [])
 
             store_path = root / ".fake-forge.json"
             cfg_path = root / ".loop-config.json"

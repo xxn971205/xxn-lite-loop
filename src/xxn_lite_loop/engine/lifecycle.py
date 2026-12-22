@@ -10,6 +10,8 @@ from ..forge import HostSessionSnapshot
 from ..paths import encode_repo_path
 from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit
 from .policies import (
+    _handover_trigger,
+    _review_limit_trigger_key,
     _attempt_done_order,
     _completion_basis_info,
     _conflict_replans,
@@ -30,6 +32,7 @@ from .policies import (
     next_mainline_ask_key,
 )
 from .state import (
+    _unit_has_delivery,
     CLOSE_CHOICES,
     FoldedIssue,
     UnitAttempt,
@@ -519,3 +522,111 @@ def _non_current_running_stop_reason(
 def _has_active_stop_fail(folded: FoldedIssue) -> bool:
     """I4 / R5-S2: True when any unstopped brief on this issue has an unvoided bell:stop-fail."""
     return any(att.stop_fail_bell is not None and att.stopped is None for _, att in all_unstopped_briefs(folded))
+
+
+def running_session_stop_reason(
+    folded: FoldedIssue,
+    unit_id: str,
+    att: UnitAttempt | None,
+) -> tuple[str, str, list[str]] | None:
+    """P-1: Single authoritative stop-reason predicate for an undelivered, unstopped non-follow brief.
+    Reuses the exact same stop conditions as `evaluate_issue` & `_evaluate_unit` (close, stop-fail,
+    `_non_current_running_stop_reason` incl. design-changed / noncurrent-stage / pending-problems / redo /
+    dropped / obsolete-ruling, `_handover_trigger`, patrol 失联 / 2nd+ 偏离·轮数过多, and review_limit)."""
+    if unit_id == "跟进" or att is None or att.brief is None:
+        return None
+    if att.stopped is not None or _unit_has_delivery(unit_id, att):
+        return None
+
+    b_idx = folded.record_index.get(att.brief["key"], att.first_idx)
+
+    # 0a. A1: Unvoided corrupted record exists -> all running sessions must stop
+    if folded.corrupted:
+        first_bad = folded.corrupted[0]
+        return (
+            f"corrupt:{first_bad.comment_id}",
+            f"发现坏记录（评论 #{first_bad.comment_id}），需求暂停，结束会话",
+            [],
+        )
+
+    # 0b. A2: Externally closed issue without close record -> all running sessions must stop
+    if folded.close is None and folded.issue.get("state") == "closed":
+        closed_at = folded.issue.get("closed_at") or "unknown"
+        return (
+            f"external-close:{closed_at}",
+            "需求已被外部关闭（对账不符），结束会话",
+            [],
+        )
+
+    # 0c. D2=A: Unvoided reconcile-mismatch patrol or bell -> all running sessions must stop first
+    if folded.reconcile_patrols:
+        latest_rp = folded.reconcile_patrols[-1]
+        return (
+            f"reconcile-mismatch:{latest_rp['key']}",
+            f"对账不符（{latest_rp['key']}），需求暂停，结束会话",
+            [latest_rp["key"]],
+        )
+    rec_bell = _unresolved_reconcile_bell(folded)
+    if rec_bell is not None:
+        return (
+            f"reconcile-mismatch:{rec_bell['key']}",
+            f"对账不符（{rec_bell['key']}），需求暂停，结束会话",
+            [rec_bell["key"]],
+        )
+
+    # 1. Close recorded (A4 / A5)
+    in_retro = False
+    if folded.close is not None:
+        retro_ended = _is_retro_ended(folded)
+        if b_idx < folded.close_index or not is_retro_on(folded.plan) or retro_ended:
+            return ("close", "需求已收尾，结束在跑会话", [folded.close["key"]])
+        in_retro = True
+
+    # 2. Active stop-fail bell (I4 / R5-H4)
+    if att.stop_fail_bell is not None:
+        return ("stop-fail", "此前结束会话失败，会话已处于待结束状态", [att.stop_fail_bell["key"]])
+
+    # 3. Non-current running session (redo, superseded, basis, design-changed, dropped,
+    #    noncurrent-stage, pending-problems, obsolete-ruling, retro-noncurrent)
+    nc = _non_current_running_stop_reason(folded, unit_id, att, in_retro=in_retro)
+    if nc is not None:
+        return nc
+
+    # 4. Unit-level stop triggers shared with `_evaluate_unit`
+    ho = _handover_trigger(folded, unit_id, att)
+    if ho is not None:
+        tkey, reason, _ = ho
+        return (f"handover:{tkey}", f"{reason}，结束旧会话", [tkey])
+
+    valid_patrols = _valid_patrols_for_attempt(unit_id, att)
+    lost_patrols = [p for p in valid_patrols if p["finding"] == "失联"]
+    if lost_patrols:
+        p = lost_patrols[-1]
+        return (f"lost:{p['key']}", "巡检报失联，结束会话确认已退出", [p["key"]])
+
+    drift_patrols = [p for p in valid_patrols if p["finding"] in {"偏离", "轮数过多"}]
+    if len(drift_patrols) >= 2:
+        latest_p = drift_patrols[-1]
+        return (
+            f"drift:{latest_p['key']}",
+            f"{latest_p['finding']}第 {len(drift_patrols)} 次，结束会话",
+            [latest_p["key"]],
+        )
+
+    if review_limit_exceeded(folded.plan, att):
+        tk = _review_limit_trigger_key(folded.plan, att)
+        return (f"review-limit:{tk}", f"{unit_id}#{att.attempt} 评审已到上限仍未通过，结束会话", [tk])
+
+    return None
+
+
+def has_stop_trigger_before_delivery(
+    folded: FoldedIssue,
+    unit_id: str,
+    att: UnitAttempt | None,
+) -> bool:
+    """R5-H4 (option a) & P-1: Single-source late-delivery check on pre-delivery state `folded`.
+    Returns True iff the undelivered & unstopped brief already satisfies `running_session_stop_reason`."""
+    if att is None or att.brief is None:
+        return False
+    return running_session_stop_reason(folded, unit_id, att) is not None

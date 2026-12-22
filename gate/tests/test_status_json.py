@@ -482,6 +482,73 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
     # 1. Schema self-check & exports
     # ------------------------------------------------------------------
 
+    def test_receipt_uses_stop_state_at_its_own_prefix(self) -> None:
+        from xxn_lite_loop.engine import fold_issue
+        from xxn_lite_loop.engine.derived import derive_issue_state
+
+        patrol = {
+            "kind": "patrol", "key": "patrol:reconcile:对账不符:1", "by": "巡检",
+            "target": "write-log", "finding": "对账不符", "evidence": "缺本地日志",
+        }
+        receipt = {
+            "kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1,
+            "refs": ["brief:3.1#1"], "status": "卡住", "reason": "缺外部凭据",
+        }
+        for patrol_first in (False, True):
+            with self.subTest(patrol_first=patrol_first):
+                ref = self.forge.create_issue(REPO, "迟到判定", "body", OWNER, ["loop"])["ref"]
+                for rec in (_intake_rec(), _design_rec(1), _plan_rec(), _run_rec(), _brief_rec("3.1")):
+                    _add_rec(self.forge, ref, rec)
+                if patrol_first:
+                    _add_rec(self.forge, ref, patrol)
+                prefix = derive_issue_state(fold_issue(self.forge.get_issue(ref), OWNER))
+                self.assertEqual(prefix.unit("3.1").stop_reason is not None, patrol_first)
+                _add_rec(self.forge, ref, receipt)
+                if not patrol_first:
+                    _add_rec(self.forge, ref, patrol)
+                final = fold_issue(self.forge.get_issue(ref), OWNER)
+                self.assertFalse(final.corrupted)
+                self.assertEqual(final.effective_latest_attempt("3.1").late_delivery, patrol_first)
+
+    def test_mainline_conflict_probe_and_receipt_share_stuck_policy(self) -> None:
+        from xxn_lite_loop.engine import compute_labels, fold_issue
+
+        for stage, explicit, probe, stuck in (
+            ("5", False, True, False),
+            ("5", True, False, False),
+            ("5", False, False, True),
+            ("4", True, True, True),
+            ("4", False, True, False),
+            ("4", True, False, False),
+        ):
+            with self.subTest(stage=stage, explicit=explicit, probe=probe):
+                ref = self.forge.create_issue(REPO, "主干冲突", "body", OWNER, ["loop"])["ref"]
+                plan = _plan_rec(stages=[{"id": stage, "name": "验证或上线", "task": "检查", "done_when": ["C1"]}])
+                if stage == "4":
+                    plan["mainline_merge"] = True
+                receipt = {
+                    "kind": "receipt", "key": f"receipt:{stage}#1", "by": "阶段", "stage": stage,
+                    "attempt": 1, "refs": [f"brief:{stage}#1"], "status": "卡住", "reason": "卡住",
+                }
+                if stage == "4" and not stuck:
+                    receipt.pop("reason")
+                    receipt.update(status="完成", result="通过", checks=[{"id": "C1", "ok": True, "evidence": "验证通过"}])
+                if explicit:
+                    receipt["mainline_conflict"] = True
+                for rec in (_intake_rec(), _design_rec(1), plan, _run_rec(), _brief_rec(stage), receipt, _stopped_rec(stage)):
+                    _add_rec(self.forge, ref, rec)
+                issue = self.forge.get_issue(ref)
+                issue["mainline_targets"] = {REPO: {"base_branch": "main", "head": "a" * 40}}
+                if probe:
+                    issue["mainline_merge_probe"] = {REPO: {"merge_state": "conflict"}}
+                status = self._call_loop_status(issues=[issue])["issues"][0]
+                self.assertEqual("unit_stuck" in {b["kind"] for b in status["blockers"]}, stuck, status["blockers"])
+                self.assertEqual("loop:卡住" in compute_labels(fold_issue(issue, OWNER)), stuck)
+                if not stuck:
+                    self.assertEqual(loop_next([issue], self.config)["actions"][0]["topic"], "主干合并冲突")
+                if stage == "5" and not stuck:
+                    self.assertEqual(status["current_unit"]["status"], "waiting_confirm")
+
     def test_schema_file_valid_and_validator_rejects_bad_payloads(self) -> None:
         schema = load_status_v1_schema()
         self.assertEqual(schema["$schema"], "https://json-schema.org/draft/2020-12/schema")

@@ -1,4 +1,4 @@
-"""Single-unit evaluation, standalone ruling outcomes, and handover trigger detection."""
+"""Single-unit evaluation and standalone ruling outcomes."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit, is_valid_mainline_t
 from ..config_schema import CONFIG_LOCATION_HINT
 from ..forge import format_fq_key
 
+from .derived import DerivedIssueState
 from .state import (
     MERGE_RELEASE_NOTICE,
     delivery_pr_problem,
@@ -18,7 +19,6 @@ from .state import (
     _latest_ruling_for_parent,
     _pending_ruling_unit_for_parent,
     _ruling_unit_parent,
-    _unit_has_delivery,
     _valid_patrols_for_attempt,
     is_confirm_node_off,
     is_delivered_unstopped,
@@ -30,43 +30,27 @@ from .state import (
     session_title,
 )
 from .policies import (
-    _all_confirm_nodes_approved,
+    _handover_trigger,
     _ask_has_any_confirm,
     _ask_matches_confirm_node,
-    _brief_checks_all_ok,
-    _completion_basis_info,
-    _conflict_repair_confirm,
-    _conflict_replans,
-    _has_fix_batch_done_after,
     _consecutive_lost_streak,
     _formal_node_rejection,
     _is_formal_rejection,
     _latest_review_has_blocking,
     _latest_unit_ask_answer,
     _merge_failures_since_last_ruling,
-    _merged_pr_order,
     _review_limit_trigger_key,
     _session_waiting_item,
     _unit_node_confirmed_record,
-    _valid_merge_confirm_for_attempt,
-    effective_unit_confirm_nodes,
-    is_attempt_invalidated_by_design,
-    is_unit_done,
-    latest_valid_mainline_ask,
     mainline_targets_drifted,
     next_mainline_ask_key,
-    review_limit_exceeded,
     ruling_policy_for_unit,
 )
 from .lifecycle import (
     _follow_needs_stop_session,
     _running_follow_attempt,
-    _stage4_needs_fix_or_retest,
     _unresolved_reconcile_bell,
     is_unit_pending_open,
-    mainline_conflict,
-    pending_conflict_choice,
-    pending_conflict_repair,
 )
 from .actions import (
     _ask_action,
@@ -96,165 +80,9 @@ def _has_unanswered_node_ask(
     return False
 
 
-def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tuple[str, str, list[str]] | None:
-    """Detect if `att` has an active handover trigger (5.2 单元状态 & B1–B9 & P-1):
-    0. 未合进基线的交付单元遇改设计重新确认通过 -> 旧尝试一律作废重开 (Opus Note 5)
-    1. 上下文过长 (B4)
-    2. 失联第 1 次 (B3, 非停妥确认)
-    3. 裁决返工 / 改计划(按原计划返工或已生效新路线) / 超出授权(返工或已生效新路线) (B7 & Table C)
-    4. 确认节点拒绝（承接除外）或回执提问 after_confirm=继续 (Table C)
-    5. 合进基线第 1 次失败（自上次裁决以来）(B9)
-    6. 被 I4 其他迁移停掉（已有停手门铃或已停妥，无交付），之后单元仍需继续（5.2 单元状态 换新·待开新）
-    """
-    # 0. P-1 (Opus Note 5): Unmerged delivery unit invalidated after confirmed design change -> void & reopen
-    if is_attempt_invalidated_by_design(folded, unit_id, att):
-        d_key = folded.design["key"] if folded.design else (att.brief["key"] if att.brief else f"brief:{unit_id}#{att.attempt}")
-        extra_refs = [d_key]
-        if 0 <= folded.design_confirmed_at_idx < len(folded.records):
-            c_key = folded.records[folded.design_confirmed_at_idx]["key"]
-            if c_key not in extra_refs:
-                extra_refs.append(c_key)
-        return d_key, "设计已变更并重新确认，旧未合入尝试作废重开", extra_refs
-
-    valid_patrols = _valid_patrols_for_attempt(unit_id, att)
-
-    # 1. 上下文过长 (B4)
-    for p in valid_patrols:
-        if p["finding"] == "上下文过长":
-            return p["key"], "上下文过长换新", [p["key"]]
-
-    # 2. 连续第 1 次失联 (B2 -> B1)
-    lost_patrols = [p for p in valid_patrols if p["finding"] == "失联"]
-    if lost_patrols and _consecutive_lost_streak(folded, unit_id) == 1:
-        p = lost_patrols[-1]
-        return p["key"], "失联第 1 次换新", [p["key"]]
-
-    # 3. Ruling outcome=返工 / 重开跟进 / 改计划 / 超出授权 (B8 & Table C)
-    ruling_info = _latest_ruling_for_parent(folded, unit_id, att.attempt)
-    if ruling_info is not None:
-        ru_id, ru_att_n, r_rec = ruling_info
-        outcome = r_rec["outcome"]
-        if outcome == "返工":
-            return r_rec["key"], "裁决返工", [r_rec["key"]]
-        if outcome == "重开跟进":
-            return r_rec["key"], "裁决重开跟进", [r_rec["key"]]
-        if outcome == "改计划":
-            ask_key = f"ask:改计划:{ru_id}#{ru_att_n}"
-            conf = folded.confirms_by_ask.get(ask_key)
-            if conf is not None:
-                choice = conf.get("choice")
-                if choice == "按原计划返工":
-                    return conf["key"], "用户选择按原计划返工", [r_rec["key"], conf["key"]]
-                if choice == "按裁决改计划":
-                    new_plan = folded.plan_referencing_ask(ask_key)
-                    if new_plan is not None:
-                        return new_plan["key"], "已按裁决改计划，重开单元", [new_plan["key"], r_rec["key"], conf["key"]]
-        if outcome == "超出授权":
-            ask_key = f"ask:待您裁决:{ru_id}#{ru_att_n}"
-            conf = folded.confirms_by_ask.get(ask_key)
-            if conf is not None:
-                choice = conf.get("choice")
-                if choice == "返工":
-                    return conf["key"], "用户裁决返工", [r_rec["key"], conf["key"]]
-                if choice == "重开跟进":
-                    return conf["key"], "用户裁决重开跟进", [r_rec["key"], conf["key"]]
-                if choice == "改计划":
-                    new_plan = folded.plan_referencing_ask(ask_key)
-                    if new_plan is not None:
-                        return new_plan["key"], "已按用户裁决改计划，重开单元", [new_plan["key"], r_rec["key"], conf["key"]]
-
-    if unit_id == "5":
-        answer = _conflict_repair_confirm(folded, att)
-        if answer and _has_fix_batch_done_after(folded, folded.record_order(answer["key"])):
-            return answer["key"], "主干冲突修复完成，重新准备上线", [answer["key"]]
-        if replans := _conflict_replans(folded, att):
-            key, plan = next(reversed(replans.items()))
-            return plan["key"], "主干冲突已改计划，重新准备上线", [plan["key"], key]
-
-    # 4. Unit confirm nodes rejected (works for ALL completion bases including 放行!) or receipt question after_confirm=继续
-    if not att.late_delivery:
-        unit_asks = [
-            a for a in att.asks.values()
-            if not folded.is_ask_voided_by_redo(a) and not folded.is_merge_ask_superseded(a["key"])
-        ]
-        all_unit_asks_answered = all(_ask_has_any_confirm(folded, a) for a in unit_asks)
-        if all_unit_asks_answered:
-            basis = _completion_basis_info(folded, unit_id, att)
-            basis_idx = folded.record_index.get(basis[1], -1) if basis is not None else -1
-            basis_ref = [att.receipt["key"]] if att.receipt else ([att.brief["key"]] if att.brief else [])
-            for node in effective_unit_confirm_nodes(folded, folded.plan, unit_id, att):
-                if node == "承接":
-                    continue
-                if node == "合并进基线":
-                    for ask_rec in att.merge_asks.values():
-                        if folded.is_merge_ask_superseded(ask_rec["key"]):
-                            continue
-                        conf = _latest_unit_ask_answer(folded, ask_rec, unit_id, att.attempt)
-                        if _is_formal_rejection(conf):
-                            assert conf is not None
-                            return conf["key"], "合并进基线被拒绝，换新重做", basis_ref + [conf["key"]]
-                    if basis is not None:
-                        rej = _formal_node_rejection(folded, "合并进基线", unit_id, att.attempt, basis_idx=basis_idx)
-                        if rej is not None:
-                            return rej["key"], "合并进基线被拒绝，换新重做", basis_ref + [rej["key"]]
-                    continue
-                if node == "合并主分支" and unit_id == "5":
-                    route_5 = f"5#{att.attempt}"
-                    latest_5_ask: dict[str, Any] | None = None
-                    for rec_a in reversed(folded.records):
-                        if rec_a.get("kind") != "ask" or folded.is_ask_voided_by_redo(rec_a):
-                            continue
-                        m_ml = MAINLINE_ASK_KEY_RE.fullmatch(str(rec_a.get("key") or ""))
-                        if m_ml and m_ml.group(1) == route_5:
-                            latest_5_ask = rec_a
-                            break
-                    if latest_5_ask is not None:
-                        conf = _latest_unit_ask_answer(folded, latest_5_ask, unit_id, att.attempt)
-                        if _is_formal_rejection(conf):
-                            assert conf is not None
-                            return conf["key"], "合并主分支被拒绝，换新重做", basis_ref + [conf["key"]]
-                    continue
-                for ask_rec in unit_asks:
-                    if not _ask_matches_confirm_node(ask_rec, node, unit_id, att.attempt):
-                        continue
-                    conf = _latest_unit_ask_answer(folded, ask_rec, unit_id, att.attempt)
-                    if _is_formal_rejection(conf):
-                        assert conf is not None
-                        return conf["key"], f"{node}被拒绝，换新重做", basis_ref + [conf["key"]]
-                if basis is not None:
-                    rej = _formal_node_rejection(folded, node, unit_id, att.attempt, basis_idx=basis_idx)
-                    if rej is not None:
-                        return rej["key"], f"{node}被拒绝，换新重做", basis_ref + [rej["key"]]
-            if unit_asks and att.receipt is not None and att.receipt["status"] == "待确认" and att.receipt.get("after_confirm") == "继续":
-                q_ask_key = f"ask:回执提问:{unit_id}#{att.attempt}"
-                q_conf = _latest_unit_ask_answer(folded, folded.asks.get(q_ask_key), unit_id, att.attempt)
-                if q_conf is not None:
-                    return q_conf["key"], "回执提问已答（after_confirm=继续）", [att.receipt["key"], q_conf["key"]]
-
-    # 5. Merge failure 1st time since last ruling (B10)
-    if att.merge_failure is not None:
-        failures = _merge_failures_since_last_ruling(folded, unit_id)
-        if len(failures) == 1 and failures[0][1]["key"] == att.merge_failure["key"]:
-            mf = att.merge_failure
-            return mf["key"], f"合进基线失败（{mf['reason']}），返工重开", [mf["key"]]
-
-    # 6. Stopped by other I4 migrations (e.g., A1 voided / A2 reopened / design reconfirm / stop-fail resolved) and unit continues
-    # Exclude attempts that already have a ruling unit, or need B2 (2nd+ lost) / B4 (2nd drift) / B5 (review_limit).
-    drift_patrols = [p for p in valid_patrols if p["finding"] in {"偏离", "轮数过多"}]
-    has_or_needs_ruling = (
-        ruling_info is not None
-        or len(drift_patrols) >= 2
-        or review_limit_exceeded(folded.plan, att)
-    )
-    if (not _unit_has_delivery(unit_id, att) or att.late_delivery) and att.brief is not None and not has_or_needs_ruling:
-        if not lost_patrols and att.stopped is not None:
-            return att.stopped["key"], "旧会话已结束，重开接手", [att.stopped["key"]]
-
-    return None
-
-
 def _evaluate_standalone_ruling_outcome(
     folded: FoldedIssue,
+    derived: DerivedIssueState,
     ru_id: str,
     ru_att: UnitAttempt,
     *,
@@ -271,11 +99,10 @@ def _evaluate_standalone_ruling_outcome(
     policy = ruling_policy_for_unit(folded, ru_id)
     outcome = r_rec["outcome"]
     if outcome != "超出授权":
-        # 问题分诊 already folded into folded.problems during fold_issue
         return actions, waiting
 
     ask_key = f"ask:待您裁决:{ru_id}#{ru_att.attempt}"
-    if ask_key not in folded.asks:
+    if ask_key not in derived.confirmations.ask_keys:
         rec_choice = r_rec.get("recommendation") if r_rec.get("recommendation") in policy["ask_options"] else policy["ask_options"][0]
         actions.append(
             _ask_action(
@@ -292,7 +119,7 @@ def _evaluate_standalone_ruling_outcome(
         )
         return actions, waiting
 
-    conf = folded.confirms_by_ask.get(ask_key)
+    conf = derived.confirmations.answers_by_ask.get(ask_key)
     if conf is None:
         waiting.append({"issue": ref, "unit": ru_id, "on": "用户", "ref": format_fq_key(ref, ask_key), "ask": ask_key})
         return actions, waiting
@@ -300,7 +127,6 @@ def _evaluate_standalone_ruling_outcome(
     choice = conf.get("choice")
     if policy["category"] == "problem":
         if choice in {"修", "不修"}:
-            # Already folded into folded.problems; D6/D7 handles next step
             return actions, waiting
         if choice == "回需求规划":
             # Waiting for partner to record new plan with refs=[ask_key] and redo incl. 2 & 4
@@ -349,6 +175,7 @@ def _evaluate_standalone_ruling_outcome(
 
 def _evaluate_unit(
     folded: FoldedIssue,
+    derived: DerivedIssueState,
     config: dict[str, Any],
     unit_id: str,
     *,
@@ -361,6 +188,8 @@ def _evaluate_unit(
     ref = folded.ref
     actions: list[dict[str, Any]] = []
     waiting: list[dict[str, Any]] = []
+
+    unit = derived.unit(unit_id)
 
     # Follow unit special handling
     if unit_id == "跟进":
@@ -423,7 +252,7 @@ def _evaluate_unit(
     # Standalone ruling units (problem-triggered / unrecognized) with delivered ruling -> B7/B10/Table C
     parent = _ruling_unit_parent(folded, unit_id)
     if unit_id.startswith("裁决:") and parent is None:
-        att_ru = folded.effective_latest_attempt(unit_id)
+        att_ru = unit.latest_attempt
         if att_ru is not None and att_ru.ruling is not None and not att_ru.late_delivery:
             if att_ru.stopped is None:
                 _emit_or_wait_stop(
@@ -438,14 +267,14 @@ def _evaluate_unit(
                 return actions, waiting
             if paused:
                 return actions, waiting
-            return _evaluate_standalone_ruling_outcome(folded, unit_id, att_ru, in_retro=in_retro)
+            return _evaluate_standalone_ruling_outcome(folded, derived, unit_id, att_ru, in_retro=in_retro)
 
     stage = parent[0] if parent else unit_id
-    if is_stage_unit(stage) and (pending_conflict_choice(folded) or pending_conflict_repair(folded)):
+    if is_stage_unit(stage) and (derived.conflicts.pending_choice_ask or derived.conflicts.pending_repair):
         return actions, waiting
 
     # B12: Done
-    if is_unit_done(folded, unit_id):
+    if unit.done:
         return actions, waiting
 
     # B14: Pending open
@@ -454,12 +283,12 @@ def _evaluate_unit(
             return actions, waiting
         if is_stage_unit(unit_id):
             return actions, waiting
-        next_att = folded.max_attempt_num(unit_id) + 1
+        next_att = unit.max_attempt + 1
         open_refs: list[str] = []
         reason_label = ""
         if is_fix_batch_unit(unit_id):
-            pids = _batch_problems_for_unit(folded, unit_id)
-            open_refs = [folded.problems[p].latest_record["key"] for p in pids if p in folded.problems]
+            pids = _batch_problems_for_unit(folded, unit_id, derived=derived)
+            open_refs = [prob.latest_record["key"] for p in pids if (prob := folded.problem(p))]
         elif unit_id.startswith("裁决:"):
             trigger = unit_id.split("裁决:", 1)[1]
             if not trigger.startswith("认不出:"):
@@ -473,14 +302,14 @@ def _evaluate_unit(
             toggle = folded.latest_follow_toggle()
             if toggle:
                 open_refs = [toggle["key"]]
-        actions.append(_open_unit_action(folded, config, unit_id, next_att, refs=open_refs, reason_label=reason_label))
+        actions.append(_open_unit_action(folded, config, unit_id, next_att, refs=open_refs, reason_label=reason_label, derived=derived))
         return actions, waiting
 
-    att = folded.effective_latest_attempt(unit_id)
+    att = unit.latest_attempt
     if att is None:
         return actions, waiting
 
-    next_att = folded.max_attempt_num(unit_id) + 1
+    next_att = unit.max_attempt + 1
     running_now = is_session_running(unit_id, att)
     unstopped_now = is_session_unstopped(unit_id, att)
 
@@ -501,7 +330,7 @@ def _evaluate_unit(
         )
         return actions, waiting
 
-    if unit_id == "5" and mainline_conflict(folded):
+    if unit_id == "5" and derived.conflicts.mainline_conflict:
         return actions, waiting
 
     # B1: Handover (换新: 旧会话还在跑 -> 结束会话；旧会话已结束 -> 开 attempt+1)
@@ -528,6 +357,7 @@ def _evaluate_unit(
                 unit_id,
                 next_att,
                 refs=extra_refs,
+                derived=derived,
                 note=f"{reason}，用 record 打印的简报全文开 attempt={next_att} 接手",
             )
         )
@@ -536,42 +366,14 @@ def _evaluate_unit(
     valid_patrols = _valid_patrols_for_attempt(unit_id, att)
     lost_patrols = [p for p in valid_patrols if p["finding"] == "失联"]
     drift_patrols = [p for p in valid_patrols if p["finding"] in {"偏离", "轮数过多"}]
-    rev_exceeded = review_limit_exceeded(folded.plan, att)
+    rev_exceeded = unit.review_limit_exceeded
 
     # Paused mode (Table A8 & R5-S2): no new sessions/asks; STILL stop lost / 2nd-drift / review-locked sessions!
     if paused:
-        if unstopped_now:
-            if lost_patrols:
-                _emit_or_wait_stop(
-                    folded,
-                    unit_id,
-                    att,
-                    reason="巡检报失联，结束会话确认已退出",
-                    trigger_refs=[lost_patrols[-1]["key"]],
-                    actions=actions,
-                    waiting=waiting,
-                )
-            elif len(drift_patrols) >= 2:
-                latest_p = drift_patrols[-1]
-                _emit_or_wait_stop(
-                    folded,
-                    unit_id,
-                    att,
-                    reason=f"{latest_p['finding']}第 {len(drift_patrols)} 次，结束会话",
-                    trigger_refs=[latest_p["key"]],
-                    actions=actions,
-                    waiting=waiting,
-                )
-            elif rev_exceeded:
-                _emit_or_wait_stop(
-                    folded,
-                    unit_id,
-                    att,
-                    reason=f"{unit_id}#{att.attempt} 评审已到上限仍未通过，结束会话",
-                    trigger_refs=[_review_limit_trigger_key(folded.plan, att)],
-                    actions=actions,
-                    waiting=waiting,
-                )
+        if unstopped_now and unit.stop_reason:
+            _, reason, refs = unit.stop_reason
+            _emit_or_wait_stop(folded, unit_id, att, reason=reason, trigger_refs=list(refs),
+                               actions=actions, waiting=waiting)
         return actions, waiting
 
     # B2 (连续第 2 次起失联): 先按 I4 结束会话记 stopped，再开裁决单元（或裁决单元自身敲搭档）
@@ -677,7 +479,7 @@ def _evaluate_unit(
         outcome = r_rec["outcome"]
         if outcome == "改计划":
             ask_key = f"ask:改计划:{ru_id}#{ru_att_n}"
-            if ask_key not in folded.asks:
+            if ask_key not in derived.confirmations.ask_keys:
                 actions.append(
                     _ask_action(
                         folded,
@@ -692,7 +494,7 @@ def _evaluate_unit(
                     )
                 )
                 return actions, waiting
-            conf = folded.confirms_by_ask.get(ask_key)
+            conf = derived.confirmations.answers_by_ask.get(ask_key)
             if conf is None:
                 waiting.append({"issue": ref, "unit": unit_id, "on": "用户", "ref": format_fq_key(ref, ask_key), "ask": ask_key})
                 return actions, waiting
@@ -720,7 +522,7 @@ def _evaluate_unit(
         if outcome == "超出授权":
             ask_key = f"ask:待您裁决:{ru_id}#{ru_att_n}"
             policy = ruling_policy_for_unit(folded, ru_id)
-            if ask_key not in folded.asks:
+            if ask_key not in derived.confirmations.ask_keys:
                 rec_choice = r_rec.get("recommendation") if r_rec.get("recommendation") in policy["ask_options"] else policy["ask_options"][0]
                 summary = r_rec["instructions"]
                 if is_merge_unit(unit_id) and "放行" in policy["ask_options"]:
@@ -739,7 +541,7 @@ def _evaluate_unit(
                     )
                 )
                 return actions, waiting
-            conf = folded.confirms_by_ask.get(ask_key)
+            conf = derived.confirmations.answers_by_ask.get(ask_key)
             if conf is None:
                 waiting.append({"issue": ref, "unit": unit_id, "on": "用户", "ref": format_fq_key(ref, ask_key), "ask": ask_key})
                 return actions, waiting
@@ -814,18 +616,18 @@ def _evaluate_unit(
         return actions, waiting
 
     # B13: Stage 4 需要修复或复测（result=有问题，或用户验收新增问题 / 修复批次待复测）-> 交给主线 D6/D7
-    if unit_id == "4" and _stage4_needs_fix_or_retest(folded, att) and _completion_basis_info(folded, unit_id, att) is None:
+    if unit_id == "4" and unit.stage4_needs_fix_or_retest and unit.completion_basis is None:
         return actions, waiting
 
     # B9: 有完成依据但确认节点还有没过的；或交回·待确认且带提问
-    basis = _completion_basis_info(folded, unit_id, att)
+    basis = unit.completion_basis
     basis_idx = folded.record_index.get(basis[1], -1) if basis is not None else -1
     eff_plan = folded.plan_effective_at(basis_idx) if basis_idx >= 0 else folded.plan
     has_pending_receipt_q = (
         att.receipt is not None
         and not att.late_delivery
         and att.receipt["status"] == "待确认"
-        and f"ask:回执提问:{unit_id}#{att.attempt}" not in folded.asks
+        and f"ask:回执提问:{unit_id}#{att.attempt}" not in derived.confirmations.ask_keys
     )
     need_unit_nodes = basis is not None
     active_plan = folded.plan or eff_plan
@@ -838,13 +640,13 @@ def _evaluate_unit(
         b9_actions: list[dict[str, Any]] = []
         basis_ref = basis[1] if basis is not None else (att.receipt["key"] if att.receipt else (att.brief["key"] if att.brief else ""))
         if need_unit_nodes:
-            for node in effective_unit_confirm_nodes(folded, eff_plan, unit_id, att):
+            for node in unit.effective_confirm_nodes:
                 if node == "合并进基线":
-                    if _valid_merge_confirm_for_attempt(folded, unit_id, att, eff_plan) is not None:
+                    if unit.basis_merge_confirm is not None:
                         continue
                     if _formal_node_rejection(folded, "合并进基线", unit_id, att.attempt, basis_idx=basis_idx) is not None:
                         continue
-                    if _merged_pr_order(folded, unit_id, att) is not None:
+                    if unit.merged_pr_order is not None:
                         continue
                     if pr_problem or not (isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head")):
                         continue
@@ -854,11 +656,11 @@ def _evaluate_unit(
                     h8 = head_full[:8]
                     if is_confirm_node_off(active_plan, "合并进基线"):
                         auto_merge_key = f"confirm:自动:合并进基线:{ua_key}:{ptok}:{h8}"
-                        if auto_merge_key in folded.by_key:
+                        if folded.record(auto_merge_key) is not None:
                             ev_cid = folded.comment_id_by_key.get(basis_ref, -1)
                             ev_tag = ev_cid if ev_cid > 0 else max(basis_idx, 0)
                             auto_merge_key = f"confirm:自动:合并进基线:b{ev_tag}:{ua_key}:{ptok}:{h8}"
-                        if auto_merge_key not in folded.by_key:
+                        if folded.record(auto_merge_key) is None:
                             b9_actions.append(
                                 _auto_confirm_action(
                                     folded,
@@ -875,12 +677,12 @@ def _evaluate_unit(
                         if _has_unanswered_node_ask(folded, unit_id, att, "合并进基线"):
                             continue
                         ask_key = f"ask:合并进基线:{ua_key}:{ptok}:{h8}"
-                        if ask_key in folded.asks:
+                        if ask_key in derived.confirmations.ask_keys:
                             plan_ver = int((active_plan or {}).get("version") or 1)
                             ev_cid = folded.comment_id_by_key.get(basis_ref, -1)
                             ev_tag = ev_cid if ev_cid > 0 else max(basis_idx, 0)
                             ask_key = f"ask:合并进基线:p{plan_ver}:b{ev_tag}:{ua_key}:{ptok}:{h8}"
-                        if ask_key not in folded.asks:
+                        if ask_key not in derived.confirmations.ask_keys:
                             b9_actions.append(
                                 _ask_action(
                                     folded,
@@ -898,7 +700,7 @@ def _evaluate_unit(
                             )
                     continue
                 if node == "合并主分支" and unit_id == "5":
-                    latest_ml_ask = latest_valid_mainline_ask(folded)
+                    latest_ml_ask = derived.confirmations.latest_mainline_ask
                     if latest_ml_ask is not None:
                         m_ml = MAINLINE_ASK_KEY_RE.fullmatch(str(latest_ml_ask.get("key") or ""))
                         if m_ml and m_ml.group(1) == f"5#{att.attempt}" and not mainline_targets_drifted(folded, latest_ml_ask):
@@ -939,11 +741,11 @@ def _evaluate_unit(
                 can_auto_confirm = node != "合并主分支" and is_confirm_node_off(active_plan, node)
                 if can_auto_confirm:
                     auto_key = f"confirm:自动:{node}:{ua_key}"
-                    if auto_key in folded.by_key:
+                    if folded.record(auto_key) is not None:
                         ev_cid = folded.comment_id_by_key.get(basis_ref, -1)
                         ev_tag = ev_cid if ev_cid > 0 else max(basis_idx, 0)
                         auto_key = f"confirm:自动:{node}:{ua_key}:b{ev_tag}"
-                    if auto_key not in folded.by_key:
+                    if folded.record(auto_key) is None:
                         b9_actions.append(
                             _auto_confirm_action(
                                 folded,
@@ -957,12 +759,12 @@ def _evaluate_unit(
                 else:
                     if _has_unanswered_node_ask(folded, unit_id, att, node):
                         continue
-                    if ask_key in folded.asks:
+                    if ask_key in derived.confirmations.ask_keys:
                         plan_ver = int((active_plan or {}).get("version") or 1)
                         ev_cid = folded.comment_id_by_key.get(basis_ref, -1)
                         ev_tag = ev_cid if ev_cid > 0 else max(basis_idx, 0)
                         ask_key = f"ask:{node}:{ua_key}:p{plan_ver}:b{ev_tag}"
-                    if ask_key in folded.asks:
+                    if ask_key in derived.confirmations.ask_keys:
                         continue
                     b9_actions.append(
                         _ask_action(
@@ -998,7 +800,7 @@ def _evaluate_unit(
             return actions, waiting
 
         # B11: 有未答的待您确认（排除已被新 head 取代的旧合并确认 ask 与旧轮主干确认 ask）
-        _latest_ml_ask_obj = latest_valid_mainline_ask(folded) if unit_id == "5" else None
+        _latest_ml_ask_obj = derived.confirmations.latest_mainline_ask if unit_id == "5" else None
         latest_ml_ask_key = str(_latest_ml_ask_obj.get("key") or "") if isinstance(_latest_ml_ask_obj, dict) else None
         unanswered_unit_asks = [
             a
@@ -1029,7 +831,7 @@ def _evaluate_unit(
         # B12: 待您确认都答了 -> Table C 出口（承接拒绝 -> 记收尾 放弃/不承接）
         if unit_id == "1":
             intake_ask_key = f"ask:承接:1#{att.attempt}"
-            intake_conf = _latest_unit_ask_answer(folded, folded.asks.get(intake_ask_key), "1", att.attempt)
+            intake_conf = _latest_unit_ask_answer(folded, folded.record(intake_ask_key), "1", att.attempt)
             if not _is_formal_rejection(intake_conf):
                 intake_conf = _formal_node_rejection(folded, "承接", "1", att.attempt, basis_idx=basis_idx)
             if intake_conf is not None:
@@ -1048,15 +850,15 @@ def _evaluate_unit(
         and att.receipt["status"] == "完成"
         and _latest_review_has_blocking(att)
         and not rev_exceeded
-        and _valid_merge_confirm_for_attempt(folded, unit_id, att, folded.plan) is not None
+        and unit.merge_confirm is not None
     )
     if (
         is_merge_unit(unit_id)
         and (
-            (basis is not None and (pr_problem or pr_missing or _all_confirm_nodes_approved(folded, unit_id, att, eff_plan)))
+            (basis is not None and (pr_problem or pr_missing or unit.confirm_nodes_approved))
             or post_confirm_blocking_merge
         )
-        and _merged_pr_order(folded, unit_id, att) is None
+        and unit.merged_pr_order is None
         and att.merge_failure is None
     ):
         rec_bell = _unresolved_reconcile_bell(folded)
@@ -1086,7 +888,7 @@ def _evaluate_unit(
     # Fallback: valid records but unrecognized unit state -> 裁决:认不出:<8-char-hash> (5.2, no '/')
     digest = hashlib.sha256(f"{unit_id}#{att.attempt}:{att.receipt}:{att.ruling}:{att.merge_failure}".encode("utf-8")).hexdigest()[:8]
     ru_id = f"裁决:认不出:{digest}"
-    existing_ru = folded.effective_latest_attempt(ru_id)
+    existing_ru = derived.unit(ru_id).latest_attempt
     if existing_ru is None:
         spawned_ruling_units.append((ru_id, f"认不出 {unit_id}#{att.attempt}"))
     return actions, waiting
@@ -1094,6 +896,7 @@ def _evaluate_unit(
 
 def _collect_ruling_units_for_stage(
     folded: FoldedIssue,
+    derived: DerivedIssueState,
     stage_id: str,
     spawned_ru: list[tuple[str, str]],
 ) -> list[str]:
@@ -1101,11 +904,11 @@ def _collect_ruling_units_for_stage(
     for (p_unit, _), ru_ids in folded.ruling_units_by_parent.items():
         if p_unit == stage_id:
             for ru_id in ru_ids:
-                if not is_unit_done(folded, ru_id):
+                if not derived.unit(ru_id).done:
                     out.append(ru_id)
     for ru_id in folded.unrecognized_ruling_units:
-        ru_att = folded.effective_latest_attempt(ru_id)
-        if ru_att is not None and (not is_unit_done(folded, ru_id) or (ru_att.ruling and not ru_att.late_delivery and ru_att.ruling.get("outcome") == "超出授权")):
+        ru_att = derived.unit(ru_id).latest_attempt
+        if ru_att is not None and (not derived.unit(ru_id).done or (ru_att.ruling and not ru_att.late_delivery and ru_att.ruling.get("outcome") == "超出授权")):
             if ru_id not in out:
                 out.append(ru_id)
     for ru_id, _ in spawned_ru:
