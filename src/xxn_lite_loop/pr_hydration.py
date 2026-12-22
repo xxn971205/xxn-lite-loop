@@ -15,11 +15,11 @@ from typing import Any
 
 from .baseline_integrity import collect_issue_anchors
 from .baseline_probe import _clean_sha, _is_full_sha40, _parse_iso_tz
+from .engine.state import resolve_expected_base_branch
 from .engine import (
     FoldedIssue,
     UnitAttempt,
     compute_branch_lineage,
-    default_baseline_branch,
     default_work_branch,
     fold_issue,
     is_merge_unit,
@@ -103,14 +103,6 @@ def check_test_ancestry(
         raise ValidationError(f"仓库 {repo} 含测试分支 {test} 独有祖先 {proof['ancestor_sha']}，拒绝交付")
     if proof.get("status") != "absent":
         raise ValidationError(f"仓库 {repo} 无法核实与测试分支 {test} 的共同祖先，拒绝交付")
-
-
-def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
-    """Resolve the required `loop/*` demand baseline branch for an issue."""
-    explicit = issue.get("baseline_branch")
-    if isinstance(explicit, str) and explicit.strip():
-        return explicit.strip()
-    return default_baseline_branch(issue)
 
 
 def resolve_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | None) -> str:

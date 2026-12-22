@@ -15,32 +15,17 @@ from .actions import (
     _open_unit_action,
 )
 from .lifecycle import (
-    _stage4_needs_fix_or_retest,
     _unresolved_reconcile_bell,
-    check_d1_completion_conditions,
-    check_mainline_landing_status,
-    current_stage_obj,
-    is_mainline_confirm_valid,
-    latest_valid_mainline_ask,
-    latest_valid_mainline_confirm,
-    mainline_targets_drifted,
-    mainline_conflict,
-    next_mainline_ask_key,
-    pending_conflict_choice,
-    pending_conflict_repair,
     requires_mainline_landing,
 )
 from .policies import (
-    _has_fix_batch_done_after,
-    _valid_merge_confirm_for_attempt,
-    is_unit_done,
+    mainline_targets_drifted,
+    next_mainline_ask_key,
 )
+from .derived import DerivedIssueState
 from .state import (
     CLOSE_CHOICES,
-    ENTRY_ASK_RE,
     FoldedIssue,
-    _entry_stage_group,
-    _pid_sort_key,
     is_confirm_node_off,
     max_fix_batch_num,
     plan_gate_value,
@@ -51,6 +36,7 @@ from .state import (
 
 def _dispatch_pending_problems_d6(
     folded: FoldedIssue,
+    derived: DerivedIssueState,
     config: dict[str, Any],
     spawned_ruling_units: list[tuple[str, str]],
     *,
@@ -61,36 +47,19 @@ def _dispatch_pending_problems_d6(
     ref = folded.ref
     actions: list[dict[str, Any]] = []
     waiting: list[dict[str, Any]] = []
-    sorted_pids = sorted(folded.problems.keys(), key=_pid_sort_key)
-
-    # D6 ①: 有争议或连续两批没修好的问题 -> 按 pid 顺序取第一个，一次只开一个裁决单元
-    ruling_candidates: list[tuple[str, str, str]] = []
-    for pid in sorted_pids:
-        prob = folded.problems[pid]
-        if prob.state == "关闭":
-            continue
-        if prob.triage == "有争议":
-            ruling_candidates.append((pid, f"裁决:{prob.latest_record['key']}", f"问题 {pid} 分诊争议"))
-        elif prob.triage == "修" and prob.state == "待修" and prob.unfixed_streak >= 2 and prob.unfixed_trigger_receipt:
-            ruling_candidates.append(
-                (pid, f"裁决:{prob.unfixed_trigger_receipt}:{pid}", f"问题 {pid} 连续两批没修好")
-            )
+    ruling_candidates = derived.problems.ruling_candidates
     if ruling_candidates:
         _, ru_id, r_lbl = ruling_candidates[0]
         spawned_ruling_units.append((ru_id, r_lbl))
         return actions, waiting, True
 
     # D6 ②: 改设计的问题 -> 记待您确认“改设计”，可以一次问多个，等全部答完
-    redesign_pids = [
-        pid
-        for pid in sorted_pids
-        if folded.problems[pid].state != "关闭" and folded.problems[pid].triage == "改设计"
-    ]
+    redesign_pids = derived.problems.redesign_pids
     if redesign_pids:
         for pid in redesign_pids:
-            prob = folded.problems[pid]
+            prob = folded.problem(pid)
             ask_key = f"ask:改设计:{prob.latest_record['key']}"
-            if ask_key not in folded.asks:
+            if ask_key not in derived.confirmations.ask_keys:
                 actions.append(
                     _ask_action(
                         folded,
@@ -105,7 +74,7 @@ def _dispatch_pending_problems_d6(
                     )
                 )
             else:
-                conf = folded.confirms_by_ask.get(ask_key)
+                conf = derived.confirmations.answers_by_ask.get(ask_key)
                 if conf is None:
                     waiting.append({"issue": ref, "unit": ask_unit, "on": "用户", "ref": format_fq_key(ref, ask_key), "ask": ask_key})
                 elif conf.get("choice") == "回需求规划":
@@ -121,17 +90,11 @@ def _dispatch_pending_problems_d6(
         return actions, waiting, True
 
     # D6 ③: 以上都没有了，待修清单不为空 -> 开修复单元 3.修-B<k>，清单是此刻全部待修问题
-    todo_pids = [
-        pid
-        for pid in sorted_pids
-        if folded.problems[pid].state != "关闭"
-        and folded.problems[pid].triage == "修"
-        and folded.problems[pid].state == "待修"
-    ]
+    todo_pids = derived.problems.todo_pids
     if todo_pids:
         next_k = max_fix_batch_num(folded) + 1
         batch_uid = f"3.修-B{next_k}"
-        todo_refs = [folded.problems[pid].latest_record["key"] for pid in todo_pids]
+        todo_refs = [folded.problem(pid).latest_record["key"] for pid in todo_pids]
         actions.append(
             _open_unit_action(
                 folded,
@@ -139,7 +102,7 @@ def _dispatch_pending_problems_d6(
                 batch_uid,
                 1,
                 refs=todo_refs,
-                problems=todo_pids,
+                problems=list(todo_pids),
             )
         )
         return actions, waiting, True
@@ -149,9 +112,9 @@ def _dispatch_pending_problems_d6(
 
 def _evaluate_mainline(
     folded: FoldedIssue,
+    derived: DerivedIssueState,
     config: dict[str, Any],
     spawned_ruling_units: list[tuple[str, str]],
-    host_sessions: Any = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """5.2 Table D (D1–D7) for an issue in lifecycle '在跑'."""
     ref = folded.ref
@@ -162,8 +125,8 @@ def _evaluate_mainline(
     has_stage4 = "4" in plan_stage_ids
     has_stage5 = "5" in plan_stage_ids
 
-    if ask := pending_conflict_choice(folded):
-        answer = folded.confirms_by_ask[ask["key"]]
+    if ask := derived.conflicts.pending_choice_ask:
+        answer = derived.confirmations.answers_by_ask[ask["key"]]
         if answer["choice"] in CLOSE_CHOICES:
             result = "暂停" if answer["choice"] == "收尾（暂停）" else "放弃"
             actions.append(_close_record_action(folded, result, "主干合并冲突，用户选择收尾", refs=[answer["key"]]))
@@ -172,26 +135,25 @@ def _evaluate_mainline(
                             "why": "主干合并冲突，等待搭档更新路线"})
         return actions, waiting
 
-    if not has_stage4 or pending_conflict_repair(folded):
-        for uid in sorted(folded.unit_attempts.keys()):
-            if is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid) is not None and not is_unit_done(folded, uid):
-                return actions, waiting
-        if folded.pending_problems():
-            a_d6, w_d6, handled = _dispatch_pending_problems_d6(folded, config, spawned_ruling_units, ask_unit="", ask_attempt=None)
+    if not has_stage4 or derived.conflicts.pending_repair:
+        if derived.conflicts.active_fix_batches:
+            return actions, waiting
+        if derived.problems.pending:
+            a_d6, w_d6, handled = _dispatch_pending_problems_d6(folded, derived, config, spawned_ruling_units, ask_unit="", ask_attempt=None)
             if handled:
                 return a_d6, w_d6
 
-    st_obj = current_stage_obj(folded)
-    if (st_obj is None or st_obj["id"] == "5") and (conflict := mainline_conflict(folded)):
+    st_obj = derived.current_stage
+    if (st_obj is None or st_obj["id"] == "5") and (conflict := derived.conflicts.mainline_conflict):
         stage, source, repo, key = conflict
-        if key not in folded.asks:
+        if key not in derived.confirmations.ask_keys:
             actions.append(_ask_action(
                 folded, key, stage, source.attempt, "主干合并冲突",
                 ["转入3.修解冲突", "改计划", "收尾（暂停）", "收尾（放弃）"],
                 "转入3.修解冲突", refs=[source.receipt["key"]], repo=repo,
                 summary=f"{repo} 的需求基线与主干冲突，建议转入 3.修 解冲突后复测。",
             ))
-        elif key not in folded.confirms_by_ask:
+        elif key not in derived.confirmations.answers_by_ask:
             waiting.append({"issue": ref, "unit": stage, "on": "用户", "ref": format_fq_key(ref, key), "ask": key})
         return actions, waiting
 
@@ -205,23 +167,22 @@ def _evaluate_mainline(
 
             # B07 guard: regardless of whether stage 4 is in plan, never advance to mainline confirm or close
             # while any fix batch is unfinished or any pending problems remain unresolved.
-            for uid in sorted(folded.unit_attempts.keys()):
-                if is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid) is not None and not is_unit_done(folded, uid):
-                    return actions, waiting
-            if folded.pending_problems():
+            if derived.conflicts.active_fix_batches:
+                return actions, waiting
+            if derived.problems.pending:
                 a_d6, w_d6, handled = _dispatch_pending_problems_d6(
-                    folded, config, spawned_ruling_units, ask_unit="", ask_attempt=None
+                    folded, derived, config, spawned_ruling_units, ask_unit="", ask_attempt=None
                 )
                 if handled:
                     return a_d6, w_d6
 
             # D4.2: No-stage-5 `mainline_merge: true` 7-path closed loop
             if not has_stage5 and folded.plan is not None and folded.plan.get("mainline_merge") is True:
-                latest_ml_ask = latest_valid_mainline_ask(folded)
+                latest_ml_ask = derived.confirmations.latest_mainline_ask
                 live_targets_raw = folded.issue.get("mainline_targets")
                 live_targets = live_targets_raw if is_valid_mainline_targets(live_targets_raw) else None
                 plan_ver = int(folded.plan.get("version") or 1)
-                landed, landed_why = check_mainline_landing_status(folded)
+                landed, landed_why = derived.mainline_landing
 
                 # Path 1 / Path 5 / Path 6: Emit fresh mainline ask when none exists after cutoff or targets drifted.
                 if latest_ml_ask is None or mainline_targets_drifted(folded, latest_ml_ask):
@@ -268,7 +229,7 @@ def _evaluate_mainline(
 
                 ask_key = str(latest_ml_ask["key"])
                 ask_cid = folded.comment_id_by_key.get(ask_key, -1)
-                conf = folded.confirms_by_ask.get(ask_key)
+                conf = derived.confirmations.answers_by_ask.get(ask_key)
                 conf_cid = folded.comment_id_by_key.get(conf["key"], -1) if isinstance(conf, dict) else -1
 
                 # Path 2: Waiting for user response
@@ -284,7 +245,7 @@ def _evaluate_mainline(
                     return actions, waiting
 
                 # Path 3: Rejected without attached problems (or non-valid approval) -> wait on partner / loop reask
-                if not is_mainline_confirm_valid(folded, conf):
+                if not derived.confirmations.mainline_confirm_valid:
                     waiting.append(
                         {
                             "issue": ref,
@@ -311,12 +272,12 @@ def _evaluate_mainline(
                     )
                     return actions, waiting
 
-            d1_errs = check_d1_completion_conditions(folded, host_sessions)
+            d1_errs = derived.d1_errors
             if not d1_errs:
                 actions.append(_close_record_action(folded, "完成", "路线里的阶段全部做完"))
             elif requires_mainline_landing(folded):
-                landed, why = check_mainline_landing_status(folded)
-                accepted = latest_valid_mainline_confirm(folded)
+                landed, why = derived.mainline_landing
+                accepted = derived.confirmations.latest_mainline_confirm
                 if not landed and accepted is not None:
                     waiting.append(
                         {
@@ -352,39 +313,36 @@ def _evaluate_mainline(
         return actions, waiting
 
     st_id = st_obj["id"]
-    att = folded.effective_latest_attempt(st_id)
+    att = derived.unit(st_id).latest_attempt
 
     # D6 & D7: 当前阶段是 4，需要修复或复测 (R4-S2 批量修 & R4-S3 串行裁决再修 & R5-R9 用户验收问题)
-    if st_id == "4" and _stage4_needs_fix_or_retest(folded, att) and not is_unit_done(folded, "4"):
+    if st_id == "4" and derived.unit("4").stage4_needs_fix_or_retest and not derived.unit("4").done:
         assert att is not None and att.receipt is not None
 
-        for uid in sorted(folded.unit_attempts.keys()):
-            if is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid) is not None and not is_unit_done(folded, uid):
-                return actions, waiting
-
-        sorted_pids = sorted(folded.problems.keys(), key=_pid_sort_key)
+        if derived.conflicts.active_fix_batches:
+            return actions, waiting
 
         r4_order = folded.record_order(att.receipt["key"])
-        fix_done_after = _has_fix_batch_done_after(folded, r4_order)
+        fix_done_after = any(
+            unit.done_order and unit.done_order > r4_order
+            for uid, unit in derived.units.items() if is_fix_batch_unit(uid)
+        )
 
         if not fix_done_after:
             a_d6, w_d6, handled = _dispatch_pending_problems_d6(
-                folded, config, spawned_ruling_units, ask_unit="4", ask_attempt=att.attempt
+                folded, derived, config, spawned_ruling_units, ask_unit="4", ask_attempt=att.attempt
             )
             if handled:
                 return a_d6, w_d6
 
-        triage_changed_after = any(p.last_triage_change_order > r4_order for p in folded.problems.values())
+        triage_changed_after = derived.problems.latest_triage_change_order > r4_order
 
         if fix_done_after or triage_changed_after:
-            next_att = folded.max_attempt_num("4") + 1
-            retest_refs = [att.receipt["key"]] + [
-                folded.problems[pid].latest_record["key"] for pid in sorted_pids
-            ]
-            for uid in folded.unit_attempts:
-                if is_fix_batch_unit(uid) and (fix := folded.effective_latest_attempt(uid)):
-                    confirm = _valid_merge_confirm_for_attempt(folded, uid, fix, folded.plan)
-                    if confirm and folded.record_order(confirm["key"]) > r4_order:
+            next_att = derived.unit("4").max_attempt + 1
+            retest_refs = [att.receipt["key"], *(p.latest_record["key"] for p in derived.problems.ordered)]
+            for uid, unit in derived.units.items():
+                if is_fix_batch_unit(uid) and (confirm := unit.merge_confirm):
+                    if folded.record_order(confirm["key"]) > r4_order:
                         retest_refs.append(confirm["key"])
             actions.append(
                 _open_unit_action(
@@ -399,7 +357,7 @@ def _evaluate_mainline(
             return actions, waiting
 
         fail_ask_key = f"ask:验证未过:{att.receipt['key']}"
-        if fail_ask_key not in folded.asks:
+        if fail_ask_key not in derived.confirmations.ask_keys:
             actions.append(
                 _ask_action(
                     folded,
@@ -414,7 +372,7 @@ def _evaluate_mainline(
                 )
             )
             return actions, waiting
-        conf = folded.confirms_by_ask.get(fail_ask_key)
+        conf = derived.confirmations.answers_by_ask.get(fail_ask_key)
         if conf is None:
             waiting.append({"issue": ref, "unit": "4", "on": "用户", "ref": format_fq_key(ref, fail_ask_key), "ask": fail_ask_key})
             return actions, waiting
@@ -464,31 +422,13 @@ def _evaluate_mainline(
     confirm_open = bool(confirm_node and not is_confirm_node_off(folded.plan, confirm_node))
     confirm_off = bool(confirm_node and is_confirm_node_off(folded.plan, confirm_node))
     p_ver = folded.entry_redo_version(st_id)
-    st_group = _entry_stage_group(st_id, folded.plan)
-
-    entry_asks: list[tuple[int, dict[str, Any]]] = []
-    for k, a in folded.asks.items():
-        m = ENTRY_ASK_RE.match(k)
-        if m and m.group(1) in st_group and int(m.group(2)) == p_ver:
-            entry_asks.append((int(m.group(3)), a))
-    entry_asks.sort(key=lambda x: x[0])
-
-    has_entry_auto_confirm = False
-    if confirm_node:
-        for c in folded.confirms:
-            if c.get("by") == "偏好" and c.get("decision") == "同意":
-                ck = c["key"]
-                prefix = f"confirm:自动:{confirm_node}:ask:入口:"
-                if ck.startswith(prefix):
-                    m = ENTRY_ASK_RE.match(ck.split(f"confirm:自动:{confirm_node}:", 1)[1])
-                    if m and m.group(1) in st_group and int(m.group(2)) == p_ver:
-                        has_entry_auto_confirm = True
-                        break
+    entry_asks = derived.confirmations.entry_asks_by_stage.get(st_id, ())
+    has_entry_auto_confirm = (st_id, confirm_node) in derived.confirmations.entry_auto_confirmed
 
     # D2: Entry gate / confirm_node check
     entry_passed = False
     need_ask = gate_stop or confirm_open
-    entry_next_att = folded.max_attempt_num(st_id) + 1
+    entry_next_att = derived.unit(st_id).max_attempt + 1
     if need_ask:
         if confirm_off and not has_entry_auto_confirm:
             ask_ref_key = entry_asks[-1][1]["key"] if entry_asks else f"ask:入口:{st_id}:p{p_ver}:r1"
@@ -520,7 +460,7 @@ def _evaluate_mainline(
             )
             return actions, waiting
         _, latest_ask = entry_asks[-1]
-        conf = folded.confirms_by_ask.get(latest_ask["key"])
+        conf = derived.confirmations.answers_by_ask.get(latest_ask["key"])
         if conf is None:
             waiting.append({"issue": ref, "unit": st_id, "on": "用户", "ref": format_fq_key(ref, latest_ask["key"]), "ask": latest_ask["key"]})
             return actions, waiting
@@ -588,7 +528,7 @@ def _evaluate_mainline(
         return actions, waiting
 
     # D5: 都过了 -> 开阶段会话
-    next_att = folded.max_attempt_num(st_id) + 1
+    next_att = derived.unit(st_id).max_attempt + 1
     open_refs: list[str] = []
     if folded.plan and folded.cutoff_for(st_id) >= 0:
         open_refs.append(folded.plan["key"])

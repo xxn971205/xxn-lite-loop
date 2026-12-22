@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Callable, ClassVar
+from typing import Any
 
 from ..paths import (
     FIX_BATCH_RE,
@@ -18,10 +18,7 @@ from ..schema import (
     CorruptedRecord,
     DOWNGRADE_ASK_KEY_RE,
     LOOP_BLOCK_RE,
-    MAINLINE_ASK_KEY_RE,
-    MERGE_ASK_KEY_RE,
     TIER_ORDER,
-    pr_token,
 )
 
 STAGE_GROUP_LABEL: dict[str, str] = {
@@ -378,27 +375,11 @@ class FoldedIssue:
     close_index: int = -1
 
     redo_cutoff: dict[str, int] = field(default_factory=dict)
-    _design_blocked_policy: ClassVar[Callable[[FoldedIssue, str, UnitAttempt | None], bool] | None] = None
-    _design_invalidated_policy: ClassVar[Callable[[FoldedIssue, str, UnitAttempt | None], bool] | None] = None
-    _latest_mainline_ask_policy: ClassVar[Callable[[FoldedIssue], dict[str, Any] | None] | None] = None
-
-    @classmethod
-    def bind_design_policies(
-        cls,
-        *,
-        is_attempt_design_blocked: Callable[[FoldedIssue, str, UnitAttempt | None], bool],
-        is_attempt_invalidated_by_design: Callable[[FoldedIssue, str, UnitAttempt | None], bool],
-        latest_valid_mainline_ask: Callable[[FoldedIssue], dict[str, Any] | None] | None = None,
-    ) -> None:
-        """Register design & mainline policies from `engine.policies` without cyclic imports."""
-        cls._design_blocked_policy = staticmethod(is_attempt_design_blocked)
-        cls._design_invalidated_policy = staticmethod(is_attempt_invalidated_by_design)
-        if latest_valid_mainline_ask is not None:
-            cls._latest_mainline_ask_policy = staticmethod(latest_valid_mainline_ask)
     redo_plan_version: dict[str, int] = field(default_factory=dict)
 
     problems: dict[str, FoldedProblem] = field(default_factory=dict)
     asks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    active_unanswered_asks: list[dict[str, Any]] = field(default_factory=list)
     confirms: list[dict[str, Any]] = field(default_factory=list)
     confirms_by_ask: dict[str, dict[str, Any]] = field(default_factory=dict)
     patrols: list[dict[str, Any]] = field(default_factory=list)
@@ -540,68 +521,11 @@ class FoldedIssue:
             return ask_idx <= self.cutoff_for(st)
         return False
 
-    def is_merge_ask_superseded(self, ask_key: str) -> bool:
-        """R5-R6 & P-1 (Opus Note 5): Superseded if platform PR id or head SHA differs from ask,
-        OR if the unmerged delivery attempt is blocked/invalidated by a newer design change."""
-        m = MERGE_ASK_KEY_RE.match(ask_key)
-        if not m:
-            return False
-        ua_key, ptok, h8 = m.group(1), m.group(2), m.group(3)
-        if "#" in ua_key:
-            u_part, a_part = ua_key.rsplit("#", 1)
-            if a_part.isdigit():
-                att_obj = (self.unit_attempts.get(u_part) or {}).get(int(a_part))
-                if self._design_blocked_policy is None:
-                    raise RuntimeError("FoldedIssue design policies are not bound")
-                if self._design_blocked_policy(self, u_part, att_obj):
-                    return True
-        ask_rec = self.asks.get(ask_key)
-        pr_info = (self.issue.get("prs") or {}).get(ua_key)
-        if isinstance(pr_info, dict) and pr_info.get("pr") and pr_info.get("head"):
-            cur_pr = str(pr_info["pr"])
-            cur_head = str(pr_info["head"])
-            if pr_token(cur_pr) != ptok:
-                return True
-            if ask_rec and ask_rec.get("pr") and str(ask_rec["pr"]) != cur_pr:
-                return True
-            if cur_head[:8] != h8:
-                return True
-            if ask_rec and ask_rec.get("head") and str(ask_rec["head"]) != cur_head:
-                return True
-        return False
+    def record(self, key: str) -> dict[str, Any] | None:
+        return self.by_key.get(key)
 
-    @property
-    def active_unanswered_asks(self) -> list[dict[str, Any]]:
-        if self._design_invalidated_policy is None:
-            raise RuntimeError("FoldedIssue design policies are not bound")
-        out = []
-        for k, a in self.asks.items():
-            if k in self.confirms_by_ask:
-                continue
-            if self.is_ask_voided_by_redo(a):
-                continue
-            if self.is_merge_ask_superseded(k):
-                continue
-            if MAINLINE_ASK_KEY_RE.fullmatch(k) and self._latest_mainline_ask_policy is not None:
-                latest_ml = self._latest_mainline_ask_policy(self)
-                if latest_ml is None or latest_ml.get("key") != k:
-                    continue
-            st = a.get("stage") or ""
-            att_n = a.get("attempt")
-            if st and att_n is not None:
-                if is_merge_unit(st):
-                    att_obj = (self.unit_attempts.get(st) or {}).get(int(att_n))
-                    if self._design_invalidated_policy(self, st, att_obj):
-                        continue
-                elif st.startswith("裁决:"):
-                    parent = _ruling_unit_parent(self, st)
-                    if parent is not None:
-                        p_u, p_a = parent
-                        p_att = (self.unit_attempts.get(p_u) or {}).get(p_a)
-                        if self._design_invalidated_policy(self, p_u, p_att):
-                            continue
-            out.append(a)
-        return out
+    def problem(self, pid: str) -> FoldedProblem | None:
+        return self.problems.get(pid)
 
     def pending_problems(self) -> list[FoldedProblem]:
         """Problems that are pending (待修 with triage=修, or 有争议, or 改设计)."""
@@ -900,7 +824,7 @@ def _pending_ruling_unit_for_parent(folded: FoldedIssue, unit_id: str, att_num: 
     return None
 
 
-def _expected_issue_base_branch(issue: dict[str, Any]) -> str:
+def resolve_expected_base_branch(issue: dict[str, Any]) -> str:
     explicit = issue.get("baseline_branch")
     if isinstance(explicit, str) and explicit.strip():
         return explicit.strip()
@@ -909,7 +833,7 @@ def _expected_issue_base_branch(issue: dict[str, Any]) -> str:
 
 def is_valid_issue_baseline_branch(issue: dict[str, Any], actual_base: str) -> bool:
     """Validate that a non-empty `actual_base` exactly matches the issue's `loop/*` demand baseline."""
-    expected_base = _expected_issue_base_branch(issue)
+    expected_base = resolve_expected_base_branch(issue)
     return bool(actual_base) and actual_base.startswith("loop/") and actual_base == expected_base
 
 
@@ -947,7 +871,7 @@ def delivery_pr_problem(att: UnitAttempt, pr: dict[str, Any] | None) -> str | No
 def collect_merge_evidence_errors(folded: FoldedIssue) -> list[dict[str, Any]]:
     """B1/B2: Collect merge evidence anomalies on each merge unit's active latest attempt only."""
     prs = folded.issue.get("prs") or {}
-    expected_base = _expected_issue_base_branch(folded.issue)
+    expected_base = resolve_expected_base_branch(folded.issue)
     errors: list[dict[str, Any]] = []
     for unit_id in sorted(folded.unit_attempts.keys()):
         if not is_merge_unit(unit_id):

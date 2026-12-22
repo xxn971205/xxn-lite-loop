@@ -13,32 +13,19 @@ from .actions import _unit_task_and_done_when
 from .evaluate import evaluate_all_issues
 from .fold import resolve_issue_participating_repos
 from .policies import (
-    _completion_basis_info,
     _host_contradictions_for_issue,
     _host_running_briefs_for_issue,
-    _merged_pr_order,
     _review_limit_trigger_key,
-    _valid_merge_confirm_for_attempt,
-    design_reconfirm_needed,
-    is_attempt_invalidated_by_design,
-    is_unit_done,
-    review_limit_exceeded,
 )
-from .lifecycle import (
-    _is_obsolete_ruling_unit,
-    _unresolved_reconcile_bell,
-    current_stage_obj,
-    issue_lifecycle,
-)
+from .lifecycle import _unresolved_reconcile_bell
 from .render import compute_labels
+from .derived import DerivedIssueState, derive_issue_state
 from .state import (
     FoldedIssue,
     UnitAttempt,
     _design_hash_of,
-    _latest_ruling_for_parent,
     _te_hash_of,
     _unit_has_delivery,
-    all_unstopped_briefs,
     collect_merge_evidence_errors,
     is_delivered_unstopped,
     is_inflight_delivered,
@@ -92,7 +79,9 @@ def _collect_blockers(
     actions: list[dict[str, Any]],
     waiting: list[dict[str, Any]],
     host_sessions: dict[str, Any] | None,
+    *, derived: DerivedIssueState | None = None,
 ) -> list[dict[str, Any]]:
+    derived = derived or derive_issue_state(folded, host_sessions=host_sessions)
     blockers: list[dict[str, Any]] = []
     ref = folded.ref
 
@@ -158,7 +147,7 @@ def _collect_blockers(
     for err in merge_errs:
         ua_key = str(err["ua_key"])
         bkey = f"brief:{ua_key}"
-        err_ref = format_fq_key(ref, bkey) if bkey in folded.by_key else format_fq_key(ref, ua_key)
+        err_ref = format_fq_key(ref, bkey) if folded.record(bkey) is not None else format_fq_key(ref, ua_key)
         blockers.append(
             {
                 "kind": "merge_evidence",
@@ -168,7 +157,7 @@ def _collect_blockers(
         )
 
     # 6. stop_fail
-    for u_id, att in all_unstopped_briefs(folded):
+    for u_id, att in derived.unstopped_briefs:
         if att.stop_fail_bell is not None and att.stopped is None:
             blockers.append(
                 {
@@ -190,7 +179,7 @@ def _collect_blockers(
 
     # 8. design_reconfirm
     if lifecycle == "在跑":
-        reconf_nodes = design_reconfirm_needed(folded)
+        reconf_nodes = derived.confirmations.design_reconfirm_nodes
         if reconf_nodes and folded.design is not None:
             blockers.append(
                 {
@@ -206,22 +195,22 @@ def _collect_blockers(
         if lifecycle == "复盘中":
             candidate_units.append("6")
         else:
-            cur_st = current_stage_obj(folded)
+            cur_st = derived.current_stage
             if cur_st is not None:
                 candidate_units.append(str(cur_st["id"]))
-            for uid in sorted(folded.unit_attempts.keys(), key=_fix_batch_sort_key):
-                if is_fix_batch_unit(uid) and not is_unit_done(folded, uid):
+            for uid in sorted(derived.units, key=_fix_batch_sort_key):
+                if is_fix_batch_unit(uid) and not derived.unit(uid).done:
                     candidate_units.append(uid)
 
         seen_cand: set[str] = set()
         for uid in candidate_units:
-            if uid in seen_cand or is_unit_done(folded, uid):
+            if uid in seen_cand or derived.unit(uid).done:
                 continue
             seen_cand.add(uid)
-            att = folded.effective_latest_attempt(uid)
+            att = derived.unit(uid).latest_attempt
             if att is None:
                 continue
-            if review_limit_exceeded(folded.plan, att):
+            if derived.unit(uid).review_limit_exceeded:
                 trig_key = _review_limit_trigger_key(folded.plan, att)
                 blockers.append(
                     {
@@ -230,13 +219,8 @@ def _collect_blockers(
                         "ref": format_fq_key(ref, trig_key),
                     }
                 )
-            if (
-                att.receipt is not None
-                and not att.late_delivery
-                and att.receipt.get("status") == "卡住"
-                and not (uid == "5" and att.receipt.get("mainline_conflict") is True)
-                and _latest_ruling_for_parent(folded, uid, att.attempt) is None
-            ):
+            if derived.unit(uid).stuck:
+                assert att.receipt is not None
                 reason = str(att.receipt.get("reason") or "单元卡住")
                 blockers.append(
                     {
@@ -326,7 +310,7 @@ def _collect_blockers(
 
 
 def _select_current_unit_id(
-    folded: FoldedIssue,
+    derived: DerivedIssueState,
     lifecycle: str,
     actions: list[dict[str, Any]],
     waiting: list[dict[str, Any]],
@@ -336,25 +320,25 @@ def _select_current_unit_id(
 
     # ② Active non-ended mainline ruling unit
     active_rulings: set[str] = set()
-    for uid in sorted(folded.unit_attempts.keys()):
+    for uid in sorted(derived.units):
         if not uid.startswith("裁决:"):
             continue
-        ru_att = folded.effective_latest_attempt(uid)
-        if ru_att is None or _is_obsolete_ruling_unit(folded, uid):
+        ru_att = derived.unit(uid).latest_attempt
+        if ru_att is None or derived.unit(uid).is_obsolete_ruling:
             continue
         if (
-            not is_unit_done(folded, uid)
+            not derived.unit(uid).done
             or is_session_unstopped(uid, ru_att)
-            or any(a.get("stage") == uid for a in folded.active_unanswered_asks)
+            or any(a.get("stage") == uid for a in derived.confirmations.active_unanswered)
         ):
             active_rulings.add(uid)
     for act in actions:
         u = str(act.get("unit") or "")
-        if u.startswith("裁决:") and not _is_obsolete_ruling_unit(folded, u):
+        if u.startswith("裁决:") and not derived.unit(u).is_obsolete_ruling:
             active_rulings.add(u)
     for w in waiting:
         u = str(w.get("unit") or "")
-        if u.startswith("裁决:") and not _is_obsolete_ruling_unit(folded, u):
+        if u.startswith("裁决:") and not derived.unit(u).is_obsolete_ruling:
             active_rulings.add(u)
     if active_rulings:
         return sorted(active_rulings)[0]
@@ -364,23 +348,20 @@ def _select_current_unit_id(
         return "6"
 
     # ④ Unfinished fix batch 3.修-B<k>
-    fix_batches: set[str] = set()
-    for uid in folded.unit_attempts.keys():
-        if is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid) is not None and not is_unit_done(folded, uid):
-            fix_batches.add(uid)
+    fix_batches = set(derived.conflicts.active_fix_batches)
     for act in actions:
         u = str(act.get("unit") or "")
-        if is_fix_batch_unit(u) and not is_unit_done(folded, u):
+        if is_fix_batch_unit(u) and not derived.unit(u).done:
             fix_batches.add(u)
     for w in waiting:
         u = str(w.get("unit") or "")
-        if is_fix_batch_unit(u) and not is_unit_done(folded, u):
+        if is_fix_batch_unit(u) and not derived.unit(u).done:
             fix_batches.add(u)
     if fix_batches:
         return sorted(fix_batches, key=_fix_batch_sort_key)[0]
 
     # ⑤ Current stage in effective plan
-    cur_st = current_stage_obj(folded)
+    cur_st = derived.current_stage
     if cur_st is not None:
         return str(cur_st["id"])
 
@@ -394,6 +375,7 @@ def _is_quota_wait(wait: dict[str, Any]) -> bool:
 
 def _compute_unit_status(
     folded: FoldedIssue,
+    derived: DerivedIssueState,
     lifecycle: str,
     unit_id: str,
     att: UnitAttempt | None,
@@ -401,7 +383,8 @@ def _compute_unit_status(
     waiting: list[dict[str, Any]],
     blockers: list[dict[str, Any]],
 ) -> str:
-    has_unanswered_ask = any(a.get("stage") == unit_id for a in folded.active_unanswered_asks)
+    unit = derived.unit(unit_id)
+    has_unanswered_ask = any(a.get("stage") == unit_id for a in derived.confirmations.active_unanswered)
     has_user_wait = any(w.get("on") == "用户" and w.get("unit") == unit_id for w in waiting)
     has_ask_action = any(a.get("type") == "记待您确认并敲搭档" and a.get("unit") == unit_id for a in actions)
     has_open_or_queue = any(a.get("type") == "开会话" and a.get("unit") == unit_id for a in actions) or any(
@@ -425,27 +408,21 @@ def _compute_unit_status(
     if is_session_running(unit_id, att):
         return "running"
 
-    if not is_unit_done(folded, unit_id):
+    if not unit.done:
         if blockers or lifecycle == "被外部关闭":
             return "blocked"
-        if review_limit_exceeded(folded.plan, att):
+        if unit.review_limit_exceeded:
             return "blocked"
-        if (
-            att.receipt is not None
-            and not att.late_delivery
-            and att.receipt.get("status") == "卡住"
-            and not (unit_id == "5" and att.receipt.get("mainline_conflict") is True)
-            and _latest_ruling_for_parent(folded, unit_id, att.attempt) is None
-        ):
+        if unit.stuck:
             return "blocked"
 
-    if is_attempt_invalidated_by_design(folded, unit_id, att):
-        return "blocked" if design_reconfirm_needed(folded) else "pending_open"
+    if unit.design_invalidated:
+        return "blocked" if derived.confirmations.design_reconfirm_nodes else "pending_open"
 
     if lifecycle == "未开工/已停":
         if has_unanswered_ask:
             return "waiting_confirm"
-        if is_unit_done(folded, unit_id):
+        if unit.done:
             return "done"
         return "pending_open"
 
@@ -453,9 +430,9 @@ def _compute_unit_status(
         if any(a.get("type") == "合进基线" and a.get("unit") == unit_id and a.get("attempt") == att.attempt for a in actions):
             return "ready_to_merge"
         if (
-            _completion_basis_info(folded, unit_id, att) is not None
-            and _valid_merge_confirm_for_attempt(folded, unit_id, att, folded.plan) is not None
-            and _merged_pr_order(folded, unit_id, att) is None
+            unit.completion_basis is not None
+            and unit.merge_confirm is not None
+            and unit.merged_pr_order is None
             and att.merge_failure is None
         ):
             return "ready_to_merge"
@@ -464,7 +441,7 @@ def _compute_unit_status(
         return "waiting_confirm"
     if has_open_or_queue:
         return "pending_open"
-    if is_unit_done(folded, unit_id):
+    if unit.done:
         if has_partner_wait:
             return "blocked"
         return "done"
@@ -475,16 +452,17 @@ def _compute_unit_status(
 
 def _build_current_unit(
     folded: FoldedIssue,
+    derived: DerivedIssueState,
     lifecycle: str,
     actions: list[dict[str, Any]],
     waiting: list[dict[str, Any]],
     blockers: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    uid = _select_current_unit_id(folded, lifecycle, actions, waiting)
+    uid = _select_current_unit_id(derived, lifecycle, actions, waiting)
     if uid is None:
         return None
-    _, _, name = _unit_task_and_done_when(folded, uid)
-    att = folded.effective_latest_attempt(uid)
+    _, _, name = _unit_task_and_done_when(folded, uid, derived=derived)
+    att = derived.unit(uid).latest_attempt
     brief = att.brief if att is not None else None
     bkey = str(brief["key"]) if brief is not None else None
     fq_bkey = format_fq_key(folded.ref, bkey) if bkey is not None else None
@@ -495,13 +473,13 @@ def _build_current_unit(
         "name": name,
         "kind": _unit_kind(uid),
         "attempt": att.attempt if att is not None else None,
-        "status": _compute_unit_status(folded, lifecycle, uid, att, actions, waiting, blockers),
+        "status": _compute_unit_status(folded, derived, lifecycle, uid, att, actions, waiting, blockers),
         "branch": branch,
         "workdir": workdir,
         "brief_key": bkey,
         "fq_brief_key": fq_bkey,
-        "design_invalidated": bool(is_attempt_invalidated_by_design(folded, uid, att)),
-        "review_limit_locked": bool(review_limit_exceeded(folded.plan, att)),
+        "design_invalidated": derived.unit(uid).design_invalidated,
+        "review_limit_locked": derived.unit(uid).review_limit_exceeded,
     }
 
 
@@ -510,6 +488,7 @@ def build_issue_status(
     actions: list[dict[str, Any]],
     waiting: list[dict[str, Any]],
     *,
+    derived: DerivedIssueState | None = None,
     host_sessions: dict[str, Any] | None = None,
     host_snapshot: HostSessionSnapshot | None = None,
 ) -> dict[str, Any]:
@@ -525,8 +504,9 @@ def build_issue_status(
         if host_snapshot is not None
         else (HostSessionSnapshot(trusted=True, sessions=host_sessions) if host_sessions is not None else None)
     )
-    lifecycle = issue_lifecycle(folded)
-    blockers = _collect_blockers(folded, lifecycle, actions, waiting, eff_sessions)
+    derived = derived or derive_issue_state(folded, host_sessions=eff_sessions)
+    lifecycle = derived.lifecycle
+    blockers = _collect_blockers(folded, lifecycle, actions, waiting, eff_sessions, derived=derived)
     telemetry = compute_issue_telemetry(folded, eff_snapshot)
 
     plan_info: dict[str, Any] | None = None
@@ -555,10 +535,10 @@ def build_issue_status(
             "te_hash": _te_hash_of(folded.design),
             "missing": [str(m) for m in (folded.design.get("missing") or [])],
             "baseline_established": bool(folded.design_baseline_established),
-            "reconfirm_needed": list(design_reconfirm_needed(folded)),
+            "reconfirm_needed": list(derived.confirmations.design_reconfirm_nodes),
         }
 
-    cur_st = current_stage_obj(folded)
+    cur_st = derived.current_stage
     cur_st_id = str(cur_st["id"]) if cur_st is not None else None
     stages: list[dict[str, Any]] = []
     if folded.plan is not None:
@@ -568,15 +548,15 @@ def build_issue_status(
                 {
                     "id": sid,
                     "name": str(st.get("name") or ""),
-                    "done": bool(is_unit_done(folded, sid)),
+                    "done": bool(derived.unit(sid).done),
                     "current": (cur_st_id == sid and lifecycle not in {"已结束", "收尾中", "复盘中"}),
-                    "attempts": len(folded.unit_attempts.get(sid) or {}),
-                    "redo_cutoff": sid in folded.redo_cutoff,
+                    "attempts": derived.unit(sid).attempt_count,
+                    "redo_cutoff": sid in derived.history.redo_units,
                 }
             )
 
     active_sessions: list[dict[str, Any]] = []
-    for u_id, att in all_unstopped_briefs(folded):
+    for u_id, att in derived.unstopped_briefs:
         assert att.brief is not None
         bkey = str(att.brief["key"])
         fq_bkey = format_fq_key(ref, bkey)
@@ -641,10 +621,10 @@ def build_issue_status(
             "head": str(a["head"]) if a.get("head") is not None else None,
             "summary": str(folded.comment_body_by_key.get(a["key"]) or a.get("topic") or ""),
         }
-        for a in folded.active_unanswered_asks
+        for a in derived.confirmations.active_unanswered
     ]
 
-    pending_probs = folded.pending_problems()
+    pending_probs = derived.problems.pending
     open_problems_out = [
         {
             "pid": p.pid,
@@ -658,13 +638,8 @@ def build_issue_status(
         for p in pending_probs
     ]
 
-    by_triage = {"修": 0, "不修": 0, "有争议": 0, "改设计": 0}
-    by_state = {"待修": 0, "已修": 0, "已复测": 0, "关闭": 0}
-    for p in folded.problems.values():
-        if p.triage in by_triage:
-            by_triage[p.triage] += 1
-        if p.state in by_state:
-            by_state[p.state] += 1
+    by_triage = dict(derived.problems.by_triage)
+    by_state = dict(derived.problems.by_state)
 
     closed_info: dict[str, Any] | None = None
     if folded.close is not None:
@@ -676,7 +651,7 @@ def build_issue_status(
         }
 
     latest_toggle = folded.latest_follow_toggle()
-    has_unstopped_follow = any(u_id == "跟进" for u_id, _ in all_unstopped_briefs(folded))
+    has_unstopped_follow = any(u_id == "跟进" for u_id, _ in derived.unstopped_briefs)
     follow_active = bool(
         has_unstopped_follow
         or (
@@ -692,22 +667,19 @@ def build_issue_status(
     elif folded.plan and folded.plan.get("follow_group"):
         follow_group = str(folded.plan["follow_group"])
 
+    counts = derived.history
     history = {
-        "total_records": len(folded.records),
+        "total_records": counts.total_records,
         "voided_comments": len(folded.voided_comment_ids),
-        "design_versions": sum(1 for r in folded.records if r.get("kind") == "design"),
-        "plan_versions": sum(1 for r in folded.records if r.get("kind") == "plan"),
-        "redo_units": sorted(folded.redo_cutoff.keys()),
-        "unit_attempts_total": sum(len(atts) for atts in folded.unit_attempts.values()),
-        "reopen_count": sum(max(0, len(atts) - 1) for atts in folded.unit_attempts.values()),
-        "review_rounds": sum(1 for r in folded.records if r.get("kind") == "review"),
-        "review_blocking_rounds": sum(
-            1
-            for r in folded.records
-            if r.get("kind") == "review" and (int(r.get("blocking", 0)) > 0 or not bool(r.get("pass", False)))
-        ),
-        "rulings_count": sum(1 for r in folded.records if r.get("kind") == "ruling"),
-        "merge_failures_count": sum(1 for r in folded.records if r.get("kind") == "merge"),
+        "design_versions": counts.by_kind.get("design", 0),
+        "plan_versions": counts.by_kind.get("plan", 0),
+        "redo_units": sorted(counts.redo_units),
+        "unit_attempts_total": counts.unit_attempts_total,
+        "reopen_count": counts.reopen_count,
+        "review_rounds": counts.by_kind.get("review", 0),
+        "review_blocking_rounds": counts.review_blocking_rounds,
+        "rulings_count": counts.by_kind.get("ruling", 0),
+        "merge_failures_count": counts.by_kind.get("merge", 0),
         "patrol_findings_count": len(folded.patrols),
         "merged_prs": [
             {
@@ -737,13 +709,13 @@ def build_issue_status(
         "state": str(folded.issue.get("state") or "open"),
         "lifecycle": lifecycle,
         "labels": [str(lb) for lb in (folded.issue.get("labels") or [])],
-        "derived_labels": compute_labels(folded),
+        "derived_labels": compute_labels(folded, derived=derived),
         "run": str(folded.run["state"]) if folded.run else None,
         "blocked": len(blockers) > 0,
         "blockers": blockers,
         "plan": plan_info,
         "design": design_info,
-        "current_unit": _build_current_unit(folded, lifecycle, actions, waiting, blockers),
+        "current_unit": _build_current_unit(folded, derived, lifecycle, actions, waiting, blockers),
         "stages": stages,
         "active_sessions": active_sessions,
         "waiting": waiting_out,
@@ -751,7 +723,7 @@ def build_issue_status(
         "unanswered_asks": unanswered_asks_out,
         "open_problems": open_problems_out,
         "problems_summary": {
-            "total": len(folded.problems),
+            "total": derived.problems.total,
             "open": len(open_problems_out),
             "by_triage": by_triage,
             "by_state": by_state,
@@ -781,12 +753,14 @@ def loop_status(
         if host_sessions is not None
         else (host_snapshot.sessions if (host_snapshot is not None and host_snapshot.trusted) else None)
     )
+    snapshots: dict[str, DerivedIssueState] = {}
     ordered_refs, folded_map, lc_map, eval_actions, eval_waiting = evaluate_all_issues(
         issues,
         config,
         host_sessions=eff_sessions,
         inflight_by_issue=inflight_by_issue,
         incomplete_repos=incomplete_repos,
+        snapshots=snapshots,
     )
 
     target_refs = [
@@ -810,12 +784,14 @@ def loop_status(
         lc = lc_map[ref]
         iss_actions = eval_actions[ref]
         iss_waiting = eval_waiting[ref]
+        derived = snapshots[ref]
         item = build_issue_status(
             folded,
             iss_actions,
             iss_waiting,
             host_sessions=eff_sessions,
             host_snapshot=host_snapshot,
+            derived=derived,
         )
         issue_items.append(item)
         if lc in by_lifecycle:
@@ -825,7 +801,7 @@ def loop_status(
         if lc != "已结束" and folded.intake is not None:
             if iss_actions:
                 any_non_ended_has_action = True
-            if all_unstopped_briefs(folded):
+            if derived.unstopped_briefs:
                 any_session_running = True
             elif eff_sessions is not None and _host_running_briefs_for_issue(folded, eff_sessions):
                 any_session_running = True

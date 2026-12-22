@@ -25,6 +25,7 @@ from .forge_http import (
     redact_secrets, run_readonly_bounded, validate_repo_slug,
 )
 from .forge_merge import (
+    _make_merge_owner_recheck,
     assert_final_get_after_critical_second,
     classify_mainline_pr_merge_state,
     classify_merge_rejection,
@@ -465,18 +466,6 @@ class GitLabForge:
     def _ensure_write_owner(self, expected_owner: str | None = None) -> str:
         actual, _ = self._ensure_write_owner_with_token(expected_owner=expected_owner)
         return actual
-
-    def _make_merge_owner_recheck(self, owner: str, active_token: list[str | None]) -> Callable[[], str]:
-        def _recheck() -> str:
-            with self._auth_lock:
-                cur_token = self._client.pinned_token
-            if active_token[0] and cur_token == active_token[0]:
-                return owner
-            new_owner, new_token = self._ensure_write_owner_with_token()
-            active_token[0] = new_token
-            return new_owner
-
-        return _recheck
 
     def _acquire_verified_merge_put_token(self, active_token: list[str | None]) -> str | None:
         with self._auth_lock:
@@ -1209,7 +1198,7 @@ class GitLabForge:
         # Stage-1: B7 identity, B1 critical-comment server-Date boundary wait, then final pre-merge GET.
         owner, verified_token = run_stage1_read(self._ensure_write_owner_with_token)
         active_token: list[str | None] = [verified_token]
-        recheck_merge_owner = self._make_merge_owner_recheck(owner, active_token)
+        recheck_merge_owner = _make_merge_owner_recheck(self, owner, active_token)
         max_critical_sec, exists = prepare_merge_server_date_window(
             issue_ref=issue_ref,
             unit_attempt_key=unit_attempt_key,
@@ -1390,7 +1379,7 @@ class GitLabForge:
 
         owner, verified_token = run_stage1_read(self._ensure_write_owner_with_token)
         active_token: list[str | None] = [verified_token]
-        recheck_merge_owner = self._make_merge_owner_recheck(owner, active_token)
+        recheck_merge_owner = _make_merge_owner_recheck(self, owner, active_token)
         enc_proj = _encode_project(repo)
         proj_meta = run_stage1_read(lambda: self._client.get_json(f"projects/{enc_proj}"))
         platform_default = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""

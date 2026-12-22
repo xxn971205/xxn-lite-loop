@@ -41,10 +41,10 @@ from .forge_http import PlatformKind
 from .forge_merge import (
     classify_mainline_pr_merge_state,
     format_merge_method_config_guidance,
+    _resolve_target_platform,
     lookup_repo_config,
     resolve_merge_method_policy,
 )
-from .forge_remote import _infer_forge_from_host
 from .pr_hydration import (
     _parse_iso_with_precision,
     resolve_expected_base_branch,
@@ -79,38 +79,6 @@ def _now_utc() -> datetime:
 
 def _is_full_sha40(value: Any) -> bool:
     return isinstance(value, str) and bool(_FULL_SHA40_RE.fullmatch(value.strip()))
-
-
-def _resolve_target_platform(forge: Any, config: dict[str, Any], target_repo: str) -> PlatformKind | None:
-    repo_targets = getattr(forge, "_repo_targets", None)
-    if isinstance(repo_targets, dict):
-        rt = repo_targets.get(target_repo)
-        if rt is None and target_repo:
-            needle = target_repo.strip().lower()
-            rt = next((v for k, v in repo_targets.items() if isinstance(k, str) and k.strip().lower() == needle), None)
-        rt_forge = str(getattr(rt, "forge", "") or "").strip().lower()
-        if rt_forge in {"github", "gitlab"}:
-            return rt_forge  # type: ignore[return-value]
-
-    adapter = getattr(forge, "main_adapter", forge)
-    cls_name = type(adapter).__name__
-    if cls_name == "GitLabForge":
-        return "gitlab"
-    if cls_name == "GitHubForge":
-        return "github"
-
-    repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), dict) else {}
-    repo_cfg = lookup_repo_config(repos_cfg, target_repo)
-    raw_platform = str(repo_cfg.get("forge") or config.get("forge") or "").strip().lower()
-    if raw_platform in {"github", "gitlab"}:
-        return raw_platform  # type: ignore[return-value]
-
-    raw_host = str(repo_cfg.get("host") or config.get("host") or "").strip()
-    if raw_host:
-        inferred = _infer_forge_from_host(raw_host)
-        if inferred in {"github", "gitlab"}:
-            return inferred
-    return None
 
 
 def _extract_pr_landed_sha(pr: Mapping[str, Any]) -> str:

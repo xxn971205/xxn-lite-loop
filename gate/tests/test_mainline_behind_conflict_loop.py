@@ -395,6 +395,8 @@ class TestConflictRepair(unittest.TestCase):
         fix = self.one("开会话")
         self.assertEqual(fix["repos"], [repo])
         self.assertEqual(fix["session"], "修复")
+        if source == target == "5":
+            self.assert_conflict_progress("pending_open")
         return fix
 
     def confirm_repair(self, repo, source, target, attempt=1):
@@ -435,6 +437,7 @@ class TestConflictRepair(unittest.TestCase):
         confirm = self.one("记确认（自动通过）")
         h.execute_action(confirm)
         merge = self.one("合进基线")
+        self.assert_conflict_progress("ready_to_merge")
         h.cli("merge", "--action", merge["key"], "--merge-method", "merge", cwd_role=ROLE_SCHED)
         h.forge.reload()
         project = h.forge.data["repos"][repo]
@@ -810,6 +813,7 @@ class TestConflictRepair(unittest.TestCase):
                 h.record("confirm", self.ref, _confirm_md(choice="收尾（暂停）"), refs=[ask], cwd_role=ROLE_PARTNER)
                 self.conflict(merge_state="clean", conflict=False)
                 action = self.one("记收尾")
+                self.assert_conflict_progress()
                 self.assertEqual(action["result"], "暂停")
                 h.execute_action(action)
                 h.check_final()
@@ -831,6 +835,7 @@ class TestConflictRepair(unittest.TestCase):
                 ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
                 h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
                 self.change_route(stages=("5",) if source == "5" else ("4", "5"), refs=[ask])
+                self.assert_conflict_progress("pending_open")
                 self.stage("5", 2 if source == "5" else 1)
                 self.assertEqual(self.one("记待您确认并敲搭档")["topic"], "合并主分支")
                 h.check_final()
@@ -948,11 +953,21 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5")
         self.finish()
 
+    def assert_conflict_progress(self, expected=None):
+        status = json.loads(self.h.cli("status", "--issue", self.ref, "--json").stdout)["issues"][0]
+        self.assertNotIn("unit_stuck", {b["kind"] for b in status["blockers"]})
+        self.assertNotIn("loop:卡住", status["derived_labels"])
+        if expected is not None:
+            self.assertEqual(status["current_unit"]["status"], expected)
+
     def test_te2_without_four(self):
         self.prepare("5", multi=True)
         self.stage("5", stuck=True)
         self.conflict("o/lib")
-        self.land_fix("o/lib", self.confirm_repair("o/lib", "5", "5"))
+        brief = self.confirm_repair("o/lib", "5", "5")
+        self.assert_conflict_progress("running")
+        self.land_fix("o/lib", brief)
+        self.assert_conflict_progress("pending_open")
         self.stage("5", 2)
         self.finish()
 
@@ -1015,6 +1030,8 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("4")
         brief = self.stage("5", stuck=True, stop=False)
         self.one("结束会话")
+        self.assert_conflict_progress("delivered_unstopped")
+        self.assertNotIn("loop:卡住", h.issue_data(self.ref)["labels"])
         h.stop_delivered(brief["fq_key"])
         status = json.loads(h.cli("status", "--issue", self.ref, "--json").stdout)["issues"][0]
         self.assertFalse(status["blocked"], status)
