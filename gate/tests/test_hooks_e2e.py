@@ -407,6 +407,27 @@ class TestPosixHookEndToEnd(unittest.TestCase):
                     if b"\0" in tail:
                         self.assertIn(b"NUL", err)
 
+    def test_te5_short_pipe_forwards_every_chunk_at_eof(self) -> None:
+        import time
+
+        chunks = (b'{"cmd":"a', b'\0bc', b'def"}')
+        for name, shell in self.shells:
+            dump = self.root / f"{name}.stdin"
+            spy = create_counting_loop_spy(self.root / name, self.root / "calls", dump_stdin_to=dump)
+            with self.subTest(shell=name), subprocess.Popen(
+                [shell, str(POSIX_HOOK), "--protocol", "exit-code"], cwd=self.dirs["outside"],
+                env=base_env(self.dirs["loop_home"], loop_bin=str(spy)),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as proc:
+                for chunk in chunks[:-1]:
+                    proc.stdin.write(chunk)
+                    proc.stdin.flush()
+                    time.sleep(0.03)
+                _, err = proc.communicate(chunks[-1], timeout=10)
+                self.assertEqual(proc.returncode, 0, err)
+                self.assertTrue(dump.exists(), "NUL input must reach the guard")
+                self.assertEqual(dump.read_bytes(), b"".join(chunks))
+
     def test_posix_mandatory_fallback_matrix_and_over_64kb_untruncated_forwarding(self) -> None:
         wt = setup_worktree_fixtures(self.root)
         outside = self.dirs["outside"]
