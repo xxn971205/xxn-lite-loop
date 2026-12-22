@@ -85,6 +85,23 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
         plans = unit_runner.plan_buckets(sorted(modules), jobs=4, weights=weights, dynamic=True)
         self.assertIn("test_mainline_behind_conflict_loop", [p.modules[0] for p in plans])
 
+        self.assertEqual(len(unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES), 19)
+        self.assertEqual({p.modules[0] for p in plans}, {
+            "test_mainline_behind_conflict_loop", "test_hooks_powershell_e2e",
+            "test_record_schema_hardening", "test_cli_worker",
+        })
+
+    def test_weight_drift_uses_parallel_shares_and_first_wave(self):
+        drift = unit_runner.weight_drift_warnings
+        weights = {"a": 80, "b": 15, "c": 5}
+        for scale in (1, 1.56):
+            self.assertEqual(drift({k: v * scale for k, v in weights.items()}, weights, {"a", "b"}, 80 * scale), [])
+        self.assertEqual(drift({"a": 80, "b": 6, "c": 14}, weights, {"a", "c"}, 80), [])
+        threshold = drift({"a": 70, "b": 15, "c": 15}, weights, {"a", "b"}, 80)
+        self.assertIn("[WEIGHT-DRIFT-WARN] c", threshold[0])
+        self.assertIn("[WEIGHT-DRIFT-WARN] b", drift(weights, weights, {"a", "c"}, 100)[0])
+        self.assertEqual(drift(weights, weights, {"a", "c"}, 101), [])
+
     def test_posix_pwsh_starts_in_first_wave_only_when_available(self) -> None:
         modules = set(unit_runner.discover_test_modules()) - set(unit_runner.SERIAL_MODULES)
         for pwsh in (None, "/usr/bin/pwsh"):
@@ -266,6 +283,8 @@ class TestUnitRunnerSubprocessEndToEnd(unittest.TestCase):
             )
             self.assertTrue(s4.passed, s4.integrity_errors)
             self.assertEqual(len(s4.buckets), 4)
+            for bucket in s4.buckets:
+                self.assertEqual(set(dict(bucket.module_seconds)), set(bucket.modules))
 
             self.assertEqual(Counter(s1.discovered), Counter(s4.discovered))
             self.assertEqual(Counter(s1.started), Counter(s4.started))

@@ -19,14 +19,13 @@ from gate.unit_runner import (
     terminate_process_tree,
 )
 
-# Approximate core scenario costs in ms. Unmeasured scenarios share the fallback.
 _CORE_MS = {
-    "V3-STATUS-1": 7235, "S1": 5899, "S11": 5230, "V3-P12": 4466,
-    "V3-B3-1": 4069, "REQ5-CFG-1": 3920, "V3-B3-2": 3315,
+    "V3-STATUS-1": 11466, "S1": 10335, "S11": 9007, "V3-P12": 6696,
+    "V3-B3-1": 8176, "REQ5-CFG-1": 6695, "V3-B3-2": 6451,
     "R4-Task1-windows-paths-and-encoding": 3063, "R5-S1": 3007, "REQ6-S1": 2729,
-    "S12": 2694, "V3-M7": 2430, "V3-B2": 2175, "R5-S2": 2100,
-    "REQ6-S4": 2031, "REQ5-CFG-3": 1866, "S4": 1766, "V4-MAINLINE-1": 1740,
-    "REQ6-S5": 1642, "REQ5-FOLLOW-2": 1637, "V4-CLAIM-1": 1567, "S2": 1501,
+    "S12": 2694, "V3-M7": 5435, "V3-B2": 6435, "R5-S2": 6208,
+    "REQ6-S4": 5980, "REQ5-CFG-3": 1866, "S4": 1766, "V4-MAINLINE-1": 1740,
+    "REQ6-S5": 8682, "REQ5-FOLLOW-2": 1637, "V4-CLAIM-1": 7660, "S2": 1501,
 }
 
 

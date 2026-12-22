@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Sequence
 from unittest import mock
@@ -25,11 +25,12 @@ for _p in (str(SRC_DIR), str(CHECKER_DIR)):
         sys.path.insert(0, _p)
 
 import indep_checker  # noqa: E402
+from gate.cli_worker import _sync_environ
 from gate.scenarios.run_scenarios import (
     OWNER as HARNESS_OWNER, ROLE_PARTNER, ROLE_SCHED, Harness, _confirm_md,
     _receipt_done_md, _receipt_fix_md, _receipt_stuck_md, _plan_md, _run_md,
 )
-from gate.scenarios.v4_scenarios import _git, _init_offline_repo
+from gate.tests.claim_git_helpers import init_offline_repo as _init_offline_repo, run_git as _git
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.engine import evaluate_issue, fold_issue
 from xxn_lite_loop.baseline_probe import (  # noqa: E402
@@ -41,7 +42,7 @@ from xxn_lite_loop.forge_merge import classify_mainline_pr_merge_state
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.forge_http import CliHttpClient  # noqa: E402
-from xxn_lite_loop.pr_hydration import MergeWitnessStore, hydrate_issue_prs  # noqa: E402
+from xxn_lite_loop.pr_hydration import MergePendingStore, MergeWitnessStore, hydrate_issue_prs  # noqa: E402
 from xxn_lite_loop.reconcile import reconcile_issue  # noqa: E402
 from xxn_lite_loop.schema import ValidationError, render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
@@ -305,23 +306,83 @@ def _seed_mainline_ready_issue(
     return ref, baseline, ask_key, ml_pr_id
 
 
+class _InProcessCli:
+    @staticmethod
+    def run(argv, *, cwd, env):
+        out, err = io.StringIO(), io.StringIO()
+        original = dict(os.environ)
+        try:
+            _sync_environ(env)
+            with (chdir(cwd), mock.patch.object(sys, "stdin", io.StringIO()),
+                  mock.patch.object(sys, "argv", ["loop", *argv]), redirect_stdout(out), redirect_stderr(err)):
+                rc = loop_mod.main(argv)
+        finally:
+            _sync_environ(original)
+        return subprocess.CompletedProcess(argv, rc, out.getvalue(), err.getvalue())
+
+
 class TestConflictRepair(unittest.TestCase):
     def setUp(self):
         self.enterContext(mock.patch.dict(os.environ, {"LOOP_SKIP_INDEP_CHECKER": "0"}))
 
-    def prepare(self, route="45", *, multi=False, plan_only=False):
-        h = Harness(Path(self.enterContext(tempfile.TemporaryDirectory())).resolve())
+    def prepare(self, route="45", *, multi=False, plan_only=False, cross_process=False):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        h = Harness(root, cli_worker=None if cross_process else _InProcessCli())
         repos = [REPO, "o/lib"] if multi else [REPO]
         h.update_config(repos=repos, repos_config={r: {"allow_mainline_merge": True} for r in repos})
         h.require_mainline_evidence = True
         wl = JsonlWriteLogStore(h.loop_home / "write-log.jsonl")
-        self.ref, self.base, _, _ = _seed_mainline_ready_issue(
-            h.forge, wl, h.loop_home, anchor=_sha("anchor"), stage_landed=_sha("delivery"),
-            default_head=_sha("main"), route=route, owner=HARNESS_OWNER, participants=repos, plan_only=plan_only,
-        )
+        with h._with_loop_home(h.real_home):
+            self.ref, self.base, _, _ = _seed_mainline_ready_issue(
+                h.forge, wl, h.loop_home, anchor=_sha("anchor"), stage_landed=_sha("delivery"),
+                default_head=_sha("main"), route=route, owner=HARNESS_OWNER, participants=repos, plan_only=plan_only,
+            )
         self.h = h
         self.repos = repos
         return h
+
+    def test_checker_snapshot_tracks_pending_add_replace_and_clear(self):
+        h = self.prepare()
+        key = "3.1#1"
+
+        def merged(snapshot):
+            return snapshot["repos"][REPO]["issues"]["1"]["merged_prs"]
+
+        with h._with_loop_home(h.real_home):
+            pending = MergePendingStore(fallback_dir=h.loop_home)
+
+            def save(head):
+                pending.save(self.ref, key, unit="3.1", attempt=1, repo=REPO, pr_id=f"{REPO}#10",
+                             expected_head=head, expected_base_branch=self.base, status="pending")
+
+            initial = h._checker_store_snapshot(h.real_home)
+            self.assertIn(key, merged(initial))
+            self.assertIs(h._checker_store_snapshot(h.real_home), initial)
+            save(_sha("drift"))
+            self.assertNotIn(key, merged(h._checker_store_snapshot(h.real_home)))
+            save(_sha("delivery"))
+            self.assertIn(key, merged(h._checker_store_snapshot(h.real_home)))
+            save(_sha("drift"))
+            self.assertNotIn(key, merged(h._checker_store_snapshot(h.real_home)))
+            self.assertTrue(pending.clear(self.ref, key))
+            self.assertIn(key, merged(h._checker_store_snapshot(h.real_home)))
+            self.assertIn(key, merged(initial))
+
+    def test_offline_repos_have_private_worktrees_and_remotes(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ("first", "second"):
+            folder = root / name
+            main, bare = _init_offline_repo(folder, "local", remote_url=f"https://github.com/{REPO}.git",
+                                            baseline_branch="loop/test-main")
+            wt = folder / "fix"
+            self.assertFalse((main / ".git/worktrees").exists())
+            _git(main, "worktree", "add", "-b", "fix", str(wt), "HEAD")
+            common = _git(wt, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+            self.assertEqual(Path(common).resolve(), (main / ".git").resolve())
+            self.assertEqual(_git(wt, "remote", "get-url", "origin").stdout.strip(), bare.as_uri())
+            self.assertFalse((bare / "refs/heads/fix").exists())
+            _git(wt, "push", "origin", "fix")
+            self.assertTrue((bare / "refs/heads/fix").exists())
 
     def one(self, kind):
         out = self.h.next(self.ref)
@@ -943,7 +1004,7 @@ class TestConflictRepair(unittest.TestCase):
         self.finish()
 
     def test_te2_serial_repos(self):
-        self.prepare(multi=True)
+        self.prepare(multi=True, cross_process=True)
         self.stage("4")
         self.conflict(REPO)
         self.conflict("o/lib")
@@ -961,7 +1022,7 @@ class TestConflictRepair(unittest.TestCase):
             self.assertEqual(status["current_unit"]["status"], expected)
 
     def test_te2_without_four(self):
-        self.prepare("5", multi=True)
+        self.prepare("5", multi=True, cross_process=True)
         self.stage("5", stuck=True)
         self.conflict("o/lib")
         brief = self.confirm_repair("o/lib", "5", "5")
