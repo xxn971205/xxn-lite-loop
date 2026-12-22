@@ -227,16 +227,16 @@ read_stdin_bounded() {
     if [ -t 0 ]; then _STDIN_READ=1; _RAW_IN=""; return 0; fi
     [ -n "$_DD_BIN" ] && [ -n "$_TR_BIN" ] && [ -n "$_CAT_BIN" ] && [ -n "$_WC_BIN" ] && ensure_tmp_dir || return 1
     _in_file="$_tmp_dir/in"; _in_to="$_tmp_dir/in.to"; _in_done="$_tmp_dir/in.done"; exec 3<&0
-    # Short pipe reads count as records. Continue until EOF or the first excess byte.
+    # Keep one output offset: reopening with >> lets uutils dd truncate at offset zero on EOF.
     (
         _n=0
         while [ "$_n" -lt 65537 ]; do
-            "$_DD_BIN" bs=$((65537 - _n)) count=1 >>"$_in_file" 2>/dev/null || exit 1
+            "$_DD_BIN" bs=$((65537 - _n)) count=1 2>/dev/null || exit 1
             "$_WC_BIN" -c < "$_in_file" >"$_tmp_dir/size" || exit 1
             read -r _size <"$_tmp_dir/size" || exit 1
             [ "$_size" -gt "$_n" ] || break; _n=$_size
         done
-    ) <&3 &
+    ) <&3 >"$_in_file" &
     _rp=$!; exec 3<&-; _rwp=""
     if [ -n "$_SLEEP_BIN" ]; then
         (
