@@ -149,6 +149,7 @@ def _extract_gitlab_ff_landed_sha(
             repo,
             baseline_branch,
             required_stage_commits=(live_head,),
+            target_branch=expected_base,
             expected_baseline_tip=live_head,
         )
     except (ForgeNetworkError, ForgeRateLimitError):
@@ -377,12 +378,12 @@ def _format_behind_guidance(
     if is_gitlab:
         return (
             update_cmd,
-            f"主干 MR {pr_id} 落后于默认主干 {target_base}（merge_state=behind），拒绝盲合；"
+            f"主干 MR {pr_id} 落后于目标分支 {target_base}（merge_state=behind），拒绝盲合；"
             f"GitLab 严禁调用改写历史的 /rebase，请由搭档记问题（triage: 修）转入 3.修 独立 worktree 正向合并 {target_base} 并以 `--merge-method merge` 合回基线后重确认新 head",
         )
     return (
         update_cmd,
-        f"主干 PR {pr_id} 仅落后于默认主干 {target_base} 且无冲突（merge_state=behind），拒绝盲合；"
+        f"主干 PR {pr_id} 仅落后于目标分支 {target_base} 且无冲突（merge_state=behind），拒绝盲合；"
         f"请先执行 `{update_cmd}` 触发双亲正向同步与 CI 重跑，调度完成更新后通知搭档。仅搭档可执行 `loop reask` 刷新并确认精确新 head 后合入主干",
     )
 
@@ -736,7 +737,7 @@ def cmd_merge_mainline(
         if not resolve_repo_bool_flag(repo_cfg, "allow_mainline_merge", repo=target_repo):
             raise ValidationError(
                 f"仓库 {target_repo} 未授权主干代合。{CONFIG_LOCATION_HINT}请在生效文件中将 "
-                f"repos_config.{target_repo}.allow_mainline_merge 显式设为 true，或在托管平台人工合入默认分支"
+                f"repos_config.{target_repo}.allow_mainline_merge 显式设为 true，或在托管平台人工合入目标分支"
             )
         allow_no_ci = resolve_repo_bool_flag(repo_cfg, "allow_no_ci", repo=target_repo) and not repo_cfg.get("required_ci")
         accepted = latest_valid_mainline_confirm(folded)
@@ -753,6 +754,7 @@ def cmd_merge_mainline(
             raise ValidationError(f"主干确认 {confirm_rec['key']} 缺少与提问一致的有效 targets 快照")
         if target_repo not in ask_targets:
             raise ValidationError(f"目标仓库 {target_repo!r} 不在主干授权快照 {sorted(ask_targets.keys())} 中")
+        allowed_base = folded.repo_track(target_repo).get("release_branch")
         target_spec = ask_targets[target_repo]
         target_base = str(target_spec["base_branch"])
         target_head = str(target_spec["head"])
@@ -966,6 +968,7 @@ def cmd_merge_mainline(
                 upd = forge.update_mainline_pr_branch(
                     target_repo,
                     ex_pr_id,
+                    allowed_base_branch=allowed_base,
                     expected_head=target_head,
                     expected_base_branch=target_base,
                 )
@@ -1139,6 +1142,7 @@ def cmd_merge_mainline(
                     target_repo,
                     head_branch=baseline_branch,
                     base_branch=target_base,
+                    allowed_base_branch=allowed_base,
                     title=pr_title,
                     body=pr_body,
                 )
@@ -1358,6 +1362,7 @@ def cmd_merge_mainline(
                 pr_id=target_pr_id,
                 expected_head=target_head,
                 expected_base_branch=target_base,
+                allowed_base_branch=allowed_base,
                 allow_auto_merge=False,
                 allow_merge_queue=False,
                 merge_method=resolved_merge_method,

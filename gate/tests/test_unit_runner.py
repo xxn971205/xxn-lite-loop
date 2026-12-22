@@ -79,6 +79,12 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
             self.assertTrue(all(weight > 0 for weight in weights.values()))
             self.assertEqual(weights["test_hooks_powershell_e2e"] > weights["test_hooks_e2e"], win)
 
+    def test_windows_conflict_loop_starts_in_first_wave(self) -> None:
+        modules = set(unit_runner.discover_test_modules()) - set(unit_runner.SERIAL_MODULES)
+        weights = unit_runner.default_module_weights(is_windows=True)
+        plans = unit_runner.plan_buckets(sorted(modules), jobs=4, weights=weights, dynamic=True)
+        self.assertIn("test_mainline_behind_conflict_loop", [p.modules[0] for p in plans])
+
     def test_posix_pwsh_starts_in_first_wave_only_when_available(self) -> None:
         modules = set(unit_runner.discover_test_modules()) - set(unit_runner.SERIAL_MODULES)
         for pwsh in (None, "/usr/bin/pwsh"):

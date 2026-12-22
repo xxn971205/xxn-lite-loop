@@ -37,6 +37,7 @@ from .forge import (
     now_iso,
     parse_fq_key,
 )
+from .engine.actions import mainline_routes
 from .engine.lifecycle import mainline_conflict
 from .pr_hydration import record_pre_close_mainline_observations, resolve_expected_base_branch
 from .remote_path_guard import assert_no_remote_local_path_leaks, normalize_design_origin
@@ -812,6 +813,8 @@ def cmd_reask(
                 if live_targets is not None
                 else f"重新确认：{old_ask['topic']}"
             )
+            if live_targets and (routes := mainline_routes(owner_folded, list(live_targets))):
+                reask_body += "\n" + routes
             wakeup_reason = "已重问主干合并确认"
         else:
             assert m_entry is not None

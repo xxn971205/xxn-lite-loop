@@ -241,10 +241,18 @@ def cmd_brief(
         if is_merge_unit(unit_id) and key not in folded.by_key:
             baseline = resolve_expected_base_branch(issue)
             planned_repo = batch_repo or resolve_target_repo(folded, unit_id, None)
-            baseline_repos = list(dict.fromkeys([*brief_repos, planned_repo]))
+            if not batch_repo and (folded.plan or {}).get("repo_tracks"):
+                baseline_repos = list(folded.plan_repos(folded.plan).values())
+            else:
+                baseline_repos = list(dict.fromkeys([*brief_repos, planned_repo]))
             if hasattr(forge, "assert_configured_write_repo"):
                 for repo in baseline_repos:
                     forge.assert_configured_write_repo(repo, "ensure_baseline_branch", case_insensitive=ctx.is_windows)
+
+            for repo in baseline_repos:
+                source = folded.repo_track(repo).get("base_branch")
+                if source and forge.get_branch_head(repo, source) is None:
+                    raise ValidationError(f"仓库 {repo} 起点分支 {source!r} 不存在，未创建需求基线")
 
         if is_merge_unit(unit_id):
             from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore, extract_trusted_remote_anchors
@@ -293,7 +301,9 @@ def cmd_brief(
         current_repo = ""
         try:
             for current_repo in baseline_repos:
-                if forge.ensure_baseline_branch(current_repo, baseline):
+                if forge.ensure_baseline_branch(
+                    current_repo, baseline, base_branch=folded.repo_track(current_repo).get("base_branch"),
+                ):
                     created_repos.append(current_repo)
             res = record_entry(
                 forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd,

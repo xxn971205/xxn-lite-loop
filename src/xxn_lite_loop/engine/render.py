@@ -33,7 +33,7 @@ from .lifecycle import (
     current_stage_obj,
     issue_lifecycle,
 )
-from .actions import _batch_problems_for_unit, _batch_target_repo, _format_bell_text, _unit_task_and_done_when
+from .actions import mainline_routes, _batch_problems_for_unit, _batch_target_repo, _format_bell_text, _unit_task_and_done_when
 
 def compute_labels(folded: FoldedIssue) -> list[str]:
     """Compute synchronized labels per 5.1 Labels table, preserving non-loop business labels."""
@@ -525,6 +525,8 @@ def render_brief_body(
         ref_notes.append(f"干活分支：{branch}")
     if is_merge_unit(unit_id):
         ref_notes.append(f"需求基线分支：{_expected_issue_base_branch(folded.issue)}")
+    if unit_id == "5" and folded.plan and folded.plan.get("repo_tracks"):
+        ref_notes.append(mainline_routes(folded, list(folded.plan_repos(folded.plan).values())))
     if carried_over_pr is not None:
         ref_notes.append(
             f"沿用原分支与原 PR 接着改，保留既有审查意见（PR={carried_over_pr.get('pr')} @ {str(carried_over_pr.get('head', ''))[:8]}）"

@@ -14,7 +14,7 @@ import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -86,26 +86,45 @@ class _NoAttrForgeWrapper:
     def terminate_session(self, fq_brief_key: str) -> bool:
         return self._inner.terminate_session(fq_brief_key)
 
+    def get_branch_head(self, repo: str, branch: str) -> str | None:
+        return self._inner.get_branch_head(repo, branch)
+
+    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+        return self._inner.ensure_baseline_branch(repo, branch, base_branch=base_branch)
+
+    def inspect_unmerged_default_branch_ancestor(
+        self, repo: str, *, head_sha: str, base_branch: str,
+        upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        return self._inner.inspect_unmerged_default_branch_ancestor(
+            repo, head_sha=head_sha, base_branch=base_branch,
+            upstream_branches=upstream_branches, accepted_branches=accepted_branches,
+        )
+
     def inspect_baseline_integrity(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         expected_commits: Any = (), expected_landed_commits: Any = (),
         require_anchor: bool = True, target_ref: str | None = None,
+        base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.inspect_baseline_integrity(
             repo, baseline_branch, anchor_sha=anchor_sha, expected_commits=expected_commits,
             expected_landed_commits=expected_landed_commits, require_anchor=require_anchor, target_ref=target_ref,
+            base_branch=base_branch, release_branch=release_branch,
         )
 
     def inspect_mainline_landing(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         required_stage_commits: Any = (), latest_stage_merged_at: str | None = None,
         expected_baseline_tip: str | None = None,
+        target_branch: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.inspect_mainline_landing(
             repo, baseline_branch, anchor_sha=anchor_sha,
             required_stage_commits=required_stage_commits,
             latest_stage_merged_at=latest_stage_merged_at,
             expected_baseline_tip=expected_baseline_tip,
+            target_branch=target_branch,
         )
 
     def check_pr_required_ci(
@@ -118,27 +137,33 @@ class _NoAttrForgeWrapper:
 
     def create_mainline_pr(
         self, repo: str, *, head_branch: str, base_branch: str, title: str, body: str = "",
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.create_mainline_pr(
             repo, head_branch=head_branch, base_branch=base_branch, title=title, body=body,
+            allowed_base_branch=allowed_base_branch,
         )
 
     def update_mainline_pr_branch(
         self, repo: str, pr_id: str, *, expected_head: str, expected_base_branch: str,
+        allowed_base_branch: str | None = None,
     ) -> dict[str, Any]:
         return self._inner.update_mainline_pr_branch(
             repo, pr_id, expected_head=expected_head, expected_base_branch=expected_base_branch,
+            allowed_base_branch=allowed_base_branch,
         )
 
     def merge_mainline_pr(
         self, issue_ref: str, *, repo: str, pr_id: str, expected_head: str, expected_base_branch: str,
         allow_auto_merge: bool = False, allow_merge_queue: bool = False,
         merge_method: str | None = None, confirm_cid: int | None = None,
+        allowed_base_branch: str | None = None,
     ) -> Any:
         return self._inner.merge_mainline_pr(
             issue_ref, repo=repo, pr_id=pr_id, expected_head=expected_head,
             expected_base_branch=expected_base_branch, allow_auto_merge=allow_auto_merge,
             allow_merge_queue=allow_merge_queue, merge_method=merge_method, confirm_cid=confirm_cid,
+            allowed_base_branch=allowed_base_branch,
         )
 
 

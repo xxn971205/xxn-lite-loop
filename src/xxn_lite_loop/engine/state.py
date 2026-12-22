@@ -441,6 +441,16 @@ class FoldedIssue:
                 repos.setdefault(repo.strip().casefold(), repo.strip())
         return repos
 
+    def repo_track(self, repo: str) -> dict[str, Any]:
+        tracks = (self.plan or {}).get("repo_tracks", {})
+        return next((binding for name, binding in tracks.items() if name.casefold() == repo.casefold()), {})
+
+    def upstream_branches(self, repo: str) -> tuple[str, ...] | None:
+        binding = self.repo_track(repo)
+        if not binding:
+            return None
+        return tuple(dict.fromkeys((binding["release_branch"], binding["base_branch"])))
+
     def previous_plan_bases(self) -> dict[str, str | None]:
         """Remember the last effective start per participant, including default-branch plans."""
         bases: dict[str, str | None] = {}

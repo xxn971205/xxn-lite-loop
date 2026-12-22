@@ -17,7 +17,7 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 from .forge import ForgeError, ForgeNotFoundError, extract_pr_repo, is_full_commit_sha, is_valid_git_branch_name
-from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, run_readonly_bounded, validate_repo_slug
+from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, read_branch_head, run_readonly_bounded, validate_repo_slug
 
 __all__ = [
     "GITHUB_COMPARE_MAX_COMMITS",
@@ -963,6 +963,28 @@ def _find_pr_ancestor_witnesses(
     return witness_by_u
 
 
+def _verify_sync_upstream(
+    head: str, parent: str, base_branch: str | None, release_branch: str,
+    on_base: Callable[[str, str], tuple[bool, bool, bool]],
+    verify_release: Callable[[str, str], tuple[bool, bool, str, str]],
+) -> tuple[bool, bool, str, str]:
+    if not base_branch or base_branch == release_branch:
+        return verify_release(head, parent)
+
+    on_source, valid, truncated = on_base(parent, base_branch)
+    if valid and on_source:
+        self_ref, valid, truncated = on_base(head, base_branch)
+        if valid and not self_ref:
+            return True, False, "", ""
+
+    release = verify_release(head, parent)
+    if valid or release[0]:
+        return release
+    if truncated:
+        return False, True, f"校验同步提交 {head[:12]} 与起点分支 {base_branch} 的祖先关系发生截断", ""
+    return False, False, "", f"无法核实同步提交 {head[:12]} 与起点分支 {base_branch} 的祖先关系"
+
+
 def _resolve_github_forward_sync(
     client: CliHttpClient,
     repo: str,
@@ -975,6 +997,7 @@ def _resolve_github_forward_sync(
     pr_verified_lower: set[str],
     max_pages: int,
     compare_cache: _ProbeCompareCache,
+    base_branch: str | None = None, release_branch: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool, dict[str, dict[str, str]], str, str]:
     """Identify and prove legitimate GitHub default_branch -> baseline_branch forward-sync merges.
 
@@ -1031,7 +1054,8 @@ def _resolve_github_forward_sync(
         repo_meta = None
     except ForgeError as exc:
         return [], False, {}, "", f"GitHub 读取仓库 {repo} 默认分支失败：{exc}"
-    default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+    platform_default = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+    default_branch = release_branch if release_branch is not None else platform_default
     if not is_valid_git_branch_name(default_branch) or default_branch == baseline_branch:
         fallback_unlinked = [
             {"sha": s, "reason": f"无法确认仓库 {repo} 合法默认分支（{default_branch!r}），拒绝正向同步豁免"}
@@ -1197,8 +1221,14 @@ def _resolve_github_forward_sync(
         ]
         return mainline_prs_cache, ""
 
-    def _verify_gh_p2_on_protected_default(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
-        """Verify P2 is an ancestor of pre-merge D_ref. Returns `(ok, truncated, reject_reason, unavail_err)`."""
+    def _verify_upstream(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
+        return _verify_sync_upstream(
+            h_sha, p2_sha, base_branch, default_branch,
+            lambda sha, ref: _github_is_ancestor(client, repo, sha, ref, cache=None),
+            _verify_release,
+        )
+
+    def _verify_release(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
         h_on_def, h_valid, h_trunc = _github_is_ancestor(client, repo, h_sha, default_branch, cache=None)
         if not h_valid:
             if h_trunc:
@@ -1307,7 +1337,7 @@ def _resolve_github_forward_sync(
         if p1_sha.lower() == p2_sha.lower() or h_sha.lower() in {p1_sha.lower(), p2_sha.lower()}:
             return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 父提交非法")
 
-        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_gh_p2_on_protected_default(h_sha, p2_sha)
+        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_upstream(h_sha, p2_sha)
         if p2_unavail:
             return _SyncVerifyOutcome(ok=False, unavailable_error=p2_unavail)
         if not p2_ok:
@@ -1549,7 +1579,7 @@ def _resolve_github_forward_sync(
         witness_v = fix_pr_witnesses.get(sha_low)
         if not witness_v:
             continue
-        ok_up, up_trunc, up_rej, up_unavail = _verify_gh_p2_on_protected_default(witness_v, sha)
+        ok_up, up_trunc, up_rej, up_unavail = _verify_upstream(witness_v, sha)
         if up_unavail:
             return [], sync_truncated, sync_merges, default_branch, up_unavail
         if up_trunc:
@@ -1598,6 +1628,7 @@ def _resolve_gitlab_forward_sync(
     pr_verified_lower: set[str],
     max_pages: int,
     compare_cache: _ProbeCompareCache,
+    base_branch: str | None = None, release_branch: str | None = None,
 ) -> tuple[list[dict[str, Any]], bool, dict[str, dict[str, str]], str, str]:
     """Identify and prove legitimate GitLab default_branch -> baseline_branch forward-sync merges.
 
@@ -1654,7 +1685,8 @@ def _resolve_gitlab_forward_sync(
         proj_meta = None
     except ForgeError as exc:
         return [], False, {}, "", f"GitLab 读取项目 {repo} 默认分支失败：{exc}"
-    default_branch = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+    platform_default = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+    default_branch = release_branch if release_branch is not None else platform_default
     project_id = proj_meta.get("id") if isinstance(proj_meta, Mapping) else None
     if not is_valid_git_branch_name(default_branch) or default_branch == baseline_branch:
         fallback_unlinked = [
@@ -1757,7 +1789,14 @@ def _resolve_gitlab_forward_sync(
         ]
         return mainline_mrs_cache, ""
 
-    def _verify_gl_p2_on_protected_default(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
+    def _verify_upstream(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
+        return _verify_sync_upstream(
+            h_sha, p2_sha, base_branch, default_branch,
+            lambda sha, ref: _gitlab_is_ancestor(client, enc, sha, ref, cache=None),
+            _verify_release,
+        )
+
+    def _verify_release(h_sha: str, p2_sha: str) -> tuple[bool, bool, str, str]:
         h_on_def, h_valid, h_trunc = _gitlab_is_ancestor(client, enc, h_sha, default_branch, cache=None)
         if not h_valid:
             if h_trunc:
@@ -1870,7 +1909,7 @@ def _resolve_gitlab_forward_sync(
         if p1_sha.lower() == p2_sha.lower() or h_sha.lower() in {p1_sha.lower(), p2_sha.lower()}:
             return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 父提交非法")
 
-        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_gl_p2_on_protected_default(h_sha, p2_sha)
+        p2_ok, p2_trunc, p2_reason, p2_unavail = _verify_upstream(h_sha, p2_sha)
         if p2_unavail:
             return _SyncVerifyOutcome(ok=False, unavailable_error=p2_unavail)
         if not p2_ok:
@@ -2072,7 +2111,7 @@ def _resolve_gitlab_forward_sync(
         witness_v = fix_pr_witnesses.get(sha_low)
         if not witness_v:
             continue
-        ok_up, up_trunc, up_rej, up_unavail = _verify_gl_p2_on_protected_default(witness_v, sha)
+        ok_up, up_trunc, up_rej, up_unavail = _verify_upstream(witness_v, sha)
         if up_unavail:
             return [], sync_truncated, sync_merges, default_branch, up_unavail
         if up_trunc:
@@ -2143,6 +2182,7 @@ def _fake_unique_merge_base(ancestry_map: Mapping[str, Any], p1: str, p2: str) -
 
 def inspect_remote_default_ancestor(
     client: CliHttpClient, repo: str, head_sha: str, base_branch: str, *, gitlab: bool,
+    upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     project = f"projects/{_encode_gitlab_project(repo)}" if gitlab else f"repos/{repo}"
     unknown = {"status": "inconclusive", "ancestor_sha": ""}
@@ -2166,10 +2206,10 @@ def inspect_remote_default_ancestor(
             raise ValueError("inconsistent comparison")
         return result
 
-    def in_base(sha: str) -> bool:
+    def in_base(sha: str, branch: str = base_branch) -> bool:
         if not gitlab:
-            return github_compare(base_branch, sha)["ahead_by"] == 0
-        result = read(f"{project}/repository/compare?from={_encode_ref(base_branch)}&to={sha}")
+            return github_compare(branch, sha)["ahead_by"] == 0
+        result = read(f"{project}/repository/compare?from={_encode_ref(branch)}&to={sha}")
         commits = result.get("commits")
         if _gitlab_compare_is_truncated(result) or not isinstance(commits, list):
             raise ValueError("incomplete comparison")
@@ -2181,50 +2221,90 @@ def inspect_remote_default_ancestor(
             raise ValueError("unknown commit")
         return True
 
+    def distinct_release(branch: str, branches: Sequence[str]) -> bool:
+        return len(branches) == 2 and branch == branches[0] and branch != branches[1]
+
+    def branch_tip(branch: str) -> str | None:
+        path = "repository/branches" if gitlab else "branches"
+        return read_branch_head(client, f"{project}/{path}/{_encode_ref(branch)}", "id" if gitlab else "sha")
+
+    def accepted(sha: str) -> bool:
+        if in_base(sha):
+            return True
+        uncertain = False
+        branches = accepted_branches or ()
+        for branch in reversed(branches):
+            try:
+                optional = distinct_release(branch, branches)
+                ref = branch_tip(branch) if gitlab or optional else branch
+                if ref is None:
+                    if not optional:
+                        uncertain = True
+                    continue
+                if in_base(sha, ref if gitlab else branch):
+                    return True
+            except (ForgeError, ValueError, TypeError, OSError):
+                uncertain = True
+        if uncertain:
+            raise ValueError("incomplete upstream evidence")
+        return False
+
     if not is_full_commit_sha(head_sha) or not is_valid_git_branch_name(base_branch):
         return unknown
     try:
         validate_repo_slug("gitlab" if gitlab else "github", repo)
         if in_base(head_sha):
             return {"status": "absent", "ancestor_sha": "", "head_in_base": True}
-        default = read(project).get("default_branch")
-        if not isinstance(default, str) or not is_valid_git_branch_name(default):
-            return unknown
-        if gitlab:
-            mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(default)}&refs[]={head_sha}")
-            ancestor = mb.get("id")
-        else:
-            mb = github_compare(default, head_sha).get("merge_base_commit")
-            ancestor = mb.get("sha") if isinstance(mb, Mapping) else None
-        if not is_full_commit_sha(ancestor):
-            return unknown
-        if in_base(ancestor):
-            return {"status": "absent", "ancestor_sha": ""}
-        return {"status": "confirmed", "ancestor_sha": ancestor}
+        sources = upstream_branches or (read(project).get("default_branch"),)
+        for source in dict.fromkeys(sources):
+            if not is_valid_git_branch_name(source):
+                return unknown
+            if distinct_release(source, sources) and branch_tip(source) is None:
+                continue
+            if gitlab:
+                mb = read(f"{project}/repository/merge_base?refs[]={_encode_ref(source)}&refs[]={head_sha}")
+                ancestor = mb.get("id")
+            else:
+                mb = github_compare(source, head_sha).get("merge_base_commit")
+                ancestor = mb.get("sha") if isinstance(mb, Mapping) else None
+            if not is_full_commit_sha(ancestor):
+                return unknown
+            if not accepted(ancestor):
+                return {"status": "confirmed", "ancestor_sha": ancestor}
+        return {"status": "absent", "ancestor_sha": ""}
     except (ForgeError, ValueError, TypeError, OSError):
         return unknown
 
 
-def inspect_fake_default_ancestor(project: Mapping[str, Any], head_sha: str, base_branch: str) -> dict[str, Any]:
+def inspect_fake_default_ancestor(
+    project: Mapping[str, Any], head_sha: str, base_branch: str, *,
+    upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
+) -> dict[str, Any]:
     graph = project.get("ancestry") or {}
     heads = project.get("branch_heads") or {}
     absent = {"status": "absent", "ancestor_sha": ""}
-    if not graph:
+    unknown = {"status": "inconclusive", "ancestor_sha": ""}
+    if not graph and not upstream_branches:
         return absent
     base = heads.get(base_branch)
+    if base and head_sha in _fake_ancestors_set(graph, base):
+        return {**absent, "head_in_base": True}
+    if head_sha not in graph and not upstream_branches:
+        return absent
     mainline = project.get("mainline") or {}
     default_name = mainline.get("default_branch") or project.get("default_branch")
     default = mainline.get("default_branch_head") or project.get("default_branch_head") or heads.get(default_name)
-    if base and head_sha in _fake_ancestors_set(graph, base):
-        return {**absent, "head_in_base": True}
-    if head_sha not in graph:
-        return absent
-    common = _fake_unique_merge_base(graph, head_sha, default) if default else None
-    if not common or not base:
-        return {"status": "inconclusive", "ancestor_sha": ""}
-    if common in _fake_ancestors_set(graph, base):
-        return absent
-    return {"status": "confirmed", "ancestor_sha": common}
+    sources = [heads.get(ref) for ref in upstream_branches] if upstream_branches else [default]
+    accepted = [base, *(heads.get(ref) for ref in accepted_branches or ())]
+    if len(sources) > 1 and sources[0] is None:
+        sources = sources[1:]
+    for source in sources:
+        common = _fake_unique_merge_base(graph, head_sha, source) if source else None
+        if not common or not base:
+            return unknown
+        if not any(tip and common in _fake_ancestors_set(graph, tip) for tip in accepted):
+            return {"status": "confirmed", "ancestor_sha": common}
+    return absent
 
 
 def _normalize_fake_tree(raw_tree: Mapping[str, Any]) -> dict[str, _TreeFileEntry] | None:
@@ -2272,10 +2352,12 @@ def _resolve_fake_forward_sync(
     compare_shas: Sequence[str],
     raw_commits: Sequence[Any],
     pr_verified_lower: set[str],
+    base_branch: str | None = None, release_branch: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, str]], str]:
     """Symmetric FakeForge forward-sync verifier using identical parent-chain, default-ancestry, rename, .gitattributes & 3-way merge rules."""
     ml_cfg = repo_obj.get("mainline") if isinstance(repo_obj.get("mainline"), Mapping) else {}
-    default_branch = str((ml_cfg or {}).get("default_branch") or repo_obj.get("default_branch") or "main").strip() or "main"
+    platform_default = str((ml_cfg or {}).get("default_branch") or repo_obj.get("default_branch") or "main").strip() or "main"
+    default_branch = release_branch if release_branch is not None else platform_default
 
     ancestry_map: dict[str, list[str]] = {}
     for src_map in (repo_obj.get("ancestry"), (ml_cfg or {}).get("ancestry"), bl_entry.get("commit_parents")):
@@ -2338,6 +2420,9 @@ def _resolve_fake_forward_sync(
         )
         if _clean_sha(x)
     }
+    if default_branch != platform_default:
+        default_head = _clean_sha(branch_heads.get(default_branch))
+        default_commits.clear()
     if default_head:
         default_commits.add(default_head.lower())
     extra_sets: dict[str, set[str]] = {default_branch: set(default_commits)}
@@ -2379,6 +2464,10 @@ def _resolve_fake_forward_sync(
     ]
 
     def _verify_fake_p2_on_default(h_sha: str, p2_sha: str) -> tuple[bool, str]:
+        if base_branch and base_branch != default_branch and (base_tip := branch_heads.get(base_branch)):
+            upstream = _fake_ancestors_set(ancestry_map, base_tip)
+            if p2_sha.lower() in upstream and h_sha.lower() not in upstream:
+                return True, ""
         if not _fake_on_default(h_sha):
             if _fake_on_default(p2_sha):
                 return True, ""
@@ -2565,6 +2654,7 @@ def inspect_github_baseline_integrity(
     max_pages: int = DEFAULT_MAX_PAGES,
     require_anchor: bool = True,
     target_ref: str | None = None,
+    base_branch: str | None = None, release_branch: str | None = None,
 ) -> dict[str, Any]:
     """Read-only GitHub baseline integrity inspection over `anchor_sha...(target_ref or baseline_branch)`."""
     validate_repo_slug("github", repo)
@@ -2707,6 +2797,7 @@ def inspect_github_baseline_integrity(
                 client,
                 repo,
                 baseline_branch,
+                base_branch=base_branch, release_branch=release_branch,
                 clean_anchor=clean_anchor,
                 target_ref=target_ref,
                 compare_data=compare_data,
@@ -2723,7 +2814,7 @@ def inspect_github_baseline_integrity(
                     status="unavailable",
                     truncated=truncated or sync_trunc,
                     commits_checked=len(compare_shas),
-                    unlinked_commits=unlinked,
+                    unlinked_commits=rem_unlinked,
                     pr_commits_verified=verified,
                     sync_merges=sync_merges,
                     default_branch=resolved_default_branch,
@@ -2871,6 +2962,7 @@ def inspect_gitlab_baseline_integrity(
     max_pages: int = DEFAULT_MAX_PAGES,
     require_anchor: bool = True,
     target_ref: str | None = None,
+    base_branch: str | None = None, release_branch: str | None = None,
 ) -> dict[str, Any]:
     """Read-only GitLab baseline integrity inspection over `from=anchor_sha&to=(target_ref or baseline_branch)`."""
     validate_repo_slug("gitlab", repo)
@@ -3058,6 +3150,7 @@ def inspect_gitlab_baseline_integrity(
                 enc,
                 repo,
                 baseline_branch,
+                base_branch=base_branch, release_branch=release_branch,
                 clean_anchor=clean_anchor,
                 target_ref=target_ref,
                 compare_data=compare_data,
@@ -3074,7 +3167,7 @@ def inspect_gitlab_baseline_integrity(
                     status="unavailable",
                     truncated=truncated or sync_trunc,
                     commits_checked=len(compare_shas),
-                    unlinked_commits=unlinked,
+                    unlinked_commits=rem_unlinked,
                     pr_commits_verified=verified,
                     sync_merges=sync_merges,
                     default_branch=resolved_default_branch,
@@ -3237,6 +3330,7 @@ def inspect_fake_baseline_integrity(
     expected_landed_commits: Sequence[str] = (),
     require_anchor: bool = True,
     target_ref: str | None = None,
+    base_branch: str | None = None, release_branch: str | None = None,
 ) -> dict[str, Any]:
     """Read-only FakeForge baseline integrity inspection supporting full test fixtures and legacy compat."""
     clean_anchor = _clean_sha(anchor_sha)
@@ -3456,6 +3550,7 @@ def inspect_fake_baseline_integrity(
                 repo_obj,
                 bl_entry,
                 baseline_branch,
+                base_branch=base_branch, release_branch=release_branch,
                 clean_anchor=clean_anchor,
                 clean_target=clean_target,
                 compare_shas=compare_shas_ordered,
@@ -3569,6 +3664,7 @@ def _make_mainline_result(
     return {
         "repo": repo,
         "default_branch": default_branch,
+        "target_branch": default_branch,
         "baseline_branch": baseline_branch,
         "baseline_deleted": bool(baseline_deleted),
         "baseline_tip": baseline_tip if (not baseline_deleted and baseline_tip) else None,
@@ -3726,6 +3822,7 @@ def inspect_github_mainline_landing(
     latest_stage_merged_at: str | None = None,
     expected_baseline_tip: str | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
+    target_branch: str | None = None,
 ) -> dict[str, Any]:
     """Read-only GitHub verification of whether `baseline_branch` landed on `repo`'s default branch."""
     validate_repo_slug("github", repo)
@@ -3765,7 +3862,8 @@ def inspect_github_mainline_landing(
             prs=[], direct_ancestry=None, verified=False,
             error=f"GitHub 读取仓库 {repo} 默认分支失败：{exc}",
         )
-    default_branch = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+    platform_default = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
+    default_branch = target_branch if target_branch is not None else platform_default
     if not is_valid_git_branch_name(default_branch) or default_branch == baseline_branch:
         return _make_mainline_result(
             repo=repo, default_branch=default_branch, baseline_branch=baseline_branch,
@@ -3959,6 +4057,7 @@ def inspect_gitlab_mainline_landing(
     latest_stage_merged_at: str | None = None,
     expected_baseline_tip: str | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
+    target_branch: str | None = None,
 ) -> dict[str, Any]:
     """Read-only GitLab verification of whether `baseline_branch` landed on `repo`'s default branch."""
     validate_repo_slug("gitlab", repo)
@@ -3999,7 +4098,8 @@ def inspect_gitlab_mainline_landing(
             prs=[], direct_ancestry=None, verified=False,
             error=f"GitLab 读取项目 {repo} 默认分支失败：{exc}",
         )
-    default_branch = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+    platform_default = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
+    default_branch = target_branch if target_branch is not None else platform_default
     project_id = proj_meta.get("id") if isinstance(proj_meta, Mapping) else None
     if not is_valid_git_branch_name(default_branch) or default_branch == baseline_branch:
         return _make_mainline_result(
@@ -4054,7 +4154,15 @@ def inspect_gitlab_mainline_landing(
         f"&source_branch={_encode_ref(baseline_branch)}"
         f"&target_branch={_encode_ref(default_branch)}&per_page=100"
     )
+    target_ref = default_branch
+    operation = "发布目标"
     try:
+        if default_branch != platform_default:
+            tip = read_branch_head(client, f"projects/{enc}/repository/branches/{_encode_ref(default_branch)}", "id")
+            if tip is None:
+                raise ForgeNotFoundError(f"发布分支 {default_branch} 不存在")
+            target_ref = tip
+        operation = "主干 MR"
         raw_mrs = client.paginate_list(mrs_ep, max_pages=max_pages)
     except ForgeError as exc:
         return _make_mainline_result(
@@ -4063,7 +4171,7 @@ def inspect_gitlab_mainline_landing(
             expected_baseline_tip=clean_expected_tip, required_stage_commits=req_shas,
             latest_stage_merged_at=clean_latest_at, baseline_covers_required=baseline_covers_required,
             prs=[], direct_ancestry=None, verified=False,
-            error=f"GitLab 查询主干 MR 失败（{repo} {baseline_branch}->{default_branch}）：{exc}",
+            error=f"GitLab 查询{operation}失败（{repo} {baseline_branch}->{default_branch}）：{exc}",
         )
 
     eligible_mrs: list[tuple[Mapping[str, Any], int, bool, str, bool, str, str]] = []
@@ -4131,7 +4239,7 @@ def inspect_gitlab_mainline_landing(
                     landed_sha = mg_sha
                 elif not sq_sha and not mg_sha:
                     # Fast-forward MR: both merge_commit_sha and squash_commit_sha are empty.
-                    ff_anc, ff_ok, _ = _gitlab_is_ancestor(client, enc, pr_head, default_branch, cache=None)
+                    ff_anc, ff_ok, _ = _gitlab_is_ancestor(client, enc, pr_head, target_ref, cache=None)
                     if not ff_ok:
                         compare_valid = False
                     elif ff_anc:
@@ -4139,7 +4247,7 @@ def inspect_gitlab_mainline_landing(
                         landed_on_default = True
 
             if landed_sha and not landed_on_default and compare_valid:
-                l_anc, l_ok, _ = _gitlab_is_ancestor(client, enc, landed_sha, default_branch, cache=None)
+                l_anc, l_ok, _ = _gitlab_is_ancestor(client, enc, landed_sha, target_ref, cache=None)
                 if not l_ok:
                     compare_valid = False
                 landed_on_default = l_anc and l_ok
@@ -4185,7 +4293,7 @@ def inspect_gitlab_mainline_landing(
     ):
         (on_def, def_ok, _), (anc_ok, anc_valid, _) = run_readonly_bounded(
             [
-                (baseline_tip, default_branch, None),
+                (baseline_tip, target_ref, None),
                 (clean_anchor, baseline_tip, compare_cache),
             ],
             lambda pair: _gitlab_is_ancestor(client, enc, pair[0], pair[1], cache=pair[2]),
@@ -4255,6 +4363,7 @@ def inspect_fake_mainline_landing(
     required_stage_commits: Sequence[str] = (),
     latest_stage_merged_at: str | None = None,
     expected_baseline_tip: str | None = None,
+    target_branch: str | None = None,
 ) -> dict[str, Any]:
     """Read-only FakeForge mainline landing probe with strict legacy-fixture exemption sealed inside FakeForge."""
     clean_anchor = _clean_sha(anchor_sha) if _is_full_sha40(anchor_sha) else None
@@ -4264,7 +4373,8 @@ def inspect_fake_mainline_landing(
     repos_map = forge_data.get("repos") if isinstance(forge_data.get("repos"), Mapping) else {}
     repo_obj = repos_map.get(repo) if isinstance(repos_map.get(repo), Mapping) else {}
     ml_cfg = repo_obj.get("mainline") if isinstance(repo_obj.get("mainline"), Mapping) else None
-    default_branch = str((ml_cfg or {}).get("default_branch") or repo_obj.get("default_branch") or "main").strip() or "main"
+    platform_default = str((ml_cfg or {}).get("default_branch") or repo_obj.get("default_branch") or "main").strip() or "main"
+    default_branch = target_branch if target_branch is not None else platform_default
 
     extra_prs = [p for p in (repo_obj.get("extra_prs") or []) if isinstance(p, Mapping)]
     has_mainline_prs = any(
@@ -4272,7 +4382,8 @@ def inspect_fake_mainline_landing(
         for p in extra_prs
     )
     enforced = bool(
-        repo_obj.get("mainline_enforced") is True
+        target_branch is not None
+        or repo_obj.get("mainline_enforced") is True
         or ml_cfg is not None
         or has_mainline_prs
         or isinstance(repo_obj.get("ancestry"), Mapping)
@@ -4362,6 +4473,9 @@ def inspect_fake_mainline_landing(
         )
         if _clean_sha(x)
     }
+    if default_branch != platform_default:
+        default_head = _clean_sha(branch_heads.get(default_branch))
+        default_commits.clear()
     if default_head:
         default_commits.add(default_head)
 

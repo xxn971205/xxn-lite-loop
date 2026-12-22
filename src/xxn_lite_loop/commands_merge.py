@@ -45,6 +45,7 @@ from .pr_hydration import (
     _parse_iso_with_precision,
     _resolve_hydration_fold,
     hydrate_issue_prs,
+    check_test_ancestry,
     resolve_expected_base_branch,
     resolve_target_repo,
 )
@@ -487,6 +488,7 @@ def cmd_merge(
                             try:
                                 proof = forge.inspect_unmerged_default_branch_ancestor(
                                     repo, head_sha=sha, base_branch=expected_base,
+                                    upstream_branches=folded_for_check.upstream_branches(repo),
                                 ) if sha else {}
                             except ForgeError:
                                 proof = {}
@@ -891,6 +893,7 @@ def cmd_merge(
                 )
                 if not own.ok:
                     raise ValidationError(f"PR 归属核验失败，拒绝合并：{own.reason}")
+                check_test_ancestry(forge, folded, target_repo, expected_base, head=confirmed_head)
                 if pr_info.get("conflict") is True:
                     fail_reason = "冲突"
                     fail_detail = str(pr_info.get("detail") or f"{pr_id} 与基线分支存在冲突")
@@ -926,6 +929,7 @@ def cmd_merge(
             try:
                 topology = forge.inspect_unmerged_default_branch_ancestor(
                     target_repo, head_sha=confirmed_head, base_branch=expected_base,
+                    upstream_branches=folded.upstream_branches(target_repo),
                 )
             except ForgeError:
                 topology = {}
