@@ -489,6 +489,14 @@ class TestRecordSchemaHardening(unittest.TestCase):
             bad = parse_comment_record({"body": "<!-- loop:v1 invalid -->", "id": i, "url": str(i)})
             self.assertEqual((bad.comment_id, bad.url), (i, str(i)))
 
+    def test_fold_and_parser_return_independent_nested_records(self):
+        records = [rec for _, rec in make_mutation_base_records(Path("temp"))[:3]]
+        issue, _ = make_issue_and_write_log(records)
+        first = fold_issue(issue, OWNER)
+        first.by_key["plan:v1"]["stages"][0]["done_when"].clear()
+        self.assertEqual(parse_comment_record(issue["comments"][2]), records[2])
+        self.assertEqual(fold_issue(issue, OWNER).by_key["plan:v1"], records[2])
+
     def test_parse_comment_record_hardening(self) -> None:
         self.assertIsNone(parse_comment_record({"id": 1, "body": None}))
         self.assertIsNone(parse_comment_record({"id": 2, "body": 123}))

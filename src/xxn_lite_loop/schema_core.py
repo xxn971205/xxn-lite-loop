@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 import re
@@ -369,16 +368,28 @@ def render_record_comment(issue_title: str, record: dict[str, Any], body: str) -
     return "\n\n".join(parts)
 
 
+def _clone_json(value: Any) -> Any:
+    if type(value) is dict:
+        return {k: _clone_json(v) for k, v in value.items()}
+    if type(value) is list:
+        return [_clone_json(v) for v in value]
+    return value
+
+
 def parse_comment_record(comment: dict[str, Any]) -> dict[str, Any] | CorruptedRecord | None:
-    """Extract loop:v1 JSON from a comment.
-    Returns None if not a loop comment, CorruptedRecord if malformed."""
+    """Return an independently mutable loop record, an error, or None."""
+    return _clone_json(parse_comment_record_readonly(comment))
+
+
+def parse_comment_record_readonly(comment: dict[str, Any]) -> dict[str, Any] | CorruptedRecord | None:
+    """Borrow cached JSON for inspection only. Clone before exposing any mutable part."""
     body = comment.get("body", "")
     if not isinstance(body, str):
         return None
     parsed = _parse_comment_body(body)
     if isinstance(parsed, str):
         return CorruptedRecord(comment_id=comment.get("id", -1), url=comment.get("url", ""), error=parsed)
-    return copy.deepcopy(parsed) if parsed is not None else None
+    return parsed
 
 
 @lru_cache(maxsize=4096)

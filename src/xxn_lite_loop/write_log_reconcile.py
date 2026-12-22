@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Iterable, Iterator, Mapping
 
 from .forge import format_issue_ref, now_iso, parse_issue_ref
@@ -15,7 +16,7 @@ from .schema_core import (
     CorruptedRecord,
     evaluate_void_chain,
     is_valid_pid,
-    parse_comment_record,
+    parse_comment_record_readonly,
     validate_record_core_schema,
     validate_unit_brief_refs,
 )
@@ -28,11 +29,16 @@ def content_digest(body: str) -> str:
 
 def comment_semantic_hash(comment: dict[str, Any]) -> str | None:
     """Compute a 64-char SHA-256 hash over structured fields (excluding `at`) and human-readable body."""
-    rec = parse_comment_record(comment)
+    body = comment.get("body", "")
+    return _semantic_hash_by_body(body) if isinstance(body, str) else None
+
+
+@lru_cache(maxsize=8192)
+def _semantic_hash_by_body(body: str) -> str | None:
+    rec = parse_comment_record_readonly({"body": body})
     if not isinstance(rec, dict):
         return None
     canonical_rec = {k: v for k, v in rec.items() if k != "at"}
-    body = str(comment.get("body", ""))
     human_body = LOOP_BLOCK_RE.sub("", body).strip()
     payload = json.dumps(
         {"record": canonical_rec, "body": human_body},
@@ -133,7 +139,7 @@ def _is_valid_duplicate_primary(
         return False
     if content_digest(str(primary_comment.get("body", ""))) != entry.get("digest"):
         return False
-    primary_rec = parse_comment_record(primary_comment)
+    primary_rec = parse_comment_record_readonly(primary_comment)
     if not isinstance(primary_rec, dict) or primary_rec.get("key") != parsed.get("key"):
         return False
     if comment_semantic_hash(primary_comment) != primary_sem_hash:
@@ -209,7 +215,7 @@ def resolve_trusted_voided_ids(
     for c in issue.get("comments", []):
         if c.get("author") != owner:
             continue
-        parsed = parse_comment_record(c)
+        parsed = parse_comment_record_readonly(c)
         if not (isinstance(parsed, dict) and parsed.get("kind") == "void" and parsed.get("by") == "搭档"):
             continue
         v_cid = c.get("id")
@@ -265,7 +271,7 @@ def find_verified_duplicate_cids(
         cid = c.get("id")
         if not isinstance(cid, int) or isinstance(cid, bool) or cid in computed_voided or c.get("author") != owner:
             continue
-        parsed = parse_comment_record(c)
+        parsed = parse_comment_record_readonly(c)
         if not isinstance(parsed, dict) or parsed.get("kind") == "ledger" or not isinstance(parsed.get("key"), str) or not parsed["key"]:
             continue
         actual_sem = comment_semantic_hash(c)
@@ -323,7 +329,7 @@ def issue_has_owner_non_ledger_records(issue: Mapping[str, Any], owner: str) -> 
     for c in issue.get("comments", []):
         if c.get("author") != owner:
             continue
-        parsed = parse_comment_record(c)
+        parsed = parse_comment_record_readonly(c)
         if isinstance(parsed, CorruptedRecord):
             return True
         if isinstance(parsed, dict) and parsed.get("kind") != "ledger":
@@ -396,7 +402,7 @@ def _analyze_issue_write_log_entries(
         cid = c.get("id")
         if cid in trusted_voided_ids:
             continue
-        parsed = parse_comment_record(c)
+        parsed = parse_comment_record_readonly(c)
         if parsed is None or (isinstance(parsed, dict) and parsed.get("kind") == "ledger"):
             continue
         actual_digest = content_digest(str(c.get("body", "")))
@@ -449,7 +455,7 @@ def _analyze_issue_write_log_entries(
             mismatches.append({"comment_id": cid, "reason": "平台评论作者与负责人不符"})
             continue
         actual_digest = content_digest(str(c.get("body", "")))
-        parsed = parse_comment_record(c)
+        parsed = parse_comment_record_readonly(c)
         stripped_or_ledger = parsed is None or (isinstance(parsed, dict) and parsed.get("kind") == "ledger")
         if actual_digest != entry.get("digest"):
             reason = (
@@ -558,7 +564,7 @@ def derive_write_log_inflight(
             or c.get("author") != owner
         ):
             continue
-        rec = parse_comment_record(c)
+        rec = parse_comment_record_readonly(c)
         if isinstance(rec, dict):
             active.append((cid, c, rec))
     active.sort(key=lambda item: item[0])

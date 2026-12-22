@@ -85,10 +85,11 @@ class TestUnitJobsAndBucketPlanning(unittest.TestCase):
         plans = unit_runner.plan_buckets(sorted(modules), jobs=4, weights=weights, dynamic=True)
         self.assertIn("test_mainline_behind_conflict_loop", [p.modules[0] for p in plans])
 
-        self.assertEqual(len(unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES), 19)
+        self.assertEqual(len(unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES), 21)
+        self.assertIn("test_mainline_merge", unit_runner.WINDOWS_MODULE_WEIGHT_OVERRIDES)
         self.assertEqual({p.modules[0] for p in plans}, {
             "test_mainline_behind_conflict_loop", "test_hooks_powershell_e2e",
-            "test_record_schema_hardening", "test_cli_worker",
+            "test_init_and_config_template", "test_cli_worker",
         })
 
     def test_weight_drift_uses_parallel_shares_and_first_wave(self):

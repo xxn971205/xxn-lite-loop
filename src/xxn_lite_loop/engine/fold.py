@@ -14,10 +14,10 @@ from ..schema import (
     MERGE_AUTO_CONFIRM_KEY_RE,
     check_record_role_authorization,
     evaluate_void_chain,
-    parse_comment_record,
     validate_record_core_schema,
 )
 
+from ..schema_core import _clone_json, parse_comment_record_readonly
 from .fold_passes import (
     _filter_orphan_unit_records,
     _prevalidate_pass2_record,
@@ -183,14 +183,14 @@ def fold_issue(
     folded.merged_prs = dict(issue.get("merged_prs") or {})
     exclude_ids: set[int] = {int(x) for x in exclude_comment_ids} if exclude_comment_ids else set()
 
+    parsed_comments = []
     void_pairs: list[tuple[int, int]] = []
     unindexed_voided: set[int] = set()
     for comment in issue.get("comments", []):
-        if exclude_ids and comment.get("id") in exclude_ids:
-            continue
-        if comment.get("author") != owner:
-            continue
-        parsed = parse_comment_record(comment)
+        # Keep every position for the claim prefix cutoff, including excluded comments.
+        eligible = not (exclude_ids and comment.get("id") in exclude_ids) and comment.get("author") == owner
+        parsed = parse_comment_record_readonly(comment) if eligible else None
+        parsed_comments.append((comment, parsed))
         if isinstance(parsed, dict) and parsed.get("kind") == "void" and parsed.get("by") == "搭档":
             cid = parsed.get("comment")
             if isinstance(cid, int) and not isinstance(cid, bool):
@@ -213,14 +213,11 @@ def fold_issue(
     logged_claim_seqs = _logged_claim_seqs_for_issue(ref, write_log_entries)
     prior_void_pairs: list[tuple[int, int]] = []
 
-    for comment in issue.get("comments", []):
-        if exclude_ids and comment.get("id") in exclude_ids:
-            continue
-        if comment.get("author") != owner:
+    for comment, parsed_raw in parsed_comments:
+        if parsed_raw is None:
             continue
         c_id = comment.get("id")
         c_id_int = c_id if isinstance(c_id, int) and not isinstance(c_id, bool) else -1
-        parsed_raw = parse_comment_record(comment)
         if isinstance(parsed_raw, dict) and parsed_raw.get("kind") == "claim":
             ck = _parse_local_claim_key(parsed_raw.get("key"), ref)
             if ck is not None:
@@ -275,8 +272,6 @@ def fold_issue(
             continue
 
         parsed = parsed_raw
-        if parsed is None:
-            continue
         if isinstance(parsed, CorruptedRecord):
             folded.corrupted.append(parsed)
             continue
@@ -307,15 +302,10 @@ def fold_issue(
             else:
                 # High-water check against all earlier platform claims (incl. voided) & earlier logged claims
                 prior_hw = 0
-                for prev_c in issue.get("comments", []):
+                for prev_c, prev_p in parsed_comments:
                     prev_cid = prev_c.get("id")
                     if prev_c is comment or (isinstance(prev_cid, int) and c_id_int > 0 and prev_cid >= c_id_int):
                         break
-                    if exclude_ids and prev_cid in exclude_ids:
-                        continue
-                    if prev_c.get("author") != owner:
-                        continue
-                    prev_p = parse_comment_record(prev_c)
                     if isinstance(prev_p, dict) and prev_p.get("kind") == "claim":
                         prev_ck = _parse_local_claim_key(prev_p.get("key"), ref)
                         if prev_ck is not None and prev_ck[:2] == (c_u, c_a):
@@ -340,15 +330,10 @@ def fold_issue(
                         prior_root_seq = 0
                         prior_root_cid = -1
                         prior_root_rec: dict[str, Any] | None = None
-                        for prev_c in issue.get("comments", []):
+                        for prev_c, prev_p in parsed_comments:
                             prev_cid = prev_c.get("id")
                             if prev_c is comment or (isinstance(prev_cid, int) and c_id_int > 0 and prev_cid >= c_id_int):
                                 break
-                            if exclude_ids and prev_cid in exclude_ids:
-                                continue
-                            if prev_c.get("author") != owner:
-                                continue
-                            prev_p = parse_comment_record(prev_c)
                             if (
                                 isinstance(prev_p, dict)
                                 and prev_p.get("kind") == "claim"
@@ -396,6 +381,7 @@ def fold_issue(
                 )
                 continue
             accepted_claim_cids.add(c_id_int)
+            parsed = _clone_json(parsed)
             idx = len(folded.records)
             folded.by_key[key] = parsed
             folded.record_index[key] = idx
@@ -421,6 +407,7 @@ def fold_issue(
             tb = _unit_record_target_brief(parsed)
             if tb:
                 delivered_briefs_seen.add(tb)
+        parsed = _clone_json(parsed)
         idx = len(folded.records)
         folded.by_key[key] = parsed
         folded.record_index[key] = idx
