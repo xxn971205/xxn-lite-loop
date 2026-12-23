@@ -9288,6 +9288,55 @@ class RepoOwnerContract(unittest.TestCase):
                         with self.assertRaisesRegex(CheckerViolation, "I5"):
                             checker.check_final_state(f.data, f.home, OWNER, config=self.config)
 
+    def check_raw_new(self, record, **output):
+        f = self.main
+        payload = {"wakeup": V4CheckerContract.wakeup(self), **output}
+        result = {"rc": 0, "records": [record], "stdout": json.dumps(payload), "body_changed": True}
+        check_after_write(f.data, f.home, OWNER, ["loop", "new", "--repo", f.repo],
+                          f.directory(role="搭档"), result, config=self.config)
+
+    def test_raw_new_binds_identical_intakes_to_their_own_comments(self):
+        first = self.main
+        record = checker._parse_comment_record_dict(first.issue["comments"][0])
+        first.issue["comments"][0]["url"] = "https://fake.git/o/repo/issues/1#issuecomment-1"
+        self.check_raw_new(record, issue=first.ref, intake_url=first.issue["comments"][0]["url"])
+
+        second = Fixture(self, number=2, owner=first.owner, home=first.home, intake=False)
+        second.i = 2
+        second.add("intake", "intake", owner=first.owner)
+        first.data["repos"][first.repo]["issues"]["2"] = second.issue
+        comment = second.issue["comments"][0]
+        comment["url"] = "https://fake.git/o/repo/issues/2#issuecomment-3"
+        self.check_raw_new(record, issue=second.ref, intake_url=comment["url"])
+        for output in ({}, {"issue": first.ref, "intake_url": comment["url"]},
+                       {"issue": second.ref, "intake_url": first.issue["comments"][0]["url"]}):
+            with self.subTest(output=output), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.check_raw_new(record, **output)
+        comment["author"] = "mallory"
+        with self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
+            self.check_raw_new(record, issue=second.ref, intake_url=comment["url"])
+
+    def test_raw_new_rejects_wrong_repo_ambiguous_or_mismatched_intake(self):
+        f = self.main
+        record = checker._parse_comment_record_dict(f.issue["comments"][0])
+        foreign = checker._parse_comment_record_dict(self.sub.issue["comments"][0])
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.check_raw_new(foreign, issue=self.sub.ref)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.check_raw_new(dict(record, source="other"), issue=f.ref)
+        f.add("intake", "intake", owner=f.owner)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.check_raw_new(record, issue=f.ref)
+
+    def test_raw_new_requires_owner_on_platform(self):
+        for fields in ({}, {"owner": "Alice"}):
+            with self.subTest(fields=fields):
+                f = self.main
+                f.remove_last_logged_record()
+                record = f.add("intake", "intake", **fields)
+                with self.assertRaisesRegex(CheckerViolation, "I5.*intake.owner"):
+                    self.check_raw_new(record, issue=f.ref)
+
     def test_wrong_author_for_write_claim_or_close(self):
         for kind in ("plan", "claim", "close"):
             with self.subTest(kind=kind):
