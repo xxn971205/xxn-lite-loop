@@ -9288,10 +9288,37 @@ class RepoOwnerContract(unittest.TestCase):
                         with self.assertRaisesRegex(CheckerViolation, "I5"):
                             checker.check_final_state(f.data, f.home, OWNER, config=self.config)
 
-    def check_raw_new(self, record, **output):
+    def test_new_preserves_wrapped_records_and_checks_their_author(self):
         f = self.main
-        payload = {"wakeup": V4CheckerContract.wakeup(self), **output}
-        result = {"rc": 0, "records": [record], "stdout": json.dumps(payload), "body_changed": True}
+        record = checker._parse_comment_record_dict(f.issue["comments"][0])
+        wrapped = dict(record, issue=f.ref, comment_id=f.i, author=f.owner)
+        args = (f.data, f.home, OWNER, ["loop", "new", "--repo", f.repo], f.directory(role="搭档"))
+        for result in ({"records": [wrapped]}, {"records": [record], "written_records": [wrapped]}):
+            check_after_write(*args, {"rc": 0, **result}, config=self.config)
+            with mock.patch.dict(wrapped, author="mallory"), self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
+                check_after_write(*args, {"rc": 0, **result}, config=self.config)
+
+    def test_raw_new_after_write_log_failure_uses_landed_comment_id(self):
+        f = self.main
+        f.remove_last_logged_record()
+        f.auto_log = False
+        record = f.add("intake", "intake", owner=f.owner)
+        comment = f.issue["comments"][0]
+        comment["url"] = f"https://fake.git/o/repo/issues/1#issuecomment-{f.i}"
+        partial = dict(issue=f.ref, stage="B", exit_code=4, comment_id=f.i, landed_comment_ids=[f.i])
+        self.check_raw_new(record, rc=4, **partial)
+        for change in ({"comment_id": 99}, {"landed_comment_ids": [99]},
+                       {"comment_id": 99, "landed_comment_ids": [99]}):
+            with self.subTest(change=change), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.check_raw_new(record, rc=4, **{**partial, **change})
+        with mock.patch.dict(comment, author="mallory"), self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
+            self.check_raw_new(record, rc=4, **partial)
+
+    def check_raw_new(self, record, *, rc=0, **output):
+        f = self.main
+        if rc == 0:
+            output["wakeup"] = V4CheckerContract.wakeup(self)
+        result = {"rc": rc, "records": [record], "stdout": json.dumps(output), "body_changed": True}
         check_after_write(f.data, f.home, OWNER, ["loop", "new", "--repo", f.repo],
                           f.directory(role="搭档"), result, config=self.config)
 
