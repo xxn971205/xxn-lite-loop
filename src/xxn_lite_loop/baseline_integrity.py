@@ -392,6 +392,15 @@ def collect_known_merged_prs_by_repo(
             repos.append(repo)
     result: dict[str, list[str]] = {repo: [] for repo in repos}
 
+    def _pick_pr_token(entry: Mapping[str, Any]) -> Any:
+        for field in ("pr", "pr_id", "number"):
+            val = entry.get(field)
+            if isinstance(val, bool) or val is None:
+                continue
+            if str(val).strip():
+                return val
+        return None
+
     def add(target_repo: str, raw_value: Any) -> None:
         if isinstance(raw_value, bool) or raw_value is None:
             return
@@ -406,9 +415,15 @@ def collect_known_merged_prs_by_repo(
         repo = target_repo or repo_from_id or main_repo
         if not repo:
             return
+        if repo_from_id:
+            normalized = value
+        else:
+            bare = value.lstrip("#")
+            if not bare:
+                return
+            normalized = f"{repo}#{bare}"
         if repo not in result:
             result[repo] = []
-        normalized = value if repo_from_id else f"{repo}#{value.lstrip('#')}"
         if normalized not in result[repo]:
             result[repo].append(normalized)
 
@@ -417,19 +432,29 @@ def collect_known_merged_prs_by_repo(
     for ua_key, raw_pr in merged_prs_map.items():
         for pr in _iter_hydrated_pr_entries(raw_pr):
             fallback = prs_map.get(ua_key) if isinstance(prs_map.get(ua_key), Mapping) else {}
-            pr_token = next(
-                (pr.get(field) for field in ("pr", "pr_id", "number") if pr.get(field) is not None),
-                next((fallback.get(field) for field in ("pr", "pr_id", "number") if fallback.get(field) is not None), None),
-            )
-            pr_repo = str(pr.get("repo") or extract_pr_repo(str(pr.get("pr") or "")) or main_repo).strip()
+            pr_token = _pick_pr_token(pr)
+            if pr_token is None:
+                pr_token = _pick_pr_token(fallback)
+            pr_repo = str(
+                pr.get("repo")
+                or fallback.get("repo")
+                or extract_pr_repo(str(pr_token or ""))
+                or extract_pr_repo(str(pr.get("pr") or ""))
+                or main_repo
+            ).strip()
             add(pr_repo, pr_token)
 
     for raw_pr in prs_map.values():
         for pr in _iter_hydrated_pr_entries(raw_pr):
             if pr.get("state") != "merged" and pr.get("merged") is not True:
                 continue
-            pr_repo = str(pr.get("repo") or extract_pr_repo(str(pr.get("pr") or "")) or main_repo).strip()
-            pr_token = next((pr.get(field) for field in ("pr", "pr_id", "number") if pr.get(field) is not None), None)
+            pr_token = _pick_pr_token(pr)
+            pr_repo = str(
+                pr.get("repo")
+                or extract_pr_repo(str(pr_token or ""))
+                or extract_pr_repo(str(pr.get("pr") or ""))
+                or main_repo
+            ).strip()
             add(pr_repo, pr_token)
     return result
 
@@ -501,7 +526,6 @@ def _collect_issue_baseline_inputs(
             if pr_repo:
                 _ensure_repo(pr_repo)
                 merged_repos.add(pr_repo)
-            fallback_pr = prs_map.get(ua_key) if isinstance(prs_map.get(ua_key), Mapping) else {}
             _add_source(pr_repo, pr.get("head"))
             landed = _extract_actual_landed_sha(pr)
             if not landed and isinstance(prs_map.get(ua_key), Mapping):

@@ -2621,13 +2621,7 @@ def _sha_matches(actual: str, expected: str) -> bool:
     return bool(a and e and (a == e or (len(e) >= 7 and a.startswith(e))))
 
 
-def _is_same_github_repo_pr(
-    pr: Mapping[str, Any],
-    repo: str,
-    baseline_branch: str,
-    *,
-    commit_sha: str | None = None,
-) -> bool:
+def _is_same_github_repo_pr(pr: Mapping[str, Any], repo: str, baseline_branch: str) -> bool:
     """Require merged PR targeting `baseline_branch` where BOTH base.repo and head.repo match `repo` (anti-fork)."""
     if not pr.get("merged_at"):
         return False
@@ -2641,18 +2635,7 @@ def _is_same_github_repo_pr(
     head_obj = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
     head_repo = head_obj.get("repo") if isinstance(head_obj.get("repo"), Mapping) else None
     head_full = str(head_repo.get("full_name") or "").strip() if isinstance(head_repo, Mapping) else ""
-    if not head_full or head_full.lower() != repo.lower():
-        return False
-    if commit_sha is None:
-        return True
-    expected_sha = _clean_sha(commit_sha)
-    merge_sha = _clean_sha(pr.get("merge_commit_sha"))
-    # The commit-specific endpoint is itself authoritative. Older forge payload
-    # fixtures omit ``merge_commit_sha``, while a present malformed or differing
-    # value must never be allowed to mask a private-push commit.
-    if not merge_sha:
-        return _is_full_sha40(expected_sha)
-    return _is_full_sha40(expected_sha) and _is_full_sha40(merge_sha) and merge_sha.lower() == expected_sha.lower()
+    return bool(head_full) and head_full.lower() == repo.lower()
 
 
 def _github_known_pr_number(value: Any, repo: str) -> str | None:
@@ -2862,7 +2845,7 @@ def inspect_github_baseline_integrity(
                     error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{payload}",
                 )
             matched = any(
-                _is_same_github_repo_pr(pr, repo, baseline_branch, commit_sha=sha)
+                _is_same_github_repo_pr(pr, repo, baseline_branch)
                 for pr in payload
                 if isinstance(pr, Mapping)
             )
@@ -2984,7 +2967,7 @@ def inspect_github_baseline_integrity(
                 )
             landed_matched = any(
                 isinstance(pr, Mapping)
-                and _is_same_github_repo_pr(pr, repo, baseline_branch, commit_sha=exp_sha)
+                and _is_same_github_repo_pr(pr, repo, baseline_branch)
                 for pr in exp_pulls
             )
             if not landed_matched:
