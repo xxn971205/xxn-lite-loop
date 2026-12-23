@@ -2621,7 +2621,13 @@ def _sha_matches(actual: str, expected: str) -> bool:
     return bool(a and e and (a == e or (len(e) >= 7 and a.startswith(e))))
 
 
-def _is_same_github_repo_pr(pr: Mapping[str, Any], repo: str, baseline_branch: str) -> bool:
+def _is_same_github_repo_pr(
+    pr: Mapping[str, Any],
+    repo: str,
+    baseline_branch: str,
+    *,
+    commit_sha: str | None = None,
+) -> bool:
     """Require merged PR targeting `baseline_branch` where BOTH base.repo and head.repo match `repo` (anti-fork)."""
     if not pr.get("merged_at"):
         return False
@@ -2635,7 +2641,18 @@ def _is_same_github_repo_pr(pr: Mapping[str, Any], repo: str, baseline_branch: s
     head_obj = pr.get("head") if isinstance(pr.get("head"), Mapping) else {}
     head_repo = head_obj.get("repo") if isinstance(head_obj.get("repo"), Mapping) else None
     head_full = str(head_repo.get("full_name") or "").strip() if isinstance(head_repo, Mapping) else ""
-    return bool(head_full) and head_full.lower() == repo.lower()
+    if not head_full or head_full.lower() != repo.lower():
+        return False
+    if commit_sha is None:
+        return True
+    expected_sha = _clean_sha(commit_sha)
+    merge_sha = _clean_sha(pr.get("merge_commit_sha"))
+    # The commit-specific endpoint is itself authoritative. Older forge payload
+    # fixtures omit ``merge_commit_sha``, while a present malformed or differing
+    # value must never be allowed to mask a private-push commit.
+    if not merge_sha:
+        return _is_full_sha40(expected_sha)
+    return _is_full_sha40(expected_sha) and _is_full_sha40(merge_sha) and merge_sha.lower() == expected_sha.lower()
 
 
 def _github_known_pr_number(value: Any, repo: str) -> str | None:
@@ -2738,12 +2755,20 @@ def inspect_github_baseline_integrity(
     def _known_pr_matches(sha: str) -> tuple[bool, ForgeError | None]:
         if not known_pr_numbers:
             return False, None
+        clean_sha = _clean_sha(sha)
+        if not _is_full_sha40(clean_sha):
+            return False, None
         if (error := _load_known_prs()) is not None:
             return False, error
         for kind, value in known_pr_cache.values():
             if kind != "ok" or not isinstance(value, Mapping):
                 continue
-            if _is_same_github_repo_pr(value, repo, baseline_branch) and _clean_sha(value.get("merge_commit_sha")).lower() == sha.lower():
+            merge_sha = _clean_sha(value.get("merge_commit_sha"))
+            if (
+                _is_full_sha40(merge_sha)
+                and _is_same_github_repo_pr(value, repo, baseline_branch)
+                and merge_sha.lower() == clean_sha.lower()
+            ):
                 return True, None
         return False, None
 
@@ -2836,7 +2861,11 @@ def inspect_github_baseline_integrity(
                     pr_commits_verified=verified,
                     error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{payload}",
                 )
-            matched = any(_is_same_github_repo_pr(pr, repo, baseline_branch) for pr in payload if isinstance(pr, Mapping))
+            matched = any(
+                _is_same_github_repo_pr(pr, repo, baseline_branch, commit_sha=sha)
+                for pr in payload
+                if isinstance(pr, Mapping)
+            )
             if not matched:
                 matched, fallback_error = _known_pr_matches(sha)
                 if fallback_error is not None:
@@ -2953,7 +2982,11 @@ def inspect_github_baseline_integrity(
                     default_branch=resolved_default_branch,
                     error=f"GitHub 核验区间外基线落点 {exp_sha[:8]} 关联 PR 失败：{exc}",
                 )
-            landed_matched = any(isinstance(pr, Mapping) and _is_same_github_repo_pr(pr, repo, baseline_branch) for pr in exp_pulls)
+            landed_matched = any(
+                isinstance(pr, Mapping)
+                and _is_same_github_repo_pr(pr, repo, baseline_branch, commit_sha=exp_sha)
+                for pr in exp_pulls
+            )
             if not landed_matched:
                 landed_matched, fallback_error = _known_pr_matches(exp_sha)
                 if fallback_error is not None:

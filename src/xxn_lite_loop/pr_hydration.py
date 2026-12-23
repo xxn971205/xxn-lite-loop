@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .baseline_integrity import collect_issue_anchors
+from .baseline_integrity import collect_issue_anchors, collect_known_merged_prs_by_repo
 from .baseline_probe import _clean_sha, _is_full_sha40, _parse_iso_tz
 from .engine.state import resolve_expected_base_branch
 from .engine import (
@@ -1106,6 +1106,11 @@ def _hydrate_mainline_landing(
             participants.setdefault(target_repo, [])
             repo_missing_merges.add(target_repo)
 
+    known_merged_prs_by_repo = collect_known_merged_prs_by_repo(
+        issue,
+        initial_repos=tuple(participants),
+    )
+
     fallback_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
     anchors = collect_issue_anchors(issue, folded, fallback_dir=fallback_dir)
     max_cid = max(
@@ -1204,6 +1209,7 @@ def _hydrate_mainline_landing(
                     baseline_branch,
                     anchor_sha=repo_anchor,
                     expected_landed_commits=expected_landed_tuple,
+                    known_merged_prs=tuple(known_merged_prs_by_repo.get(repo, ())),
                     require_anchor=True,
                     target_ref=locked_head,
                     base_branch=folded.repo_track(repo).get("base_branch"),

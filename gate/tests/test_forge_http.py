@@ -27,6 +27,7 @@ if str(SRC_DIR) not in sys.path:
 from xxn_lite_loop import commands_session as cs_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.engine import compute_labels, default_baseline_branch, default_workdir, fold_issue  # noqa: E402
+from xxn_lite_loop.baseline_integrity import collect_known_merged_prs_by_repo  # noqa: E402
 from xxn_lite_loop.baseline_probe import inspect_github_baseline_integrity  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
     ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeError,
@@ -1441,6 +1442,23 @@ class TestGithubBaselineKnownPrFallback(unittest.TestCase):
         self.assertEqual(result["pr_commits_verified"], [self.commit])
         self.assertEqual(client.pull_calls, 1)
 
+    def test_te1_known_pr_collection_filters_repo_and_ignores_record_id(self) -> None:
+        issue = {
+            "repo": self.repo,
+            "merged_prs": {
+                "3.1#1": {"repo": self.repo, "pr": "#17"},
+                "3.2#1": {"repo": self.repo, "pr": "org/fork#18"},
+            },
+            "prs": {
+                "3.3#1": {"repo": self.repo, "state": "merged", "pr_id": "##19", "id": "record-should-not-be-used"},
+                "3.4#1": {"repo": self.repo, "state": "merged", "number": 20},
+            },
+        }
+        self.assertEqual(
+            collect_known_merged_prs_by_repo(issue),
+            {self.repo: [f"{self.repo}#17", f"{self.repo}#19", f"{self.repo}#20"]},
+        )
+
     def test_te2_known_pr_strict_rejections_and_te3_fail_closed(self) -> None:
         cases = (
             self._pr(head={"ref": "loopwork/stage", "repo": {"full_name": "fork/app"}}),
@@ -1457,16 +1475,21 @@ class TestGithubBaselineKnownPrFallback(unittest.TestCase):
         self.assertEqual(result["status"], "unavailable")
 
     def test_te4_readonly_graphql_retries_and_non_graphql_post_does_not(self) -> None:
-        calls = 0
+        for failure in ("502", "EOF"):
+            calls = 0
 
-        def runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
-            nonlocal calls
-            calls += 1
-            return _completed(cmd, stdout=_http_bytes("HTTP/2.0 502 Bad Gateway", {}, "err"), returncode=1) if calls < 3 else _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {"Content-Type": "application/json"}, {}))
+            def runner(cmd: Sequence[str], *, _failure: str = failure, **_: Any) -> subprocess.CompletedProcess[bytes]:
+                nonlocal calls
+                calls += 1
+                if calls < 3:
+                    if _failure == "EOF":
+                        return _completed(cmd, stderr=b'Post "https://api.github.com/graphql": EOF', returncode=1)
+                    return _completed(cmd, stdout=_http_bytes("HTTP/2.0 502 Bad Gateway", {}, "err"), returncode=1)
+                return _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {"Content-Type": "application/json"}, {}))
 
-        client = CliHttpClient("github", "github.com", pinned_token="tok", runner=runner, retry_sleep=lambda _: None)
-        self.assertEqual(client.request("POST", "graphql", readonly_request=True, json_body={"query": "{}"}).status, 200)
-        self.assertEqual(calls, 3)
+            client = CliHttpClient("github", "github.com", pinned_token="tok", runner=runner, retry_sleep=lambda _: None)
+            self.assertEqual(client.request("POST", "graphql", readonly_request=True, json_body={"query": "{}"}).status, 200)
+            self.assertEqual(calls, 3)
         write_calls = 0
 
         def write_runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
@@ -1477,6 +1500,19 @@ class TestGithubBaselineKnownPrFallback(unittest.TestCase):
         write_client = CliHttpClient("github", "github.com", pinned_token="tok", runner=write_runner, retry_sleep=lambda _: None)
         self.assertEqual(write_client.request("POST", "repos/o/r/issues", readonly_request=True, json_body={"title": "x"}).status, 502)
         self.assertEqual(write_calls, 1)
+
+        exhausted_calls = 0
+
+        def exhausted_runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal exhausted_calls
+            exhausted_calls += 1
+            return _completed(cmd, stderr=b'Post "https://api.github.com/graphql": EOF', returncode=1)
+
+        exhausted = CliHttpClient("github", "github.com", pinned_token="tok", runner=exhausted_runner, retry_sleep=lambda _: None)
+        exhausted_response = exhausted.request("POST", "graphql", readonly_request=True, json_body={"query": "{}"})
+        self.assertIsNone(exhausted_response.status)
+        self.assertNotEqual(exhausted_response.returncode, 0)
+        self.assertEqual(exhausted_calls, 3)
 
 
 if __name__ == "__main__":
