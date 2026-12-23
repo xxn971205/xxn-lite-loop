@@ -576,6 +576,10 @@ fi
                         self.assertNotIn(part, detail)
         self.assertIn("hook declined", _extract_push_error_detail(status, b"remote:   \nremote:\n"))
         self.assertIn("hook declined", _extract_push_error_detail(status, b"remote: \x1b[0m\n"))
+        for reset in (b"\x9b0m", "\u009b0m".encode(), b"\x1b]0;title\x1b\\"):
+            with self.subTest(reset=reset):
+                line = b"remote: Private-Token:" + reset + b" synthetic-" + b"key"
+                self.assertEqual(_extract_push_error_detail(status, line), "remote: Private-Token: [REDACTED]")
         banner = b"remote: notice\n" * 50
         detail = _extract_push_error_detail(status, banner + b"remote: please configure corporate email")
         self.assertIn("remote: please configure corporate email", detail)
