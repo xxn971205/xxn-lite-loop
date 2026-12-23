@@ -7313,6 +7313,35 @@ def _check_adopt_log(scope,argv,cwd_context,result,rc,entries,step):
         if Counter(cids)!=Counter(active.keys()) or len({r["key"] for r in active.values()})!=len(active):
             _fail("I5",step,f"{ref} 接管日志与未作废评论未一一对应，或含重复记录键")
 
+def _bind_new_intake(scope, argv, result, step):
+    records = result.get("records")
+    if not isinstance(records, list) or not any(
+            isinstance(r, dict) and r.get("kind") == "intake" for r in records):
+        return result
+    if len(records) != 1:
+        _fail("I5", step, "loop new 应只写入一条 intake")
+    record = records[0]
+    payload = _parse_stdout_json(result) or {}
+    ref = payload.get("issue")
+    repo = _arg_value(argv, "--repo")
+    if not repo or not isinstance(ref, str) or ref.rpartition("#")[0].casefold() != repo.casefold():
+        _fail("I5", step, "loop new 输出的需求与请求仓不符")
+    url = payload.get("intake_url")
+    project = scope.config["_projects"].get(repo.casefold(), {})
+    matches = []
+    for number, issue in project.get("issues", {}).items():
+        for comment in issue.get("comments", []):
+            if comment.get("url") == url and _parse_comment_record_dict(comment) == record:
+                matches.append((number, issue, comment))
+    if len(matches) != 1:
+        _fail("I5", step, f"{ref} 新写入的 intake 与平台评论无法唯一对应")
+    number, issue, comment = matches[0]
+    if (ref.rpartition("#")[2] != str(number) or issue.get("ref", ref) != ref
+            or comment.get("id") is None or len(scope.select(ref)) != 1):
+        _fail("I5", step, f"{ref} 无法唯一确定新建需求的归属")
+    return {**result, "records": [dict(record, issue=ref, comment_id=comment["id"])]}
+
+
 def _check_written_authors(owned, argv, context, result, step):
     target = _write_target(argv, context)
     for item in _observed_writes(result):
@@ -7872,6 +7901,8 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     if command == "stop" and isinstance(result, dict):
         _check_stale_stop(scope, args, result, rc, step)
     if not readonly and rc in {0, 3, 4} and isinstance(result, dict):
+        if command == "new":
+            result = _bind_new_intake(scope, args, result, step)
         _check_written_authors(scope, args, context, result, step)
     if rc == 0 and not to_test and isinstance(result,dict):
         _check_wakeup(args,result,cfg,context,step)

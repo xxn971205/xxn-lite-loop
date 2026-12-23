@@ -9312,13 +9312,16 @@ class RepoOwnerContract(unittest.TestCase):
                        {"issue": second.ref, "intake_url": first.issue["comments"][0]["url"]}):
             with self.subTest(output=output), self.assertRaisesRegex(CheckerViolation, "I5"):
                 self.check_raw_new(record, **output)
-        comment["author"] = "mallory"
-        with self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
+        with mock.patch.dict(comment, author="mallory"), self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
             self.check_raw_new(record, issue=second.ref, intake_url=comment["url"])
+        del comment["url"], first.issue["comments"][0]["url"]
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.check_raw_new(record, issue=second.ref)
 
     def test_raw_new_rejects_wrong_repo_ambiguous_or_mismatched_intake(self):
         f = self.main
         record = checker._parse_comment_record_dict(f.issue["comments"][0])
+        self.check_raw_new(record, issue=f.ref)
         foreign = checker._parse_comment_record_dict(self.sub.issue["comments"][0])
         with self.assertRaisesRegex(CheckerViolation, "I5"):
             self.check_raw_new(foreign, issue=self.sub.ref)
