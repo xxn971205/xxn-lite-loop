@@ -257,7 +257,7 @@ class TestMergeToTest(unittest.TestCase):
                 ):
                     forge.merge_branch_to_test(REPO, **params)
                     prepare.assert_called_once_with(f"https://{forge.host}/{REPO}.git", **params,
-                                                    local_path=str(self.root), auth=mock.ANY)
+                                                    local_path=str(self.root), auth=mock.ANY, identity=mock.ANY)
 
     @unittest.skipIf(os.name == "nt", "Windows home simulation on POSIX")
     def test_te7_windows_home_anchor_lookup(self):
@@ -393,6 +393,14 @@ fi
             sha = push()
         self.assertEqual(run_git(remote, "show", "-s", "--format=%an %ae %cn %ce", sha).stdout.strip(),
                          "Local allowed@example.test Local allowed@example.test")
+        run_git(local, "config", "user.name", "Bad\n")
+        run_git(local, "config", "user.email", "invalid\x7f@example.test")
+        (remote / "hooks/pre-receive").unlink()
+        run_git(remote, "update-ref", "refs/heads/qa/v1", "main^")
+        with prepare_git_merge(str(remote), local_path=str(local), **params) as push:
+            sha = push()
+        self.assertEqual(run_git(remote, "show", "-s", "--format=%an %ce", sha).stdout.strip(),
+                         "Global global@example.test")
 
     def test_te1_remote_identity_fallbacks(self):
         local, remote, params = self.git_pair()
@@ -453,29 +461,37 @@ fi
     def test_te2_ref_lock_retry(self):
         _, remote, params = self.git_pair()
         original = subprocess.run
+        lock = remote / "refs/heads/qa/v1.lock"
+        lock.parent.mkdir(exist_ok=True, parents=True)
+        lock.touch()
         attempts = []
 
         def race(cmd, **kwargs):
+            result = original(cmd, **kwargs)
             if "push" in cmd:
-                attempts.append(cmd)
-                if len(attempts) == 1:
-                    return subprocess.CompletedProcess(cmd, 1, b"", b"error: cannot lock ref")
-            return original(cmd, **kwargs)
+                attempts.append(result)
+                lock.unlink(missing_ok=True)
+            return result
 
         with prepare_git_merge(str(remote), **params) as push, mock.patch.object(subprocess, "run", race):
             self.assertTrue(push())
         self.assertEqual(len(attempts), 2)
+        self.assertIn(b"cannot lock ref", attempts[0].stderr)
 
     def test_te3_push_diagnostics(self):
         _, remote, params = self.git_pair()
         token = "synthetic-" + "opaque"
         auth = base64.b64encode(f"owner:{token}".encode()).decode()
-        noise = f"{token} {auth} Authorization: Basic {auth} https://account:password@example.test/repo"
+        noise = (f"{token} {auth} Authorization: Basic {auth} "
+                 "https://account:password@example.test/repo https://credential@example.test/repo")
         for status, reason, error in (
             (b"!\tHEAD:refs/heads/qa/v1\t[remote rejected] (hook declined)", "remote: Error: policy", ForgeConflictError),
+            (b"[remote rejected] (protected branch)", "error: failed to push", ForgeConflictError),
             (b"", "fatal: connection reset", ForgeNetworkError),
         ):
-            stderr = f"{reason} {noise}\n".encode() + b"\xff" + b"\nremote: more" * 100
+            stderr = f"{reason} {noise}\n".encode() + b"\xff"
+            if reason.startswith("remote:"):
+                stderr = b"remote: banner\n" * 50 + stderr + b"\nremote: more" * 100
             with self.subTest(reason=reason), prepare_git_merge(str(remote), auth=auth, **params) as push:
                 with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
                     "git", 1, status, stderr,
@@ -484,8 +500,10 @@ fi
                 run.assert_called_once()
                 message = str(caught.exception)
                 self.assertIn(reason, message)
+                if b"protected branch" in status:
+                    self.assertIn("protected branch", message)
                 self.assertLessEqual(len(message), 320)
-                for secret in (token, auth, "account", "password"):
+                for secret in (token, auth, "account", "password", "credential"):
                     self.assertNotIn(secret, message)
 
     def test_te8_real_batch(self):
