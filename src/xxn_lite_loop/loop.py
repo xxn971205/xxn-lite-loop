@@ -340,7 +340,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_mg.add_argument("--update-branch", dest="update_branch", action="store_true", help="主干 PR 仅落后（behind）无冲突时执行受控双亲正向同步，触发 CI 重跑并返回 rc=3（须与 --mainline 同用，与 --action 互斥）")
     p_mg.add_argument("--issue", help="全限定需求号（--mainline 或 --to-test 必填）")
     p_mg.add_argument("--repo", help="目标仓库 slug（--to-test 省略时按路线批量合入）")
-    p_mg.add_argument("--pr", help="已有主干 PR 编号或 URL（按需精确复用或恢复待决合并）")
+    p_mg.add_argument("--pr", help="已有主干 PR/MR 引用（支持正整数裸编号、#n/!n、<repo>#n/<repo>!n 或完整 GitHub PR / GitLab MR URL，按需精确复用或恢复待决合并）")
     p_mg.add_argument("--merge-method", dest="merge_method", choices=["merge", "squash", "rebase"], default=None, help="合并方式（默认遵循仓库配置）")
     p_mg.add_argument("--json", action="store_true")
 
@@ -440,11 +440,27 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_doc.add_argument("--format", dest="format", choices=["json", "text"], default="json")
     p_doc.add_argument("--json", dest="json_flag", action="store_true")
 
-    p_cfg = _add_sub(sub, "config")
-    p_cfg.add_argument("action", choices=["show", "check", "plan-defaults", "template"])
-    p_cfg.add_argument("--repo-dir", dest="repo_dir")
-    p_cfg.add_argument("--scope", choices=["personal", "repo", "json"], default="personal")
-    p_cfg.add_argument("--json", action="store_true")
+    p_cfg = _add_sub(
+        sub,
+        "config",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="查看生效配置（show）、严格校验配置（check）、查看三档路线默认（plan-defaults）或导出标准配置模板（template）",
+        epilog=(
+            "模板 --scope 三范围用途：\n"
+            "  - personal : 导出本机个人偏好 ~/.xxn-loop/preferences.yaml（含 12+1 模型槽位与 concurrency 双层并发上限）\n"
+            "  - repo     : 导出仓库工程偏好 <repo>/.xxn-loop/preferences.yaml（优先级高于个人层，不含 models/concurrency）\n"
+            "  - json     : 导出基础设施配置 .loop-config.json（含顶层 groups、按仓 owner/local_path 及多轨道 tracks 示例）\n\n"
+            ".loop-config.json 核心规则速查：\n"
+            "  - groups: 顶层工程组映射 {\"<组名>\": [\"<owner>/<repo>\"]}，配合 status/next/patrol/retro metrics 的 --group 与 --repo 互斥过滤\n"
+            "  - repos_config.<owner>/<repo>.owner: 跨平台或跨主机仓库必填（B7），同平台同主机可省略并沿用顶层 owner\n"
+            "  - tracks / default_track: 每条轨道含 base（必填）、test（可选）、release（省略时同 base）及确定默认分支\n"
+            "    default_base / default_test / default_release；分支规则支持精确名或单段 * / ? 通配符列表（禁 **、[] 与 loop/、loopwork/）"
+        ),
+    )
+    p_cfg.add_argument("action", choices=["show", "check", "plan-defaults", "template"], help="配置子动作（show | check | plan-defaults | template）")
+    p_cfg.add_argument("--repo-dir", dest="repo_dir", help="显式指定目标仓库目录（用于读取工程层偏好或定位配置）")
+    p_cfg.add_argument("--scope", choices=["personal", "repo", "json"], default="personal", help="仅用于 template：导出范围（personal | repo | json，默认 personal）")
+    p_cfg.add_argument("--json", action="store_true", help="输出结构化 JSON")
 
     p_init = _add_sub(sub, "init")
     p_init.add_argument("--repo-dir", dest="repo_dir")
@@ -638,7 +654,12 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
         "notes",
         description="盘点、追加、闭环清理并去重重整本机复盘笔记（默认只读预览；--add、--apply 与水位写入仅允许搭档会话或主检出/Loop 外终端落盘）",
     )
-    p_rnot.add_argument("--dimension", action="append", default=[], help="添加便签时标记维度，查询时可重复过滤")
+    p_rnot.add_argument(
+        "--dimension",
+        action="append",
+        default=[],
+        help="添加便签时标记维度，查询时可重复过滤；合法规范值：工程/引擎、流程/方法论、个人/配置（亦支持常用中英文简称，如 工程/引擎/流程/方法论/个人/配置）",
+    )
     p_rnot.add_argument("--set-watermark", action="append", default=[], help="经确认后按仓写入复盘水位 <仓#号>")
     p_rnot.add_argument("--pending-issue", action="append", default=[], help="保留仍在途的低号需求 <仓#号>")
     p_rnot.add_argument("--file", default=None, help="显式指定复盘笔记路径（默认 <loop_home>/state/retro-notes.md）")
