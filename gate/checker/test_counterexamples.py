@@ -3,6 +3,7 @@
 Run: python3 checker/test_counterexamples.py
 """
 import ast
+import copy
 import hashlib
 import json
 import os
@@ -10225,6 +10226,1487 @@ class RepoTracksContract(unittest.TestCase):
         before[f.repo]["head"] = self.START
         with self.assertRaisesRegex(CheckerViolation, "I2"):
             create()
+
+
+class MainlineConflictAndDerivedStateContract(unittest.TestCase):
+    BASE = "loop/o+repo-1-main"
+    ANCHOR, STAGE, MAIN, FIX, FIX_LAND, SYNC, LANDED = (c * 40 for c in "1234567")
+    OPTIONS = ["转入3.修解冲突", "改计划", "收尾（暂停）", "收尾（放弃）"]
+
+    def seed(self, stages=("3.1", "4", "5"), *, extra_repos=(), pr_state="conflict", with_pr=True):
+        f = Fixture(self, intake=False)
+        repos = [f.repo, *extra_repos]
+        f.add("intake", "intake", owner=OWNER, repos=repos)
+        f.add("plan", "plan:v1", version=1, mainline_merge=True,
+              stages=[{"id": s} for s in stages],
+              gates={"进入环境验证": "自动", "进入上线准备": "自动"},
+              confirm={"合并进基线": "关", "合并主分支": "开"})
+        f.add("run", "run:1", state="on")
+        project = f.data["repos"][f.repo]
+        project.update(
+            default_branch="main",
+            default_branch_head=self.MAIN,
+            branch_heads={"main": self.MAIN, self.BASE: self.STAGE},
+            ancestry={self.STAGE: [self.ANCHOR], self.MAIN: [self.ANCHOR]},
+        )
+        if with_pr:
+            project["extra_prs"] = [self.ml_pr(f.repo, merge_state=pr_state)]
+        for extra in extra_repos:
+            f.data["repos"][extra] = {
+                "default_branch": "main",
+                "default_branch_head": self.MAIN,
+                "branch_heads": {"main": self.MAIN, self.BASE: self.STAGE},
+                "ancestry": {self.STAGE: [self.ANCHOR], self.MAIN: [self.ANCHOR]},
+                "extra_prs": [],
+            }
+        self.deliver(f, "3.1")
+        return f
+
+    def ml_pr(self, repo, *, pr_id=None, head=None, base="main", state="open", merge_state="conflict", **extra):
+        pr = {
+            "repo": repo, "pr": pr_id or f"{repo}#20", "head": head or self.STAGE,
+            "head_branch": self.BASE, "base_branch": base, "state": state,
+            "merged": state == "merged", "same_repo": True, "merge_state": merge_state,
+            "conflict": merge_state == "conflict", "behind": merge_state == "behind",
+            "required_ci": {"ci": "pass"},
+        }
+        pr.update(extra)
+        return pr
+
+    def brief(self, f, unit, attempt=1, *, repo=None, problems=None):
+        role = ("跟进" if unit == "跟进" else "复盘" if unit == "6" else "裁决" if unit.startswith("裁决:")
+                else "修复" if unit.startswith("3.修-") else "阶段")
+        fields = {"session": role, "title": f"{unit} attempt {attempt}",
+                  "workdir": str(f.directory(unit, attempt)), "done_when": ["one"]}
+        if problems is not None:
+            fields["problems"] = problems
+        if repo is not None:
+            fields["repo"] = repo
+        return f.add("brief", f"brief:{unit}#{attempt}", unit, attempt, **fields)
+
+    def deliver(self, f, unit, attempt=1, *, head=None, landed=None, after_cid=None, repo=None, **extra):
+        head = head or self.STAGE
+        landed = landed or head
+        self.brief(f, unit, attempt, repo=repo, problems=extra.pop("problems", None))
+        f.receipt(unit, attempt, stop=True, delivery_pr={"pr": "PR 1", "head": head}, **extra)
+        f.confirm("合并进基线", unit, attempt, by="偏好", head=head)
+        cid = f.i if after_cid is None else after_cid
+        f.merged(unit, attempt, head=head)
+        f.issue["prs"][f"{unit}#{attempt}"].update(repo=f.repo, base_branch=self.BASE, ci="pass")
+        f.issue["merged_prs"][f"{unit}#{attempt}"].update(
+            repo=f.repo, landed_sha=landed, baseline_tip_sha=landed, after_comment_id=cid)
+
+    def conflict_key(self, stage, attempt, repo, head=None):
+        return f"ask:主干合并冲突:{stage}#{attempt}:{repo.replace('/', '+')}:{(head or self.STAGE)[:8]}"
+
+    def write(self, f, args, *, role="搭档", cwd=None, rc=0, config=None, **result):
+        check_after_write(f.data, f.home, OWNER, ["loop", *args], cwd or f.directory(role=role),
+                          dict(rc=rc, **result), "s3", config=config)
+
+    def test_P283_1_N283_1_fp1_tuple_order_boundary(self):
+        for after_offset, expect_stop in ((-1, True), (0, False), (1, False)):
+            with self.subTest(after_offset=after_offset):
+                f = Fixture(self)
+                f.plan(["3.1", "4"])
+                f.add("run", "run:1", state="on")
+                f.brief("3.1")
+                f.receipt("3.1", stop=True)
+                f.confirm("合并进基线", "3.1", by="偏好", head="sha1")
+                f.brief("3.修-B1", problems=["P1"])
+                b_cid = f.i
+                f.merged("3.1", head="sha1")
+                f.issue["merged_prs"]["3.1#1"]["after_comment_id"] = b_cid + after_offset
+                f.plan(["3.1", "4"], n=2, redo=["3.1"])
+                wait_out = f.out(waiting=[{"issue": f.ref, "on": "会话", "ref": f"{f.ref}:brief:3.修-B1#1"}])
+                if expect_stop:
+                    with self.assertRaisesRegex(CheckerViolation, "I4"):
+                        f.next(wait_out)
+                else:
+                    f.next(wait_out)
+                    rev = f.add("review", "review:3.修-B1#1-r1", "3.修-B1", 1, by="修复",
+                                round=1, blocking=0, **{"pass": True})
+                    rec = f.receipt("3.修-B1", fixes={"P1": "修好"})
+                    self.write(f, ["receipt", "--brief", f"{f.ref}:brief:3.修-B1#1"],
+                               cwd=f.directory("3.修-B1"), records=[rev, rec])
+
+    def test_P283_2_N283_2_fp2_same_name_conflict_pid_after_redo4(self):
+        f = Fixture(self)
+        f.plan(["3.1", "4"])
+        f.add("run", "run:1", state="on")
+        f.brief("3.1")
+        f.receipt("3.1", stop=True)
+        f.confirm("合并进基线", "3.1", by="偏好", head="sha1")
+        f.merged("3.1", head="sha1")
+        f.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1", triage="修", state="待修")
+        old_fix = f.brief("3.修-B1", problems=["CONFLICT-1"])
+        f.plan(["3.1", "4"], n=2, redo=["4"])
+        with self.assertRaisesRegex(CheckerViolation, "I4"):
+            f.next(f.out(waiting=[{"issue": f.ref, "on": "会话", "ref": f"{f.ref}:{old_fix['key']}"}]))
+        f.stopped("3.修-B1")
+        stale_new = f.brief("3.修-B2", problems=["CONFLICT-1"])
+        with self.assertRaisesRegex(CheckerViolation, "I4"):
+            f.next(f.out(waiting=[{"issue": f.ref, "on": "会话", "ref": f"{f.ref}:{stale_new['key']}"}]))
+        f.stopped("3.修-B2")
+        f.add("problem", "problem:CONFLICT-1:2", "4", 2, by="搭档", pid="CONFLICT-1", triage="修", state="待修")
+        b_ok = f.brief("3.修-B3", problems=["CONFLICT-1"])
+        f.next(f.out(waiting=[{"issue": f.ref, "on": "会话", "ref": f"{f.ref}:{b_ok['key']}"}]))
+        rev = f.add("review", "review:3.修-B3#1-r1", "3.修-B3", 1, by="修复",
+                    round=1, blocking=0, **{"pass": True})
+        rec = f.receipt("3.修-B3", fixes={"CONFLICT-1": "修好"})
+        self.write(f, ["receipt", "--brief", f"{f.ref}:brief:3.修-B3#1"],
+                   cwd=f.directory("3.修-B3"), records=[rev, rec])
+
+    def test_P283_3_stage4_extra_prs_and_stage5_receipt_conflict_loops(self):
+        for via in ("stage4_pr", "stage5_receipt"):
+            with self.subTest(via=via):
+                f = self.seed(stages=("3.1", "4", "5"), pr_state="conflict" if via == "stage4_pr" else "clean",
+                              with_pr=(via == "stage4_pr"))
+                f.brief("4")
+                r4 = f.receipt("4", result="通过", stop=True)
+                if via == "stage5_receipt":
+                    f.brief("5")
+                    r5 = f.receipt("5", status="卡住", reason="卡住", stop=True,
+                                   mainline_conflict=True, conflict_repo=f.repo, conflict_files=["a.py"])
+                    src_stage, src_rec = "5", r5
+                else:
+                    src_stage, src_rec = "4", r4
+                ak = self.conflict_key(src_stage, 1, f.repo)
+                ask_act = {
+                    "type": "记待您确认并敲搭档", "issue": f.ref, "key": f"ask:{f.ref}:{ak}",
+                    "ask_key": f"{f.ref}:{ak}", "unit": src_stage, "attempt": 1,
+                    "topic": "主干合并冲突", "repo": f.repo, "options": list(self.OPTIONS),
+                    "refs": [src_rec["key"]],
+                }
+                f.next(f.out(actions=[ask_act]))
+                ask = f.add("ask", ak, src_stage, 1, topic="主干合并冲突", repo=f.repo,
+                            options=list(self.OPTIONS), refs=[src_rec["key"]])
+                self.write(f, ["record", "ask", "--action", f"ask:{f.ref}:{ak}"], role="调度", record=ask)
+                prob = f.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                             triage="修", state="待修", repo=f.repo, refs=[ak], smoke_repro="pytest -k smoke")
+                conf = f.add("confirm", "confirm:" + ak, "4", 1, by="用户", refs=[ak],
+                             choice="转入3.修解冲突", decision="拒绝")
+                self.write(f, ["record", "confirm", "--issue", f.ref], records=[prob, conf])
+                proj = f.data["repos"][f.repo]
+                proj["ancestry"][self.FIX] = [self.STAGE, self.MAIN]
+                proj["ancestry"][self.FIX_LAND] = [self.STAGE, self.FIX]
+                pre_heads = {f.repo: dict(proj["branch_heads"])}
+                self.brief(f, "3.修-B1", problems=["CONFLICT-1"], repo=f.repo)
+                f.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                          delivery_pr={"pr": "PR 1", "head": self.FIX})
+                f.confirm("合并进基线", "3.修-B1", by="偏好", head=self.FIX)
+                f.merged("3.修-B1", head=self.FIX)
+                f.issue["prs"]["3.修-B1#1"].update(repo=f.repo, base_branch=self.BASE, ci="pass", merge_method="merge")
+                f.issue["merged_prs"]["3.修-B1#1"].update(
+                    repo=f.repo, landed_sha=self.FIX_LAND, baseline_tip_sha=self.FIX_LAND, merge_method="merge")
+                proj["branch_heads"][self.BASE] = self.FIX_LAND
+                if proj.get("extra_prs"):
+                    proj["extra_prs"][0].update(head=self.FIX_LAND, merge_state="clean", conflict=False)
+                self.write(f, ["merge", "--action", f"merge:{f.ref}:3.修-B1#1"], role="调度",
+                           merged=True, pr="PR 1", head=self.FIX, merge_method="merge",
+                           pre_branch_heads=pre_heads)
+                f.brief("4", 2)
+                f.receipt("4", 2, result="通过", stop=True)
+                next_att5 = 2 if via == "stage5_receipt" else 1
+                f.next(f.out(actions=[{"type": "开会话", "issue": f.ref, "key": f"open:{f.ref}:5#{next_att5}",
+                                       "unit": "5", "attempt": next_att5, "session": "阶段", "model": None}]))
+
+    def test_N283_3_N283_4_repair_and_conflict_field_validation(self):
+        for field, val in (("mainline_conflict", True), ("conflict_repo", "o/repo"), ("conflict_files", ["a.py"])):
+            f = Fixture(self)
+            f.plan(["3.1"])
+            f.brief("3.1")
+            rec = f.receipt("3.1", **{field: val})
+            with self.subTest(field=field), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.write(f, ["receipt", "--brief", f"{f.ref}:brief:3.1#1"], cwd=f.directory("3.1"), record=rec)
+        for extra in ({"mainline_conflict": "yes"}, {"conflict_repo": 123}, {"conflict_files": [1]},
+                      {"mainline_conflict": True, "status": "完成"},
+                      {"mainline_conflict": True, "status": "卡住", "reason": "争议"}):
+            f = Fixture(self)
+            f.plan(["5"])
+            f.brief("5")
+            rec = f.receipt("5", **extra)
+            with self.subTest(extra=extra), self.assertRaisesRegex(CheckerViolation, "RECEIPT"):
+                self.write(f, ["receipt", "--brief", f"{f.ref}:brief:5#1"], cwd=f.directory("5"), record=rec)
+        f = Fixture(self)
+        f.plan(["3.1", "4"])
+        bad_brief = self.brief(f, "3.修-B1", repo="o/outsider")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, ["brief", "--action", f"open:{f.ref}:3.修-B1#1"], role="调度", record=bad_brief)
+        f = Fixture(self)
+        f.plan(["4"])
+        bad_ask = f.add("ask", "ask:x:1", "4", 1, repo="  ", options=["A", "B"])
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, ["record", "ask", "--action", f"ask:{f.ref}:ask:x:1"], role="调度", record=bad_ask)
+        f = Fixture(self)
+        f.plan(["4"])
+        bad_prob = f.add("problem", "problem:P1:1", "4", 1, by="搭档", pid="P1", triage="修", state="待修", smoke_repro=42)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f, ["record", "problem", "--issue", f.ref], record=bad_prob)
+
+    def test_N283_5_confirm_conflict_repair_decision_coupling_and_repo_scope(self):
+        def make_asked():
+            f = self.seed(stages=("3.1", "4", "5"), extra_repos=("o/lib",))
+            f.brief("4")
+            r4 = f.receipt("4", result="通过", stop=True)
+            ak = self.conflict_key("4", 1, f.repo)
+            f.add("ask", ak, "4", 1, topic="主干合并冲突", repo=f.repo, options=list(self.OPTIONS), refs=[r4["key"]])
+            return f, ak
+
+        for bad_dec in (None, "同意"):
+            f2, ak = make_asked()
+            fields = {"choice": "转入3.修解冲突"}
+            if bad_dec is not None:
+                fields["decision"] = bad_dec
+            c = f2.add("confirm", "confirm:" + ak, "4", 1, by="用户", refs=[ak], **fields)
+            with self.subTest(bad_dec=bad_dec), self.assertRaisesRegex(CheckerViolation, "I3"):
+                self.write(f2, ["record", "confirm", "--issue", f2.ref], record=c)
+        f_ord, ak = make_asked()
+        c_ord = f_ord.add("confirm", "confirm:" + ak, "4", 1, by="用户", refs=[ak], choice="改计划", decision="拒绝")
+        with self.assertRaisesRegex(CheckerViolation, "I3"):
+            self.write(f_ord, ["record", "confirm", "--issue", f_ord.ref], record=c_ord)
+        f_cross, ak = make_asked()
+        p_wrong = f_cross.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                              triage="修", state="待修", repo="o/lib", refs=[ak])
+        c_ok = f_cross.add("confirm", "confirm:" + ak, "4", 1, by="用户", refs=[ak],
+                           choice="转入3.修解冲突", decision="拒绝")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f_cross, ["record", "confirm", "--issue", f_cross.ref], records=[p_wrong, c_ok])
+        f_empty, ak = make_asked()
+        c_empty = f_empty.add("confirm", "confirm:" + ak, "4", 1, by="用户", refs=[ak],
+                              choice="转入3.修解冲突", decision="拒绝")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f_empty, ["record", "confirm", "--issue", f_empty.ref], record=c_empty)
+
+    def test_N283_6_N283_7_conflict_ask_gate_and_pure_conflict_no_ruling(self):
+        bad_prs = {
+            "clean": [self.ml_pr("o/repo", merge_state="clean")],
+            "fork": [self.ml_pr("o/repo", is_fork=True)],
+            "wrong_repo": [self.ml_pr("o/repo", pr_id="o/other#20")],
+            "wrong_head": [self.ml_pr("o/repo", head=self.ANCHOR)],
+            "wrong_base": [self.ml_pr("o/repo", base="dev")],
+            "ambiguous": [self.ml_pr("o/repo", pr_id="o/repo#20"), self.ml_pr("o/repo", pr_id="o/repo#21")],
+            "none": [],
+        }
+        for label, prs in bad_prs.items():
+            f = self.seed(stages=("3.1", "4", "5"), with_pr=False)
+            f.data["repos"][f.repo]["extra_prs"] = prs
+            f.brief("4")
+            r4 = f.receipt("4", result="通过", stop=True)
+            ak = self.conflict_key("4", 1, f.repo)
+            ask_act = {
+                "type": "记待您确认并敲搭档", "issue": f.ref, "key": f"ask:{f.ref}:{ak}",
+                "ask_key": f"{f.ref}:{ak}", "unit": "4", "attempt": 1,
+                "topic": "主干合并冲突", "repo": f.repo, "options": list(self.OPTIONS), "refs": [r4["key"]],
+            }
+            with self.subTest(bad_pr=label), self.assertRaisesRegex(CheckerViolation, "I2"):
+                f.next(f.out(actions=[ask_act]))
+        for case in ("失败", "争议", "review_limit"):
+            f = self.seed(stages=("3.1", "5"), pr_state="conflict")
+            if case == "review_limit":
+                f.add("plan", "plan:v2", version=2, mainline_merge=True, review_limit=1,
+                      stages=[{"id": "3.1"}, {"id": "5"}], confirm={"合并进基线": "关", "合并主分支": "开"})
+            f.brief("5")
+            if case == "review_limit":
+                f.add("review", "review:5#1-r1", "5", 1, by="阶段", round=1, blocking=1, **{"pass": False})
+                r5 = f.receipt("5", status="卡住", reason="卡住", stop=True)
+            else:
+                r5 = f.receipt("5", status="卡住", reason=case, stop=True)
+            ak = self.conflict_key("5", 1, f.repo)
+            ask = f.add("ask", ak, "5", 1, topic="主干合并冲突", repo=f.repo, options=list(self.OPTIONS), refs=[r5["key"]])
+            with self.subTest(case=case), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f, ["record", "ask", "--action", f"ask:{f.ref}:{ak}"], role="调度", record=ask)
+        for via in ("receipt_flag", "pr_probe"):
+            f = self.seed(stages=("3.1", "5"), pr_state="conflict" if via == "pr_probe" else "clean",
+                          with_pr=(via == "pr_probe"))
+            f.brief("5")
+            extra = {"mainline_conflict": True, "conflict_repo": f.repo} if via == "receipt_flag" else {}
+            r5 = f.receipt("5", status="卡住", reason="卡住", stop=True, **extra)
+            ru = f"裁决:{r5['key']}"
+            with self.subTest(via=via), self.assertRaisesRegex(CheckerViolation, "I2"):
+                f.next(f.out(actions=[{"type": "开会话", "issue": f.ref, "key": f"open:{f.ref}:{ru}#1",
+                                       "unit": ru, "attempt": 1, "session": "裁决", "model": None}]))
+            b_ru = f.brief(ru)
+            with self.subTest(via=via, op="write"), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f, ["brief", "--action", f"open:{f.ref}:{ru}#1"], role="调度", record=b_ru)
+
+    def test_N283_8_stage5_invalidation_and_conflict_skip_guards(self):
+        f = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f.brief("4")
+        f.receipt("4", result="通过", stop=True)
+        f.brief("5")
+        r5 = f.receipt("5", status="完成", stop=True)
+        ak = self.conflict_key("5", 1, f.repo)
+        f.add("ask", ak, "5", 1, topic="主干合并冲突", repo=f.repo, options=list(self.OPTIONS), refs=[r5["key"]])
+        f.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+              triage="修", state="待修", repo=f.repo, refs=[ak])
+        f.add("confirm", "confirm:" + ak, "4", 1, by="用户", refs=[ak], choice="转入3.修解冲突", decision="拒绝")
+        for unit, att, code in (("4", 2, "I7"), ("5", 2, "I7")):
+            with self.subTest(skip=unit), self.assertRaisesRegex(CheckerViolation, code):
+                f.next(f.out(actions=[{"type": "开会话", "issue": f.ref, "key": f"open:{f.ref}:{unit}#{att}",
+                                       "unit": unit, "attempt": att, "session": "阶段", "model": None}]))
+        self.deliver(f, "3.修-B1", head=self.FIX, landed=self.FIX, repo=f.repo,
+                     problems=["CONFLICT-1"], fixes={"CONFLICT-1": "修好"})
+        f.data["repos"][f.repo]["branch_heads"][self.BASE] = self.FIX
+        f.data["repos"][f.repo]["extra_prs"][0].update(head=self.FIX, merge_state="clean", conflict=False)
+        f.brief("4", 2)
+        f.receipt("4", 2, result="通过", stop=True)
+        ml_ask_key = "ask:合并主分支:5#1"
+        ml_ask_act = {
+            "type": "记待您确认并敲搭档", "issue": f.ref, "key": f"ask:{f.ref}:{ml_ask_key}",
+            "ask_key": f"{f.ref}:{ml_ask_key}", "unit": "5", "attempt": 1, "topic": "合并主分支",
+            "options": [], "targets": {f.repo: {"base_branch": "main", "head": self.FIX}},
+        }
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f.next(f.out(actions=[ml_ask_act]))
+        ml_ask = f.add("ask", ml_ask_key, "5", 1, topic="合并主分支", options=[],
+                       targets={f.repo: {"base_branch": "main", "head": self.FIX}})
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, ["record", "ask", "--action", f"ask:{f.ref}:{ml_ask_key}"], role="调度", record=ml_ask)
+        f.remove_last_logged_record()
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f.next(f.out(actions=[{"type": "记收尾", "issue": f.ref, "key": f"close:{f.ref}", "result": "完成"}]))
+        for choice in ("改计划", "收尾（暂停）"):
+            f_ch = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+            f_ch.brief("4")
+            r4 = f_ch.receipt("4", result="通过", stop=True)
+            ak4 = self.conflict_key("4", 1, f_ch.repo)
+            f_ch.add("ask", ak4, "4", 1, topic="主干合并冲突", repo=f_ch.repo, options=list(self.OPTIONS), refs=[r4["key"]])
+            f_ch.add("confirm", "confirm:" + ak4, "4", 1, by="用户", refs=[ak4], choice=choice)
+            with self.subTest(choice=choice), self.assertRaisesRegex(CheckerViolation, "I2"):
+                f_ch.next(f_ch.out(actions=[{"type": "开会话", "issue": f_ch.ref, "key": f"open:{f_ch.ref}:5#1",
+                                             "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+
+    def test_N283_9_pure_conflict_does_not_consume_quota_for_other_issue(self):
+        for via in ("receipt_flag", "pr_probe", "pending_replan"):
+            with self.subTest(via=via):
+                a = self.seed(stages=("3.1", "5"), pr_state="conflict" if via != "receipt_flag" else "clean",
+                              with_pr=(via != "receipt_flag"))
+                a.brief("5")
+                extra = {"mainline_conflict": True, "conflict_repo": a.repo} if via == "receipt_flag" else {}
+                r5 = a.receipt("5", status="卡住", reason="卡住", stop=True, **extra)
+                if via == "pending_replan":
+                    ak = self.conflict_key("5", 1, a.repo)
+                    a.add("ask", ak, "5", 1, topic="主干合并冲突", repo=a.repo, options=list(self.OPTIONS), refs=[r5["key"]])
+                    a.add("confirm", "confirm:" + ak, "5", 1, by="用户", refs=[ak], choice="改计划")
+                b = Fixture(self, repo="o/other", number=2)
+                b.plan(["1"])
+                b.add("run", "run:1", state="on")
+                store = {"repos": {a.repo: a.data["repos"][a.repo], b.repo: b.data["repos"][b.repo]}}
+                cfg = {"max_mainline_sessions": 1}
+                wait_b = b.out(waiting=[{"issue": b.ref, "unit": "1", "on": "会话",
+                                         "ref": f"{b.ref}:run:1", "why": "等名额"}])
+                with self.assertRaisesRegex(CheckerViolation, "I1"):
+                    checker.check_after_next(store, b.home, OWNER, b.ref, wait_b, "quota", config=cfg)
+
+    def test_N283_10_repair_with_unmerged_main_ancestor_requires_dual_parent_merge(self):
+        f = self.seed(stages=("3.1", "4"), pr_state="conflict")
+        proj = f.data["repos"][f.repo]
+        proj["ancestry"][self.FIX] = [self.STAGE, self.MAIN]
+        pre_heads = {f.repo: dict(proj["branch_heads"])}
+        f.brief("4")
+        f.receipt("4", result="通过", stop=True)
+        self.brief(f, "3.修-B1", problems=["CONFLICT-1"], repo=f.repo)
+        f.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                  delivery_pr={"pr": "PR 1", "head": self.FIX})
+        f.confirm("合并进基线", "3.修-B1", by="偏好", head=self.FIX)
+        f.merged("3.修-B1", head=self.FIX)
+        f.issue["prs"]["3.修-B1#1"].update(repo=f.repo, base_branch=self.BASE, ci="pass")
+        f.issue["merged_prs"]["3.修-B1#1"].update(repo=f.repo, landed_sha=self.FIX_LAND, baseline_tip_sha=self.FIX_LAND)
+        for bad_method in ("squash", "rebase"):
+            proj["ancestry"][self.FIX_LAND] = [self.STAGE, self.FIX]
+            f.issue["prs"]["3.修-B1#1"]["merge_method"] = bad_method
+            f.issue["merged_prs"]["3.修-B1#1"]["merge_method"] = bad_method
+            with self.subTest(bad_method=bad_method), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f, ["merge", "--action", f"merge:{f.ref}:3.修-B1#1"], role="调度",
+                           merged=True, pr="PR 1", head=self.FIX, merge_method=bad_method,
+                           pre_branch_heads=pre_heads)
+        proj["ancestry"][self.FIX_LAND] = [self.STAGE]
+        f.issue["prs"]["3.修-B1#1"]["merge_method"] = "merge"
+        f.issue["merged_prs"]["3.修-B1#1"]["merge_method"] = "merge"
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, ["merge", "--action", f"merge:{f.ref}:3.修-B1#1"], role="调度",
+                       merged=True, pr="PR 1", head=self.FIX, merge_method="merge",
+                       pre_branch_heads=pre_heads)
+
+    def test_P283_4_N283_11_i3_repeated_rework_premise_invariance(self):
+        f = self.seed(stages=("3.1", "4"), pr_state="conflict")
+        f.brief("4")
+        f.receipt("4", result="通过", stop=True)
+        f.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+              triage="修", state="待修", repo=f.repo, baseline=f"{self.BASE}@{self.STAGE[:8]}")
+        self.brief(f, "3.修-B1", 1, problems=["CONFLICT-1"], repo=f.repo)
+        r1 = f.receipt("3.修-B1", 1, status="卡住", reason="卡住", stop=True)
+        ru1 = f"裁决:{r1['key']}"
+        f.brief(ru1)
+        f.add("ruling", f"ruling:{ru1}#1", ru1, 1, by="裁决", refs=[f"brief:{ru1}#1"], outcome="返工")
+        f.stopped(ru1)
+        f.issue["mainline_targets"] = {f.repo: {"base_branch": "main", "head": self.FIX}}
+        f.add("problem", "problem:CONFLICT-1:2", "4", 1, by="搭档", pid="CONFLICT-1",
+              triage="修", state="待修", repo=f.repo, baseline=f"{self.BASE}@{self.FIX[:8]}")
+        self.brief(f, "3.修-B1", 2, problems=["CONFLICT-1"], repo=f.repo)
+        r2 = f.receipt("3.修-B1", 2, status="卡住", reason="卡住", stop=True)
+        ru2 = f"裁决:{r2['key']}"
+        f.brief(ru2)
+        bad_ruling = f.add("ruling", f"ruling:{ru2}#1", ru2, 1, by="裁决", refs=[f"brief:{ru2}#1"], outcome="返工")
+        with self.assertRaisesRegex(CheckerViolation, "I3"):
+            self.write(f, ["ruling", "--brief", f"{f.ref}:brief:{ru2}#1"], cwd=f.directory(ru2), record=bad_ruling)
+        f.remove_last_logged_record()
+        f.add("plan", "plan:v2", version=2, mainline_merge=True, redo=["4"],
+              stages=[{"id": "3.1"}, {"id": "4"}], confirm={"合并进基线": "关", "合并主分支": "开"})
+        f.add("problem", "problem:CONFLICT-1:3", "4", 2, by="搭档", pid="CONFLICT-1",
+              triage="修", state="待修", repo=f.repo)
+        self.brief(f, "3.修-B1", 3, problems=["CONFLICT-1"], repo=f.repo)
+        r3 = f.receipt("3.修-B1", 3, status="卡住", reason="卡住", stop=True)
+        ru3 = f"裁决:{r3['key']}"
+        f.brief(ru3)
+        ok_ruling = f.add("ruling", f"ruling:{ru3}#1", ru3, 1, by="裁决", refs=[f"brief:{ru3}#1"], outcome="返工")
+        self.write(f, ["ruling", "--brief", f"{f.ref}:brief:{ru3}#1"], cwd=f.directory(ru3), record=ok_ruling)
+
+    def test_P283_5_N283_12_update_branch_sync_and_reconfirm_ci_gate(self):
+        f = self.seed(stages=("3.1",), pr_state="behind")
+        targets1 = {f.repo: {"base_branch": "main", "head": self.STAGE}}
+        ak1 = "ask:合并主分支:mainline:p1:r1"
+        f.add("ask", ak1, topic="合并主分支", options=[], targets=targets1)
+        f.add("confirm", "confirm:" + ak1, refs=[ak1], decision="同意", delegate_merge=True, targets=targets1)
+        proj = f.data["repos"][f.repo]
+        proj["ancestry"][self.SYNC] = [self.STAGE, self.MAIN]
+        pre_pr = self.ml_pr(f.repo, head=self.STAGE, merge_state="behind")
+        post_pr = self.ml_pr(f.repo, head=self.SYNC, merge_state="clean")
+        upd_args = ["merge", "--mainline", "--update-branch", "--issue", f.ref, "--repo", f.repo, "--pr", f"{f.repo}#20"]
+        upd_ok = {
+            "status": "已更新分支待CI与重确认", "merged": False, "updated_branch": True, "accepted": True,
+            "retryable": True, "ci_pending": True, "merge_state": "behind", "pr": f"{f.repo}#20",
+            "repo": f.repo, "base_branch": "main", "previous_head": self.STAGE, "new_head": self.SYNC,
+            "reask_cmd": f"loop reask --ask {f.ref}:{ak1}",
+        }
+        proj["branch_heads"][self.BASE] = self.SYNC
+        self.write(f, upd_args, role="调度", rc=3, stdout=json.dumps(upd_ok),
+                   pre_prs={"__repo_prs__": {f.repo: [pre_pr]}},
+                   post_prs={"__repo_prs__": {f.repo: [post_pr]}})
+        upd_202 = dict(upd_ok, status="同步已受理待回读", updated_branch=False, ci_pending=False, new_head="")
+        self.write(f, upd_args, role="调度", rc=3, stdout=json.dumps(upd_202),
+                   pre_prs={"__repo_prs__": {f.repo: [pre_pr]}},
+                   post_prs={"__repo_prs__": {f.repo: [pre_pr]}})
+        for bad_state in ("conflict", "clean", "unknown"):
+            bad_pre = self.ml_pr(f.repo, head=self.STAGE, merge_state=bad_state)
+            for bad_rc in (3, 1, 0):
+                with self.subTest(bad_state=bad_state, bad_rc=bad_rc), self.assertRaisesRegex(CheckerViolation, "I2"):
+                    self.write(f, upd_args, role="调度", rc=bad_rc, stdout=json.dumps(upd_ok),
+                               pre_prs={"__repo_prs__": {f.repo: [bad_pre]}},
+                               post_prs={"__repo_prs__": {f.repo: [post_pr]}})
+        with mock.patch.dict(proj["ancestry"], {self.SYNC: [self.STAGE]}):
+            with self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f, upd_args, role="调度", rc=3, stdout=json.dumps(upd_ok),
+                           pre_prs={"__repo_prs__": {f.repo: [pre_pr]}},
+                           post_prs={"__repo_prs__": {f.repo: [post_pr]}})
+        ml_args = ["merge", "--mainline", "--issue", f.ref, "--repo", f.repo, "--pr", f"{f.repo}#20"]
+        merged_new = self.ml_pr(f.repo, head=self.SYNC, state="merged", merge_state="clean",
+                                landed_sha=self.LANDED, merged_at="2026-01-02T00:00:00Z")
+        f.issue["mainline_evidence"] = {f.repo: {
+            "default_branch": "main", "target_branch": "main", "baseline_branch": self.BASE,
+            "baseline_deleted": False, "baseline_tip": self.SYNC, "stage_baseline_tip": self.STAGE,
+            "expected_baseline_tip": self.SYNC, "required_stage_commits": [self.STAGE], "prs": [merged_new],
+        }}
+        witness_old = {"phase": "executed_verified", "repo": f.repo, "pr_id": f"{f.repo}#20",
+                       "expected_head": self.SYNC, "expected_base_branch": "main",
+                       "confirm_key": "confirm:" + ak1, "confirm_cid": f.i,
+                       "merge_method": "squash", "landed_sha": self.LANDED, "merged_at": "2026-01-02T00:00:00Z"}
+        ml_res = {"merged": True, "pr": f"{f.repo}#20", "head": self.SYNC, "landed_sha": self.LANDED,
+                  "merge_method": "squash", "delegated": True, "wakeup": V4CheckerContract.wakeup(self)}
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, ml_args, role="调度", result=ml_res, mainline_witness_after=witness_old,
+                       pre_prs={"__repo_prs__": {f.repo: [post_pr]}},
+                       post_prs={"__repo_prs__": {f.repo: [merged_new]}})
+        targets2 = {f.repo: {"base_branch": "main", "head": self.SYNC}}
+        ak2 = "ask:合并主分支:mainline:p1:r2"
+        f.add("ask", ak2, topic="合并主分支", options=[], targets=targets2)
+        c2 = f.add("confirm", "confirm:" + ak2, refs=[ak2], decision="同意", delegate_merge=True, targets=targets2)
+        c2_cid = f.i
+        witness_new = dict(witness_old, confirm_key=c2["key"], confirm_cid=c2_cid)
+        pending_ci_pr = dict(post_pr, required_ci={"ci": "pending"})
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, ml_args, role="调度", result=ml_res, mainline_witness_after=witness_new,
+                       pre_prs={"__repo_prs__": {f.repo: [pending_ci_pr]}},
+                       post_prs={"__repo_prs__": {f.repo: [dict(merged_new, required_ci={"ci": "pending"})]}})
+        for nonclean in ("behind", "conflict", "unknown"):
+            with self.subTest(nonclean=nonclean), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f, ml_args, role="调度", result=ml_res, mainline_witness_after=witness_new,
+                           pre_prs={"__repo_prs__": {f.repo: [self.ml_pr(f.repo, head=self.SYNC, merge_state=nonclean)]}},
+                           post_prs={"__repo_prs__": {f.repo: [merged_new]}})
+        self.write(f, ml_args, role="调度", result=ml_res, mainline_witness_after=witness_new,
+                   pre_prs={"__repo_prs__": {f.repo: [post_pr]}},
+                   post_prs={"__repo_prs__": {f.repo: [merged_new]}})
+
+    def test_P310_1_N310_1_N310_2_derived_state_pending_plan_cutoff_and_problem_guard(self):
+        f = Fixture(self)
+        f.plan(["3.1", "4"])
+        f.add("run", "run:1", state="on")
+        f.brief("3.1")
+        f.receipt("3.1", stop=True)
+        f.confirm("合并进基线", "3.1", by="偏好", head="sha1")
+        f.merged("3.1", head="sha1")
+        ask = f.add("ask", "ask:改计划:1", "4", 1, topic="改计划", options=["改计划", "维持原计划"])
+        f.add("plan", "plan:v2", version=2, refs=[ask["key"]], redo=["4"], stages=[{"id": "3.1"}, {"id": "4"}])
+        f.add("problem", "problem:P1:1", "4", 1, by="搭档", pid="P1", triage="修", state="待修")
+        state_before = checker._Issue(f.ref, f.issue, OWNER)
+        self.assertEqual(state_before.cutoff("4"), 0)
+        self.assertIn("P1", checker._pending(checker._problem_snapshot(state_before)[0]))
+        f.add("confirm", "confirm:" + ask["key"], "4", 1, by="用户", refs=[ask["key"]], choice="改计划")
+        approve_cid = f.i
+        state_after = checker._Issue(f.ref, f.issue, OWNER)
+        self.assertEqual(state_after.cutoff("4"), approve_cid)
+        self.assertEqual(checker._pending(checker._problem_snapshot(state_after)[0]), set())
+        f.next(f.out(actions=[{"type": "开会话", "issue": f.ref, "key": f"open:{f.ref}:4#1",
+                               "unit": "4", "attempt": 1, "session": "阶段", "model": None}]))
+        f.add("problem", "problem:P2:1", "4", 1, by="搭档", pid="P2", triage="修", state="待修")
+        with self.assertRaisesRegex(CheckerViolation, "I7"):
+            f.next(f.out(actions=[{"type": "开会话", "issue": f.ref, "key": f"open:{f.ref}:3.修-B1#1",
+                                   "unit": "3.修-B1", "attempt": 1, "session": "修复",
+                                   "problems": ["P1", "P2"], "model": None}]))
+
+        for triage, status in (("不修", "关闭"), ("改设计", "待修"), ("有争议", "待修")):
+            f2 = Fixture(self)
+            f2.plan(["3.1", "4", "5"])
+            f2.add("run", "run:1", state="on")
+            f2.brief("3.1")
+            f2.receipt("3.1", stop=True)
+            f2.confirm("合并进基线", "3.1", by="偏好", head="sha1")
+            f2.merged("3.1", head="sha1")
+            f2.brief("4")
+            f2.add("problem", "problem:P1:1", "4", 1, by="阶段", refs=["brief:4#1"], pid="P1", triage=triage, state=status)
+            f2.add("problem", "problem:P2:1", "4", 1, by="阶段", refs=["brief:4#1"], pid="P2", triage="修", state="待修")
+            f2.receipt("4", result="有问题", stop=True)
+            f2.brief("3.修-B1", problems=["P2"])
+            f2.receipt("3.修-B1", stop=True, fixes={"P1": "修好", "P2": "修好"})
+            f2.confirm("合并进基线", "3.修-B1", by="偏好", head="sha1")
+            f2.merged("3.修-B1", head="sha1")
+            st = checker._Issue(f2.ref, f2.issue, OWNER)
+            snap, _ = checker._problem_snapshot(st)
+            with self.subTest(triage=triage, status=status):
+                self.assertEqual(snap["P1"], (triage, status))
+                self.assertEqual(snap["P2"], ("修", "已修"))
+                if triage in {"改设计", "有争议"}:
+                    self.assertIn("P1", checker._pending(snap))
+                    f2.brief("4", 2)
+                    bad_r4 = f2.receipt("4", 2, result="通过")
+                    with self.assertRaisesRegex(CheckerViolation, "I7"):
+                        self.write(f2, ["receipt", "--brief", f"{f2.ref}:brief:4#2"], cwd=f2.directory("4", 2), record=bad_r4)
+
+    def test_r1_blocking_fixes_conflict_open_batch_dual_parent_update_and_cutoff(self):
+        f = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f.brief("4")
+        r4 = f.receipt("4", result="通过", stop=True)
+        open5 = f.out(actions=[{"type": "开会话", "issue": f.ref, "key": f"open:{f.ref}:5#1",
+                                "unit": "5", "attempt": 1, "session": "阶段", "model": None}])
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f.next(open5)
+        ak = self.conflict_key("4", 1, f.repo)
+        f.add("ask", ak, "4", 1, topic="主干合并冲突", repo=f.repo, options=list(self.OPTIONS), refs=[r4["key"]])
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f.next(open5)
+        b5 = f.brief("5")
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f, ["brief", "--action", f"open:{f.ref}:5#1"], role="调度", record=b5)
+
+        f_b4 = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f_b4.brief("4")
+        r4_b4 = f_b4.receipt("4", result="通过", stop=True)
+        other_ask = f_b4.add("ask", "ask:确认开工:4#1", "4", 1, topic="确认开工")
+        ak_b4 = self.conflict_key("4", 1, f_b4.repo)
+        f_b4.add("ask", ak_b4, "4", 1, topic="主干合并冲突", repo=f_b4.repo, options=list(self.OPTIONS), refs=[r4_b4["key"]])
+        p_noref = f_b4.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                           triage="修", state="待修", repo=f_b4.repo, refs=[])
+        c_ok_ref = f_b4.add("confirm", "confirm:" + ak_b4, "4", 1, by="用户", refs=[ak_b4],
+                            choice="转入3.修解冲突", decision="拒绝")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f_b4, ["record", "confirm", "--issue", f_b4.ref], records=[p_noref, c_ok_ref])
+        f_b4.remove_last_logged_record()
+        f_b4.remove_last_logged_record()
+        p_good = f_b4.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                          triage="修", state="待修", repo=f_b4.repo, refs=[ak_b4])
+        c_multi = f_b4.add("confirm", "confirm:" + ak_b4, "4", 1, by="用户", refs=[ak_b4, other_ask["key"]],
+                           choice="转入3.修解冲突", decision="拒绝")
+        with self.assertRaisesRegex(CheckerViolation, "I3"):
+            self.write(f_b4, ["record", "confirm", "--issue", f_b4.ref], records=[p_good, c_multi])
+
+        f_b1 = self.seed(stages=("3.1", "4"), pr_state="conflict")
+        proj1 = f_b1.data["repos"][f_b1.repo]
+        proj1["ancestry"][self.FIX] = [self.STAGE, self.MAIN]
+        f_b1.issue["baseline_anchors"] = {f_b1.repo: self.ANCHOR}
+        f_b1.brief("4")
+        f_b1.receipt("4", result="通过", stop=True)
+        self.brief(f_b1, "3.修-B1", problems=["CONFLICT-1"], repo=f_b1.repo)
+        f_b1.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                     delivery_pr={"pr": "PR 1", "head": self.FIX})
+        f_b1.confirm("合并进基线", "3.修-B1", by="偏好", head=self.FIX)
+        f_b1.merged("3.修-B1", head=self.FIX)
+        f_b1.issue["prs"]["3.修-B1#1"].update(repo=f_b1.repo, base_branch=self.BASE, ci="pass",
+                                              landed_sha=self.FIX, merge_method="squash")
+        f_b1.issue["merged_prs"]["3.修-B1#1"].update(repo=f_b1.repo, landed_sha=self.FIX,
+                                                     baseline_tip_sha=self.FIX, merge_method="squash")
+        proj1["branch_heads"][self.BASE] = self.FIX
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_b1, ["merge", "--action", f"merge:{f_b1.ref}:3.修-B1#1"], role="调度",
+                       merged=True, pr="PR 1", head=self.FIX, merge_method="squash")
+        unknown_sq = "8" * 40
+        f_b1.issue["prs"]["3.修-B1#1"].pop("merge_method", None)
+        f_b1.issue["merged_prs"]["3.修-B1#1"].pop("merge_method", None)
+        f_b1.issue["prs"]["3.修-B1#1"]["landed_sha"] = unknown_sq
+        f_b1.issue["merged_prs"]["3.修-B1#1"].update(landed_sha=unknown_sq, baseline_tip_sha=unknown_sq)
+        proj1["branch_heads"][self.BASE] = unknown_sq
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_b1, ["merge", "--action", f"merge:{f_b1.ref}:3.修-B1#1"], role="调度",
+                       merged=True, pr="PR 1", head=self.FIX)
+
+        f_b2 = Fixture(self, intake=False)
+        f_b2.add("intake", "intake", owner=OWNER, repos=[f_b2.repo])
+        cfg_b2 = {"repos_config": {f_b2.repo: {
+            "owner": OWNER, "tracks": {"prod": {"base": "dev", "test": None, "release": "release/v1"}}, "default_track": "prod"}}}
+        dev_sha = "9" * 40
+        p_b2 = f_b2.data["repos"][f_b2.repo]
+        p_b2.update(default_branch="main",
+                    ancestry={self.ANCHOR: [], self.STAGE: [self.ANCHOR], self.MAIN: [self.ANCHOR],
+                              dev_sha: [self.ANCHOR], self.SYNC: [self.STAGE, dev_sha]},
+                    branch_heads={"dev": dev_sha, "release/v1": self.MAIN, self.BASE: self.SYNC})
+        f_b2.add("plan", "plan:v1", version=1, mainline_merge=True,
+                 repo_tracks={f_b2.repo: {"track": "prod", "base_branch": "dev", "test_branch": None, "release_branch": "release/v1"}},
+                 stages=[{"id": "3.1"}], confirm={"合并进基线": "关", "合并主分支": "开"})
+        self.deliver(f_b2, "3.1")
+        tg_b2 = {f_b2.repo: {"base_branch": "release/v1", "head": self.STAGE}}
+        ak_b2 = "ask:合并主分支:mainline:p1:r1"
+        f_b2.add("ask", ak_b2, topic="合并主分支", options=[], targets=tg_b2)
+        f_b2.add("confirm", "confirm:" + ak_b2, refs=[ak_b2], decision="同意", delegate_merge=True, targets=tg_b2)
+        pre_rel = self.ml_pr(f_b2.repo, head=self.STAGE, base="release/v1", merge_state="behind")
+        post_rel = self.ml_pr(f_b2.repo, head=self.SYNC, base="release/v1", merge_state="clean")
+        upd_cmd = ["merge", "--mainline", "--update-branch", "--issue", f_b2.ref]
+        upd_body = {"status": "已更新分支待CI与重确认", "merged": False, "accepted": True, "updated_branch": True,
+                    "ci_pending": True, "retryable": True, "pr": f"{f_b2.repo}#20",
+                    "previous_head": self.STAGE, "new_head": self.SYNC, "reask_cmd": "loop reask ..."}
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_b2, upd_cmd, role="调度", rc=3, config=cfg_b2, stdout=json.dumps(upd_body),
+                       pre_prs={"__repo_prs__": {f_b2.repo: [pre_rel]}},
+                       post_prs={"__repo_prs__": {f_b2.repo: [post_rel]}})
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_b2, upd_cmd, role="调度", rc=1, config=cfg_b2,
+                       stdout=json.dumps({"merged": False, "accepted": False, "updated_branch": False}),
+                       pre_prs={"__repo_prs__": {f_b2.repo: [pre_rel]}},
+                       post_prs={"__repo_prs__": {f_b2.repo: [post_rel]}})
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_b2, upd_cmd, role="调度", rc=3, config=cfg_b2,
+                       stdout=json.dumps({"merged": False, "accepted": False, "updated_branch": False,
+                                          "retryable": True, "merge_state": "conflict"}),
+                       pre_prs={"__repo_prs__": {f_b2.repo: [dict(pre_rel, merge_state="conflict")]}},
+                       post_prs={"__repo_prs__": {f_b2.repo: [dict(pre_rel, merge_state="conflict")]}})
+
+        f_b3 = self.seed(stages=("3.1", "5"), pr_state="conflict")
+        del f_b3.data["repos"][f_b3.repo]["branch_heads"][self.BASE]
+        f_b3.brief("5")
+        f_b3.receipt("5", status="卡住", reason="卡住", stop=True,
+                     mainline_conflict=True, conflict_repo=f_b3.repo)
+        f_b3.next(f_b3.out(actions=[f_b3.action("裁决:receipt:5#1")]))
+        f_b3_empty = self.seed(stages=("3.1", "5"), pr_state="conflict")
+        f_b3_empty.data["repos"][f_b3_empty.repo]["extra_prs"][0]["repo"] = ""
+        f_b3_empty.brief("5")
+        r5_e = f_b3_empty.receipt("5", status="卡住", reason="卡住", stop=True)
+        ak_e = self.conflict_key("5", 1, f_b3_empty.repo)
+        f_b3_empty.next(f_b3_empty.out(actions=[{
+            "type": "记待您确认并敲搭档", "issue": f_b3_empty.ref, "key": f"ask:{f_b3_empty.ref}:{ak_e}",
+            "ask_key": f"{f_b3_empty.ref}:{ak_e}", "unit": "5", "attempt": 1, "topic": "主干合并冲突",
+            "repo": f_b3_empty.repo, "options": list(self.OPTIONS), "refs": [r5_e["key"]],
+        }]))
+
+        f_b5 = self.seed(stages=("3.1", "4"), pr_state="clean", with_pr=False)
+        f_b5.add("problem", "problem:P1:1", by="搭档", pid="P1", triage="修", state="待修")
+        self.deliver(f_b5, "3.修-B1", head=self.FIX, landed=self.FIX, problems=["P1"], fixes={"P1": "修好"})
+        f_b5.plan(["3.1", "4"], n=2, redo=["4"])
+        st_b5 = checker._Issue(f_b5.ref, f_b5.issue, OWNER)
+        self.assertEqual([info.get("landed_sha") for _, info in checker._stage_merges(st_b5)], [self.STAGE])
+        f_b5b = self.seed(stages=("3.1", "4", "5"), pr_state="clean", with_pr=False)
+        f_b5b.brief("4")
+        f_b5b.receipt("4", result="通过", stop=True)
+        f_b5b.add("problem", "problem:P1:1", by="搭档", pid="P1", triage="修", state="待修")
+        self.brief(f_b5b, "3.修-B1", problems=["P1"])
+        f_b5b.receipt("3.修-B1", stop=True, fixes={"P1": "修好"}, delivery_pr={"pr": "PR 1", "head": self.FIX})
+        f_b5b.confirm("合并进基线", "3.修-B1", by="偏好", head=self.FIX)
+        f_b5b.brief("5")
+        b5_cid = f_b5b.i
+        f_b5b.host("5", 1, "running")
+        f_b5b.merged("3.修-B1", head=self.FIX)
+        f_b5b.issue["merged_prs"]["3.修-B1#1"]["after_comment_id"] = b5_cid
+        f_b5b.next(f_b5b.out(actions=[f_b5b.stop_action("5", 1)]))
+
+    def test_r2_blocking_fixes_probe_dual_parent_update_deleted_and_confirm_batch(self):
+        f1 = self.seed(stages=("3.1", "4", "5"), with_pr=False)
+        f1.data["repos"][f1.repo].pop("extra_prs", None)
+        f1.data["repos"][f1.repo].pop("prs", None)
+        f1.issue["prs"]["mainline#20"] = self.ml_pr(f1.repo, merge_state="conflict")
+        f1.brief("4")
+        f1.receipt("4", result="通过", stop=True)
+        open5_f1 = f1.out(actions=[{"type": "开会话", "issue": f1.ref, "key": f"open:{f1.ref}:5#1",
+                                    "unit": "5", "attempt": 1, "session": "阶段", "model": None}])
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f1.next(open5_f1)
+        f1.issue["prs"]["mainline#21"] = self.ml_pr(f1.repo, pr_id=f"{f1.repo}#21", merge_state="conflict")
+        f1.issue["mainline_merge_probe"] = {f1.repo: {"merge_state": "conflict", "head": self.STAGE}}
+        ak_amb = self.conflict_key("4", 1, f1.repo)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f1.next(f1.out(actions=[{
+                "type": "记待您确认并敲搭档", "issue": f1.ref, "key": f"ask:{f1.ref}:{ak_amb}",
+                "ask_key": f"{f1.ref}:{ak_amb}", "unit": "4", "attempt": 1, "topic": "主干合并冲突",
+                "repo": f1.repo, "options": list(self.OPTIONS), "refs": ["receipt:4#1"],
+            }]))
+        f1_inj = self.seed(stages=("3.1", "4", "5"), with_pr=False)
+        f1_inj.data["repos"][f1_inj.repo].pop("extra_prs", None)
+        f1_inj.data["repos"][f1_inj.repo].pop("prs", None)
+        f1_inj.issue["mainline_merge_probe"] = {f1_inj.repo: {"merge_state": "conflict", "head": self.STAGE}}
+        f1_inj.brief("4")
+        f1_inj.receipt("4", result="通过", stop=True)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f1_inj.next(f1_inj.out(actions=[{"type": "开会话", "issue": f1_inj.ref, "key": f"open:{f1_inj.ref}:5#1",
+                                             "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+
+        for parents, expect_ok in (([self.MAIN, self.FIX], False), ([self.FIX, self.STAGE], False), ([self.STAGE, self.FIX], True)):
+            f2 = self.seed(stages=("3.1", "4"), pr_state="conflict")
+            p2 = f2.data["repos"][f2.repo]
+            p2["ancestry"][self.FIX] = [self.STAGE, self.MAIN]
+            p2["ancestry"][self.FIX_LAND] = list(parents)
+            f2.brief("4")
+            f2.receipt("4", result="通过", stop=True)
+            self.brief(f2, "3.修-B1", problems=["CONFLICT-1"], repo=f2.repo)
+            f2.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                       delivery_pr={"pr": "PR 1", "head": self.FIX})
+            f2.confirm("合并进基线", "3.修-B1", by="偏好", head=self.FIX)
+            f2.merged("3.修-B1", head=self.FIX)
+            f2.issue["prs"]["3.修-B1#1"].update(repo=f2.repo, base_branch=self.BASE, ci="pass",
+                                                landed_sha=self.FIX_LAND, merge_method="merge")
+            f2.issue["merged_prs"]["3.修-B1#1"].update(repo=f2.repo, landed_sha=self.FIX_LAND,
+                                                       baseline_tip_sha=self.FIX_LAND, merge_method="merge")
+            p2["branch_heads"][self.BASE] = self.FIX_LAND
+            with self.subTest(dual_parents=parents):
+                if expect_ok:
+                    self.write(f2, ["merge", "--action", f"merge:{f2.ref}:3.修-B1#1"], role="调度",
+                               merged=True, pr="PR 1", head=self.FIX, merge_method="merge")
+                else:
+                    with self.assertRaisesRegex(CheckerViolation, "I2"):
+                        self.write(f2, ["merge", "--action", f"merge:{f2.ref}:3.修-B1#1"], role="调度",
+                                   merged=True, pr="PR 1", head=self.FIX, merge_method="merge")
+
+        f3 = self.seed(stages=("3.1",), pr_state="behind")
+        tg3 = {f3.repo: {"base_branch": "main", "head": self.STAGE}}
+        ak3 = "ask:合并主分支:mainline:p1:r1"
+        f3.add("ask", ak3, topic="合并主分支", options=[], targets=tg3)
+        f3.add("confirm", "confirm:" + ak3, refs=[ak3], decision="同意", delegate_merge=True, targets=tg3)
+        p3 = f3.data["repos"][f3.repo]
+        p3["ancestry"][self.SYNC] = [self.STAGE, self.MAIN]
+        pre3 = self.ml_pr(f3.repo, head=self.STAGE, merge_state="behind")
+        post3 = self.ml_pr(f3.repo, head=self.SYNC, merge_state="clean")
+        upd3 = ["merge", "--mainline", "--update-branch", "--issue", f3.ref, "--repo", f3.repo, "--pr", f"{f3.repo}#20"]
+        self.write(f3, upd3, role="调度", rc=3, stdout="", stderr="rate limit",
+                   pre_prs={"__repo_prs__": {f3.repo: [pre3]}},
+                   post_prs={"__repo_prs__": {f3.repo: [pre3]}})
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f3, upd3, role="调度", rc=3, stdout="", stderr="rate limit",
+                       pre_prs={"__repo_prs__": {f3.repo: [pre3]}},
+                       post_prs={"__repo_prs__": {f3.repo: [dict(pre3, state="closed")]}})
+        upd_202 = {
+            "status": "同步已受理待回读", "merged": False, "updated_branch": False, "accepted": True,
+            "retryable": True, "ci_pending": False, "merge_state": "behind", "pr": f"{f3.repo}#20",
+            "repo": f3.repo, "base_branch": "main", "previous_head": self.STAGE, "new_head": "",
+            "reask_cmd": f"loop reask --ask {f3.ref}:{ak3}",
+        }
+        p3["branch_heads"][self.BASE] = self.SYNC
+        self.write(f3, upd3, role="调度", rc=3, stdout=json.dumps(upd_202),
+                   pre_prs={"__repo_prs__": {f3.repo: [pre3]}},
+                   post_prs={"__repo_prs__": {f3.repo: [post3]}})
+        with mock.patch.dict(p3["ancestry"], {self.SYNC: [self.STAGE]}):
+            with self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f3, upd3, role="调度", rc=3, stdout=json.dumps(upd_202),
+                           pre_prs={"__repo_prs__": {f3.repo: [pre3]}},
+                           post_prs={"__repo_prs__": {f3.repo: [post3]}})
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f3, upd3, role="调度", rc=3, stdout=json.dumps(upd_202),
+                       pre_prs={"__repo_prs__": {f3.repo: [pre3]}},
+                       post_prs={"__repo_prs__": {f3.repo: [dict(post3, base_branch="dev")]}})
+        with mock.patch.dict(p3["branch_heads"], {self.BASE: self.STAGE}):
+            with self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f3, upd3, role="调度", rc=3, stdout=json.dumps(upd_202),
+                           pre_prs={"__repo_prs__": {f3.repo: [pre3]}},
+                           post_prs={"__repo_prs__": {f3.repo: [post3]}})
+        p3["branch_heads"][self.BASE] = self.STAGE
+        p3["extra_prs"] = [dict(pre3)]
+        snap_pre3 = checker._snapshot_prs_from_store(f3.data)
+        self.write(f3, upd3, role="调度", rc=1, stdout="", stderr="rejected", pre_prs=snap_pre3)
+        for mut_name, mut_prs in (
+            ("deleted", []),
+            ("closed", [dict(pre3, state="closed")]),
+            ("wrong_base", [dict(pre3, base_branch="dev")]),
+        ):
+            p3["extra_prs"] = mut_prs
+            with self.subTest(rc1_mut=mut_name), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f3, upd3, role="调度", rc=1, stdout="", stderr="rejected", pre_prs=snap_pre3)
+
+        for del_mode in ("baselines_deleted", "mainline_flag", "empty_branch_heads"):
+            f4 = self.seed(stages=("3.1", "5"), pr_state="conflict")
+            p4 = f4.data["repos"][f4.repo]
+            if del_mode == "baselines_deleted":
+                p4.pop("branch_heads", None)
+                p4["baselines"] = {self.BASE: {"deleted": True, "tip": self.STAGE}}
+            elif del_mode == "mainline_flag":
+                p4.pop("branch_heads", None)
+                p4["mainline"] = {"baseline_deleted": True}
+            else:
+                p4["branch_heads"] = {}
+                p4["baselines"] = {self.BASE: {"tip": self.STAGE}}
+            f4.brief("5")
+            f4.receipt("5", status="卡住", reason="卡住", stop=True,
+                       mainline_conflict=True, conflict_repo=f4.repo)
+            with self.subTest(del_mode=del_mode):
+                f4.next(f4.out(actions=[f4.action("裁决:receipt:5#1")]))
+
+        f5a = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f5a.brief("4")
+        r4_5a = f5a.receipt("4", result="通过", stop=True)
+        ak_5a = self.conflict_key("4", 1, f5a.repo)
+        f5a.add("ask", ak_5a, "4", 1, topic="主干合并冲突", repo=f5a.repo, options=list(self.OPTIONS), refs=[r4_5a["key"]])
+        f5a.data["repos"][f5a.repo]["extra_prs"][0].update(merge_state="clean", conflict=False)
+        f5a.next(f5a.out(actions=[{"type": "开会话", "issue": f5a.ref, "key": f"open:{f5a.ref}:5#1",
+                                   "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+        b5_5a = f5a.brief("5")
+        self.write(f5a, ["brief", "--action", f"open:{f5a.ref}:5#1"], role="调度", record=b5_5a)
+        f5a.receipt("5", status="完成", stop=True)
+        ml_ask_5a = f5a.add("ask", "ask:合并主分支:5#1", "5", 1, topic="合并主分支", options=[],
+                            targets={f5a.repo: {"base_branch": "main", "head": self.STAGE}})
+        self.write(f5a, ["record", "ask", "--action", f"ask:{f5a.ref}:ask:合并主分支:5#1"], role="调度", record=ml_ask_5a)
+
+        f5b = self.seed(stages=("3.1", "5"), pr_state="conflict")
+        f5b.brief("5")
+        r5_5b = f5b.receipt("5", status="卡住", reason="卡住", stop=True,
+                            mainline_conflict=True, conflict_repo=f5b.repo)
+        ak_5b = self.conflict_key("5", 1, f5b.repo)
+        f5b.add("ask", ak_5b, "5", 1, topic="主干合并冲突", repo=f5b.repo, options=list(self.OPTIONS), refs=[r5_5b["key"]])
+        f5b.data["repos"][f5b.repo]["extra_prs"][0].update(merge_state="clean", conflict=False)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f5b.next(f5b.out(actions=[f5b.action("裁决:receipt:5#1")]))
+        f5b.data["repos"][f5b.repo]["branch_heads"] = {}
+        f5b.next(f5b.out(actions=[f5b.action("裁决:receipt:5#1")]))
+        b_ru5b = f5b.brief("裁决:receipt:5#1")
+        self.write(f5b, ["brief", "--action", f"open:{f5b.ref}:裁决:receipt:5#1#1"], role="调度", record=b_ru5b)
+
+        f5c = Fixture(self)
+        f5c.plan(["3.1", "4", "5"])
+        f5c.add("run", "run:1", state="on")
+        f5c.brief("4")
+        r4_5c = f5c.receipt("4", result="通过", stop=True)
+        f5c.add("ask", self.conflict_key("4", 1, f5c.repo), "4", 1, topic="主干合并冲突",
+                repo=f5c.repo, options=list(self.OPTIONS), refs=[r4_5c["key"]])
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            f5c.next(f5c.out(actions=[{"type": "开会话", "issue": f5c.ref, "key": f"open:{f5c.ref}:5#1",
+                                       "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+
+        f6 = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f6.brief("4")
+        r4_6 = f6.receipt("4", result="通过", stop=True)
+        ak6 = self.conflict_key("4", 1, f6.repo)
+        f6.add("ask", ak6, "4", 1, topic="主干合并冲突", repo=f6.repo, options=list(self.OPTIONS), refs=[r4_6["key"]])
+        p6_1 = f6.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                      triage="修", state="待修", repo=f6.repo, refs=[ak6])
+        c6_1 = f6.add("confirm", "confirm:" + ak6, "4", 1, by="用户", refs=[ak6],
+                      choice="转入3.修解冲突", decision="拒绝")
+        self.write(f6, ["record", "confirm", "--issue", f6.ref], written_records=[p6_1, c6_1])
+        c6_dup = f6.add("confirm", "confirm:" + ak6 + ":dup", "4", 1, by="用户", refs=[ak6],
+                        choice="转入3.修解冲突", decision="拒绝")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f6, ["record", "confirm", "--issue", f6.ref], written_records=[c6_dup])
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f6, ["record", "confirm", "--issue", f6.ref], records=[c6_dup])
+        p6_2 = f6.add("problem", "problem:CONFLICT-2:1", "4", 1, by="搭档", pid="CONFLICT-2",
+                      triage="修", state="待修", repo=f6.repo, refs=[ak6])
+        c6_dup_after_p2 = f6.add("confirm", "confirm:" + ak6 + ":dup2", "4", 1, by="用户", refs=[ak6],
+                                 choice="转入3.修解冲突", decision="拒绝")
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.write(f6, ["record", "confirm", "--issue", f6.ref], written_records=[p6_2, c6_dup])
+        with self.assertRaisesRegex(CheckerViolation, "I3"):
+            self.write(f6, ["record", "confirm", "--issue", f6.ref], written_records=[p6_2, c6_dup_after_p2])
+
+        main2 = "a" * 40
+        fix_after_sync = "b" * 40
+        land_after_sync = "c" * 40
+        f_sync = self.seed(stages=("3.1", "4"), pr_state="conflict")
+        p_sync = f_sync.data["repos"][f_sync.repo]
+        p_sync["ancestry"][main2] = [self.MAIN]
+        p_sync["ancestry"][self.SYNC] = [self.STAGE, self.MAIN]
+        p_sync["ancestry"][fix_after_sync] = [self.SYNC, main2]
+        p_sync["ancestry"][land_after_sync] = [self.SYNC, fix_after_sync]
+        p_sync["branch_heads"]["main"] = main2
+        p_sync["branch_heads"][self.BASE] = land_after_sync
+        p_sync["baselines"] = {
+            self.BASE: {
+                "anchor_sha": self.ANCHOR,
+                "tip": self.SYNC,
+                "commits": [
+                    {"sha": self.STAGE, "parents": [self.ANCHOR]},
+                    {"sha": self.MAIN, "parents": [self.ANCHOR]},
+                    {"sha": self.SYNC, "parents": [self.STAGE, self.MAIN]},
+                ],
+            }
+        }
+        p_sync["extra_prs"] = [self.ml_pr(f_sync.repo, head=self.SYNC, merge_state="conflict")]
+        f_sync.brief("4")
+        f_sync.receipt("4", result="通过", stop=True)
+        self.brief(f_sync, "3.修-B1", problems=["CONFLICT-1"], repo=f_sync.repo)
+        f_sync.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                       delivery_pr={"pr": "PR 1", "head": fix_after_sync})
+        f_sync.confirm("合并进基线", "3.修-B1", by="偏好", head=fix_after_sync)
+        f_sync.merged("3.修-B1", head=fix_after_sync)
+        f_sync.issue["prs"]["3.修-B1#1"].update(
+            repo=f_sync.repo, base_branch=self.BASE, ci="pass",
+            landed_sha=land_after_sync, merge_method="merge",
+        )
+        f_sync.issue["merged_prs"]["3.修-B1#1"].update(
+            repo=f_sync.repo, landed_sha=land_after_sync,
+            baseline_tip_sha=land_after_sync, merge_method="merge",
+        )
+        self.write(f_sync, ["merge", "--action", f"merge:{f_sync.ref}:3.修-B1#1"], role="调度",
+                   merged=True, pr="PR 1", head=fix_after_sync, merge_method="merge",
+                   pre_prs={"__repo_prs__": {f_sync.repo: [self.ml_pr(f_sync.repo, head=self.SYNC, merge_state="conflict")]}})
+        p_sync["ancestry"][land_after_sync] = [self.SYNC]
+        f_sync.issue["prs"]["3.修-B1#1"]["merge_method"] = "squash"
+        f_sync.issue["merged_prs"]["3.修-B1#1"]["merge_method"] = "squash"
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_sync, ["merge", "--action", f"merge:{f_sync.ref}:3.修-B1#1"], role="调度",
+                       merged=True, pr="PR 1", head=fix_after_sync, merge_method="squash")
+
+        for method, landed_parents in (("squash", [self.STAGE]), ("merge", [self.MAIN, self.FIX])):
+            f_bsha = self.seed(stages=("3.1", "4"), pr_state="conflict")
+            p_bsha = f_bsha.data["repos"][f_bsha.repo]
+            p_bsha["ancestry"][self.FIX] = [self.STAGE, self.MAIN]
+            p_bsha["ancestry"][self.FIX_LAND] = list(landed_parents)
+            p_bsha["branch_heads"][self.BASE] = self.FIX_LAND
+            f_bsha.brief("4")
+            f_bsha.receipt("4", result="通过", stop=True)
+            self.brief(f_bsha, "3.修-B1", problems=["CONFLICT-1"], repo=f_bsha.repo)
+            f_bsha.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                           delivery_pr={"pr": "PR 1", "head": self.FIX})
+            f_bsha.confirm("合并进基线", "3.修-B1", by="偏好", head=self.FIX)
+            f_bsha.merged("3.修-B1", head=self.FIX)
+            f_bsha.issue["prs"]["3.修-B1#1"].update(
+                repo=f_bsha.repo, base_branch=self.BASE, base_sha=self.MAIN, ci="pass",
+                landed_sha=self.FIX_LAND, merge_method=method,
+            )
+            f_bsha.issue["merged_prs"]["3.修-B1#1"].update(
+                repo=f_bsha.repo, base_sha=self.MAIN, landed_sha=self.FIX_LAND,
+                baseline_tip_sha=self.FIX_LAND, merge_method=method,
+            )
+            with self.subTest(untrusted_base_sha=method), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f_bsha, ["merge", "--action", f"merge:{f_bsha.ref}:3.修-B1#1"], role="调度",
+                           merged=True, pr="PR 1", head=self.FIX, merge_method=method)
+
+        f_u = self.seed(stages=("3.1",), pr_state="behind")
+        tg_u = {f_u.repo: {"base_branch": "main", "head": self.STAGE}}
+        ak_u = "ask:合并主分支:mainline:p1:r1"
+        f_u.add("ask", ak_u, topic="合并主分支", options=[], targets=tg_u)
+        f_u.add("confirm", "confirm:" + ak_u, refs=[ak_u], decision="同意", delegate_merge=True, targets=tg_u)
+        p_u = f_u.data["repos"][f_u.repo]
+        p_u["ancestry"][self.SYNC] = [self.STAGE, self.MAIN]
+        pre_u = self.ml_pr(f_u.repo, head=self.STAGE, merge_state="behind")
+        post_u = self.ml_pr(f_u.repo, head=self.SYNC, merge_state="clean")
+        p_u["extra_prs"] = [dict(pre_u)]
+        upd_u = ["merge", "--mainline", "--update-branch", "--issue", f_u.ref, "--repo", f_u.repo]
+        repo_only_pre = {"__repo_prs__": {f_u.repo: [pre_u]}}
+        self.write(f_u, upd_u, role="调度", rc=1, stdout="", stderr="rejected", pre_prs=repo_only_pre)
+        self.write(f_u, upd_u, role="调度", rc=3, stdout="", stderr="rate limit", pre_prs=repo_only_pre)
+        p_u["extra_prs"] = []
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_u, upd_u, role="调度", rc=1, stdout="", stderr="rejected", pre_prs=repo_only_pre)
+        p_u["extra_prs"] = [dict(pre_u, merge_state="conflict", conflict=True, behind=False)]
+        full_conflict_pre = checker._snapshot_prs_from_store(f_u.data)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_u, upd_u, role="调度", rc=4, stdout="", stderr="partial",
+                       pre_prs=full_conflict_pre, post_prs=full_conflict_pre)
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_u, upd_u, role="调度", rc=3,
+                       stdout=json.dumps({"merge_state": "unknown", "retryable": True}),
+                       pre_prs=full_conflict_pre, post_prs=full_conflict_pre)
+        upd_u_ok = {
+            "status": "已更新分支待CI与重确认", "merged": False, "updated_branch": True, "accepted": True,
+            "retryable": True, "ci_pending": True, "merge_state": "behind", "pr": f"{f_u.repo}#20",
+            "repo": f_u.repo, "base_branch": "main", "previous_head": self.STAGE, "new_head": self.SYNC,
+            "reask_cmd": f"loop reask --ask {f_u.ref}:{ak_u}",
+        }
+        del p_u["branch_heads"][self.BASE]
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_u, [*upd_u, "--pr", f"{f_u.repo}#20"], role="调度", rc=3, stdout=json.dumps(upd_u_ok),
+                       pre_prs={"__repo_prs__": {f_u.repo: [pre_u]}},
+                       post_prs={"__repo_prs__": {f_u.repo: [post_u]}})
+        f_noauth = self.seed(stages=("3.1",), pr_state="unknown")
+        pre_na = self.ml_pr(f_noauth.repo, head=self.STAGE, merge_state="unknown")
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_noauth, ["merge", "--mainline", "--update-branch", "--issue", f_noauth.ref, "--repo", f_noauth.repo],
+                       role="调度", rc=3, stdout=json.dumps({"merge_state": "unknown", "retryable": True}),
+                       pre_prs={"__repo_prs__": {f_noauth.repo: [pre_na]}},
+                       post_prs={"__repo_prs__": {f_noauth.repo: [pre_na]}})
+
+        f_fix_adv = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f_fix_adv.brief("4")
+        r4_adv = f_fix_adv.receipt("4", result="通过", stop=True)
+        ak_adv = self.conflict_key("4", 1, f_fix_adv.repo)
+        f_fix_adv.add("ask", ak_adv, "4", 1, topic="主干合并冲突", repo=f_fix_adv.repo,
+                      options=list(self.OPTIONS), refs=[r4_adv["key"]])
+        f_fix_adv.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                      triage="修", state="待修", repo=f_fix_adv.repo)
+        self.deliver(f_fix_adv, "3.修-B1", head=self.FIX, landed=self.FIX, repo=f_fix_adv.repo,
+                     problems=["CONFLICT-1"], fixes={"CONFLICT-1": "修好"})
+        f_fix_adv.data["repos"][f_fix_adv.repo]["branch_heads"][self.BASE] = self.FIX
+        f_fix_adv.brief("4", 2)
+        f_fix_adv.receipt("4", 2, result="通过", stop=True)
+        f_fix_adv.next(f_fix_adv.out(actions=[{"type": "开会话", "issue": f_fix_adv.ref, "key": f"open:{f_fix_adv.ref}:5#1",
+                                               "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+
+        f_closed4 = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f_closed4.brief("4")
+        r4_cl = f_closed4.receipt("4", result="通过", stop=True)
+        ak_cl4 = self.conflict_key("4", 1, f_closed4.repo)
+        f_closed4.add("ask", ak_cl4, "4", 1, topic="主干合并冲突", repo=f_closed4.repo,
+                      options=list(self.OPTIONS), refs=[r4_cl["key"]])
+        f_closed4.data["repos"][f_closed4.repo]["extra_prs"][0]["state"] = "closed"
+        f_closed4.next(f_closed4.out(actions=[{"type": "开会话", "issue": f_closed4.ref, "key": f"open:{f_closed4.ref}:5#1",
+                                               "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+        f_closed5 = self.seed(stages=("3.1", "5"), pr_state="conflict")
+        f_closed5.brief("5")
+        r5_cl = f_closed5.receipt("5", status="卡住", reason="卡住", stop=True)
+        ak_cl5 = self.conflict_key("5", 1, f_closed5.repo)
+        f_closed5.add("ask", ak_cl5, "5", 1, topic="主干合并冲突", repo=f_closed5.repo,
+                      options=list(self.OPTIONS), refs=[r5_cl["key"]])
+        f_closed5.data["repos"][f_closed5.repo]["extra_prs"][0]["state"] = "closed"
+        f_closed5.next(f_closed5.out(actions=[f_closed5.action("裁决:receipt:5#1")]))
+
+        f_mr = self.seed(stages=("3.1", "4", "5"), extra_repos=("o/lib",), pr_state="clean")
+        f_mr.data["repos"]["o/lib"]["extra_prs"] = [self.ml_pr("o/lib", merge_state="conflict")]
+        f_mr.issue["mainline_targets"] = {
+            f_mr.repo: {"base_branch": "main", "head": self.STAGE},
+            "o/lib": {"base_branch": "main", "head": self.STAGE},
+        }
+        f_mr.brief("4")
+        r4_mr = f_mr.receipt("4", result="通过", stop=True, mainline_conflict=True)
+        ak_mr_main = self.conflict_key("4", 1, f_mr.repo)
+        f_mr.add("ask", ak_mr_main, "4", 1, topic="主干合并冲突", repo=f_mr.repo,
+                 options=list(self.OPTIONS), refs=[r4_mr["key"]])
+        f_mr.add("confirm", "confirm:" + ak_mr_main, "4", 1, by="用户", refs=[ak_mr_main], choice="改计划")
+        f_mr.add("plan", "plan:v2", version=2, mainline_merge=True, refs=[ak_mr_main],
+                 stages=[{"id": "3.1"}, {"id": "4"}, {"id": "5"}],
+                 gates={"进入环境验证": "自动", "进入上线准备": "自动"},
+                 confirm={"合并进基线": "关", "合并主分支": "开"})
+        ak_mr_lib = self.conflict_key("4", 1, "o/lib")
+        f_mr.add("ask", ak_mr_lib, "4", 1, topic="主干合并冲突", repo="o/lib",
+                 options=list(self.OPTIONS), refs=[r4_mr["key"]])
+        f_mr.data["repos"]["o/lib"]["extra_prs"][0].update(merge_state="clean", conflict=False)
+        f_mr.next(f_mr.out(actions=[{"type": "开会话", "issue": f_mr.ref, "key": f"open:{f_mr.ref}:5#1",
+                                     "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+
+        f_dup_oldp = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f_dup_oldp.brief("4")
+        r4_do = f_dup_oldp.receipt("4", result="通过", stop=True)
+        ak_do = self.conflict_key("4", 1, f_dup_oldp.repo)
+        f_dup_oldp.add("ask", ak_do, "4", 1, topic="主干合并冲突", repo=f_dup_oldp.repo,
+                       options=list(self.OPTIONS), refs=[r4_do["key"]])
+        p_early = f_dup_oldp.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                                 triage="修", state="待修", repo=f_dup_oldp.repo, refs=[ak_do])
+        f_dup_oldp.add("confirm", "confirm:" + ak_do, "4", 1, by="用户", refs=[ak_do],
+                       choice="转入3.修解冲突", decision="拒绝")
+        c_dup2 = f_dup_oldp.add("confirm", "confirm:" + ak_do + ":dup2", "4", 1, by="用户", refs=[ak_do],
+                                choice="转入3.修解冲突", decision="拒绝")
+        with self.assertRaisesRegex(CheckerViolation, "I3"):
+            self.write(f_dup_oldp, ["record", "confirm", "--issue", f_dup_oldp.ref], records=[p_early, c_dup2])
+        with self.assertRaisesRegex(CheckerViolation, "I3"):
+            self.write(f_dup_oldp, ["record", "confirm", "--issue", f_dup_oldp.ref], written_records=[p_early, c_dup2])
+
+    def test_b1_b4_single_source_sync_evidence_upstream_exclusion_conflict_and_batch_continuity(self):
+        # B1 (1B / 1C): after evidenced --update-branch sync, normal single-parent squash and multi-commit repairs pass.
+        fix1, fix2, sq_land, unknown_sq = (c * 40 for c in "abcd")
+        for evidence_kind in ("baselines_commits", "pre_prs", "ask_targets", "conflict_ask"):
+            for repair_shape in ("1B_single_squash", "1C_multi_ff", "1C_unknown_squash"):
+                with self.subTest(evidence=evidence_kind, shape=repair_shape):
+                    f = self.seed(stages=("3.1", "4"), pr_state="clean")
+                    p = f.data["repos"][f.repo]
+                    p["ancestry"][self.SYNC] = [self.STAGE, self.MAIN]
+                    p["ancestry"][fix1] = [self.SYNC]
+                    p["ancestry"][fix2] = [fix1]
+                    p["ancestry"][sq_land] = [self.SYNC]
+                    if repair_shape == "1B_single_squash":
+                        head_sha, landed_sha, method = fix1, sq_land, "squash"
+                    elif repair_shape == "1C_multi_ff":
+                        head_sha, landed_sha, method = fix2, fix2, "squash"
+                    else:
+                        head_sha, landed_sha, method = fix2, unknown_sq, "squash"
+                    p["branch_heads"][self.BASE] = landed_sha
+                    pre_prs = None
+                    if evidence_kind == "baselines_commits":
+                        p["baselines"] = {
+                            self.BASE: {
+                                "anchor_sha": self.ANCHOR,
+                                "tip": self.SYNC,
+                                "commits": [{"sha": self.SYNC, "parents": [self.STAGE, self.MAIN]}],
+                            }
+                        }
+                    elif evidence_kind == "pre_prs":
+                        pre_prs = {"__repo_prs__": {f.repo: [self.ml_pr(f.repo, head=self.SYNC, merge_state="clean")]}}
+                    elif evidence_kind == "ask_targets":
+                        f.add("ask", "ask:合并主分支:mainline:p1:r2", topic="合并主分支", options=[],
+                              targets={f.repo: {"base_branch": "main", "head": self.SYNC}})
+                    else:
+                        f.add("ask", self.conflict_key("4", 1, f.repo, head=self.SYNC), "4", 1,
+                              topic="主干合并冲突", repo=f.repo, options=list(self.OPTIONS))
+                    f.brief("4")
+                    f.receipt("4", result="通过", stop=True)
+                    self.brief(f, "3.修-B1", problems=["CONFLICT-1"], repo=f.repo)
+                    f.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                              delivery_pr={"pr": "PR 1", "head": head_sha})
+                    f.confirm("合并进基线", "3.修-B1", by="偏好", head=head_sha)
+                    f.merged("3.修-B1", head=head_sha)
+                    f.issue["prs"]["3.修-B1#1"].update(
+                        repo=f.repo, base_branch=self.BASE, ci="pass",
+                        landed_sha=landed_sha, merge_method=method,
+                    )
+                    f.issue["merged_prs"]["3.修-B1#1"].update(
+                        repo=f.repo, landed_sha=landed_sha,
+                        baseline_tip_sha=landed_sha, merge_method=method,
+                    )
+                    extra_kw = {"pre_prs": pre_prs} if pre_prs is not None else {}
+                    self.write(f, ["merge", "--action", f"merge:{f.ref}:3.修-B1#1"], role="调度",
+                               merged=True, pr="PR 1", head=head_sha, merge_method=method, **extra_kw)
+
+        # B1 (1D): zero baseline sync -> forged dual-parent [FAKE, FIX] inside work branch must be rejected (I2).
+        fake_sync, fix_from_fake, forged_land = (c * 40 for c in "ef0")
+        f_1d = self.seed(stages=("3.1", "4"), pr_state="conflict")
+        p_1d = f_1d.data["repos"][f_1d.repo]
+        p_1d["ancestry"][fake_sync] = [self.STAGE, self.MAIN]
+        p_1d["ancestry"][fix_from_fake] = [fake_sync]
+        p_1d["ancestry"][forged_land] = [fake_sync, fix_from_fake]
+        p_1d["branch_heads"][self.BASE] = forged_land
+        f_1d.brief("4")
+        f_1d.receipt("4", result="通过", stop=True)
+        self.brief(f_1d, "3.修-B1", problems=["CONFLICT-1"], repo=f_1d.repo)
+        f_1d.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                     delivery_pr={"pr": "PR 1", "head": fix_from_fake})
+        f_1d.confirm("合并进基线", "3.修-B1", by="偏好", head=fix_from_fake)
+        f_1d.merged("3.修-B1", head=fix_from_fake)
+        f_1d.issue["prs"]["3.修-B1#1"].update(
+            repo=f_1d.repo, base_branch=self.BASE, base_sha=fake_sync, ci="pass",
+            landed_sha=forged_land, merge_method="merge",
+        )
+        f_1d.issue["merged_prs"]["3.修-B1#1"].update(
+            repo=f_1d.repo, base_sha=fake_sync, landed_sha=forged_land,
+            baseline_tip_sha=forged_land, merge_method="merge",
+        )
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_1d, ["merge", "--action", f"merge:{f_1d.ref}:3.修-B1#1"], role="调度",
+                       merged=True, pr="PR 1", head=fix_from_fake, merge_method="merge",
+                       pre_prs={"__repo_prs__": {f_1d.repo: [self.ml_pr(f_1d.repo, head=self.STAGE, merge_state="conflict")]}})
+
+        # B2: _is_valid_baseline_forward_sync rejects upstream dual-parent commits at every hop.
+        feat_sha, main_merge, main2_merge, hop_over_main, valid_anchor_sync = (
+            "11" * 20, "22" * 20, "33" * 20, "44" * 20, "55" * 20
+        )
+        b2_graph = {
+            self.ANCHOR: [],
+            feat_sha: [self.ANCHOR],
+            main_merge: [self.ANCHOR, feat_sha],
+            main2_merge: [main_merge, feat_sha],
+            hop_over_main: [main_merge, main2_merge],
+            valid_anchor_sync: [self.ANCHOR, main_merge],
+        }
+        b2_upstream = checker._ancestors(b2_graph, main2_merge)
+        self.assertFalse(checker._is_valid_baseline_forward_sync(b2_graph, self.ANCHOR, main_merge, b2_upstream))
+        self.assertFalse(checker._is_valid_baseline_forward_sync(b2_graph, self.ANCHOR, hop_over_main, b2_upstream))
+        self.assertTrue(checker._is_valid_baseline_forward_sync(b2_graph, self.ANCHOR, valid_anchor_sync, b2_upstream))
+
+        f_b2 = Fixture(self, intake=False)
+        f_b2.add("intake", "intake", owner=OWNER, repos=[f_b2.repo])
+        f_b2.add("plan", "plan:v1", version=1, mainline_merge=True,
+                 stages=[{"id": "4"}], confirm={"合并进基线": "关", "合并主分支": "开"})
+        f_b2.add("run", "run:1", state="on")
+        fix_b2, land_b2 = "66" * 20, "77" * 20
+        f_b2.issue["baseline_anchors"] = {f_b2.repo: self.ANCHOR}
+        f_b2.data["repos"][f_b2.repo].update(
+            default_branch="main",
+            default_branch_head=main_merge,
+            branch_heads={"main": main_merge, self.BASE: land_b2},
+            baselines={self.BASE: {"anchor_sha": self.ANCHOR, "tip": main_merge,
+                                   "commits": [{"sha": main_merge, "parents": [self.ANCHOR, feat_sha]}]}},
+            ancestry={
+                self.ANCHOR: [], feat_sha: [self.ANCHOR],
+                main_merge: [self.ANCHOR, feat_sha],
+                fix_b2: [main_merge], land_b2: [main_merge, fix_b2],
+            },
+        )
+        self.brief(f_b2, "3.修-B1", problems=["CONFLICT-1"], repo=f_b2.repo)
+        f_b2.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                     delivery_pr={"pr": "PR 1", "head": fix_b2})
+        f_b2.confirm("合并进基线", "3.修-B1", by="偏好", head=fix_b2)
+        f_b2.merged("3.修-B1", head=fix_b2)
+        f_b2.issue["prs"]["3.修-B1#1"].update(
+            repo=f_b2.repo, base_branch=self.BASE, base_sha=main_merge, ci="pass",
+            landed_sha=land_b2, merge_method="merge",
+        )
+        f_b2.issue["merged_prs"]["3.修-B1#1"].update(
+            repo=f_b2.repo, base_sha=main_merge, landed_sha=land_b2,
+            baseline_tip_sha=land_b2, merge_method="merge",
+        )
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(f_b2, ["merge", "--action", f"merge:{f_b2.ref}:3.修-B1#1"], role="调度",
+                       merged=True, pr="PR 1", head=fix_b2, merge_method="merge")
+
+        # B3: unified active conflict source handles stage removal, mainline_merge=False, 4->5 superseding, and c_repo in targets.
+        # 5_6: plan:v2 removes stage 4 and sets mainline_merge=False while conflict PR stays open.
+        f_56 = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f_56.brief("4")
+        r4_56 = f_56.receipt("4", result="通过", stop=True)
+        ak_56 = self.conflict_key("4", 1, f_56.repo)
+        f_56.add("ask", ak_56, "4", 1, topic="主干合并冲突", repo=f_56.repo, options=list(self.OPTIONS), refs=[r4_56["key"]])
+        f_56.add("plan", "plan:v2", version=2, mainline_merge=False,
+                 stages=[{"id": "3.1"}], confirm={"合并进基线": "关", "合并主分支": "开"})
+        st_56 = checker._Issue(f_56.ref, f_56.issue, OWNER)
+        self.assertIsNone(checker._mainline_conflict(st_56))
+        self.assertFalse(checker._has_active_mainline_conflict(st_56))
+        f_56.next(f_56.out(actions=[{"type": "记收尾", "issue": f_56.ref, "key": f"close:{f_56.ref}", "result": "完成"}]))
+
+        # 5_5: plan:v2 removes stage 4 while keeping stage 5 and open conflict PR.
+        f_55 = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f_55.brief("4")
+        r4_55 = f_55.receipt("4", result="通过", stop=True)
+        ak_55 = self.conflict_key("4", 1, f_55.repo)
+        f_55.add("ask", ak_55, "4", 1, topic="主干合并冲突", repo=f_55.repo, options=list(self.OPTIONS), refs=[r4_55["key"]])
+        f_55.add("plan", "plan:v2", version=2, mainline_merge=True,
+                 stages=[{"id": "3.1"}, {"id": "5"}],
+                 gates={"进入上线准备": "自动"}, confirm={"合并进基线": "关", "合并主分支": "开"})
+        f_55.next(f_55.out(actions=[{"type": "开会话", "issue": f_55.ref, "key": f"open:{f_55.ref}:5#1",
+                                     "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+
+        # 5_4: stage 4 had unanswered conflict ask + receipt mainline_conflict=True, superseded by stage 5 completion.
+        f_54 = self.seed(stages=("3.1", "4", "5"), pr_state="clean")
+        f_54.brief("4")
+        r4_54 = f_54.receipt("4", result="通过", stop=True, mainline_conflict=True, conflict_repo=f_54.repo)
+        ak_54 = self.conflict_key("4", 1, f_54.repo)
+        f_54.add("ask", ak_54, "4", 1, topic="主干合并冲突", repo=f_54.repo, options=list(self.OPTIONS), refs=[r4_54["key"]])
+        f_54.brief("5")
+        f_54.receipt("5", status="完成", stop=True)
+        ml_ask_54_key = "ask:合并主分支:5#1"
+        f_54.next(f_54.out(actions=[{
+            "type": "记待您确认并敲搭档", "issue": f_54.ref, "key": f"ask:{f_54.ref}:{ml_ask_54_key}",
+            "ask_key": f"{f_54.ref}:{ml_ask_54_key}", "unit": "5", "attempt": 1, "topic": "合并主分支",
+            "options": [], "targets": {f_54.repo: {"base_branch": "main", "head": self.STAGE}},
+        }]))
+        ml_ask_54 = f_54.add("ask", ml_ask_54_key, "5", 1, topic="合并主分支", options=[],
+                             targets={f_54.repo: {"base_branch": "main", "head": self.STAGE}})
+        self.write(f_54, ["record", "ask", "--action", f"ask:{f_54.ref}:{ml_ask_54_key}"], role="调度", record=ml_ask_54)
+
+        # c_repo not in targets: stale conflict ask + receipt claiming outsider repo must not block stage 5.
+        f_oob = self.seed(stages=("3.1", "4", "5"), pr_state="clean")
+        f_oob.brief("4")
+        r4_oob = f_oob.receipt("4", result="通过", stop=True, mainline_conflict=True, conflict_repo="o/outsider")
+        ak_oob = self.conflict_key("4", 1, "o/outsider")
+        f_oob.add("ask", ak_oob, "4", 1, topic="主干合并冲突", repo="o/outsider",
+                  options=list(self.OPTIONS), refs=[r4_oob["key"]])
+        f_oob.next(f_oob.out(actions=[{"type": "开会话", "issue": f_oob.ref, "key": f"open:{f_oob.ref}:5#1",
+                                       "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+
+        # B4: confirm(choice="转入3.修解冲突") requires contiguous [batch_probs, confirm] with zero intervening records.
+        for blocker_kind in ("plan_disable_mainline", "close_issue", "other_problem"):
+            with self.subTest(intervening=blocker_kind):
+                f_b4 = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+                f_b4.brief("4")
+                r4_b4 = f_b4.receipt("4", result="通过", stop=True)
+                ak_b4 = self.conflict_key("4", 1, f_b4.repo)
+                f_b4.add("ask", ak_b4, "4", 1, topic="主干合并冲突", repo=f_b4.repo,
+                         options=list(self.OPTIONS), refs=[r4_b4["key"]])
+                p_early = f_b4.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                                   triage="修", state="待修", repo=f_b4.repo, refs=[ak_b4])
+                if blocker_kind == "plan_disable_mainline":
+                    f_b4.add("plan", "plan:v2", version=2, mainline_merge=False, redo=["4"],
+                             stages=[{"id": "3.1"}], confirm={"合并进基线": "关", "合并主分支": "开"})
+                elif blocker_kind == "close_issue":
+                    f_b4.add("close", "close:1", result="暂停")
+                else:
+                    f_b4.add("problem", "problem:OTHER-1:1", "4", 1, by="搭档", pid="OTHER-1",
+                             triage="修", state="待修", repo=f_b4.repo)
+                c_stale = f_b4.add("confirm", "confirm:" + ak_b4, "4", 1, by="用户", refs=[ak_b4],
+                                   choice="转入3.修解冲突", decision="拒绝")
+                with self.assertRaisesRegex(CheckerViolation, "I3"):
+                    self.write(f_b4, ["record", "confirm", "--issue", f_b4.ref], records=[p_early, c_stale])
+                with self.assertRaisesRegex(CheckerViolation, "I3"):
+                    self.write(f_b4, ["record", "confirm", "--issue", f_b4.ref], written_records=[p_early, c_stale])
+
+        # Contiguous multi-problem conflict repair confirm batch still passes.
+        f_b4_ok = self.seed(stages=("3.1", "4", "5"), pr_state="conflict")
+        f_b4_ok.brief("4")
+        r4_ok = f_b4_ok.receipt("4", result="通过", stop=True)
+        ak_ok = self.conflict_key("4", 1, f_b4_ok.repo)
+        f_b4_ok.add("ask", ak_ok, "4", 1, topic="主干合并冲突", repo=f_b4_ok.repo,
+                    options=list(self.OPTIONS), refs=[r4_ok["key"]])
+        p1 = f_b4_ok.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                         triage="修", state="待修", repo=f_b4_ok.repo, refs=[ak_ok])
+        p2 = f_b4_ok.add("problem", "problem:CONFLICT-2:1", "4", 1, by="搭档", pid="CONFLICT-2",
+                         triage="修", state="待修", repo=f_b4_ok.repo, refs=[ak_ok])
+        c_ok = f_b4_ok.add("confirm", "confirm:" + ak_ok, "4", 1, by="用户", refs=[ak_ok],
+                           choice="转入3.修解冲突", decision="拒绝")
+        self.write(f_b4_ok, ["record", "confirm", "--issue", f_b4_ok.ref], written_records=[p1, p2, c_ok])
+
+    def test_r1_blk1_blk2_blk3_probe_ready_expected_tip_all_or_nothing_and_prewrite_evidence(self):
+        # BLK-1: after --update-branch moves baseline to SYNC before reask/reconfirm, PR turning conflict
+        # at SYNC must NOT trigger conflict probe until user confirms SYNC (and never while awaiting answer).
+        for stages in (("3.1", "4"), ("3.1", "4", "5")):
+            with self.subTest(blk1_stages=stages):
+                f1 = self.seed(stages=stages, pr_state="behind")
+                p1 = f1.data["repos"][f1.repo]
+                main2 = "a" * 40
+                p1["ancestry"][main2] = [self.MAIN]
+                p1["ancestry"][self.SYNC] = [self.STAGE, self.MAIN]
+                f1.brief("4")
+                f1.receipt("4", result="通过", stop=True)
+                if "5" in stages:
+                    f1.brief("5")
+                    f1.receipt("5", status="完成", stop=True)
+                    ak_r1 = "ask:合并主分支:5#1"
+                    ak_r2 = "ask:合并主分支:5#1:p1:r2"
+                    ask_unit, ask_att = "5", 1
+                else:
+                    ak_r1 = "ask:合并主分支:mainline:p1:r1"
+                    ak_r2 = "ask:合并主分支:mainline:p1:r2"
+                    ask_unit, ask_att = "", 0
+                t1 = {f1.repo: {"base_branch": "main", "head": self.STAGE}}
+                f1.add("ask", ak_r1, ask_unit, ask_att, topic="合并主分支", options=[], targets=t1)
+                f1.add("confirm", "confirm:" + ak_r1, ask_unit, ask_att, refs=[ak_r1],
+                       decision="同意", delegate_merge=True, targets=t1)
+                p1["branch_heads"]["main"] = main2
+                p1["default_branch_head"] = main2
+                p1["branch_heads"][self.BASE] = self.SYNC
+                p1["extra_prs"] = [self.ml_pr(f1.repo, head=self.SYNC, merge_state="conflict")]
+                t2 = {f1.repo: {"base_branch": "main", "head": self.SYNC}}
+                # Before reask/reconfirm: expected_baseline_tip is still STAGE != SYNC -> next & reask allowed!
+                f1.next(f1.out(actions=[{
+                    "type": "记待您确认并敲搭档", "issue": f1.ref, "key": f"ask:{f1.ref}:{ak_r2}",
+                    "ask_key": f"{f1.ref}:{ak_r2}", "unit": ask_unit, "attempt": ask_att,
+                    "topic": "合并主分支", "options": [], "targets": t2,
+                }]))
+                r2_rec = f1.add("ask", ak_r2, ask_unit, ask_att, by="搭档", topic="合并主分支", options=[], targets=t2)
+                self.write(f1, ["reask", "--ask", f"{f1.ref}:{ak_r1}"], role="搭档", record=r2_rec)
+                # While r2 is unanswered (awaiting_answer=True), conflict probe stays suppressed.
+                src_st = "5" if "5" in stages else "4"
+                c_ak = self.conflict_key(src_st, 1, f1.repo, head=self.SYNC)
+                c_act = {
+                    "type": "记待您确认并敲搭档", "issue": f1.ref, "key": f"ask:{f1.ref}:{c_ak}",
+                    "ask_key": f"{f1.ref}:{c_ak}", "unit": src_st, "attempt": 1,
+                    "topic": "主干合并冲突", "repo": f1.repo, "options": list(self.OPTIONS),
+                    "refs": [f"receipt:{src_st}#1"],
+                }
+                with self.assertRaisesRegex(CheckerViolation, "I2"):
+                    f1.next(f1.out(actions=[c_act]))
+                # After user confirms r2 locking SYNC, expected_baseline_tip promotes to SYNC -> conflict active!
+                f1.add("confirm", "confirm:" + ak_r2, ask_unit, ask_att, refs=[ak_r2],
+                       decision="同意", delegate_merge=True, targets=t2)
+                f1.next(f1.out(actions=[c_act]))
+
+        # BLK-2: multi-repo participating delivery repos use all-or-nothing targets; if o/a baseline is
+        # deleted while o/b PR conflicts, targets={} so stage 5 open and stage 5 stuck->ruling pass.
+        f2 = Fixture(self, repo="o/a", intake=False)
+        f2.add("intake", "intake", owner=OWNER, repos=["o/a", "o/b"])
+        f2.add("plan", "plan:v1", version=1, mainline_merge=True,
+               stages=[{"id": "3.1", "repo": "o/a"}, {"id": "3.2", "repo": "o/b"}, {"id": "4"}, {"id": "5"}],
+               gates={"进入环境验证": "自动", "进入上线准备": "自动"},
+               confirm={"合并进基线": "关", "合并主分支": "开"})
+        f2.add("run", "run:1", state="on")
+        base_ab = "loop/o+a-1-main"
+        f2.data["repos"]["o/a"].update(
+            default_branch="main", default_branch_head=self.MAIN,
+            branch_heads={"main": self.MAIN},
+            ancestry={self.ANCHOR: [], self.STAGE: [self.ANCHOR], self.MAIN: [self.ANCHOR]},
+            baselines={base_ab: {"deleted": True, "deleted_tip": self.STAGE}},
+            extra_prs=[],
+        )
+        f2.data["repos"]["o/b"] = {
+            "default_branch": "main", "default_branch_head": self.MAIN,
+            "branch_heads": {"main": self.MAIN, base_ab: self.STAGE},
+            "ancestry": {self.ANCHOR: [], self.STAGE: [self.ANCHOR], self.MAIN: [self.ANCHOR]},
+            "extra_prs": [self.ml_pr("o/b", head=self.STAGE, merge_state="conflict", head_branch=base_ab)],
+        }
+        for uid, rname in (("3.1", "o/a"), ("3.2", "o/b")):
+            self.brief(f2, uid, repo=rname)
+            f2.receipt(uid, stop=True, delivery_pr={"pr": "PR 1", "head": self.STAGE})
+            f2.confirm("合并进基线", uid, by="偏好", head=self.STAGE)
+            f2.merged(uid, head=self.STAGE)
+            f2.issue["prs"][f"{uid}#1"].update(repo=rname, base_branch=base_ab, ci="pass")
+            f2.issue["merged_prs"][f"{uid}#1"].update(
+                repo=rname, landed_sha=self.STAGE, baseline_tip_sha=self.STAGE, after_comment_id=f2.i)
+        f2.brief("4")
+        f2.receipt("4", result="通过", stop=True)
+        f2.next(f2.out(actions=[{"type": "开会话", "issue": f2.ref, "key": f"open:{f2.ref}:5#1",
+                                 "unit": "5", "attempt": 1, "session": "阶段", "model": None}]))
+        f2.brief("5")
+        f2.receipt("5", status="卡住", reason="卡住", stop=True, mainline_conflict=True, conflict_repo="o/b")
+        f2.next(f2.out(actions=[f2.action("裁决:receipt:5#1")]))
+
+        # BLK-3 Path A: post-write baselines.commits containing work-branch FAKE_SYNC must NOT bypass 1D.
+        fake_sync, fix_fake, forged_land = "e" * 40, "f" * 40, "0" * 40
+        for pre_prs_mode in ("open_stage_pr", "issue_only_pre_prs", "closed_fake_pr"):
+            with self.subTest(blk3_path_a=pre_prs_mode):
+                fa = self.seed(stages=("3.1", "4"), pr_state="conflict")
+                pa = fa.data["repos"][fa.repo]
+                pa["ancestry"].update({
+                    fake_sync: [self.STAGE, self.MAIN],
+                    fix_fake: [fake_sync],
+                    forged_land: [fake_sync, fix_fake],
+                })
+                pa["branch_heads"][self.BASE] = forged_land
+                pa["baselines"] = {self.BASE: {"anchor_sha": self.ANCHOR, "tip": forged_land, "commits": [
+                    {"sha": self.STAGE, "parents": [self.ANCHOR]},
+                    {"sha": self.MAIN, "parents": [self.ANCHOR]},
+                    {"sha": fake_sync, "parents": [self.STAGE, self.MAIN]},
+                    {"sha": fix_fake, "parents": [fake_sync]},
+                    {"sha": forged_land, "parents": [fake_sync, fix_fake]},
+                ]}}
+                fa.brief("4")
+                fa.receipt("4", result="通过", stop=True)
+                self.brief(fa, "3.修-B1", problems=["CONFLICT-1"], repo=fa.repo)
+                fa.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                           delivery_pr={"pr": "PR 1", "head": fix_fake})
+                fa.confirm("合并进基线", "3.修-B1", by="偏好", head=fix_fake)
+                fa.merged("3.修-B1", head=fix_fake)
+                fa.issue["prs"]["3.修-B1#1"].update(
+                    repo=fa.repo, base_branch=self.BASE, ci="pass", landed_sha=forged_land, merge_method="merge")
+                fa.issue["merged_prs"]["3.修-B1#1"].update(
+                    repo=fa.repo, landed_sha=forged_land, baseline_tip_sha=forged_land, merge_method="merge")
+                if pre_prs_mode == "open_stage_pr":
+                    pre_prs = {"__repo_prs__": {fa.repo: [self.ml_pr(fa.repo, head=self.STAGE, merge_state="conflict")]}}
+                elif pre_prs_mode == "issue_only_pre_prs":
+                    pre_prs = {fa.ref: {"3.1#1": dict(fa.issue["prs"]["3.1#1"])}}
+                else:
+                    pre_prs = {"__repo_prs__": {fa.repo: [self.ml_pr(fa.repo, head=fake_sync, state="closed", merge_state="clean")]}}
+                with self.assertRaisesRegex(CheckerViolation, "I2"):
+                    self.write(fa, ["merge", "--action", f"merge:{fa.ref}:3.修-B1#1"], role="调度",
+                               merged=True, pr="PR 1", head=fix_fake, merge_method="merge", pre_prs=pre_prs)
+
+        # BLK-3 Path B: illegal squash missing landed_sha with post-write mainline_evidence.baseline_tip=FIX
+        # must NOT treat pinned_head as a pre-merge sync anchor.
+        fb = self.seed(stages=("3.1", "4"), pr_state="conflict")
+        pb = fb.data["repos"][fb.repo]
+        pb["ancestry"][self.FIX] = [self.STAGE, self.MAIN]
+        pb["branch_heads"][self.BASE] = self.FIX
+        fb.brief("4")
+        fb.receipt("4", result="通过", stop=True)
+        self.brief(fb, "3.修-B1", problems=["CONFLICT-1"], repo=fb.repo)
+        fb.receipt("3.修-B1", stop=True, fixes={"CONFLICT-1": "修好"},
+                   delivery_pr={"pr": "PR 1", "head": self.FIX})
+        fb.confirm("合并进基线", "3.修-B1", by="偏好", head=self.FIX)
+        fb.merged("3.修-B1", head=self.FIX)
+        fb.issue["prs"]["3.修-B1#1"].update(repo=fb.repo, base_branch=self.BASE, ci="pass", merge_method="squash")
+        fb.issue["merged_prs"]["3.修-B1#1"].update(repo=fb.repo, merge_method="squash")
+        fb.issue["mainline_evidence"] = {fb.repo: {
+            "default_branch": "main", "baseline_branch": self.BASE, "baseline_tip": self.FIX,
+        }}
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.write(fb, ["merge", "--action", f"merge:{fb.ref}:3.修-B1#1"], role="调度",
+                       merged=True, pr="PR 1", head=self.FIX, merge_method="squash",
+                       pre_prs={"__repo_prs__": {fb.repo: [self.ml_pr(fb.repo, head=self.STAGE, merge_state="conflict")]}})
 
 
 if __name__ == "__main__":
