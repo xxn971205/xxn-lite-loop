@@ -818,39 +818,49 @@ def _stage_merges(state, until=None):
     return merges
 
 
-def _latest_valid_mainline_confirm(state, until):
-    plan = state.effective_plan(until)
+def _latest_valid_mainline_ask(state, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    plan = state.effective_plan(comment_until)
     if not plan:
         return None
     stage5 = any(str(stage.get("id")) == "5" for stage in plan.get("stages", []) if isinstance(stage, dict))
     if not stage5 and plan.get("mainline_merge") is not True:
         return None
     cutoff = plan["_id"]
-    for _, info in _stage_merges(state, until):
+    for _, info in _stage_merges(state, comment_until):
         cid = info.get("after_comment_id")
         if type(cid) is int:
             cutoff = max(cutoff, cid)
     attempt = None
     if stage5:
-        session = _latest_unit_session(state, "5", until)
-        evidence = _completion_evidence(state, session, until) if session else None
+        session = _latest_unit_session(state, "5", comment_until)
+        evidence = _completion_evidence(state, session, comment_until) if session else None
         if not evidence:
             return None
-        cutoff = max(cutoff, evidence["_id"], state.cutoff("5", until))
+        cutoff = max(cutoff, evidence["_id"], state.cutoff("5", comment_until))
         attempt = f"5#{session.attempt}"
-    for ask in reversed(state.records_of("ask", until)):
+    for ask in reversed(state.records_of("ask", comment_until)):
         match = _MAINLINE_ASK.fullmatch(ask["key"])
         if ask["_id"] <= cutoff or not match or match[1] != attempt:
             continue
         version = match[2] or match[4]
         if version is not None and int(version) != plan.get("version"):
             continue
-        answer = state.confirm_for(ask["key"], until)
-        if (answer and answer["_id"] > ask["_id"] and answer.get("by") in {"用户", "模拟用户"} and
-                (answer.get("decision") == "同意" or
-                 (not version and answer.get("decision") is None and answer.get("choice") in {"同意", "通过"}))):
-            return ask, answer
+        return ask, version
+    return None
+
+
+def _latest_valid_mainline_confirm(state, until):
+    found = _latest_valid_mainline_ask(state, until)
+    if not found:
         return None
+    ask, version = found
+    comment_until = until[0] if isinstance(until, tuple) else until
+    answer = state.confirm_for(ask["key"], comment_until)
+    if (answer and answer["_id"] > ask["_id"] and answer.get("by") in {"用户", "模拟用户"} and
+            (answer.get("decision") == "同意" or
+             (not version and answer.get("decision") is None and answer.get("choice") in {"同意", "通过"}))):
+        return ask, answer
     return None
 
 _FORMAL_REJECT_CHOICES = frozenset({
@@ -1422,6 +1432,59 @@ def _repo_baseline_explicitly_deleted(state, repo, baseline):
     return False
 
 
+def _repo_upstream_ancestors(state, target_repo, comment_until=None):
+    project = state.project(target_repo)
+    graph = project.get("ancestry") if isinstance(project, dict) else None
+    heads = project.get("branch_heads") if isinstance(project, dict) else None
+    if not isinstance(graph, dict) or not isinstance(heads, dict):
+        return [], set()
+    binding = _bindings(state.effective_plan(comment_until)).get(target_repo.casefold(), {})
+    upstream_branches = []
+    if binding:
+        for key in ("release_branch", "base_branch"):
+            if binding.get(key) and binding[key] not in upstream_branches:
+                upstream_branches.append(binding[key])
+    else:
+        rel = _expected_release_branch(state, target_repo, {}, comment_until) or _platform_default(project) or "main"
+        upstream_branches.append(rel)
+    default_name = _platform_default(project) or "main"
+    source_tips = []
+    for branch in upstream_branches:
+        tip = heads.get(branch)
+        if not _is_sha(tip) and branch == default_name:
+            tip = (project.get("mainline") or {}).get("default_branch_head") or project.get("default_branch_head")
+        if _is_sha(tip):
+            source_tips.append(tip)
+    upstream_ancestors = set()
+    for src_tip in source_tips:
+        upstream_ancestors.update(_ancestors(graph, src_tip))
+    return upstream_branches, upstream_ancestors
+
+
+def _delivery_participants(state, comment_until=None):
+    plan = state.effective_plan(comment_until) or {}
+    default_repo = _issue_default_repo(state)
+    merges_by_repo = {}
+    missing_repos = set()
+    for st in plan.get("stages", []):
+        if not isinstance(st, dict):
+            continue
+        st_id = str(st.get("id"))
+        if not _is_delivery_pr_unit(st_id):
+            continue
+        st_repo = st.get("repo") or default_repo
+        merges_by_repo.setdefault(st_repo, [])
+        if _latest_unit_session(state, st_id, comment_until) is None:
+            missing_repos.add(st_repo)
+    for repo, info in _stage_merges(state, comment_until):
+        if info:
+            merges_by_repo.setdefault(repo, []).append(info)
+        else:
+            merges_by_repo.setdefault(repo, [])
+            missing_repos.add(repo)
+    return merges_by_repo, missing_repos
+
+
 def _reconstruct_mainline_targets(state, until=None):
     comment_until = until[0] if isinstance(until, tuple) else until
     baseline = _expected_baseline_branch(state)
@@ -1429,14 +1492,14 @@ def _reconstruct_mainline_targets(state, until=None):
     evidence = evidence if isinstance(evidence, dict) else {}
     injected = state.issue.get("mainline_targets")
     injected = injected if isinstance(injected, dict) else {}
-    merges_by_repo = {}
-    for repo, info in _stage_merges(state, comment_until):
-        merges_by_repo.setdefault(repo, []).append(info)
+    merges_by_repo, _ = _delivery_participants(state, comment_until)
     repos = list(dict.fromkeys([*merges_by_repo.keys(), *(r for r in injected if isinstance(r, str) and r.strip())]))
+    if not repos:
+        return {}
     targets = {}
     for repo in repos:
         if _repo_baseline_explicitly_deleted(state, repo, baseline):
-            continue
+            return {}
         project = state.project(repo)
         raw_ev = evidence.get(repo) if isinstance(evidence.get(repo), dict) else {}
         inj = injected.get(repo) if isinstance(injected.get(repo), dict) else {}
@@ -1459,18 +1522,89 @@ def _reconstruct_mainline_targets(state, until=None):
                 inj.get("head"),
             )
         head = next((cand for cand in candidates if _is_sha(cand)), None)
-        if isinstance(release, str) and release.strip() and _is_sha(head):
-            targets[repo] = {"base_branch": release.strip(), "head": head}
+        if not (isinstance(release, str) and release.strip() and _is_sha(head)):
+            return {}
+        targets[repo] = {"base_branch": release.strip(), "head": head}
     return targets
 
 
-def _reconstruct_mainline_merge_probe(state, targets):
+def _mainline_probe_ready(state, comment_until=None):
+    if state.records_of("close", comment_until) or _pending(_problem_snapshot(state, comment_until)[0]):
+        return False
+    ml_ask_info = _latest_valid_mainline_ask(state, comment_until)
+    if ml_ask_info is not None and state.confirm_for(ml_ask_info[0]["key"], comment_until) is None:
+        return False
+    plan = state.effective_plan(comment_until) or {}
+    stages = {str(s.get("id")) for s in plan.get("stages", []) if isinstance(s, dict)}
+    att5 = _latest_unit_session(state, "5", comment_until) if "5" in stages else None
+    four_ready = "4" in stages and _unit_done(state, "4", comment_until)[0]
+    return (
+        ("5" in stages and att5 is not None and att5.delivery is not None and not att5.late_delivery
+         and ("4" not in stages or four_ready))
+        or (four_ready and (att5 is None or (att5.stop is not None and (comment_until is None or att5.stop["_id"] <= comment_until))))
+    )
+
+
+def _expected_baseline_tip_for_probe(state, repo, release_branch, merges, comment_until=None):
+    latest_entry = None
+    for info in merges:
+        if not isinstance(info, dict):
+            continue
+        tip_sha = next((c for c in (info.get("baseline_tip_sha"), info.get("landed_sha"), info.get("head")) if _is_sha(c)), None)
+        if not tip_sha:
+            continue
+        cid_ord = info.get("after_comment_id") if type(info.get("after_comment_id")) is int else 0
+        dt = _aware_time(info.get("merged_at"))
+        dt_ord = dt.timestamp() if dt is not None else 0.0
+        if latest_entry is None or (cid_ord, dt_ord) > (latest_entry[0], latest_entry[1]):
+            latest_entry = (cid_ord, dt_ord, tip_sha)
+    if latest_entry is None:
+        return None
+    stage_baseline_tip = latest_entry[2]
+    expected_tip = stage_baseline_tip
+    accepted = _latest_valid_mainline_confirm(state, comment_until)
+    if accepted is not None:
+        ask_rec, conf_rec = accepted
+        ask_targets = ask_rec.get("targets")
+        conf_targets = conf_rec.get("targets")
+        targets_ok = _valid_mainline_targets(ask_targets) and (
+            (conf_rec.get("delegate_merge") is not True and conf_targets is None)
+            or (_valid_mainline_targets(conf_targets) and conf_targets == ask_targets)
+        )
+        if targets_ok and isinstance(ask_targets.get(repo), dict):
+            spec = ask_targets[repo]
+            locked_base = str(spec.get("base_branch") or "").strip()
+            locked_head = spec.get("head")
+            if (locked_base == release_branch and _is_sha(locked_head)
+                    and locked_head != stage_baseline_tip):
+                project = state.project(repo)
+                graph = project.get("ancestry") if isinstance(project, dict) else None
+                _, upstream_ancestors = _repo_upstream_ancestors(state, repo, comment_until)
+                if (isinstance(graph, dict) and graph and upstream_ancestors
+                        and _is_valid_baseline_forward_sync(graph, stage_baseline_tip, locked_head, upstream_ancestors)):
+                    expected_tip = locked_head
+    return expected_tip
+
+
+def _reconstruct_mainline_merge_probe(state, targets, comment_until=None):
+    if not targets or not _mainline_probe_ready(state, comment_until):
+        return {}
     baseline = _expected_baseline_branch(state)
     injected_map = state.issue.get("mainline_merge_probe")
     injected_map = injected_map if isinstance(injected_map, dict) else {}
     issue_prs = [p for p in (state.issue.get("prs") or {}).values() if isinstance(p, dict)]
+    merges_by_repo, missing_repos = _delivery_participants(state, comment_until)
     probes = {}
     for repo, target in targets.items():
+        if repo in merges_by_repo:
+            repo_merges = merges_by_repo[repo]
+            if repo in missing_repos or not repo_merges or any(not _is_sha(m.get("landed_sha")) for m in repo_merges):
+                continue
+            expected_tip = _expected_baseline_tip_for_probe(
+                state, repo, target["base_branch"], repo_merges, comment_until
+            )
+            if expected_tip and target["head"] != expected_tip:
+                continue
         project = state.project(repo)
         has_raw = isinstance(project, dict) and ("extra_prs" in project or "prs" in project)
         raw_prs = []
@@ -1631,7 +1765,7 @@ def _mainline_conflict(state, until=None):
     rec = session.delivery
     replans = _conflict_replans(state, session, comment_until)
     targets = _reconstruct_mainline_targets(state, comment_until)
-    probes = _reconstruct_mainline_merge_probe(state, targets)
+    probes = _reconstruct_mainline_merge_probe(state, targets, comment_until)
     conflicts = {repo for repo, probe in probes.items()
                  if probe.get("merge_state") == "conflict" and repo in targets}
     if rec.get("mainline_conflict") is True:
@@ -6308,52 +6442,80 @@ def _is_valid_baseline_forward_sync(graph, base_anchor, candidate, upstream_ance
     return _forward_sync_depth(graph, base_anchor, candidate, upstream_ancestors) is not None
 
 
-def _evidenced_baseline_sync_tips(state, target_repo, baseline, upstream_branches, result, *, until=None):
+def _evidenced_baseline_sync_tips(
+    state, target_repo, baseline, upstream_branches, graph, result, *,
+    landed_sha=None, pinned_head=None, until=None,
+):
     tips = set()
     prefixes = set()
     repo_cf = target_repo.casefold()
     encoded_cf = target_repo.replace("/", "+").casefold()
     upstream_set = set(upstream_branches or ())
 
+    def _collect_mainline_pr_heads(pairs):
+        found = set()
+        for snap_repo, pr_obj in pairs:
+            pr_id = pr_obj.get("pr") or pr_obj.get("id") or ""
+            pr_repo = pr_obj.get("repo") or _extract_pr_repo(str(pr_id)) or snap_repo
+            if (isinstance(pr_repo, str) and pr_repo.casefold() == repo_cf
+                    and pr_obj.get("same_repo", True) is True
+                    and not _is_fork_pr(pr_obj, target_repo)
+                    and pr_obj.get("state") == "open"
+                    and not _pr_is_merged(pr_obj)
+                    and pr_obj.get("head_branch") == baseline
+                    and (not upstream_set or pr_obj.get("base_branch") in upstream_set)
+                    and not str(pr_obj.get("base_branch") or "").startswith("loop/")):
+                _, pr_head = _pr_identity(pr_obj)
+                if _is_sha(pr_head):
+                    found.add(pr_head)
+        return found
+
+    pre_prs = result.get("pre_prs") if isinstance(result, dict) else None
+    pre_mainline_heads = set()
+    if isinstance(pre_prs, dict):
+        pre_pairs = [
+            (snap_repo, pr_obj)
+            for (snap_repo, _), pr_obj in _mainline_pr_snapshots(pre_prs, state.ref).items()
+            if isinstance(pr_obj, dict)
+        ]
+        pre_mainline_heads = _collect_mainline_pr_heads(pre_pairs)
+        tips.update(pre_mainline_heads)
+
     project = state.project(target_repo)
     baselines = project.get("baselines") if isinstance(project.get("baselines"), dict) else {}
     b_info = baselines.get(baseline) if isinstance(baselines.get(baseline), dict) else {}
+    baseline_commit_shas = set()
     commits = b_info.get("commits")
     if isinstance(commits, list):
         for item in commits:
             sha = item.get("sha") if isinstance(item, dict) else item
             if _is_sha(sha):
-                tips.add(sha)
-    for fld in ("tip", "head"):
-        if _is_sha(b_info.get(fld)):
-            tips.add(b_info[fld])
+                baseline_commit_shas.add(sha)
 
-    pre_prs = result.get("pre_prs") if isinstance(result, dict) else None
-    pr_candidates = []
-    if isinstance(pre_prs, dict):
-        for (snap_repo, _), pr_obj in _mainline_pr_snapshots(pre_prs, state.ref).items():
-            if isinstance(pr_obj, dict):
-                pr_candidates.append((snap_repo, pr_obj))
-    elif isinstance(project, dict):
-        if isinstance(project.get("extra_prs"), list):
-            pr_candidates.extend((target_repo, p) for p in project["extra_prs"] if isinstance(p, dict))
-        raw_p = project.get("prs")
-        if isinstance(raw_p, list):
-            pr_candidates.extend((target_repo, p) for p in raw_p if isinstance(p, dict))
-        elif isinstance(raw_p, dict):
-            pr_candidates.extend((target_repo, p) for p in raw_p.values() if isinstance(p, dict))
-    for snap_repo, pr_obj in pr_candidates:
-        pr_id = pr_obj.get("pr") or pr_obj.get("id") or ""
-        pr_repo = pr_obj.get("repo") or _extract_pr_repo(str(pr_id)) or snap_repo
-        if (isinstance(pr_repo, str) and pr_repo.casefold() == repo_cf
-                and pr_obj.get("same_repo", True) is True
-                and not _is_fork_pr(pr_obj, target_repo)
-                and pr_obj.get("head_branch") == baseline
-                and (not upstream_set or pr_obj.get("base_branch") in upstream_set)
-                and not str(pr_obj.get("base_branch") or "").startswith("loop/")):
-            _, pr_head = _pr_identity(pr_obj)
-            if _is_sha(pr_head):
-                tips.add(pr_head)
+    if pre_mainline_heads:
+        pre_anc = set()
+        for h in pre_mainline_heads:
+            pre_anc.update(_ancestors(graph, h))
+        tips.update(baseline_commit_shas & pre_anc)
+    else:
+        post_markers = {s for s in (landed_sha, pinned_head) if _is_sha(s)}
+        is_post_write_baselines = bool(
+            (baseline_commit_shas & post_markers)
+            or b_info.get("tip") in post_markers
+            or b_info.get("head") in post_markers
+        )
+        if not is_post_write_baselines:
+            tips.update(baseline_commit_shas)
+        if not isinstance(pre_prs, dict) and isinstance(project, dict):
+            repo_pairs = []
+            if isinstance(project.get("extra_prs"), list):
+                repo_pairs.extend((target_repo, p) for p in project["extra_prs"] if isinstance(p, dict))
+            raw_p = project.get("prs")
+            if isinstance(raw_p, list):
+                repo_pairs.extend((target_repo, p) for p in raw_p if isinstance(p, dict))
+            elif isinstance(raw_p, dict):
+                repo_pairs.extend((target_repo, p) for p in raw_p.values() if isinstance(p, dict))
+            tips.update(_collect_mainline_pr_heads(repo_pairs))
 
     comment_until = until if type(until) is int else None
     for ask in state.records_of("ask", comment_until):
@@ -6367,14 +6529,6 @@ def _evidenced_baseline_sync_tips(state, target_repo, baseline, upstream_branche
             parts = akey.rsplit(":", 2)
             if len(parts) == 3 and parts[1].casefold() == encoded_cf and len(parts[2]) >= 8:
                 prefixes.add(parts[2].lower())
-
-    for src in (state.issue.get("mainline_targets"), state.issue.get("mainline_evidence")):
-        if isinstance(src, dict):
-            for r, spec in src.items():
-                if isinstance(r, str) and r.casefold() == repo_cf and isinstance(spec, dict):
-                    for fld in ("head", "baseline_tip", "expected_baseline_tip"):
-                        if _is_sha(spec.get(fld)):
-                            tips.add(spec[fld])
     return tips, prefixes
 
 
@@ -6385,24 +6539,8 @@ def _check_repair_dual_parent_merge(state, unit, attempt, target_repo, pinned_he
     if not isinstance(graph, dict) or not isinstance(heads, dict) or pinned_head not in graph:
         return
     baseline = _expected_baseline_branch(state)
-    binding = _bindings(state.effective_plan()).get(target_repo.casefold(), {})
-    upstream_branches = []
-    if binding:
-        for key in ("release_branch", "base_branch"):
-            if binding.get(key) and binding[key] not in upstream_branches:
-                upstream_branches.append(binding[key])
-    else:
-        rel = _expected_release_branch(state, target_repo, {}) or _platform_default(project) or "main"
-        upstream_branches.append(rel)
-    default_name = _platform_default(project) or "main"
-    source_tips = []
-    for branch in upstream_branches:
-        tip = heads.get(branch)
-        if not _is_sha(tip) and branch == default_name:
-            tip = (project.get("mainline") or {}).get("default_branch_head") or project.get("default_branch_head")
-        if _is_sha(tip):
-            source_tips.append(tip)
-    if not source_tips:
+    upstream_branches, upstream_ancestors = _repo_upstream_ancestors(state, target_repo)
+    if not upstream_ancestors:
         return
     pre_heads = result.get("pre_branch_heads") if isinstance(result, dict) else None
     pre_repo_heads = None
@@ -6456,9 +6594,6 @@ def _check_repair_dual_parent_merge(state, unit, attempt, target_repo, pinned_he
                 break
     if not pre_base:
         return
-    upstream_ancestors = set()
-    for src_tip in source_tips:
-        upstream_ancestors.update(_ancestors(graph, src_tip))
     methods = [
         m.strip().lower()
         for m in (pr.get("merge_method"), info.get("merge_method") if isinstance(info, dict) else None,
@@ -6468,9 +6603,11 @@ def _check_repair_dual_parent_merge(state, unit, attempt, target_repo, pinned_he
     head_anc = _ancestors(graph, pinned_head)
     if not explicit_pre_base:
         ev_tips, ev_prefixes = _evidenced_baseline_sync_tips(
-            state, target_repo, baseline, upstream_branches, result,
+            state, target_repo, baseline, upstream_branches, graph, result,
+            landed_sha=landed_sha, pinned_head=pinned_head,
             until=cur_after if type(cur_after) is int else None,
         )
+        excluded_sync = {s for s in (pre_base, landed_sha, pinned_head) if _is_sha(s)}
 
         def _is_evidenced(sha):
             return sha in ev_tips or any(sha.lower().startswith(pref) for pref in ev_prefixes)
@@ -6478,7 +6615,7 @@ def _check_repair_dual_parent_merge(state, unit, attempt, target_repo, pinned_he
         def _best_sync_in(candidates):
             best_sha, best_depth = None, 0
             for cand in candidates:
-                if cand == pre_base or cand == landed_sha or not _is_evidenced(cand):
+                if cand in excluded_sync or not _is_evidenced(cand):
                     continue
                 depth = _forward_sync_depth(graph, pre_base, cand, upstream_ancestors)
                 if depth is not None and depth > best_depth:
