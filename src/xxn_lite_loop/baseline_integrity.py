@@ -23,6 +23,7 @@ __all__ = [
     "BASELINE_ANCHOR_REF_PREFIX",
     "BaselineAnchorStore",
     "collect_issue_anchors",
+    "collect_known_merged_prs_by_repo",
     "evaluate_issue_baseline_integrity",
     "extract_trusted_remote_anchors",
 ]
@@ -371,6 +372,93 @@ def _extract_actual_landed_sha(pr: Mapping[str, Any]) -> str:
     return _clean_sha(pr.get("head"))
 
 
+def collect_known_merged_prs_by_repo(
+    issue: Mapping[str, Any],
+    *,
+    initial_repos: Sequence[str] = (),
+) -> dict[str, list[str]]:
+    """Collect merged PR identifiers by repository from hydrated issue snapshots.
+
+    Only the stable ``pr``, ``pr_id`` and ``number`` fields are accepted. Bare
+    identifiers are normalized with a single repository prefix and only leading
+    ``#`` markers are stripped, so GitHub fallback lookup cannot consume an
+    unrelated record id or an exclamation-mark MR reference.
+    """
+    main_repo = str(issue.get("repo") or "").strip()
+    repos: list[str] = []
+    for raw_repo in (*initial_repos, main_repo):
+        repo = str(raw_repo or "").strip()
+        if repo and repo not in repos:
+            repos.append(repo)
+    result: dict[str, list[str]] = {repo: [] for repo in repos}
+
+    def _pick_pr_token(entry: Mapping[str, Any]) -> Any:
+        for field in ("pr", "pr_id", "number"):
+            val = entry.get(field)
+            if isinstance(val, bool) or val is None:
+                continue
+            if str(val).strip():
+                return val
+        return None
+
+    def add(target_repo: str, raw_value: Any) -> None:
+        if isinstance(raw_value, bool) or raw_value is None:
+            return
+        value = str(raw_value).strip()
+        if not value:
+            return
+        repo_from_id = extract_pr_repo(value)
+        if repo_from_id and target_repo and repo_from_id.lower() != target_repo.lower():
+            return
+        if not repo_from_id and not value.isascii():
+            return
+        repo = target_repo or repo_from_id or main_repo
+        if not repo:
+            return
+        if repo_from_id:
+            normalized = value
+        else:
+            bare = value.lstrip("#")
+            if not bare:
+                return
+            normalized = f"{repo}#{bare}"
+        if repo not in result:
+            result[repo] = []
+        if normalized not in result[repo]:
+            result[repo].append(normalized)
+
+    merged_prs_map = issue.get("merged_prs") if isinstance(issue.get("merged_prs"), Mapping) else {}
+    prs_map = issue.get("prs") if isinstance(issue.get("prs"), Mapping) else {}
+    for ua_key, raw_pr in merged_prs_map.items():
+        for pr in _iter_hydrated_pr_entries(raw_pr):
+            fallback = prs_map.get(ua_key) if isinstance(prs_map.get(ua_key), Mapping) else {}
+            pr_token = _pick_pr_token(pr)
+            if pr_token is None:
+                pr_token = _pick_pr_token(fallback)
+            pr_repo = str(
+                pr.get("repo")
+                or fallback.get("repo")
+                or extract_pr_repo(str(pr_token or ""))
+                or extract_pr_repo(str(pr.get("pr") or ""))
+                or main_repo
+            ).strip()
+            add(pr_repo, pr_token)
+
+    for raw_pr in prs_map.values():
+        for pr in _iter_hydrated_pr_entries(raw_pr):
+            if pr.get("state") != "merged" and pr.get("merged") is not True:
+                continue
+            pr_token = _pick_pr_token(pr)
+            pr_repo = str(
+                pr.get("repo")
+                or extract_pr_repo(str(pr_token or ""))
+                or extract_pr_repo(str(pr.get("pr") or ""))
+                or main_repo
+            ).strip()
+            add(pr_repo, pr_token)
+    return result
+
+
 def _collect_issue_baseline_inputs(
     issue: Mapping[str, Any],
     folded: FoldedIssue,
@@ -388,7 +476,7 @@ def _collect_issue_baseline_inputs(
     source_by_repo: dict[str, list[str]] = {r: [] for r in repos}
     landed_by_repo: dict[str, list[str]] = {r: [] for r in repos}
     claimed_prs_by_repo: dict[str, list[str]] = {r: [] for r in repos}
-    known_merged_prs_by_repo: dict[str, list[str]] = {r: [] for r in repos}
+    known_merged_prs_by_repo = collect_known_merged_prs_by_repo(issue, initial_repos=repos)
     merged_repos: set[str] = set()
 
     def _ensure_repo(target_repo: str) -> str:
@@ -398,7 +486,7 @@ def _collect_issue_baseline_inputs(
             source_by_repo[resolved] = []
             landed_by_repo[resolved] = []
             claimed_prs_by_repo[resolved] = []
-            known_merged_prs_by_repo[resolved] = []
+            known_merged_prs_by_repo.setdefault(resolved, [])
         return resolved
 
     def _add_source(target_repo: str, sha: Any, url_host: str = "") -> None:
@@ -428,23 +516,6 @@ def _collect_issue_baseline_inputs(
         if p not in bucket:
             bucket.append(p)
 
-    def _add_known_merged_pr(target_repo: str, pr_value: Any) -> None:
-        if isinstance(pr_value, bool) or pr_value is None:
-            return
-        value = str(pr_value).strip()
-        if not value:
-            return
-        repo_from_id = extract_pr_repo(value)
-        if repo_from_id and repo_from_id != target_repo:
-            return
-        if not repo_from_id and not value.isascii():
-            return
-        r = _ensure_repo(target_repo)
-        bucket = known_merged_prs_by_repo.setdefault(r, [])
-        normalized = value if repo_from_id else f"{r}#{value.lstrip('#!')}"
-        if normalized not in bucket:
-            bucket.append(normalized)
-
     # 1. Single pass over hydrated PR & merged_prs snapshots (B03: split source head vs actual landed SHA)
     merged_prs_map = issue.get("merged_prs") if isinstance(issue.get("merged_prs"), Mapping) else {}
     prs_map = issue.get("prs") if isinstance(issue.get("prs"), Mapping) else {}
@@ -455,11 +526,6 @@ def _collect_issue_baseline_inputs(
             if pr_repo:
                 _ensure_repo(pr_repo)
                 merged_repos.add(pr_repo)
-            fallback_pr = prs_map.get(ua_key) if isinstance(prs_map.get(ua_key), Mapping) else {}
-            _add_known_merged_pr(
-                pr_repo,
-                pr.get("pr") or pr.get("pr_id") or pr.get("number") or fallback_pr.get("pr") or fallback_pr.get("pr_id"),
-            )
             _add_source(pr_repo, pr.get("head"))
             landed = _extract_actual_landed_sha(pr)
             if not landed and isinstance(prs_map.get(ua_key), Mapping):
@@ -482,7 +548,6 @@ def _collect_issue_baseline_inputs(
                 if pr_repo:
                     _ensure_repo(pr_repo)
                     merged_repos.add(pr_repo)
-                _add_known_merged_pr(pr_repo, pr.get("pr") or pr.get("pr_id") or pr.get("number") or pr.get("id"))
                 _add_source(pr_repo, pr.get("head"))
                 if str(ua_key) not in seen_landed_uas:
                     if landed := _extract_actual_landed_sha(pr):

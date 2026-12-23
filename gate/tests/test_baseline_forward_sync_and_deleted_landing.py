@@ -82,6 +82,7 @@ class _MockGitRepo:
         self.trees: dict[str, dict[str, tuple[str, bytes]]] = {}
         self.branches: dict[str, str] = {}
         self.commit_prs: dict[str, list[dict[str, Any]]] = {}
+        self.pulls_by_number: dict[int, dict[str, Any] | tuple[int, Any]] = {}
         self.mainline_prs: list[dict[str, Any]] = []
         self.compare_file_overrides: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.compare_extra_fields: dict[tuple[str, str], dict[str, Any]] = {}
@@ -275,6 +276,14 @@ class _MockGitRepo:
                 return _http_resp(cmd, 404, {"message": "Branch not found"})
             if ep.startswith(f"{prefix}/pulls?"):
                 return _http_resp(cmd, 200, list(self.mainline_prs))
+            if ep.startswith(f"{prefix}/pulls/"):
+                raw_num = ep[len(f"{prefix}/pulls/") :]
+                if raw_num.isdigit() and int(raw_num) in self.pulls_by_number:
+                    val = self.pulls_by_number[int(raw_num)]
+                    if isinstance(val, tuple):
+                        return _http_resp(cmd, val[0], val[1])
+                    return _http_resp(cmd, 200, val)
+                return _http_resp(cmd, 404, {"message": "Not Found"})
             if ep.startswith(f"{prefix}/compare/"):
                 spec = ep[len(f"{prefix}/compare/") :]
                 left_enc, right_enc = spec.split("...", 1)
@@ -2140,6 +2149,152 @@ class TestR1ReviewSecurityRegressions(unittest.TestCase):
             res_bogus = ff.inspect_baseline_integrity(GH_REPO, BASELINE_GH, anchor_sha=bogus_anchor, expected_landed_commits=(fs1,))
             self.assertEqual(res_bogus["status"], "mismatch", res_bogus)
             self.assertIn(fs1, res_bogus["pr_commits_verified"])
+
+    def test_github_sync_merges_out_of_range_known_pr_fallback_and_fail_closed(self) -> None:
+        mock_repo = _MockGitRepo(GH_REPO)
+        root_old = mock_repo.add_commit(_sha("oor-root"), [], {"base.txt": "v0\n"})
+        s_before = mock_repo.add_commit(_sha("oor-s0"), [root_old], {"base.txt": "v0\n", "s0.py": "0\n"})
+        anchor = mock_repo.add_commit(_sha("oor-A"), [s_before], {"base.txt": "v0\n", "s0.py": "0\n"})
+        s1 = mock_repo.add_commit(_sha("oor-S1"), [anchor], {"base.txt": "v0\n", "s0.py": "0\n", "s1.py": "1\n"})
+        m1 = mock_repo.add_commit(_sha("oor-M1"), [anchor], {"base.txt": "v0\n", "s0.py": "0\n", "m1.py": "m\n"})
+        h1 = mock_repo.add_commit(_sha("oor-H1"), [s1, m1], {"base.txt": "v0\n", "s0.py": "0\n", "s1.py": "1\n", "m1.py": "m\n"})
+
+        mock_repo.link_github_pr(s1, number=101, base_branch=BASELINE_GH)
+        # s_before is outside anchor...h1 and its commits/{sha}/pulls returns only an open PR
+        mock_repo.commit_prs[s_before] = [{
+            "number": 98,
+            "state": "open",
+            "merged_at": None,
+            "merge_commit_sha": s_before,
+            "head": {"ref": "loopwork/open", "repo": {"full_name": GH_REPO}},
+            "base": {"ref": BASELINE_GH, "repo": {"full_name": GH_REPO}},
+        }]
+        mock_repo.pulls_by_number[99] = {
+            "number": 99,
+            "state": "closed",
+            "merged_at": "2026-01-01T00:00:00Z",
+            "merge_commit_sha": s_before,
+            "head": {"ref": "loopwork/s0", "repo": {"full_name": GH_REPO}},
+            "base": {"ref": BASELINE_GH, "repo": {"full_name": GH_REPO}},
+        }
+        mock_repo.set_branch("main", m1)
+        mock_repo.set_branch(BASELINE_GH, h1)
+
+        gh = GitHubForge(owner=OWNER, pinned_token="tok", runner=mock_repo.github_runner(), retry_sleep=lambda _: None)
+
+        # 1) Out-of-range expected_landed_commit with sync_merges passes via known_merged_prs fallback
+        res_ok = gh.inspect_baseline_integrity(
+            GH_REPO,
+            BASELINE_GH,
+            anchor_sha=anchor,
+            expected_landed_commits=(s_before, s1),
+            known_merged_prs=(f"{GH_REPO}#99",),
+        )
+        self.assertEqual(res_ok["status"], "ok", res_ok)
+        self.assertEqual(res_ok["missing_expected_commits"], [])
+        self.assertEqual(res_ok["unlinked_commits"], [])
+        self.assertIn(h1, res_ok["sync_merges"])
+        self.assertEqual(mock_repo.calls.count(f"repos/{GH_REPO}/pulls/99"), 1)
+
+        # 2) Out-of-range fallback 404 -> mismatch with s_before in missing_expected_commits
+        mock_repo.pulls_by_number.pop(99, None)
+        res_404 = gh.inspect_baseline_integrity(
+            GH_REPO,
+            BASELINE_GH,
+            anchor_sha=anchor,
+            expected_landed_commits=(s_before, s1),
+            known_merged_prs=(f"{GH_REPO}#99",),
+        )
+        self.assertEqual(res_404["status"], "mismatch", res_404)
+        self.assertIn(s_before, res_404["missing_expected_commits"])
+
+        # 3) Out-of-range fallback non-404 fault (502 / 429) -> strict fail-closed unavailable
+        for status_code, body in ((502, {"message": "Bad Gateway"}), (429, {"message": "rate limit"})):
+            with self.subTest(status_code=status_code):
+                mock_repo.pulls_by_number[99] = (status_code, body)
+                res_err = gh.inspect_baseline_integrity(
+                    GH_REPO,
+                    BASELINE_GH,
+                    anchor_sha=anchor,
+                    expected_landed_commits=(s_before, s1),
+                    known_merged_prs=(f"{GH_REPO}#99",),
+                )
+                self.assertEqual(res_err["status"], "unavailable", res_err)
+                self.assertTrue(res_err["error"])
+
+    def test_hydrate_issue_prs_deleted_baseline_forward_sync_forwards_known_merged_prs(self) -> None:
+        helper = TestTE6AndTE7DeletedBaselineLandingAndSyncChain()
+        gh_repo = _MockGitRepo(GH_REPO)
+        ga = gh_repo.add_commit(_sha("hyd-known-A"), [], {"a.txt": "0\n"})
+        gs1 = gh_repo.add_commit(_sha("hyd-known-S1"), [ga], {"a.txt": "0\n", "s.txt": "1\n"})
+        gm1 = gh_repo.add_commit(_sha("hyd-known-M1"), [ga], {"a.txt": "0\n", "m.txt": "2\n"})
+        gh_sync = gh_repo.add_commit(_sha("hyd-known-H"), [gs1, gm1], {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"})
+        gl_main = gh_repo.add_commit(_sha("hyd-known-L"), [gm1, gh_sync], {"a.txt": "0\n", "s.txt": "1\n", "m.txt": "2\n"})
+
+        # Intentionally omit gs1 from commits/{sha}/pulls (only an open PR), supply merged PR #41 via GET /pulls/41
+        gh_repo.commit_prs[gs1] = [{
+            "number": 410,
+            "state": "open",
+            "merged_at": None,
+            "merge_commit_sha": gs1,
+            "head": {"ref": "loopwork/open", "repo": {"full_name": GH_REPO}},
+            "base": {"ref": BASELINE_GH, "repo": {"full_name": GH_REPO}},
+        }]
+        gh_repo.pulls_by_number[41] = {
+            "number": 41,
+            "state": "closed",
+            "merged_at": "2026-01-01T00:01:00Z",
+            "merge_commit_sha": gs1,
+            "head": {"ref": "loopwork/stage", "repo": {"full_name": GH_REPO}},
+            "base": {"ref": BASELINE_GH, "repo": {"full_name": GH_REPO}},
+        }
+        gh_repo.set_branch("main", gl_main)
+        gh_repo.mainline_prs.append({
+            "number": 91,
+            "merged_at": "2026-01-01T00:06:00Z",
+            "merge_commit_sha": gl_main,
+            "head": {"ref": BASELINE_GH, "sha": gh_sync, "repo": {"full_name": GH_REPO}},
+            "base": {"ref": "main", "repo": {"full_name": GH_REPO}},
+        })
+        gh_forge = GitHubForge(owner=OWNER, pinned_token="tok", runner=gh_repo.github_runner(), retry_sleep=lambda _: None)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            w_store = MergeWitnessStore(fallback_dir=Path(tmp))
+            w_store.save(
+                f"{GH_REPO}#1",
+                f"mainline:{GH_REPO}",
+                repo=GH_REPO,
+                pr_id=f"{GH_REPO}#91",
+                head=gh_sync,
+                base_branch="main",
+                confirm_cid=10,
+                confirm_key="confirm:ask:合并主分支:mainline:p1:r1",
+                expected_head=gh_sync,
+                expected_base_branch="main",
+            )
+            iss_w = helper._seed_issue_with_stage_and_mainline_confirm(
+                repo=GH_REPO,
+                baseline=BASELINE_GH,
+                anchor=ga,
+                stage_landed=gs1,
+                stage_tip=gs1,
+                stage_pr_id=f"{GH_REPO}#41",
+                ask_targets=None,
+                confirm_targets=None,
+                delegate_merge=False,
+            )
+            with mock.patch.object(gh_forge, "get_pr", return_value=iss_w["prs"]["3.1#1"]):
+                hyd_w = hydrate_issue_prs(gh_forge, iss_w, OWNER, witness_store=w_store, force_mainline_check=True)
+            self.assertTrue(hyd_w["mainline_status"]["verified"], hyd_w["mainline_status"])
+            self.assertEqual(hyd_w["mainline_evidence"][GH_REPO]["stage_baseline_tip"], gs1)
+            self.assertEqual(hyd_w["mainline_evidence"][GH_REPO]["expected_baseline_tip"], gh_sync)
+            self.assertEqual(_verified_deleted_baseline_target_ref(hyd_w, GH_REPO), gh_sync)
+            self.assertEqual(gh_repo.calls.count(f"repos/{GH_REPO}/pulls/41"), 1)
+
+            bl_st, bl_mis = evaluate_issue_baseline_integrity(
+                hyd_w, fold_issue_from(hyd_w, OWNER), forge=gh_forge, fallback_dir=Path(tmp)
+            )
+            self.assertEqual((bl_st, bl_mis), ("pass", []))
 
 
 def fold_issue_from(issue: dict[str, Any], owner: str) -> Any:
