@@ -59,12 +59,12 @@ loop-install --upgrade
 
 ### 离线安装兜底（本地 wheel 或完整源码目录）
 
-完全离线需先准备 Python `>=3.11`。请把示例中的 `<版本>` 替换为手头 wheel 文件的实际版本。
+完全离线需先准备 Python `>=3.11`。请使用实际的 wheel 文件名。
 
 #### 方式 A：仅有本地 `.whl` 文件（免源码目录，无需构建依赖，跨平台通用）
 
 ```bash
-uv tool install --force --reinstall "./xxn_lite_loop-<版本>-py3-none-any.whl"
+uv tool install --force --reinstall ./xxn_lite_loop-4.0.0-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -76,7 +76,7 @@ loop-install
 ##### macOS / Linux
 
 ```bash
-# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 --wheel ./xxn_lite_loop-<版本>-py3-none-any.whl
+# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 --wheel ./xxn_lite_loop-4.0.0-py3-none-any.whl
 bash install.sh --dry-run
 bash install.sh
 ```
@@ -84,7 +84,7 @@ bash install.sh
 ##### Windows（PowerShell）
 
 ```powershell
-# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 -Wheel .\xxn_lite_loop-<版本>-py3-none-any.whl
+# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 -Wheel .\xxn_lite_loop-4.0.0-py3-none-any.whl
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
