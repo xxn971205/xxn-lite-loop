@@ -478,6 +478,27 @@ fi
         self.assertEqual(len(attempts), 2)
         self.assertIn(b"cannot lock ref", attempts[0].stderr)
 
+    def test_te2_ref_lock_retry_with_reference_already_exists(self):
+        _, remote, params = self.git_pair()
+        original = subprocess.run
+        attempts = 0
+
+        def race(cmd, **kwargs):
+            nonlocal attempts
+            if "push" in cmd:
+                attempts += 1
+                if attempts == 1:
+                    return subprocess.CompletedProcess(
+                        cmd, 1, b"!\tHEAD:refs/heads/qa/v1\t[remote rejected] (reference already exists)\n",
+                        b"remote: error: cannot lock ref 'refs/heads/qa/v1': File exists.\n",
+                    )
+            return original(cmd, **kwargs)
+
+        with prepare_git_merge(str(remote), **params) as push, mock.patch.object(subprocess, "run", race):
+            sha = push()
+        self.assertEqual(attempts, 2)
+        self.assertEqual(run_git(remote, "rev-parse", "qa/v1").stdout.strip(), sha)
+
     def test_te3_push_diagnostics(self):
         _, remote, params = self.git_pair()
         token = "synthetic-" + "opaque"
@@ -486,6 +507,7 @@ fi
                  "https://account:password@example.test/repo https://credential@example.test/repo")
         for status, reason, error in (
             (b"!\tHEAD:refs/heads/qa/v1\t[remote rejected] (hook declined)", "remote: Error: policy", ForgeConflictError),
+            (b"[remote rejected] (pre-receive hook declined)", "remote: Error: policy: cannot lock ref", ForgeConflictError),
             (b"[remote rejected] (protected branch)", "error: failed to push", ForgeConflictError),
             (b"", "fatal: connection reset", ForgeNetworkError),
         ):
