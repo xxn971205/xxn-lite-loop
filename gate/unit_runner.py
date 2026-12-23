@@ -114,6 +114,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_write_log_cache_and_r1_regressions": 0.521,
     "test_mainline_merge": 5.576,
     "test_config_layers": 0.488,
+    "test_public_surface_parity": 0.488,
     "test_anti_rot_inventories": 0.477,
     "test_telemetry_containment_and_scientific_retro": 0.447,
     "test_mainline_landing_gate": 0.397,
