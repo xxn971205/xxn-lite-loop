@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -16,8 +17,17 @@ import threading
 from typing import Any, Callable
 from urllib.parse import quote
 
-from .forge import ForgeError, ForgeNotFoundError, extract_pr_repo, is_full_commit_sha, is_valid_git_branch_name
-from .forge_http import CliHttpClient, DEFAULT_MAX_PAGES, read_branch_head, run_readonly_bounded, validate_repo_slug
+from .forge import ForgeError, ForgeNetworkError, ForgeNotFoundError, extract_pr_repo, is_full_commit_sha, is_valid_git_branch_name
+from .forge_http import (
+    CliHttpClient,
+    DEFAULT_MAX_PAGES,
+    classify_http_error,
+    extract_next_page_path,
+    read_branch_head,
+    redact_secrets,
+    run_readonly_bounded,
+    validate_repo_slug,
+)
 
 __all__ = [
     "GITHUB_COMPARE_MAX_COMMITS",
@@ -35,6 +45,7 @@ __all__ = [
 GITHUB_COMPARE_MAX_COMMITS = 250
 GITHUB_COMPARE_MAX_FILES = 300
 GITLAB_COMPARE_MAX_COMMITS = 250
+GITLAB_GRAPH_MAX_BACKFILL = 16
 INTERSECTION_MAX_FILES = 20
 _FULL_SHA_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 _REGULAR_FILE_MODES = frozenset({"100644", "100755"})
@@ -93,8 +104,44 @@ class _ProbeCompareCache:
         self._lock = threading.Lock()
         self._compare: dict[tuple[str, str], tuple[bool, bool, bool]] = {}
         self._compare_inflight: dict[tuple[str, str], threading.Event] = {}
+        self._merge_base_ancestry: dict[tuple[str, str], tuple[bool, bool]] = {}
+        self._merge_base_inflight: dict[tuple[str, str], threading.Event] = {}
         self._verified_commits: set[str] = set()
         self._commit_inflight: dict[str, threading.Event] = {}
+
+    def peek_merge_base_ancestry(self, key: tuple[str, str]) -> tuple[bool, bool] | None:
+        with self._lock:
+            return self._merge_base_ancestry.get(key)
+
+    def get_or_fetch_merge_base_ancestry(
+        self,
+        key: tuple[str, str],
+        fetcher: Callable[[], tuple[tuple[bool, bool], tuple[bool, bool] | None, bool]],
+    ) -> tuple[bool, bool]:
+        while True:
+            with self._lock:
+                cached = self._merge_base_ancestry.get(key)
+                if cached is not None:
+                    return cached
+                inflight = self._merge_base_inflight.get(key)
+                if inflight is None:
+                    evt = threading.Event()
+                    self._merge_base_inflight[key] = evt
+                    break
+            inflight.wait()
+
+        try:
+            result, reverse_result, cacheable = fetcher()
+            if cacheable:
+                with self._lock:
+                    self._merge_base_ancestry[key] = result
+                    if reverse_result is not None:
+                        self._merge_base_ancestry[(key[1], key[0])] = reverse_result
+            return result
+        finally:
+            with self._lock:
+                self._merge_base_inflight.pop(key, None)
+            evt.set()
 
     def get_or_fetch_compare(
         self,
@@ -236,6 +283,394 @@ def _gitlab_compare_is_truncated(data: Mapping[str, Any], *, max_commits: int | 
     return False
 
 
+def _gitlab_compare_should_fallback_timeout(data: Mapping[str, Any]) -> bool:
+    return (
+        data.get("compare_timeout") is True
+        and data.get("overflow") is not True
+        and data.get("truncated") is not True
+    )
+
+
+def _gitlab_resolve_ref_to_sha40(
+    client: CliHttpClient,
+    enc_repo: str,
+    ref: str,
+    cache: _ProbeCompareCache | None = None,
+) -> tuple[str, str]:
+    """Resolve and verify any GitLab ref (40-hex SHA, slash branch, tag, short SHA) to lowercase 40-hex SHA.
+
+    Returns `("ok", sha40_lower)` | `("missing", "")` | `("error", "")`.
+    """
+    clean_ref = _clean_sha(ref)
+    if not clean_ref:
+        return "error", ""
+
+    if _is_full_sha40(clean_ref):
+        target_low = clean_ref.lower()
+
+        def _fetch_sha40() -> tuple[str, ForgeError | None, bool]:
+            try:
+                c_obj = client.get_json(f"projects/{enc_repo}/repository/commits/{_encode_ref(clean_ref)}")
+            except ForgeNotFoundError:
+                return "missing", None, False
+            except ForgeError as exc:
+                return "error", exc, False
+            if not isinstance(c_obj, Mapping):
+                return "error", None, False
+            actual = _clean_sha(c_obj.get("id") or c_obj.get("sha"))
+            if not _is_full_sha40(actual) or actual.lower() != target_low:
+                return "error", None, False
+            return "exists", None, True
+
+        if cache is not None:
+            status, _ = cache.get_or_verify_commit(target_low, _fetch_sha40)
+        else:
+            status, _, _ = _fetch_sha40()
+        if status == "exists":
+            return "ok", target_low
+        if status == "missing":
+            return "missing", ""
+        return "error", ""
+
+    try:
+        br_obj = client.get_json(f"projects/{enc_repo}/repository/branches/{_encode_ref(clean_ref)}")
+    except ForgeNotFoundError:
+        br_obj = None
+    except ForgeError:
+        return "error", ""
+
+    if br_obj is not None:
+        if not isinstance(br_obj, Mapping):
+            return "error", ""
+        c_obj = br_obj.get("commit")
+        if not isinstance(c_obj, Mapping):
+            return "error", ""
+        sha = _clean_sha(c_obj.get("id") or c_obj.get("sha"))
+        if not _is_full_sha40(sha):
+            return "error", ""
+        return "ok", sha.lower()
+
+    try:
+        c_obj = client.get_json(f"projects/{enc_repo}/repository/commits/{_encode_ref(clean_ref)}")
+    except ForgeNotFoundError:
+        return "missing", ""
+    except ForgeError:
+        return "error", ""
+    if not isinstance(c_obj, Mapping):
+        return "error", ""
+    sha = _clean_sha(c_obj.get("id") or c_obj.get("sha"))
+    if not _is_full_sha40(sha):
+        return "error", ""
+    return "ok", sha.lower()
+
+
+def _gitlab_is_ancestor_via_merge_base(
+    client: CliHttpClient,
+    enc_repo: str,
+    ancestor_ref: str,
+    desc_ref: str,
+    cache: _ProbeCompareCache | None = None,
+) -> tuple[bool, bool]:
+    """Return `(is_ancestor, valid)` using pure commit-graph `repository/merge_base` on resolved 40-char SHAs."""
+    anc_status, anc40 = _gitlab_resolve_ref_to_sha40(client, enc_repo, ancestor_ref, cache=cache)
+    if anc_status == "error":
+        return False, False
+    desc_status, desc40 = _gitlab_resolve_ref_to_sha40(client, enc_repo, desc_ref, cache=cache)
+    if desc_status != "ok":
+        return False, False
+    if anc_status == "missing":
+        return False, True
+    if anc40 == desc40:
+        return True, True
+
+    def _fetch_mb() -> tuple[tuple[bool, bool], tuple[bool, bool] | None, bool]:
+        ep = f"projects/{enc_repo}/repository/merge_base?refs[]={_encode_ref(anc40)}&refs[]={_encode_ref(desc40)}"
+        try:
+            mb_obj = client.get_json(ep)
+        except ForgeNotFoundError:
+            return (False, True), (False, True), True
+        except ForgeError:
+            return (False, False), None, False
+        if not isinstance(mb_obj, Mapping):
+            return (False, False), None, False
+        mb_sha = _clean_sha(mb_obj.get("id") or mb_obj.get("sha"))
+        if not _is_full_sha40(mb_sha):
+            return (False, False), None, False
+        mb_low = mb_sha.lower()
+        return (mb_low == anc40, True), (mb_low == desc40, True), True
+
+    if cache is not None:
+        return cache.get_or_fetch_merge_base_ancestry((anc40, desc40), _fetch_mb)
+    result, _, _ = _fetch_mb()
+    return result
+
+
+@dataclass(frozen=True)
+class _GitLabGraphCommitsResult:
+    ok: bool
+    is_ancestor: bool = False
+    head_sha: str = ""
+    commits: tuple[dict[str, Any], ...] = ()
+    truncated: bool = False
+    error: str = ""
+
+
+def _gitlab_list_commits_between_via_graph(
+    client: CliHttpClient,
+    enc_repo: str,
+    base_sha: str,
+    head_ref: str,
+    max_pages: int = DEFAULT_MAX_PAGES,
+    max_commits: int = GITLAB_COMPARE_MAX_COMMITS,
+    cache: _ProbeCompareCache | None = None,
+) -> _GitLabGraphCommitsResult:
+    """Enumerate exact `base_sha..head_ref` commit set via pure commit-graph traversal (zero diff)."""
+    if max_pages < 1 or max_commits < 1:
+        return _GitLabGraphCommitsResult(ok=False, error="GitLab 纯提交图遍历参数非法")
+
+    eff_cache = cache if cache is not None else _ProbeCompareCache()
+    base_status, base40 = _gitlab_resolve_ref_to_sha40(client, enc_repo, base_sha, cache=eff_cache)
+    if base_status != "ok":
+        return _GitLabGraphCommitsResult(
+            ok=False,
+            error=f"GitLab 纯提交图回退解析基点 {base_sha!r} 失败（status={base_status}）",
+        )
+    head_status, head40 = _gitlab_resolve_ref_to_sha40(client, enc_repo, head_ref, cache=eff_cache)
+    if head_status != "ok":
+        return _GitLabGraphCommitsResult(
+            ok=False,
+            error=f"GitLab 纯提交图回退解析目标 {head_ref!r} 失败（status={head_status}）",
+        )
+    if base40 == head40:
+        return _GitLabGraphCommitsResult(ok=True, is_ancestor=True, head_sha=head40, commits=())
+
+    is_anc, anc_valid = _gitlab_is_ancestor_via_merge_base(client, enc_repo, base40, head40, cache=eff_cache)
+    if not anc_valid:
+        return _GitLabGraphCommitsResult(
+            ok=False,
+            head_sha=head40,
+            truncated=True,
+            error=f"GitLab 纯提交图回退校验祖先关系失败（{base40[:12]}..{head40[:12]}）",
+        )
+    if not is_anc:
+        return _GitLabGraphCommitsResult(ok=True, is_ancestor=False, head_sha=head40, commits=())
+
+    first_ep = f"projects/{enc_repo}/repository/commits?ref_name={_encode_ref(head40)}&per_page=100"
+    path_part, _, query_part = first_ep.partition("?")
+    clean_first = path_part.strip("/")
+    seen_eps: set[str] = {f"{clean_first}?{query_part}" if query_part else clean_first}
+    next_page_ep: str | None = first_ep
+    pages_fetched = 0
+    pages_truncated = False
+    commit_map: dict[str, list[str] | None] = {}
+    backfill_count = 0
+
+    def _client_secrets() -> tuple[str, ...]:
+        fn = getattr(client, "_secrets", None)
+        return tuple(fn()) if callable(fn) else ()
+
+    def _fetch_next_page() -> str:
+        nonlocal next_page_ep, pages_fetched, pages_truncated
+        ep = next_page_ep
+        if ep is None:
+            return ""
+        secrets = _client_secrets()
+        try:
+            resp = client.request("GET", ep)
+            if resp.status is None or not (200 <= resp.status < 300):
+                raise classify_http_error(client.platform, resp, secrets=secrets)
+            if resp.returncode != 0:
+                raise ForgeNetworkError(
+                    redact_secrets(f"{client.platform} GET HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets),
+                    sent=True,
+                )
+            if not isinstance(resp.body_json, list):
+                return f"GitLab commits 分页返回非列表载荷（page={pages_fetched + 1}）"
+            for item in resp.body_json:
+                if not isinstance(item, Mapping):
+                    return "GitLab commits 分页包含非对象条目"
+                sha = _clean_sha(item.get("id") or item.get("sha"))
+                if not _is_full_sha40(sha):
+                    return f"GitLab commits 分页包含非法 40 位提交号：{sha!r}"
+                sha_low = sha.lower()
+                parents = _extract_gitlab_commit_parents(item)
+                commit_map.setdefault(sha_low, [p.lower() for p in parents] if parents is not None else None)
+            next_ep = extract_next_page_path(
+                client.platform,
+                resp.headers,
+                client.expected_api_host,
+                ep,
+                expected_scheme=client.scheme,
+                seen_endpoints=seen_eps,
+            )
+        except ForgeError as exc:
+            return f"GitLab 分页拉取提交图失败（{head40[:8]}）：{exc}"
+        pages_fetched += 1
+        if next_ep is not None and pages_fetched >= max_pages:
+            pages_truncated = True
+            next_page_ep = None
+        else:
+            next_page_ep = next_ep
+        return ""
+
+    first_err = _fetch_next_page()
+    if first_err:
+        return _GitLabGraphCommitsResult(ok=False, is_ancestor=True, head_sha=head40, error=first_err)
+
+    def _ensure_commit_parents(sha_low: str) -> tuple[list[str] | None, bool, str]:
+        nonlocal backfill_count
+        while sha_low not in commit_map and next_page_ep is not None:
+            page_err = _fetch_next_page()
+            if page_err:
+                return None, False, page_err
+        if sha_low in commit_map:
+            parents_low = commit_map[sha_low]
+            if parents_low is None:
+                return None, False, f"GitLab 提交 {sha_low[:12]} 缺少合法 parent_ids（fail-closed）"
+            return parents_low, False, ""
+        if backfill_count >= GITLAB_GRAPH_MAX_BACKFILL:
+            return (
+                None,
+                True,
+                f"GitLab 提交图边界补查超出上限 {GITLAB_GRAPH_MAX_BACKFILL}（分页截断={pages_truncated}，fail-closed）",
+            )
+        backfill_count += 1
+        try:
+            c_obj = client.get_json(f"projects/{enc_repo}/repository/commits/{_encode_ref(sha_low)}")
+        except ForgeNotFoundError:
+            return None, pages_truncated, f"GitLab 提交图边界提交 {sha_low[:12]} 不存在（404，fail-closed）"
+        except ForgeError as exc:
+            return None, False, f"GitLab 补查提交 {sha_low[:12]} 失败：{exc}"
+        if not isinstance(c_obj, Mapping):
+            return None, False, f"GitLab 补查提交 {sha_low[:12]} 返回非对象载荷"
+        actual = _clean_sha(c_obj.get("id") or c_obj.get("sha"))
+        if not _is_full_sha40(actual) or actual.lower() != sha_low:
+            return None, False, f"GitLab 补查提交 {sha_low[:12]} 返回畸形或不匹配 SHA：{actual!r}"
+        parents = _extract_gitlab_commit_parents(c_obj)
+        if parents is None:
+            return None, False, f"GitLab 补查提交 {sha_low[:12]} 缺少合法 parent_ids（fail-closed）"
+        parents_low = [p.lower() for p in parents]
+        commit_map[sha_low] = parents_low
+        return parents_low, False, ""
+
+    collected: dict[str, list[str]] = {}
+    known_anc_of_base: set[str] = {base40}
+    known_not_anc_of_base: set[str] = {head40}
+    queued_or_done: set[str] = {head40}
+    queue: deque[tuple[str, bool]] = deque([(head40, True)])
+    reached_base = False
+
+    while queue:
+        cur, has_base_below = queue.popleft()
+        if len(collected) >= max_commits:
+            return _GitLabGraphCommitsResult(
+                ok=False,
+                is_ancestor=True,
+                head_sha=head40,
+                truncated=True,
+                error=f"GitLab 纯提交图遍历提交数达到上限 {max_commits}（fail-closed）",
+            )
+        parents_low, p_trunc, p_err = _ensure_commit_parents(cur)
+        if p_err or parents_low is None:
+            return _GitLabGraphCommitsResult(
+                ok=False,
+                is_ancestor=True,
+                head_sha=head40,
+                truncated=p_trunc,
+                error=p_err or f"GitLab 提交 {cur[:12]} 缺少合法 parent_ids（fail-closed）",
+            )
+        collected[cur] = parents_low
+        if len(collected) >= max_commits:
+            return _GitLabGraphCommitsResult(
+                ok=False,
+                is_ancestor=True,
+                head_sha=head40,
+                truncated=True,
+                error=f"GitLab 纯提交图遍历提交数达到上限 {max_commits}（fail-closed）",
+            )
+        if has_base_below and not parents_low:
+            return _GitLabGraphCommitsResult(
+                ok=False,
+                is_ancestor=True,
+                head_sha=head40,
+                error=f"GitLab 提交图不一致：节点 {cur[:12]} 无父提交且未到达基点 {base40[:12]}（fail-closed）",
+            )
+        if has_base_below and len(parents_low) == 1:
+            p = parents_low[0]
+            if p == base40:
+                reached_base = True
+            else:
+                known_not_anc_of_base.add(p)
+                if p not in queued_or_done:
+                    queued_or_done.add(p)
+                    queue.append((p, True))
+        else:
+            for p in parents_low:
+                if p == base40:
+                    reached_base = True
+                    continue
+                if p in known_anc_of_base or p in known_not_anc_of_base:
+                    continue
+                p_is_anc, p_valid = _gitlab_is_ancestor_via_merge_base(
+                    client, enc_repo, p, base40, cache=eff_cache
+                )
+                if not p_valid:
+                    return _GitLabGraphCommitsResult(
+                        ok=False,
+                        is_ancestor=True,
+                        head_sha=head40,
+                        truncated=True,
+                        error=f"GitLab 提交图剪枝校验 {p[:12]} 相对基点 {base40[:12]} 失败（fail-closed）",
+                    )
+                if p_is_anc:
+                    known_anc_of_base.add(p)
+                    continue
+                known_not_anc_of_base.add(p)
+                rev_cached = eff_cache.peek_merge_base_ancestry((base40, p))
+                child_has_base = bool(rev_cached is not None and rev_cached[1] and rev_cached[0])
+                if p not in queued_or_done:
+                    queued_or_done.add(p)
+                    queue.append((p, child_has_base))
+
+    if not reached_base:
+        return _GitLabGraphCommitsResult(
+            ok=False,
+            is_ancestor=True,
+            head_sha=head40,
+            error=f"GitLab 提交图不一致：从 {head40[:12]} 未到达基点 {base40[:12]}（fail-closed）",
+        )
+
+    in_deg: dict[str, int] = {}
+    children: dict[str, list[str]] = {sha: [] for sha in collected}
+    for sha, plist in collected.items():
+        in_range_parents = list(dict.fromkeys(p for p in plist if p in collected))
+        in_deg[sha] = len(in_range_parents)
+        for p in in_range_parents:
+            children[p].append(sha)
+    ready: deque[str] = deque(sha for sha, deg in in_deg.items() if deg == 0)
+    ordered: list[dict[str, Any]] = []
+    while ready:
+        node = ready.popleft()
+        ordered.append({"id": node, "parent_ids": list(collected[node])})
+        for ch in children[node]:
+            in_deg[ch] -= 1
+            if in_deg[ch] == 0:
+                ready.append(ch)
+    if len(ordered) != len(collected):
+        return _GitLabGraphCommitsResult(
+            ok=False,
+            is_ancestor=True,
+            head_sha=head40,
+            error=f"GitLab 提交图存在环路（{base40[:12]}..{head40[:12]}，fail-closed）",
+        )
+    return _GitLabGraphCommitsResult(
+        ok=True,
+        is_ancestor=True,
+        head_sha=head40,
+        commits=tuple(ordered),
+    )
+
+
 def _gitlab_is_ancestor(
     client: CliHttpClient,
     enc_repo: str,
@@ -259,6 +694,13 @@ def _gitlab_is_ancestor(
             return (False, False, False), False
         if not isinstance(data, Mapping):
             return (False, False, False), False
+        if _gitlab_compare_should_fallback_timeout(data):
+            is_anc, valid = _gitlab_is_ancestor_via_merge_base(
+                client, enc_repo, ancestor_sha, desc_ref, cache=cache
+            )
+            if not valid:
+                return (False, False, True), False
+            return (is_anc, True, False), True
         if _gitlab_compare_is_truncated(data, max_commits=GITLAB_COMPARE_MAX_COMMITS):
             return (False, False, True), False
         raw_commits = data.get("commits")
@@ -1923,31 +2365,77 @@ def _resolve_gitlab_forward_sync(
             return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 404")
         except ForgeError as exc:
             return _SyncVerifyOutcome(ok=False, unavailable_error=f"GitLab compare({p1_sha[:8]}...{p2_sha[:8]}) 失败：{exc}")
-        if not isinstance(cmp_12, Mapping) or not isinstance(cmp_12.get("commits"), list):
+        if not isinstance(cmp_12, Mapping):
             return _SyncVerifyOutcome(ok=False, reason="GitLab compare(P1...P2) 返回非法载荷")
-        if _gitlab_compare_is_truncated(cmp_12, max_commits=GITLAB_COMPARE_MAX_COMMITS):
-            return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 截断、溢出或超时", truncated=True)
-        upstream_shas = [
-            s.lower()
-            for item in cmp_12["commits"]
-            if isinstance(item, Mapping) and (s := _clean_sha(item.get("id") or item.get("sha"))) and _is_full_sha40(s)
-        ]
-        if len(upstream_shas) != len(cmp_12["commits"]):
-            return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 包含无效提交条目")
+
+        def _fetch_sync_merge_base() -> tuple[str, _SyncVerifyOutcome | None]:
+            mb_ep = f"projects/{enc}/repository/merge_base?refs[]={_encode_ref(p1_sha)}&refs[]={_encode_ref(p2_sha)}"
+            try:
+                mb_obj = client.get_json(mb_ep)
+            except ForgeNotFoundError:
+                return "", _SyncVerifyOutcome(ok=False, reason=f"GitLab merge_base({p1_sha[:12]}, {p2_sha[:12]}) 未找到共同祖先")
+            except ForgeError as exc:
+                return "", _SyncVerifyOutcome(ok=False, unavailable_error=f"GitLab merge_base 查询失败：{exc}")
+            mb_val = _clean_sha(mb_obj.get("id") or mb_obj.get("sha")) if isinstance(mb_obj, Mapping) else ""
+            if not _is_full_sha40(mb_val):
+                return "", _SyncVerifyOutcome(ok=False, reason=f"GitLab merge_base 返回无效 40 位提交号：{mb_val!r}")
+            return mb_val, None
+
+        b_sha = ""
+        if _gitlab_compare_should_fallback_timeout(cmp_12):
+            b_sha, mb_fail = _fetch_sync_merge_base()
+            if mb_fail is not None:
+                return mb_fail
+            graph_res = _gitlab_list_commits_between_via_graph(
+                client,
+                enc,
+                b_sha,
+                p2_sha,
+                max_pages=max_pages,
+                max_commits=GITLAB_COMPARE_MAX_COMMITS,
+                cache=compare_cache,
+            )
+            if not graph_res.ok:
+                if graph_res.truncated:
+                    return _SyncVerifyOutcome(
+                        ok=False,
+                        reason=graph_res.error or f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 纯提交图回退截断",
+                        truncated=True,
+                    )
+                return _SyncVerifyOutcome(
+                    ok=False,
+                    unavailable_error=graph_res.error or f"GitLab compare({p1_sha[:8]}...{p2_sha[:8]}) 纯提交图回退失败",
+                )
+            if not graph_res.is_ancestor:
+                return _SyncVerifyOutcome(
+                    ok=False,
+                    reason=f"GitLab merge_base {b_sha[:12]} 非第二父 {p2_sha[:12]} 祖先（图校验不一致）",
+                )
+            upstream_shas = [
+                s.lower()
+                for item in graph_res.commits
+                if (s := _clean_sha(item.get("id") or item.get("sha"))) and _is_full_sha40(s)
+            ]
+        else:
+            if _gitlab_compare_is_truncated(cmp_12, max_commits=GITLAB_COMPARE_MAX_COMMITS):
+                return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 截断、溢出或超时", truncated=True)
+            if not isinstance(cmp_12.get("commits"), list):
+                return _SyncVerifyOutcome(ok=False, reason="GitLab compare(P1...P2) 返回非法载荷")
+            upstream_shas = [
+                s.lower()
+                for item in cmp_12["commits"]
+                if isinstance(item, Mapping) and (s := _clean_sha(item.get("id") or item.get("sha"))) and _is_full_sha40(s)
+            ]
+            if len(upstream_shas) != len(cmp_12["commits"]):
+                return _SyncVerifyOutcome(ok=False, reason=f"GitLab compare({p1_sha[:12]}...{p2_sha[:12]}) 包含无效提交条目")
         if not upstream_shas:
             return _SyncVerifyOutcome(ok=False, reason=f"同步合并提交 {h_sha[:12]} 无上游演进提交（空转合并拒绝）")
 
         # Lock unique 40-char B via repository/merge_base.
-        mb_ep = f"projects/{enc}/repository/merge_base?refs[]={_encode_ref(p1_sha)}&refs[]={_encode_ref(p2_sha)}"
-        try:
-            mb_obj = client.get_json(mb_ep)
-        except ForgeNotFoundError:
-            return _SyncVerifyOutcome(ok=False, reason=f"GitLab merge_base({p1_sha[:12]}, {p2_sha[:12]}) 未找到共同祖先")
-        except ForgeError as exc:
-            return _SyncVerifyOutcome(ok=False, unavailable_error=f"GitLab merge_base 查询失败：{exc}")
-        b_sha = _clean_sha(mb_obj.get("id") or mb_obj.get("sha")) if isinstance(mb_obj, Mapping) else ""
-        if not _is_full_sha40(b_sha):
-            return _SyncVerifyOutcome(ok=False, reason=f"GitLab merge_base 返回无效 40 位提交号：{b_sha!r}")
+        if not b_sha:
+            b_sha, mb_fail = _fetch_sync_merge_base()
+            if mb_fail is not None:
+                return mb_fail
 
         d1_sum, d1_trunc, d1_rej, d1_unavail = _fetch_gl_straight_compare(b_sha, p1_sha)
         if d1_unavail:
@@ -2184,8 +2672,10 @@ def inspect_remote_default_ancestor(
     client: CliHttpClient, repo: str, head_sha: str, base_branch: str, *, gitlab: bool,
     upstream_branches: Sequence[str] | None = None, accepted_branches: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    project = f"projects/{_encode_gitlab_project(repo)}" if gitlab else f"repos/{repo}"
+    enc_gl_repo = _encode_gitlab_project(repo) if gitlab else ""
+    project = f"projects/{enc_gl_repo}" if gitlab else f"repos/{repo}"
     unknown = {"status": "inconclusive", "ancestor_sha": ""}
+    gl_cache = _ProbeCompareCache() if gitlab else None
 
     def read(endpoint: str) -> Mapping[str, Any]:
         value = client.get_json(endpoint)
@@ -2210,6 +2700,11 @@ def inspect_remote_default_ancestor(
         if not gitlab:
             return github_compare(branch, sha)["ahead_by"] == 0
         result = read(f"{project}/repository/compare?from={_encode_ref(branch)}&to={sha}")
+        if _gitlab_compare_should_fallback_timeout(result):
+            is_anc, valid = _gitlab_is_ancestor_via_merge_base(client, enc_gl_repo, sha, branch, cache=gl_cache)
+            if not valid:
+                raise ValueError("incomplete comparison")
+            return is_anc
         commits = result.get("commits")
         if _gitlab_compare_is_truncated(result) or not isinstance(commits, list):
             raise ValueError("incomplete comparison")
@@ -2653,6 +3148,66 @@ def _github_known_pr_number(value: Any, repo: str) -> str | None:
     return str(int(text))
 
 
+def _gitlab_known_mr_iid(value: Any, repo: str) -> str | None:
+    """Normalize a ledger MR identifier (`<repo>!<iid>`, `!<iid>`, or `<repo>#!<iid>`) to a positive GitLab MR iid."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or "!" not in text:
+        return None
+    prefix, iid_str = text.rsplit("!", 1)
+    prefix = prefix.strip()
+    if prefix:
+        if prefix.endswith("#"):
+            prefix = prefix[:-1].strip()
+        if prefix.lower() != repo.lower():
+            return None
+    if not iid_str.isascii() or not iid_str.isdigit() or int(iid_str) <= 0:
+        return None
+    return str(int(iid_str))
+
+
+def _is_same_gitlab_repo_merged_mr(mr: Mapping[str, Any], baseline_branch: str) -> bool:
+    """Require merged same-project non-fork MR targeting ``baseline_branch``."""
+    if not isinstance(mr, Mapping):
+        return False
+    if str(mr.get("state") or "").strip().lower() != "merged":
+        return False
+    if str(mr.get("target_branch") or "") != baseline_branch:
+        return False
+    if mr.get("is_fork") is True or mr.get("same_repo") is False:
+        return False
+    src_pid = mr.get("source_project_id")
+    tgt_pid = mr.get("target_project_id")
+    if (
+        isinstance(src_pid, bool)
+        or not isinstance(src_pid, int)
+        or src_pid <= 0
+        or isinstance(tgt_pid, bool)
+        or not isinstance(tgt_pid, int)
+        or tgt_pid <= 0
+        or src_pid != tgt_pid
+    ):
+        return False
+    proj_id = mr.get("project_id")
+    if proj_id is not None and (isinstance(proj_id, bool) or not isinstance(proj_id, int) or proj_id != tgt_pid):
+        return False
+    return True
+
+
+def _gitlab_mr_matches_commit_sha(mr: Mapping[str, Any], baseline_branch: str, sha: str) -> bool:
+    """Strict fallback matcher: same-project merged MR targeting ``baseline_branch`` with exact 40-hex commit SHA."""
+    clean_sha = _clean_sha(sha)
+    if not _is_full_sha40(clean_sha) or not _is_same_gitlab_repo_merged_mr(mr, baseline_branch):
+        return False
+    target_low = clean_sha.lower()
+    for field in ("merge_commit_sha", "squash_commit_sha"):
+        cand = _clean_sha(mr.get(field))
+        if _is_full_sha40(cand) and cand.lower() == target_low:
+            return True
+    return False
+
+
 def _is_pagination_truncation_error(exc: ForgeError) -> bool:
     text = str(exc).lower()
     return "max_pages" in text or "exceeded" in text or "truncat" in text
@@ -3058,6 +3613,7 @@ def inspect_gitlab_baseline_integrity(
     anchor_sha: str | None = None,
     expected_commits: Sequence[str] = (),
     expected_landed_commits: Sequence[str] = (),
+    known_merged_prs: Sequence[str] = (),
     max_pages: int = DEFAULT_MAX_PAGES,
     require_anchor: bool = True,
     target_ref: str | None = None,
@@ -3103,6 +3659,64 @@ def inspect_gitlab_baseline_integrity(
     sync_merges: dict[str, dict[str, str]] = {}
     resolved_default_branch = ""
     compare_cache = _ProbeCompareCache()
+    known_mr_iids = list(dict.fromkeys(
+        iid for raw in known_merged_prs
+        if (iid := _gitlab_known_mr_iid(raw, repo)) is not None
+    ))
+    known_mr_cache: dict[str, tuple[str, Mapping[str, Any] | ForgeError | None]] = {}
+    merged_mrs_cache: list[tuple[str, Any]] = []
+
+    def _load_known_mrs() -> ForgeError | None:
+        pending = [iid for iid in known_mr_iids if iid not in known_mr_cache]
+        if not pending:
+            return next((value for kind, value in known_mr_cache.values() if kind == "error" and isinstance(value, ForgeError)), None)
+
+        def _fetch(iid: str) -> tuple[str, Mapping[str, Any] | ForgeError | None]:
+            try:
+                raw = client.get_json(f"projects/{enc}/merge_requests/{iid}")
+            except ForgeNotFoundError:
+                return "not_found", None
+            except ForgeError as exc:
+                return "error", exc
+            return "ok", raw if isinstance(raw, Mapping) else None
+
+        for iid, (kind, value) in zip(pending, run_readonly_bounded(pending, _fetch)):
+            known_mr_cache[iid] = (kind, value)
+        return next((value for kind, value in known_mr_cache.values() if kind == "error" and isinstance(value, ForgeError)), None)
+
+    def _load_merged_mrs() -> tuple[str, Any]:
+        if merged_mrs_cache:
+            return merged_mrs_cache[0]
+        ep = f"projects/{enc}/merge_requests?state=merged&target_branch={_encode_ref(baseline_branch)}&per_page=100"
+        try:
+            raw_list = client.paginate_list(ep, max_pages=max_pages)
+            outcome: tuple[str, Any] = ("ok", [item for item in raw_list if isinstance(item, Mapping)])
+        except ForgeNotFoundError:
+            outcome = ("ok", [])
+        except ForgeError as exc:
+            outcome = ("truncated", exc) if _is_pagination_truncation_error(exc) else ("error", exc)
+        merged_mrs_cache.append(outcome)
+        return outcome
+
+    def _fallback_mr_matches(sha: str) -> tuple[bool, bool, ForgeError | None]:
+        clean_sha = _clean_sha(sha)
+        if not _is_full_sha40(clean_sha):
+            return False, False, None
+        if known_mr_iids:
+            if (err := _load_known_mrs()) is not None:
+                return False, False, err
+            for kind, value in known_mr_cache.values():
+                if kind == "ok" and isinstance(value, Mapping) and _gitlab_mr_matches_commit_sha(value, baseline_branch, clean_sha):
+                    return True, False, None
+        list_kind, list_val = _load_merged_mrs()
+        if list_kind == "error":
+            return False, False, list_val
+        if list_kind == "truncated":
+            return False, True, None
+        for mr in list_val:
+            if _gitlab_mr_matches_commit_sha(mr, baseline_branch, clean_sha):
+                return True, False, None
+        return False, False, None
 
     if clean_anchor:
         compare_ep = f"projects/{enc}/repository/compare?from={_encode_ref(clean_anchor)}&to={_encode_ref(effective_ref)}"
@@ -3124,36 +3738,81 @@ def inspect_gitlab_baseline_integrity(
                 status="unavailable",
                 error=f"GitLab compare 返回非对象载荷（{repo}）",
             )
-        if compare_data.get("compare_timeout") is True:
-            return _make_integrity_result(
-                repo=repo,
-                baseline_branch=baseline_branch,
-                anchor_sha=clean_anchor,
-                status="unavailable",
-                truncated=True,
-                error=f"GitLab compare 超时截断（{repo} {baseline_branch}）",
-            )
-
-        raw_commits = compare_data.get("commits")
-        if not isinstance(raw_commits, list):
-            return _make_integrity_result(
-                repo=repo,
-                baseline_branch=baseline_branch,
-                anchor_sha=clean_anchor,
-                status="unavailable",
-                error=f"GitLab compare 缺少 commits 列表（{repo}）",
-            )
-        truncated = _gitlab_compare_is_truncated(compare_data, max_commits=GITLAB_COMPARE_MAX_COMMITS)
-
-        for item in raw_commits:
-            if isinstance(item, Mapping):
-                sha = _clean_sha(item.get("id") or item.get("sha"))
-                if sha:
-                    compare_shas.append(sha)
-
         anchor_ok = True
+        reverse_verified_by_fallback = False
+
+        if _gitlab_compare_should_fallback_timeout(compare_data):
+            graph_res = _gitlab_list_commits_between_via_graph(
+                client,
+                enc,
+                clean_anchor,
+                effective_ref,
+                max_pages=max_pages,
+                max_commits=GITLAB_COMPARE_MAX_COMMITS,
+                cache=compare_cache,
+            )
+            if not graph_res.ok:
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=graph_res.truncated,
+                    error=graph_res.error or f"GitLab compare 超时且纯提交图回退失败（{repo} {baseline_branch}）",
+                )
+            reverse_verified_by_fallback = True
+            if not graph_res.is_ancestor:
+                anchor_ok = False
+                unlinked.append(
+                    {
+                        "sha": clean_anchor,
+                        "reason": f"GitLab 基线 {baseline_branch} 已回退到不可变锚点 {clean_anchor[:12]} 之前或发生强推分叉（纯提交图回退确认锚点非祖先）",
+                    }
+                )
+            else:
+                for item in graph_res.commits:
+                    sha = _clean_sha(item.get("id") or item.get("sha"))
+                    if sha:
+                        compare_shas.append(sha)
+                tip_item = graph_res.commits[-1] if graph_res.commits else {"id": graph_res.head_sha}
+                compare_data = {
+                    "commit": tip_item,
+                    "commits": list(graph_res.commits),
+                    "compare_same_ref": not graph_res.commits,
+                    "compare_timeout": False,
+                    "overflow": False,
+                    "truncated": False,
+                }
+        else:
+            if compare_data.get("compare_timeout") is True:
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    truncated=True,
+                    error=f"GitLab compare 超时截断（{repo} {baseline_branch}）",
+                )
+
+            raw_commits = compare_data.get("commits")
+            if not isinstance(raw_commits, list):
+                return _make_integrity_result(
+                    repo=repo,
+                    baseline_branch=baseline_branch,
+                    anchor_sha=clean_anchor,
+                    status="unavailable",
+                    error=f"GitLab compare 缺少 commits 列表（{repo}）",
+                )
+            truncated = _gitlab_compare_is_truncated(compare_data, max_commits=GITLAB_COMPARE_MAX_COMMITS)
+
+            for item in raw_commits:
+                if isinstance(item, Mapping):
+                    sha = _clean_sha(item.get("id") or item.get("sha"))
+                    if sha:
+                        compare_shas.append(sha)
+
         # Verify ancestry: anchor_sha MUST still be an ancestor of effective_ref (reverse compare must have 0 commits).
-        if compare_data.get("compare_same_ref") is not True:
+        if not reverse_verified_by_fallback and compare_data.get("compare_same_ref") is not True:
             rev_ep = f"projects/{enc}/repository/compare?from={_encode_ref(effective_ref)}&to={_encode_ref(clean_anchor)}"
             try:
                 rev_data = client.get_json(rev_ep)
@@ -3166,7 +3825,7 @@ def inspect_gitlab_baseline_integrity(
                     truncated=truncated,
                     error=f"GitLab 反向祖先校验失败（{repo} {effective_ref}...{clean_anchor[:8]}）：{exc}",
                 )
-            if not isinstance(rev_data, Mapping) or not isinstance(rev_data.get("commits"), list):
+            if not isinstance(rev_data, Mapping):
                 return _make_integrity_result(
                     repo=repo,
                     baseline_branch=baseline_branch,
@@ -3175,23 +3834,54 @@ def inspect_gitlab_baseline_integrity(
                     truncated=truncated,
                     error=f"GitLab 反向祖先校验返回非法载荷（{repo}）",
                 )
-            if _gitlab_compare_is_truncated(rev_data):
-                return _make_integrity_result(
-                    repo=repo,
-                    baseline_branch=baseline_branch,
-                    anchor_sha=clean_anchor,
-                    status="unavailable",
-                    truncated=True,
-                    error=f"GitLab 反向祖先校验超时、溢出或截断（{repo} {baseline_branch}）",
+            if _gitlab_compare_should_fallback_timeout(rev_data):
+                rev_is_anc, rev_valid = _gitlab_is_ancestor_via_merge_base(
+                    client, enc, clean_anchor, effective_ref, cache=compare_cache
                 )
-            if rev_data["commits"]:
-                anchor_ok = False
-                unlinked.append(
-                    {
-                        "sha": clean_anchor,
-                        "reason": f"GitLab 基线 {baseline_branch} 已回退到不可变锚点 {clean_anchor[:12]} 之前或发生强推分叉（反向多出 {len(rev_data['commits'])} 个提交）",
-                    }
-                )
+                if not rev_valid:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=True,
+                        error=f"GitLab 反向祖先校验超时且纯提交图回退失败（{repo} {baseline_branch}）",
+                    )
+                if not rev_is_anc:
+                    anchor_ok = False
+                    unlinked.append(
+                        {
+                            "sha": clean_anchor,
+                            "reason": f"GitLab 基线 {baseline_branch} 已回退到不可变锚点 {clean_anchor[:12]} 之前或发生强推分叉（纯提交图回退确认锚点非祖先）",
+                        }
+                    )
+            else:
+                if _gitlab_compare_is_truncated(rev_data):
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=True,
+                        error=f"GitLab 反向祖先校验超时、溢出或截断（{repo} {baseline_branch}）",
+                    )
+                if not isinstance(rev_data.get("commits"), list):
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        error=f"GitLab 反向祖先校验返回非法载荷（{repo}）",
+                    )
+                if rev_data["commits"]:
+                    anchor_ok = False
+                    unlinked.append(
+                        {
+                            "sha": clean_anchor,
+                            "reason": f"GitLab 基线 {baseline_branch} 已回退到不可变锚点 {clean_anchor[:12]} 之前或发生强推分叉（反向多出 {len(rev_data['commits'])} 个提交）",
+                        }
+                    )
 
         def _fetch_commit_mrs(sha: str) -> tuple[str, Any]:
             try:
@@ -3231,12 +3921,32 @@ def inspect_gitlab_baseline_integrity(
                     continue
                 if str(mr.get("target_branch") or "") != baseline_branch:
                     continue
+                if mr.get("is_fork") is True or mr.get("same_repo") is False:
+                    continue
                 src_pid = mr.get("source_project_id")
                 tgt_pid = mr.get("target_project_id")
                 if src_pid is not None and tgt_pid is not None and src_pid != tgt_pid:
                     continue
                 matched = True
                 break
+            if not matched:
+                matched, fb_trunc, fb_err = _fallback_mr_matches(sha)
+                if fb_err is not None:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        commits_checked=len(compare_shas),
+                        unlinked_commits=unlinked,
+                        pr_commits_verified=verified,
+                        error=f"GitLab 兜底反查已合 MR 失败（提交 {sha[:8]}）：{fb_err}",
+                    )
+                if fb_trunc:
+                    truncated = True
+                    unlinked.append({"sha": sha, "reason": f"GitLab 已合 MR 列表兜底反查分页截断（提交 {sha[:12]}）"})
+                    continue
             if matched:
                 verified.append(sha)
             else:
@@ -3340,19 +4050,26 @@ def inspect_gitlab_baseline_integrity(
                     default_branch=resolved_default_branch,
                     error=f"GitLab 核验区间外基线落点 {exp_sha[:8]} 关联 MR 失败：{exc}",
                 )
-            exp_matched = any(
-                isinstance(mr, Mapping)
-                and str(mr.get("state") or "").strip().lower() == "merged"
-                and str(mr.get("target_branch") or "") == baseline_branch
-                and isinstance(mr.get("source_project_id"), int)
-                and not isinstance(mr.get("source_project_id"), bool)
-                and mr.get("source_project_id") > 0
-                and isinstance(mr.get("target_project_id"), int)
-                and not isinstance(mr.get("target_project_id"), bool)
-                and mr.get("target_project_id") > 0
-                and mr.get("source_project_id") == mr.get("target_project_id")
-                for mr in exp_mrs
-            )
+            exp_matched = any(_is_same_gitlab_repo_merged_mr(mr, baseline_branch) for mr in exp_mrs)
+            if not exp_matched:
+                exp_matched, fb_trunc, fb_err = _fallback_mr_matches(exp_sha)
+                if fb_err is not None:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        commits_checked=len(compare_shas),
+                        unlinked_commits=unlinked,
+                        missing_expected_commits=missing_expected,
+                        pr_commits_verified=verified,
+                        sync_merges=sync_merges,
+                        default_branch=resolved_default_branch,
+                        error=f"GitLab 兜底反查已合 MR 失败（落点 {exp_sha[:8]}）：{fb_err}",
+                    )
+                if fb_trunc:
+                    truncated = True
             if not exp_matched:
                 missing_expected.append(exp_sha)
 
@@ -4331,10 +5048,9 @@ def inspect_gitlab_mainline_landing(
                     covers_baseline = b_anc and b_ok
 
             if compare_valid:
-                if is_squash:
-                    if _is_full_sha40(sq_sha):
-                        landed_sha = sq_sha
-                elif _is_full_sha40(mg_sha):
+                if is_squash and _is_full_sha40(sq_sha):
+                    landed_sha = sq_sha
+                elif (not is_squash or not sq_sha) and _is_full_sha40(mg_sha):
                     landed_sha = mg_sha
                 elif not sq_sha and not mg_sha:
                     # Fast-forward MR: both merge_commit_sha and squash_commit_sha are empty.
