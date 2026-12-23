@@ -2638,6 +2638,81 @@ def _is_same_github_repo_pr(pr: Mapping[str, Any], repo: str, baseline_branch: s
     return bool(head_full) and head_full.lower() == repo.lower()
 
 
+def _github_known_pr_number(value: Any, repo: str) -> str | None:
+    """Normalize a ledger PR identifier to a positive GitHub PR number for ``repo``."""
+    text = str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+    if not text:
+        return None
+    if "#" in text:
+        prefix, number = text.rsplit("#", 1)
+        if prefix.strip().lower() != repo.lower():
+            return None
+        text = number.strip()
+    if not text.isascii() or not text.isdigit() or int(text) <= 0:
+        return None
+    return str(int(text))
+
+
+def _gitlab_known_mr_iid(value: Any, repo: str) -> str | None:
+    """Normalize a ledger MR identifier (`<repo>!<iid>`, `!<iid>`, or `<repo>#!<iid>`) to a positive GitLab MR iid."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text or "!" not in text:
+        return None
+    prefix, iid_str = text.rsplit("!", 1)
+    prefix = prefix.strip()
+    if prefix:
+        if prefix.endswith("#"):
+            prefix = prefix[:-1].strip()
+        if prefix.lower() != repo.lower():
+            return None
+    if not iid_str.isascii() or not iid_str.isdigit() or int(iid_str) <= 0:
+        return None
+    return str(int(iid_str))
+
+
+def _is_same_gitlab_repo_merged_mr(mr: Mapping[str, Any], baseline_branch: str) -> bool:
+    """Require merged same-project non-fork MR targeting ``baseline_branch``."""
+    if not isinstance(mr, Mapping):
+        return False
+    if str(mr.get("state") or "").strip().lower() != "merged":
+        return False
+    if str(mr.get("target_branch") or "") != baseline_branch:
+        return False
+    if mr.get("is_fork") is True or mr.get("same_repo") is False:
+        return False
+    src_pid = mr.get("source_project_id")
+    tgt_pid = mr.get("target_project_id")
+    if (
+        isinstance(src_pid, bool)
+        or not isinstance(src_pid, int)
+        or src_pid <= 0
+        or isinstance(tgt_pid, bool)
+        or not isinstance(tgt_pid, int)
+        or tgt_pid <= 0
+        or src_pid != tgt_pid
+    ):
+        return False
+    proj_id = mr.get("project_id")
+    if proj_id is not None and (isinstance(proj_id, bool) or not isinstance(proj_id, int) or proj_id != tgt_pid):
+        return False
+    return True
+
+
+def _gitlab_mr_matches_commit_sha(mr: Mapping[str, Any], baseline_branch: str, sha: str) -> bool:
+    """Strict fallback matcher: same-project merged MR targeting ``baseline_branch`` with exact 40-hex commit SHA."""
+    clean_sha = _clean_sha(sha)
+    if not _is_full_sha40(clean_sha) or not _is_same_gitlab_repo_merged_mr(mr, baseline_branch):
+        return False
+    target_low = clean_sha.lower()
+    for field in ("merge_commit_sha", "squash_commit_sha"):
+        cand = _clean_sha(mr.get(field))
+        if _is_full_sha40(cand) and cand.lower() == target_low:
+            return True
+    return False
+
+
 def _is_pagination_truncation_error(exc: ForgeError) -> bool:
     text = str(exc).lower()
     return "max_pages" in text or "exceeded" in text or "truncat" in text
@@ -2651,6 +2726,7 @@ def inspect_github_baseline_integrity(
     anchor_sha: str | None = None,
     expected_commits: Sequence[str] = (),
     expected_landed_commits: Sequence[str] = (),
+    known_merged_prs: Sequence[str] = (),
     max_pages: int = DEFAULT_MAX_PAGES,
     require_anchor: bool = True,
     target_ref: str | None = None,
@@ -2695,6 +2771,49 @@ def inspect_github_baseline_integrity(
     sync_merges: dict[str, dict[str, str]] = {}
     resolved_default_branch = ""
     compare_cache = _ProbeCompareCache()
+    known_pr_numbers = list(dict.fromkeys(
+        number for raw in known_merged_prs
+        if (number := _github_known_pr_number(raw, repo)) is not None
+    ))
+    known_pr_cache: dict[str, tuple[str, Mapping[str, Any] | ForgeError | None]] = {}
+
+    def _load_known_prs() -> ForgeError | None:
+        pending = [number for number in known_pr_numbers if number not in known_pr_cache]
+        if not pending:
+            return next((value for kind, value in known_pr_cache.values() if kind == "error" and isinstance(value, ForgeError)), None)
+
+        def _fetch(number: str) -> tuple[str, Mapping[str, Any] | ForgeError | None]:
+            try:
+                raw = client.get_json(f"repos/{repo}/pulls/{number}")
+            except ForgeNotFoundError:
+                return "not_found", None
+            except ForgeError as exc:
+                return "error", exc
+            return "ok", raw if isinstance(raw, Mapping) else None
+
+        for number, (kind, value) in zip(pending, run_readonly_bounded(pending, _fetch)):
+            known_pr_cache[number] = (kind, value)
+        return next((value for kind, value in known_pr_cache.values() if kind == "error" and isinstance(value, ForgeError)), None)
+
+    def _known_pr_matches(sha: str) -> tuple[bool, ForgeError | None]:
+        if not known_pr_numbers:
+            return False, None
+        clean_sha = _clean_sha(sha)
+        if not _is_full_sha40(clean_sha):
+            return False, None
+        if (error := _load_known_prs()) is not None:
+            return False, error
+        for kind, value in known_pr_cache.values():
+            if kind != "ok" or not isinstance(value, Mapping):
+                continue
+            merge_sha = _clean_sha(value.get("merge_commit_sha"))
+            if (
+                _is_full_sha40(merge_sha)
+                and _is_same_github_repo_pr(value, repo, baseline_branch)
+                and merge_sha.lower() == clean_sha.lower()
+            ):
+                return True, None
+        return False, None
 
     if clean_anchor:
         compare_ep = f"repos/{repo}/compare/{_encode_ref(clean_anchor)}...{_encode_ref(effective_ref)}"
@@ -2785,7 +2904,25 @@ def inspect_github_baseline_integrity(
                     pr_commits_verified=verified,
                     error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{payload}",
                 )
-            matched = any(_is_same_github_repo_pr(pr, repo, baseline_branch) for pr in payload if isinstance(pr, Mapping))
+            matched = any(
+                _is_same_github_repo_pr(pr, repo, baseline_branch)
+                for pr in payload
+                if isinstance(pr, Mapping)
+            )
+            if not matched:
+                matched, fallback_error = _known_pr_matches(sha)
+                if fallback_error is not None:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        commits_checked=len(compare_shas),
+                        unlinked_commits=unlinked,
+                        pr_commits_verified=verified,
+                        error=f"GitHub 直查已知 PR 失败（提交 {sha[:8]}）：{fallback_error}",
+                    )
             if matched:
                 verified.append(sha)
             else:
@@ -2888,7 +3025,29 @@ def inspect_github_baseline_integrity(
                     default_branch=resolved_default_branch,
                     error=f"GitHub 核验区间外基线落点 {exp_sha[:8]} 关联 PR 失败：{exc}",
                 )
-            if not any(isinstance(pr, Mapping) and _is_same_github_repo_pr(pr, repo, baseline_branch) for pr in exp_pulls):
+            landed_matched = any(
+                isinstance(pr, Mapping)
+                and _is_same_github_repo_pr(pr, repo, baseline_branch)
+                for pr in exp_pulls
+            )
+            if not landed_matched:
+                landed_matched, fallback_error = _known_pr_matches(exp_sha)
+                if fallback_error is not None:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        commits_checked=len(compare_shas),
+                        unlinked_commits=unlinked,
+                        missing_expected_commits=missing_expected,
+                        pr_commits_verified=verified,
+                        sync_merges=sync_merges,
+                        default_branch=resolved_default_branch,
+                        error=f"GitHub 直查已知 PR 失败（落点 {exp_sha[:8]}）：{fallback_error}",
+                    )
+            if not landed_matched:
                 missing_expected.append(exp_sha)
 
     exp_candidates: list[str] = []
@@ -2959,6 +3118,7 @@ def inspect_gitlab_baseline_integrity(
     anchor_sha: str | None = None,
     expected_commits: Sequence[str] = (),
     expected_landed_commits: Sequence[str] = (),
+    known_merged_prs: Sequence[str] = (),
     max_pages: int = DEFAULT_MAX_PAGES,
     require_anchor: bool = True,
     target_ref: str | None = None,
@@ -3004,6 +3164,64 @@ def inspect_gitlab_baseline_integrity(
     sync_merges: dict[str, dict[str, str]] = {}
     resolved_default_branch = ""
     compare_cache = _ProbeCompareCache()
+    known_mr_iids = list(dict.fromkeys(
+        iid for raw in known_merged_prs
+        if (iid := _gitlab_known_mr_iid(raw, repo)) is not None
+    ))
+    known_mr_cache: dict[str, tuple[str, Mapping[str, Any] | ForgeError | None]] = {}
+    merged_mrs_cache: list[tuple[str, Any]] = []
+
+    def _load_known_mrs() -> ForgeError | None:
+        pending = [iid for iid in known_mr_iids if iid not in known_mr_cache]
+        if not pending:
+            return next((value for kind, value in known_mr_cache.values() if kind == "error" and isinstance(value, ForgeError)), None)
+
+        def _fetch(iid: str) -> tuple[str, Mapping[str, Any] | ForgeError | None]:
+            try:
+                raw = client.get_json(f"projects/{enc}/merge_requests/{iid}")
+            except ForgeNotFoundError:
+                return "not_found", None
+            except ForgeError as exc:
+                return "error", exc
+            return "ok", raw if isinstance(raw, Mapping) else None
+
+        for iid, (kind, value) in zip(pending, run_readonly_bounded(pending, _fetch)):
+            known_mr_cache[iid] = (kind, value)
+        return next((value for kind, value in known_mr_cache.values() if kind == "error" and isinstance(value, ForgeError)), None)
+
+    def _load_merged_mrs() -> tuple[str, Any]:
+        if merged_mrs_cache:
+            return merged_mrs_cache[0]
+        ep = f"projects/{enc}/merge_requests?state=merged&target_branch={_encode_ref(baseline_branch)}&per_page=100"
+        try:
+            raw_list = client.paginate_list(ep, max_pages=max_pages)
+            outcome: tuple[str, Any] = ("ok", [item for item in raw_list if isinstance(item, Mapping)])
+        except ForgeNotFoundError:
+            outcome = ("ok", [])
+        except ForgeError as exc:
+            outcome = ("truncated", exc) if _is_pagination_truncation_error(exc) else ("error", exc)
+        merged_mrs_cache.append(outcome)
+        return outcome
+
+    def _fallback_mr_matches(sha: str) -> tuple[bool, bool, ForgeError | None]:
+        clean_sha = _clean_sha(sha)
+        if not _is_full_sha40(clean_sha):
+            return False, False, None
+        if known_mr_iids:
+            if (err := _load_known_mrs()) is not None:
+                return False, False, err
+            for kind, value in known_mr_cache.values():
+                if kind == "ok" and isinstance(value, Mapping) and _gitlab_mr_matches_commit_sha(value, baseline_branch, clean_sha):
+                    return True, False, None
+        list_kind, list_val = _load_merged_mrs()
+        if list_kind == "error":
+            return False, False, list_val
+        if list_kind == "truncated":
+            return False, True, None
+        for mr in list_val:
+            if _gitlab_mr_matches_commit_sha(mr, baseline_branch, clean_sha):
+                return True, False, None
+        return False, False, None
 
     if clean_anchor:
         compare_ep = f"projects/{enc}/repository/compare?from={_encode_ref(clean_anchor)}&to={_encode_ref(effective_ref)}"
@@ -3132,12 +3350,32 @@ def inspect_gitlab_baseline_integrity(
                     continue
                 if str(mr.get("target_branch") or "") != baseline_branch:
                     continue
+                if mr.get("is_fork") is True or mr.get("same_repo") is False:
+                    continue
                 src_pid = mr.get("source_project_id")
                 tgt_pid = mr.get("target_project_id")
                 if src_pid is not None and tgt_pid is not None and src_pid != tgt_pid:
                     continue
                 matched = True
                 break
+            if not matched:
+                matched, fb_trunc, fb_err = _fallback_mr_matches(sha)
+                if fb_err is not None:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        commits_checked=len(compare_shas),
+                        unlinked_commits=unlinked,
+                        pr_commits_verified=verified,
+                        error=f"GitLab 兜底反查已合 MR 失败（提交 {sha[:8]}）：{fb_err}",
+                    )
+                if fb_trunc:
+                    truncated = True
+                    unlinked.append({"sha": sha, "reason": f"GitLab 已合 MR 列表兜底反查分页截断（提交 {sha[:12]}）"})
+                    continue
             if matched:
                 verified.append(sha)
             else:
@@ -3241,19 +3479,26 @@ def inspect_gitlab_baseline_integrity(
                     default_branch=resolved_default_branch,
                     error=f"GitLab 核验区间外基线落点 {exp_sha[:8]} 关联 MR 失败：{exc}",
                 )
-            exp_matched = any(
-                isinstance(mr, Mapping)
-                and str(mr.get("state") or "").strip().lower() == "merged"
-                and str(mr.get("target_branch") or "") == baseline_branch
-                and isinstance(mr.get("source_project_id"), int)
-                and not isinstance(mr.get("source_project_id"), bool)
-                and mr.get("source_project_id") > 0
-                and isinstance(mr.get("target_project_id"), int)
-                and not isinstance(mr.get("target_project_id"), bool)
-                and mr.get("target_project_id") > 0
-                and mr.get("source_project_id") == mr.get("target_project_id")
-                for mr in exp_mrs
-            )
+            exp_matched = any(_is_same_gitlab_repo_merged_mr(mr, baseline_branch) for mr in exp_mrs)
+            if not exp_matched:
+                exp_matched, fb_trunc, fb_err = _fallback_mr_matches(exp_sha)
+                if fb_err is not None:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        commits_checked=len(compare_shas),
+                        unlinked_commits=unlinked,
+                        missing_expected_commits=missing_expected,
+                        pr_commits_verified=verified,
+                        sync_merges=sync_merges,
+                        default_branch=resolved_default_branch,
+                        error=f"GitLab 兜底反查已合 MR 失败（落点 {exp_sha[:8]}）：{fb_err}",
+                    )
+                if fb_trunc:
+                    truncated = True
             if not exp_matched:
                 missing_expected.append(exp_sha)
 
@@ -4232,10 +4477,9 @@ def inspect_gitlab_mainline_landing(
                     covers_baseline = b_anc and b_ok
 
             if compare_valid:
-                if is_squash:
-                    if _is_full_sha40(sq_sha):
-                        landed_sha = sq_sha
-                elif _is_full_sha40(mg_sha):
+                if is_squash and _is_full_sha40(sq_sha):
+                    landed_sha = sq_sha
+                elif (not is_squash or not sq_sha) and _is_full_sha40(mg_sha):
                     landed_sha = mg_sha
                 elif not sq_sha and not mg_sha:
                     # Fast-forward MR: both merge_commit_sha and squash_commit_sha are empty.

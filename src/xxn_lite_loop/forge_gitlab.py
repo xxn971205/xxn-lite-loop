@@ -51,10 +51,43 @@ _PENDING_STATUSES: frozenset[str] = frozenset(
 _FAILED_STATUSES: frozenset[str] = frozenset({"failed", "canceled"})
 _VALID_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 _GL_STATE_MAP: dict[str, str] = {"open": "opened", "closed": "closed", "merged": "merged", "all": "all"}
+_GITLAB_VERSION_RE = re.compile(r"^(\d+)\.(\d+)(?:$|[.\-+\s])", re.ASCII)
+_FULL_SHA_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_full_sha40(value: Any) -> bool:
+    return isinstance(value, str) and _FULL_SHA_40_RE.fullmatch(value.strip()) is not None
+
+
+def _parse_gitlab_version(raw: Any) -> tuple[int, int] | None:
+    if not isinstance(raw, str):
+        return None
+    match = _GITLAB_VERSION_RE.match(raw.strip())
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _merge_loop_labels_csv(
+    current_labels: Sequence[str], *, to_add: Sequence[str], to_remove: Sequence[str]
+) -> str:
+    return ",".join(sorted((set(current_labels) - set(to_remove)) | set(to_add)))
+
+
+def _resolve_gitlab_merged_landed_sha(
+    *, is_squash: bool, squash_commit_sha: str, merge_commit_sha: str, head_sha: str
+) -> str:
+    if is_squash:
+        if _is_full_sha40(squash_commit_sha):
+            return squash_commit_sha
+        if not squash_commit_sha and _is_full_sha40(merge_commit_sha):
+            return merge_commit_sha
+        return ""
+    return merge_commit_sha or (head_sha if not squash_commit_sha else "")
 
 
 def _require_mapping(value: Any, ctx: str) -> Mapping[str, Any]:
@@ -173,7 +206,7 @@ def _normalize_gitlab_issue(
 
 
 def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
-    """Normalize a GitLab MR payload (14.0.12 and 16/17 compatible) into canonical Loop PR snapshot."""
+    """Normalize a GitLab MR payload (12.6+, 14.x, and 16/17 compatible) into canonical Loop PR snapshot."""
     iid = raw_mr.get("iid")
     if not _is_strict_int(iid):
         raise ForgeNetworkError(f"GitLab MR missing integer iid: {iid!r}", sent=True)
@@ -395,6 +428,9 @@ class GitLabForge:
         self._refresh_gen: int = 0
         self._auth_user: str | None = None
         self._user_id_cache: dict[str, int] = {}
+        self._server_version_known: bool = False
+        self._server_version: tuple[int, int] | None = None
+        self._supports_delta_labels: bool | None = None
 
         effective_token = (
             pinned_token if pinned_token is not None else (
@@ -418,6 +454,58 @@ class GitLabForge:
     def _is_token_pinned(self) -> bool:
         with self._auth_lock:
             return bool(self._client.pinned_token)
+
+    def _get_server_version(
+        self,
+        *,
+        before_retry: Callable[[], Any] | None = None,
+        token_provider: Callable[[], str | None] | None = None,
+    ) -> tuple[int, int] | None:
+        with self._auth_lock:
+            if self._server_version_known:
+                return self._server_version
+        token_args: dict[str, Any] = {"pinned_token_override": token_provider} if token_provider is not None else {}
+        parsed: tuple[int, int] | None = None
+        try:
+            resp = self._client.request(
+                "GET", "version", before_retry=before_retry, expected_json_type=Mapping, **token_args,
+            )
+        except ForgeAuthError:
+            raise
+        except ForgeError:
+            resp = None
+        if (
+            resp is not None
+            and not resp.timed_out
+            and not resp.cli_not_found
+            and resp.returncode == 0
+            and resp.status == 200
+            and isinstance(resp.body_json, Mapping)
+        ):
+            parsed = _parse_gitlab_version(resp.body_json.get("version"))
+        with self._auth_lock:
+            if not self._server_version_known:
+                self._server_version = parsed
+                self._server_version_known = True
+            return self._server_version
+
+    @staticmethod
+    def _build_merge_request_body(
+        expected_head: str,
+        resolved_merge_method: str | None,
+        server_version: tuple[int, int] | None,
+    ) -> dict[str, Any]:
+        merge_body: dict[str, Any] = {
+            "sha": expected_head,
+            "merge_when_pipeline_succeeds": False,
+        }
+        if server_version is None or server_version >= (16, 0):
+            merge_body["auto_merge"] = False
+        if resolved_merge_method == "squash":
+            merge_body["squash"] = True
+        elif resolved_merge_method == "merge":
+            merge_body["squash"] = False
+        return merge_body
 
     def refresh(self) -> None:
         scope = current_etag_cache_scope()
@@ -651,22 +739,57 @@ class GitLabForge:
             payload["assignee_ids"] = [self._resolve_user_id(u, repo=repo) for u in assignee_list]
             if assignee_list:
                 did_intermediate_get = True
+        full_labels_csv: str | None = None
+        used_delta_labels = False
+        server_version: tuple[int, int] | None = None
         if labels is not None:
             current_raw = _require_mapping(self._client.get_json(f"projects/{enc}/issues/{iid}"), f"update_issue({issue_ref})")
             did_intermediate_get = True
-            to_add, to_remove = compute_loop_label_delta(_extract_labels(current_raw.get("labels")), list(labels))
-            if to_add:
-                payload["add_labels"] = ",".join(to_add)
-            if to_remove:
-                payload["remove_labels"] = ",".join(to_remove)
+            current_labels = _extract_labels(current_raw.get("labels"))
+            to_add, to_remove = compute_loop_label_delta(current_labels, list(labels))
+            if to_add or to_remove:
+                full_labels_csv = _merge_loop_labels_csv(current_labels, to_add=to_add, to_remove=to_remove)
+                with self._auth_lock:
+                    supports_delta = self._supports_delta_labels
+                if supports_delta is False:
+                    payload["labels"] = full_labels_csv
+                else:
+                    server_version = self._get_server_version()
+                    if server_version is not None and server_version < (12, 8):
+                        payload["labels"] = full_labels_csv
+                    else:
+                        used_delta_labels = True
+                        if to_add:
+                            payload["add_labels"] = ",".join(to_add)
+                        if to_remove:
+                            payload["remove_labels"] = ",".join(to_remove)
 
         if payload:
             if did_intermediate_get:
                 _, write_tok = self._ensure_write_owner_with_token()
-            updated = self._client.write_json(
-                "PUT", f"projects/{enc}/issues/{iid}", json_body=payload, required_keys=("iid",),
-                pinned_token_override=write_tok,
-            )
+            try:
+                updated = self._client.write_json(
+                    "PUT", f"projects/{enc}/issues/{iid}", json_body=payload, required_keys=("iid",),
+                    pinned_token_override=write_tok,
+                )
+            except ForgeError as exc:
+                is_pure_label_update = set(payload.keys()).issubset({"add_labels", "remove_labels"})
+                if (
+                    exc.code == "http_400"
+                    and used_delta_labels
+                    and server_version is None
+                    and is_pure_label_update
+                    and full_labels_csv is not None
+                ):
+                    _, write_tok = self._ensure_write_owner_with_token()
+                    updated = self._client.write_json(
+                        "PUT", f"projects/{enc}/issues/{iid}", json_body={"labels": full_labels_csv},
+                        required_keys=("iid",), pinned_token_override=write_tok,
+                    )
+                    with self._auth_lock:
+                        self._supports_delta_labels = False
+                else:
+                    raise
             assert updated is not None
             return _normalize_gitlab_issue(repo, updated, comments=[])
         if current_raw is None:
@@ -1110,6 +1233,7 @@ class GitLabForge:
     def inspect_baseline_integrity(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (), expected_landed_commits: Sequence[str] = (),
+        known_merged_prs: Sequence[str] = (),
         require_anchor: bool = True, target_ref: str | None = None,
         base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
@@ -1117,6 +1241,7 @@ class GitLabForge:
         return inspect_gitlab_baseline_integrity(
             self._client, repo, baseline_branch, anchor_sha=anchor_sha,
             expected_commits=expected_commits, expected_landed_commits=expected_landed_commits,
+            known_merged_prs=known_merged_prs,
             max_pages=self._max_pages, require_anchor=require_anchor, target_ref=target_ref,
             base_branch=base_branch, release_branch=release_branch,
         )
@@ -1195,10 +1320,15 @@ class GitLabForge:
         def _res(status: MergeStatus, detail: str = "", *, merged: bool = False, head: str = expected_head, base: str = expected_base_branch) -> MergeResult:
             return make_merge_result(status, pr_id=pr_id, repo=repo, head=head, base_branch=base, detail=detail, merged=merged)
 
-        # Stage-1: B7 identity, B1 critical-comment server-Date boundary wait, then final pre-merge GET.
+        # Stage-1: B7 identity, version probe, B1 critical-comment server-Date boundary wait, then final pre-merge GET.
         owner, verified_token = run_stage1_read(self._ensure_write_owner_with_token)
         active_token: list[str | None] = [verified_token]
         recheck_merge_owner = _make_merge_owner_recheck(self, owner, active_token)
+        server_version = run_stage1_read(
+            lambda: self._get_server_version(
+                before_retry=recheck_merge_owner, token_provider=lambda: active_token[0]
+            )
+        )
         max_critical_sec, exists = prepare_merge_server_date_window(
             issue_ref=issue_ref,
             unit_attempt_key=unit_attempt_key,
@@ -1250,15 +1380,7 @@ class GitLabForge:
         enc = _encode_project(repo)
         put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))
         secrets = self._client._secrets(put_token)
-        merge_body: dict[str, Any] = {
-            "sha": expected_head,
-            "auto_merge": False,
-            "merge_when_pipeline_succeeds": False,
-        }
-        if resolved_merge_method == "squash":
-            merge_body["squash"] = True
-        elif resolved_merge_method == "merge":
-            merge_body["squash"] = False
+        merge_body = self._build_merge_request_body(expected_head, resolved_merge_method, server_version)
         resp = self._client.request(
             "PUT", f"projects/{enc}/merge_requests/{iid}/merge",
             json_body=merge_body,
@@ -1284,9 +1406,13 @@ class GitLabForge:
             r_base = str(body.get("target_branch") or actual_base)
             if r_state == "merged":
                 is_sq = bool(body.get("squash") is True) or resolved_merge_method == "squash"
-                sq_sha = str(body.get("squash_commit_sha") or "").strip()
-                mg_sha = str(body.get("merge_commit_sha") or "").strip()
-                landed = sq_sha if is_sq else (mg_sha or (r_head if not sq_sha else ""))
+                raw_sq = body.get("squash_commit_sha")
+                raw_mg = body.get("merge_commit_sha")
+                sq_sha = str(raw_sq).strip() if raw_sq is not None else ""
+                mg_sha = str(raw_mg).strip() if raw_mg is not None else ""
+                landed = _resolve_gitlab_merged_landed_sha(
+                    is_squash=is_sq, squash_commit_sha=sq_sha, merge_commit_sha=mg_sha, head_sha=r_head
+                )
                 tip = mg_sha or sq_sha or landed
                 return make_merge_result(
                     "merged",
@@ -1380,6 +1506,11 @@ class GitLabForge:
         owner, verified_token = run_stage1_read(self._ensure_write_owner_with_token)
         active_token: list[str | None] = [verified_token]
         recheck_merge_owner = _make_merge_owner_recheck(self, owner, active_token)
+        server_version = run_stage1_read(
+            lambda: self._get_server_version(
+                before_retry=recheck_merge_owner, token_provider=lambda: active_token[0]
+            )
+        )
         enc_proj = _encode_project(repo)
         proj_meta = run_stage1_read(lambda: self._client.get_json(f"projects/{enc_proj}"))
         platform_default = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
@@ -1464,15 +1595,7 @@ class GitLabForge:
         enc = _encode_project(repo)
         put_token = run_stage1_read(lambda: self._acquire_verified_merge_put_token(active_token))
         secrets = self._client._secrets(put_token)
-        merge_body: dict[str, Any] = {
-            "sha": expected_head,
-            "auto_merge": False,
-            "merge_when_pipeline_succeeds": False,
-        }
-        if resolved_merge_method == "squash":
-            merge_body["squash"] = True
-        elif resolved_merge_method == "merge":
-            merge_body["squash"] = False
+        merge_body = self._build_merge_request_body(expected_head, resolved_merge_method, server_version)
         resp = self._client.request(
             "PUT", f"projects/{enc}/merge_requests/{iid}/merge",
             json_body=merge_body,
@@ -1498,9 +1621,13 @@ class GitLabForge:
             r_base = str(body.get("target_branch") or actual_base)
             if r_state == "merged":
                 is_sq = bool(body.get("squash") is True) or resolved_merge_method == "squash"
-                sq_sha = str(body.get("squash_commit_sha") or "").strip()
-                mg_sha = str(body.get("merge_commit_sha") or "").strip()
-                landed = sq_sha if is_sq else (mg_sha or (r_head if not sq_sha else ""))
+                raw_sq = body.get("squash_commit_sha")
+                raw_mg = body.get("merge_commit_sha")
+                sq_sha = str(raw_sq).strip() if raw_sq is not None else ""
+                mg_sha = str(raw_mg).strip() if raw_mg is not None else ""
+                landed = _resolve_gitlab_merged_landed_sha(
+                    is_squash=is_sq, squash_commit_sha=sq_sha, merge_commit_sha=mg_sha, head_sha=r_head
+                )
                 merged_at = str(body.get("merged_at") or "").strip()
                 if not merged_at:
                     srv_sec = parse_server_date_second(resp.headers)

@@ -547,20 +547,23 @@ class MultiRepoForge:
         anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (),
         expected_landed_commits: Sequence[str] = (),
+        known_merged_prs: Sequence[str] = (),
         require_anchor: bool = True,
         target_ref: str | None = None,
         base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
-        return self.adapter_for_repo(repo).inspect_baseline_integrity(
-            repo,
-            baseline_branch,
-            anchor_sha=anchor_sha,
-            expected_commits=expected_commits,
-            expected_landed_commits=expected_landed_commits,
-            require_anchor=require_anchor,
-            target_ref=target_ref,
-            base_branch=base_branch, release_branch=release_branch,
-        )
+        kwargs: dict[str, Any] = {
+            "anchor_sha": anchor_sha,
+            "expected_commits": expected_commits,
+            "expected_landed_commits": expected_landed_commits,
+            "require_anchor": require_anchor,
+            "target_ref": target_ref,
+            "base_branch": base_branch,
+            "release_branch": release_branch,
+        }
+        if known_merged_prs:
+            kwargs["known_merged_prs"] = known_merged_prs
+        return self.adapter_for_repo(repo).inspect_baseline_integrity(repo, baseline_branch, **kwargs)
 
     def inspect_mainline_landing(
         self,

@@ -1925,6 +1925,7 @@ class GitHubForge:
     def inspect_baseline_integrity(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (), expected_landed_commits: Sequence[str] = (),
+        known_merged_prs: Sequence[str] = (),
         require_anchor: bool = True, target_ref: str | None = None,
         base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
@@ -1932,6 +1933,7 @@ class GitHubForge:
         return inspect_github_baseline_integrity(
             self._client, repo, baseline_branch, anchor_sha=anchor_sha,
             expected_commits=expected_commits, expected_landed_commits=expected_landed_commits,
+            known_merged_prs=known_merged_prs,
             max_pages=self._max_pages, require_anchor=require_anchor, target_ref=target_ref,
             base_branch=base_branch, release_branch=release_branch,
         )

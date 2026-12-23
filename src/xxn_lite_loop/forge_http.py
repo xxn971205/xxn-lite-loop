@@ -841,6 +841,7 @@ class CliHttpClient:
         method_upper: str,
         endpoint: str,
         *,
+        readonly_request: bool = False,
         json_body: Any | None = None,
         headers: Mapping[str, str] | None = None,
         timeout: float | None = None,
@@ -859,7 +860,10 @@ class CliHttpClient:
             cmd.extend(["--input", "-"])
         cmd.append(endpoint)
         eff_timeout = self.timeout if timeout is None else float(timeout)
-        can_retry = method_upper == "GET" and json_body is None
+        can_retry = (
+            (method_upper == "GET" and json_body is None)
+            or (readonly_request and method_upper == "POST" and endpoint == "graphql")
+        )
         max_attempts = (len(READONLY_GET_RETRY_DELAYS) + 1) if can_retry else 1
         resp = self._execute_once(
             cmd, exe=exe, input_bytes=input_bytes, eff_timeout=eff_timeout,
@@ -963,7 +967,7 @@ class CliHttpClient:
         ):
             def send() -> HttpApiResponse:
                 return self._run_raw_request(
-                    method, endpoint, json_body=json_body, headers=dict(headers or {}), timeout=timeout,
+                    method, endpoint, readonly_request=readonly_request, json_body=json_body, headers=dict(headers or {}), timeout=timeout,
                     before_retry=before_retry, pinned_token_override=pinned_token_override,
                 )
 
