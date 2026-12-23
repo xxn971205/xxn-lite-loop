@@ -50,15 +50,35 @@ def render_config_template(scope: str = "personal") -> str:
             "host": "github.com",
             "owner": "<你的 GitHub 或 GitLab 账号>",
             "repos": ["<owner>/<repo>"],
+            "groups": {
+                "<group>": ["<owner>/<repo>"],
+            },
             "repos_config": {
                 "<owner>/<repo>": {
                     "forge": "github",
                     "host": "github.com",
                     "owner": "<该仓库所在平台的登录账号>",
+                    "local_path": "<本地仓库路径>",
                     "required_ci": [],
                     "allow_no_ci": False,
                     "allow_mainline_merge": False,
                     "merge_method": "squash",
+                    "default_track": "main",
+                    "tracks": {
+                        "main": {
+                            "base": "main",
+                            "test": "test",
+                            "release": "main",
+                        },
+                        "release": {
+                            "base": ["release/*"],
+                            "default_base": "release/v1",
+                            "test": ["test/*"],
+                            "default_test": "test/v1",
+                            "release": ["release/*"],
+                            "default_release": "release/v1",
+                        },
+                    },
                 }
             },
         }
@@ -139,7 +159,10 @@ def render_config_template(scope: str = "personal") -> str:
         lines.append("")
 
     if "patrol" in expected_keys:
-        lines.append("# 巡检周期、阈值、提醒间隔与 CI 首次上报宽限期（interval_minutes: 5..120，默认 15；ci_pending_grace_seconds: 0..3600，默认 300）")
+        lines.append("# 巡检周期、阈值、提醒间隔与 CI 首次上报宽限期（取值范围均由 config_schema.py 校验）：")
+        lines.append("# - interval_minutes: 5..120（默认 15）；grace_seconds: >= 0（默认 120）；ci_pending_grace_seconds: 0..3600（默认 300）")
+        lines.append("# - context_pct: 1..100（默认 70）；unit_context_pct: 1..100 或 null（默认 null）")
+        lines.append("# - max_turns / stale_minutes / bell_reminder_minutes / user_wait_reminder_hours: 均为 >= 1 正整数")
         lines.append("patrol:")
         patrol_map = patrol.to_dict()
         for field_name in sorted(PATROL_FIELDS):
@@ -147,7 +170,9 @@ def render_config_template(scope: str = "personal") -> str:
         lines.append("")
 
     if "follow" in expected_keys:
-        lines.append("# 群跟进轮询与工作时段")
+        lines.append("# 群跟进轮询与工作时段（取值范围均由 config_schema.py 校验）：")
+        lines.append("# - poll_interval_minutes: >= 1 正整数（默认 15）；workdays_only: true / false（默认 true）")
+        lines.append("# - work_hours: 严格 HH:MM-HH:MM（00:00..23:59 且开始早于结束）；readonly_probe_hints: 元素为非空字符串的列表（默认 []）")
         lines.append("follow:")
         follow_map = follow.to_dict()
         for field_name in sorted(FOLLOW_FIELDS):

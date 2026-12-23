@@ -34,8 +34,10 @@ from xxn_lite_loop.config_schema import (
     EffectivePreferences,
     parse_preferences_yaml,
     validate_preferences_mapping,
+    validate_repos_config_flags,
 )
 from xxn_lite_loop.config_template import render_config_template
+from xxn_lite_loop.track_rules import _FIELDS as TRACK_FIELDS, parse_repo_tracks
 from xxn_lite_loop.design_validate import check_no_host_call_table
 from xxn_lite_loop.file_locks import file_lock
 from xxn_lite_loop.forge_factory import build_cli_runtime
@@ -89,6 +91,11 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 self.assertEqual(set(validated["patrol"].keys()), PATROL_FIELDS)
                 self.assertEqual(validated["patrol"], eff["patrol"])
                 self.assertEqual(validated["patrol"]["ci_pending_grace_seconds"], 300)
+                self.assertIn("5..120", yaml_text)
+                self.assertIn("0..3600", yaml_text)
+                self.assertIn("1..100", yaml_text)
+                self.assertIn("HH:MM-HH:MM", yaml_text)
+                self.assertIn("poll_interval_minutes", yaml_text)
                 self.assertEqual(set(validated["follow"].keys()), FOLLOW_FIELDS)
                 follow_norm = dict(validated["follow"])
                 follow_norm["readonly_probe_hints"] = list(follow_norm["readonly_probe_hints"])
@@ -115,10 +122,40 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
     def test_json_template_and_cli_config_template(self) -> None:
         raw_json = render_config_template("json")
         self.assertEqual(check_no_host_call_table(raw_json), [])
+        self.assertEqual(check_no_host_or_model_binding(raw_json, label="template:json"), [])
         parsed = json.loads(raw_json)
+        validate_repos_config_flags(parsed)
         self.assertEqual(parsed["forge"], "github")
+        self.assertEqual(parsed["groups"], {"<group>": ["<owner>/<repo>"]})
         self.assertIn("repos_config", parsed)
-        self.assertIs(parsed["repos_config"]["<owner>/<repo>"]["allow_mainline_merge"], False)
+        entry = parsed["repos_config"]["<owner>/<repo>"]
+        self.assertEqual(
+            set(entry.keys()),
+            {
+                "forge",
+                "host",
+                "owner",
+                "local_path",
+                "required_ci",
+                "allow_no_ci",
+                "allow_mainline_merge",
+                "merge_method",
+                "default_track",
+                "tracks",
+            },
+        )
+        self.assertIs(entry["allow_mainline_merge"], False)
+        self.assertEqual(entry["default_track"], "main")
+        repo_tracks = parse_repo_tracks(entry, repo="<owner>/<repo>")
+        self.assertEqual(repo_tracks.default_track, "main")
+        self.assertIn("main", repo_tracks.tracks)
+        self.assertIn("release", repo_tracks.tracks)
+        all_track_keys = {k for spec in entry["tracks"].values() for k in spec}
+        self.assertEqual(all_track_keys, TRACK_FIELDS)
+        self.assertTrue(
+            any("*" in rule for rule in (*repo_tracks.tracks["release"].base, *repo_tracks.tracks["release"].test)),
+            entry["tracks"],
+        )
 
         with tempfile.TemporaryDirectory() as tmp:
             env = {
@@ -134,6 +171,21 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 self.assertTrue(payload["ok"])
                 self.assertEqual(payload["scope"], scope)
                 self.assertEqual(payload["content"], render_config_template(scope))
+
+            cfg_help = unit_cli_runner().run(["config", "--help"], cwd=Path(tmp), env=env)
+            self.assertEqual(cfg_help.returncode, 0, cfg_help.stderr)
+            for token in ("personal", "repo", "json", "groups", "owner", "tracks", "default_track", "default_base"):
+                self.assertIn(token, cfg_help.stdout)
+
+            merge_help = unit_cli_runner().run(["merge", "--help"], cwd=Path(tmp), env=env)
+            self.assertEqual(merge_help.returncode, 0, merge_help.stderr)
+            for token in ("--pr", "--update-branch", "--to-test", "GitHub", "GitLab"):
+                self.assertIn(token, merge_help.stdout)
+
+            init_help = unit_cli_runner().run(["init", "--help"], cwd=Path(tmp), env=env)
+            self.assertEqual(init_help.returncode, 0, init_help.stderr)
+            for token in ("--owner", "--allow-mainline-merge", "--merge-method"):
+                self.assertIn(token, init_help.stdout)
 
 
 class TestLoopInitWizard(unittest.TestCase):

@@ -20,6 +20,7 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from xxn_lite_loop import guard, loop  # noqa: E402
 from xxn_lite_loop.retro_apply import compute_plan_sha256  # noqa: E402
+from xxn_lite_loop.retro_notes import RETRO_NOTE_DIMENSIONS  # noqa: E402
 from xxn_lite_loop.schema import render_record_comment  # noqa: E402
 from xxn_lite_loop.store import FakeForge  # noqa: E402
 
@@ -478,6 +479,16 @@ class TestRetroCliCommands(unittest.TestCase):
             rc, _, err = _run_loop_inproc(args, cwd=root, env=env)
             self.assertEqual(rc, 1, err)
             self.assertIn("配置字段 repos 必须为列表", err)
+
+    def test_retro_notes_help_lists_canonical_dimensions_and_shortcuts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env = {**os.environ, "XXN_LOOP_HOME": str(root / "loop-home")}
+            rc, out, err = _run_loop_inproc(["retro", "notes", "--help"], cwd=root, env=env)
+            self.assertEqual(rc, 0, err)
+            for dim in RETRO_NOTE_DIMENSIONS:
+                self.assertIn(dim, out)
+            self.assertIn("简称", out)
 
 
 if __name__ == "__main__":

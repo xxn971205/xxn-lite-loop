@@ -9,6 +9,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from typing import Any, Mapping
+from urllib.parse import ParseResult, urlparse
 
 from .config_layers import resolve_ci_pending_grace_seconds_for_issue
 from .config_schema import CONFIG_LOCATION_HINT, resolve_repo_bool_flag, validate_repos_config_flags
@@ -37,7 +38,7 @@ from .forge import (
     find_pr_auto_close_match,
     pr_identity,
 )
-from .forge_http import PlatformKind
+from .forge_http import PlatformKind, _normalize_github_cli_host, redact_secrets, validate_repo_slug
 from .forge_merge import (
     classify_mainline_pr_merge_state,
     format_merge_method_config_guidance,
@@ -45,6 +46,7 @@ from .forge_merge import (
     lookup_repo_config,
     resolve_merge_method_policy,
 )
+from .forge_remote import _infer_forge_from_host
 from .pr_hydration import (
     _parse_iso_with_precision,
     resolve_expected_base_branch,
@@ -68,9 +70,441 @@ from .write_ops import (
     require_issue_not_takeover_pending,
 )
 
-__all__ = ["cmd_merge_mainline"]
+__all__ = ["cmd_merge_mainline", "normalize_mainline_pr_arg"]
 
 _FULL_SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+_BARE_PR_NUM_RE = re.compile(r"^([#!])?([1-9][0-9]*)$", re.ASCII)
+_QUALIFIED_PR_REF_RE = re.compile(r"^([^#!]+)([#!])([1-9][0-9]*)$", re.ASCII)
+_URL_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:", re.ASCII)
+_GITHUB_PR_URL_PATH_RE = re.compile(r"^/([^/]+/[^/]+)/pull/([1-9][0-9]*)/?$", re.ASCII)
+_GITLAB_MR_URL_PATH_RE = re.compile(r"^/(.+?)(?:/-)?/merge_requests/([1-9][0-9]*)/?$", re.ASCII)
+_FAKE_OFFLINE_GITHUB_HOSTS = frozenset({"github.com", "fake.git"})
+_FAKE_OFFLINE_GITLAB_HOSTS = frozenset({"gitlab.com", "fake.git"})
+_VALID_TOP_FORGES = frozenset({"auto", "fake", "github", "gitlab"})
+_VALID_REPO_FORGES = frozenset({"github", "gitlab"})
+_VALID_HTTP_SCHEMES = frozenset({"http", "https"})
+_BARE_USERINFO_RE = re.compile(r"[^/\s:@]+:[^/\s@]*@")
+_PLATFORM_TOKEN_LOOSE_RE = re.compile(
+    r"(?i)(?:gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,}|(?:glpat|gloas|glrt|gldt|glptt|glcbt)-[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]+)*)"
+)
+
+
+def _safe_pr_display(raw_pr: str) -> str:
+    redacted = _PLATFORM_TOKEN_LOOSE_RE.sub("[REDACTED]", raw_pr)
+    redacted = redact_secrets(redacted)
+    return _BARE_USERINFO_RE.sub("[REDACTED]@", redacted)
+
+
+def _safe_urlparse(raw: str, *, error_msg: str) -> ParseResult:
+    try:
+        return urlparse(raw)
+    except ValueError:
+        raise ValidationError(error_msg) from None
+
+
+def _extract_strict_host_port(
+    parsed: ParseResult,
+    *,
+    prefix: str,
+    detail_suffix: str = "",
+) -> tuple[str, int | None]:
+    if not parsed.netloc or not parsed.hostname or parsed.netloc.endswith(":"):
+        raise ValidationError(f"{prefix} 主机或端口格式非法{detail_suffix}")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValidationError(f"{prefix} 端口格式非法{detail_suffix}") from None
+    if port is not None and not (1 <= port <= 65535):
+        raise ValidationError(f"{prefix} 端口超出合法范围（须为 1..65535）{detail_suffix}")
+    return parsed.hostname, port
+
+
+def _validate_http_scheme(raw_scheme: Any, *, field_desc: str, default: str = "https") -> str:
+    if raw_scheme is None:
+        return default
+    if not isinstance(raw_scheme, str):
+        raise ValidationError(f"{field_desc} 必须为 'http' 或 'https'，收到 {raw_scheme!r}")
+    scheme = raw_scheme.strip().lower()
+    if not scheme:
+        return default
+    if scheme not in _VALID_HTTP_SCHEMES:
+        raise ValidationError(f"{field_desc} 非法：{raw_scheme!r}（仅允许 'http' 或 'https'）")
+    return scheme
+
+
+def _format_host_port(scheme: str, hostname: str, port: int | None) -> str:
+    host = hostname.lower()
+    if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
+        port = None
+    rendered = f"[{host}]" if ":" in host else host
+    return f"{rendered}:{port}" if port is not None else rendered
+
+
+def _parse_strict_host_origin(
+    raw_host: Any,
+    *,
+    default_scheme: str = "https",
+    platform: PlatformKind | None = None,
+    field_desc: str = "host",
+) -> tuple[str, str]:
+    """Strictly parse a configured host/origin into normalized `(scheme, host_port)` (fail-closed)."""
+    scheme_hint = _validate_http_scheme(default_scheme, field_desc=f"{field_desc}.scheme")
+    if not isinstance(raw_host, str):
+        raise ValidationError(f"{field_desc} 必须为非空主机字符串，收到 {raw_host!r}")
+    text = raw_host.strip()
+    if not text:
+        raise ValidationError(f"{field_desc} 不能为空")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValidationError(f"{field_desc} 包含非法空白或控制字符")
+    if "@" in text:
+        raise ValidationError(f"{field_desc} 不允许携带凭据或 '@' 字符")
+    if "\\" in text or any(ch in text for ch in ("?", "#", ";")):
+        raise ValidationError(f"{field_desc} 包含非法字符（不允许反斜杠、查询串、锚点或参数）")
+
+    if "://" in text:
+        parsed = _safe_urlparse(text, error_msg=f"{field_desc} 主机或协议格式非法")
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in _VALID_HTTP_SCHEMES or text[: len(scheme) + 3].lower() != f"{scheme}://":
+            raise ValidationError(f"{field_desc} 仅支持 http/https 协议")
+    else:
+        stripped = text[:-1] if text.endswith("/") else text
+        if "/" in stripped:
+            raise ValidationError(f"{field_desc} 不允许包含路径段：{_safe_pr_display(text)!r}")
+        if not stripped.startswith("[") and _URL_SCHEME_PREFIX_RE.match(stripped):
+            maybe_prefix, rest = stripped.split(":", 1)
+            prefix_low = maybe_prefix.lower()
+            if prefix_low in _VALID_HTTP_SCHEMES or (
+                prefix_low in {"ftp", "ssh", "file", "git", "javascript"} and not rest.isdigit()
+            ):
+                raise ValidationError(f"{field_desc} 协议格式非法")
+        parsed = _safe_urlparse(f"{scheme_hint}://{stripped}", error_msg=f"{field_desc} 主机或协议格式非法")
+        scheme = scheme_hint
+
+    if parsed.username is not None or parsed.password is not None:
+        raise ValidationError(f"{field_desc} 不允许携带凭据")
+    if parsed.path not in {"", "/"} or parsed.params or parsed.query or parsed.fragment:
+        raise ValidationError(f"{field_desc} 不允许包含路径、查询串或锚点：{_safe_pr_display(text)!r}")
+    hostname, port = _extract_strict_host_port(
+        parsed,
+        prefix=field_desc,
+        detail_suffix=f"：{_safe_pr_display(text)!r}",
+    )
+    if platform == "github":
+        hostname = _normalize_github_cli_host(hostname)
+    return scheme, _format_host_port(scheme, hostname, port)
+
+
+def _validate_configured_forges(
+    config: Mapping[str, Any],
+    repo_cfg: Mapping[str, Any],
+    target_repo: str,
+) -> tuple[str, str]:
+    raw_top_forge = config.get("forge")
+    if raw_top_forge is not None:
+        if not isinstance(raw_top_forge, str):
+            raise ValidationError(f"配置字段 forge 非法：{raw_top_forge!r}")
+        top_forge = raw_top_forge.strip().lower()
+        if top_forge and top_forge not in _VALID_TOP_FORGES:
+            raise ValidationError(f"配置字段 forge 非法：{raw_top_forge!r}（仅允许 auto / fake / github / gitlab）")
+    else:
+        top_forge = ""
+
+    raw_repo_forge = repo_cfg.get("forge")
+    if raw_repo_forge is not None:
+        if not isinstance(raw_repo_forge, str):
+            raise ValidationError(f"repos_config.{target_repo}.forge 非法：{raw_repo_forge!r}")
+        repo_forge = raw_repo_forge.strip().lower()
+        if repo_forge and repo_forge not in _VALID_REPO_FORGES:
+            raise ValidationError(
+                f"repos_config.{target_repo}.forge 非法：{raw_repo_forge!r}（仅允许 github / gitlab）"
+            )
+    else:
+        repo_forge = ""
+    return top_forge, repo_forge
+
+
+def _infer_effective_top_forge(config: Mapping[str, Any], top_forge: str, top_host: str) -> str | None:
+    if top_forge in _VALID_REPO_FORGES:
+        return top_forge
+    repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), Mapping) else {}
+    repos_list = config.get("repos") if isinstance(config.get("repos"), list) else []
+    main_name = next((r.strip() for r in repos_list if isinstance(r, str) and r.strip()), "")
+    if not main_name and repos_cfg:
+        main_name = next((k.strip() for k in repos_cfg if isinstance(k, str) and k.strip()), "")
+    main_host = ""
+    if main_name:
+        main_cfg = lookup_repo_config(repos_cfg, main_name)
+        raw_main_forge = main_cfg.get("forge")
+        if raw_main_forge is not None:
+            if not isinstance(raw_main_forge, str):
+                raise ValidationError(f"repos_config.{main_name}.forge 非法：{raw_main_forge!r}")
+            main_forge = raw_main_forge.strip().lower()
+            if main_forge:
+                if main_forge not in _VALID_REPO_FORGES:
+                    raise ValidationError(
+                        f"repos_config.{main_name}.forge 非法：{raw_main_forge!r}（仅允许 github / gitlab）"
+                    )
+                return main_forge
+        main_host = str(main_cfg.get("host") or "").strip()
+    inferred = _infer_forge_from_host(top_host or main_host)
+    if inferred in _VALID_REPO_FORGES:
+        return inferred
+    return "github" if (top_host or main_host) else None
+
+
+def _resolve_target_origin(
+    forge: Any,
+    config: Mapping[str, Any],
+    target_repo: str,
+    target_platform: PlatformKind | None,
+) -> tuple[str, str] | None:
+    """Resolve normalized `(scheme, host_port)` aligned with `forge_factory.resolve_repo_targets`."""
+    repos_cfg = config.get("repos_config") if isinstance(config.get("repos_config"), Mapping) else {}
+    repo_cfg = lookup_repo_config(repos_cfg, target_repo)
+    top_forge, _ = _validate_configured_forges(config, repo_cfg, target_repo)
+
+    repo_targets = getattr(forge, "_repo_targets", None)
+    if isinstance(repo_targets, Mapping):
+        rt = repo_targets.get(target_repo)
+        if rt is None and target_repo:
+            needle = target_repo.strip().casefold()
+            rt = next(
+                (v for k, v in repo_targets.items() if isinstance(k, str) and k.strip().casefold() == needle),
+                None,
+            )
+        if rt is not None:
+            rt_host = str(getattr(rt, "host", "") or "").strip()
+            if rt_host:
+                rt_scheme = _validate_http_scheme(getattr(rt, "scheme", None), field_desc=f"{target_repo}.scheme")
+                return _parse_strict_host_origin(
+                    rt_host,
+                    default_scheme=rt_scheme,
+                    platform=target_platform,
+                    field_desc=f"repos_config.{target_repo}.host",
+                )
+
+    adapter_host = str(getattr(forge, "host", "") or "").strip()
+    if adapter_host:
+        adapter_scheme = _validate_http_scheme(
+            getattr(getattr(forge, "_client", None), "scheme", None),
+            field_desc="forge.scheme",
+        )
+        return _parse_strict_host_origin(
+            adapter_host,
+            default_scheme=adapter_scheme,
+            platform=target_platform,
+            field_desc="forge.host",
+        )
+
+    top_scheme_raw = config.get("scheme")
+    repo_scheme_raw = repo_cfg.get("scheme")
+    top_scheme = _validate_http_scheme(top_scheme_raw, field_desc="scheme") if top_scheme_raw is not None else ""
+    repo_scheme = (
+        _validate_http_scheme(repo_scheme_raw, field_desc=f"repos_config.{target_repo}.scheme")
+        if repo_scheme_raw is not None
+        else ""
+    )
+
+    raw_top_host = config.get("host")
+    top_host = str(raw_top_host).strip() if isinstance(raw_top_host, str) else ""
+    if raw_top_host is not None and not isinstance(raw_top_host, str):
+        raise ValidationError(f"配置字段 host 必须为字符串，收到 {raw_top_host!r}")
+
+    effective_top_forge = _infer_effective_top_forge(config, top_forge, top_host)
+    same_platform = (
+        target_platform is None
+        or effective_top_forge is None
+        or effective_top_forge == target_platform
+    )
+
+    raw_repo_host = repo_cfg.get("host")
+    if raw_repo_host is not None and not isinstance(raw_repo_host, str):
+        raise ValidationError(f"repos_config.{target_repo}.host 必须为字符串，收到 {raw_repo_host!r}")
+    repo_host = raw_repo_host.strip() if isinstance(raw_repo_host, str) else ""
+    if repo_host:
+        fallback_scheme = top_scheme if same_platform else ""
+        return _parse_strict_host_origin(
+            repo_host,
+            default_scheme=repo_scheme or fallback_scheme or "https",
+            platform=target_platform,
+            field_desc=f"repos_config.{target_repo}.host",
+        )
+
+    if top_host and same_platform:
+        return _parse_strict_host_origin(
+            top_host,
+            default_scheme=repo_scheme or top_scheme or "https",
+            platform=target_platform,
+            field_desc="host",
+        )
+
+    if target_platform == "github":
+        return (repo_scheme or "https", "github.com")
+    if target_platform == "gitlab":
+        return (repo_scheme or "https", "gitlab.com")
+    return None
+
+
+def _resolve_target_host(
+    forge: Any,
+    config: Mapping[str, Any],
+    target_repo: str,
+    target_platform: PlatformKind | None,
+) -> str | None:
+    """Resolve normalized target host aligned with `forge_factory.resolve_repo_targets`."""
+    origin = _resolve_target_origin(forge, config, target_repo, target_platform)
+    return origin[1] if origin is not None else None
+
+
+def _check_url_origin_matches(
+    url_scheme: str,
+    url_host: str,
+    *,
+    expected_origin: tuple[str, str] | None,
+    url_platform: PlatformKind,
+) -> None:
+    if expected_origin is not None:
+        exp_scheme, exp_host = expected_origin
+        if url_scheme != exp_scheme:
+            raise ValidationError(f"--pr URL 协议与目标协议 {exp_scheme!r} 不一致")
+        if url_host != exp_host:
+            raise ValidationError(f"--pr URL 主机与目标主机 {exp_host!r} 不一致")
+        return
+    if url_scheme != "https":
+        raise ValidationError("--pr URL 协议与离线目标平台不匹配（需使用 'https'）")
+    allowed_offline = _FAKE_OFFLINE_GITHUB_HOSTS if url_platform == "github" else _FAKE_OFFLINE_GITLAB_HOSTS
+    if url_host not in allowed_offline:
+        raise ValidationError("--pr URL 主机不属于目标平台允许的主机")
+
+
+def normalize_mainline_pr_arg(
+    raw_pr: str | None,
+    *,
+    target_repo: str,
+    target_platform: PlatformKind | None,
+    target_host: str | None,
+    target_scheme: str | None = None,
+) -> str | None:
+    """Validate and normalize `--pr` at the Stage A boundary into canonical `<repo>#<n>` or `<repo>!<n>`."""
+    if raw_pr is None:
+        return None
+    if not isinstance(raw_pr, str):
+        raise ValidationError(f"--pr 参数类型非法：{type(raw_pr).__name__}")
+    text = raw_pr.strip()
+    if not text:
+        raise ValidationError("--pr 不能为空或纯空白")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValidationError("--pr 参数包含空白或控制字符")
+    if "@" in text:
+        raise ValidationError("--pr 参数禁止携带凭据或 '@' 字符")
+
+    expected_origin: tuple[str, str] | None = None
+    if target_host is not None and str(target_host).strip():
+        hint_scheme = _validate_http_scheme(target_scheme, field_desc="target_scheme") if target_scheme is not None else "https"
+        parsed_origin = _parse_strict_host_origin(
+            target_host,
+            default_scheme=hint_scheme,
+            platform=target_platform,
+            field_desc="target_host",
+        )
+        if target_scheme is not None and parsed_origin[0] != hint_scheme:
+            raise ValidationError(f"目标主机协议 {parsed_origin[0]!r} 与 target_scheme {hint_scheme!r} 不一致")
+        expected_origin = parsed_origin
+    elif target_scheme is not None:
+        _validate_http_scheme(target_scheme, field_desc="target_scheme")
+
+    if "://" in text or _URL_SCHEME_PREFIX_RE.match(text):
+        parsed = _safe_urlparse(text, error_msg="--pr URL 主机或格式非法")
+        scheme = (parsed.scheme or "").lower()
+        if scheme not in _VALID_HTTP_SCHEMES:
+            raise ValidationError("--pr URL 仅支持 http/https 协议")
+        if text[: len(scheme) + 3].lower() != f"{scheme}://":
+            raise ValidationError("--pr URL 格式非法（缺少 '://'）")
+        if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+            raise ValidationError("--pr URL 禁止携带凭据（用户名或密码）")
+        if "\\" in text:
+            raise ValidationError("--pr URL 包含非法反斜杠")
+        if parsed.params or parsed.query or parsed.fragment or any(ch in text for ch in ("?", "#", ";")):
+            raise ValidationError("--pr URL 不允许携带查询串、锚点或参数")
+        hostname, port = _extract_strict_host_port(parsed, prefix="--pr URL")
+        url_host = _format_host_port(scheme, hostname, port)
+        path = parsed.path or ""
+        if "//" in path:
+            raise ValidationError("--pr URL 路径格式非法（包含连续斜杠）")
+
+        m_gh = _GITHUB_PR_URL_PATH_RE.fullmatch(path)
+        if m_gh is not None:
+            url_repo, num_str = m_gh.group(1), m_gh.group(2)
+            if target_platform == "gitlab":
+                raise ValidationError(f"目标仓库 {target_repo} 为 GitLab，不接受 GitHub PR URL")
+            try:
+                validate_repo_slug("github", url_repo)
+            except ValueError as exc:
+                raise ValidationError("--pr URL 仓库路径非法") from exc
+            if url_repo.casefold() != target_repo.casefold():
+                raise ValidationError(f"--pr URL 仓库与目标仓库 {target_repo!r} 不一致")
+            _check_url_origin_matches(scheme, url_host, expected_origin=expected_origin, url_platform="github")
+            return f"{target_repo}#{int(num_str)}"
+
+        m_gl = _GITLAB_MR_URL_PATH_RE.fullmatch(path)
+        if m_gl is not None:
+            url_repo, num_str = m_gl.group(1), m_gl.group(2)
+            if target_platform == "github":
+                raise ValidationError(f"目标仓库 {target_repo} 为 GitHub，不接受 GitLab MR URL")
+            try:
+                validate_repo_slug("gitlab", url_repo)
+            except ValueError as exc:
+                raise ValidationError("--pr URL 仓库路径非法") from exc
+            if url_repo.casefold() != target_repo.casefold():
+                raise ValidationError(f"--pr URL 仓库与目标仓库 {target_repo!r} 不一致")
+            _check_url_origin_matches(scheme, url_host, expected_origin=expected_origin, url_platform="gitlab")
+            return f"{target_repo}!{int(num_str)}"
+
+        raise ValidationError(
+            "--pr URL 路径不支持或包含多余后缀"
+            "（仅支持 GitHub /<owner>/<repo>/pull/<正整数> 与 GitLab /<namespace>/<project>(/-)?/merge_requests/<正整数>）"
+        )
+
+    m_bare = _BARE_PR_NUM_RE.fullmatch(text)
+    if m_bare is not None:
+        prefix, num_str = m_bare.group(1), m_bare.group(2)
+        if prefix == "#" and target_platform == "gitlab":
+            raise ValidationError(f"目标仓库 {target_repo} 为 GitLab，不接受 '#' 前缀")
+        if prefix == "!" and target_platform == "github":
+            raise ValidationError(f"目标仓库 {target_repo} 为 GitHub，不接受 '!' 前缀")
+        if target_platform == "gitlab":
+            sep = "!"
+        elif target_platform == "github":
+            sep = "#"
+        else:
+            sep = "!" if prefix == "!" else "#"
+            if prefix is not None:
+                slug_platform: PlatformKind = "gitlab" if sep == "!" else "github"
+                try:
+                    validate_repo_slug(slug_platform, target_repo)
+                except ValueError as exc:
+                    raise ValidationError(f"目标仓库 {target_repo!r} 与前缀 {prefix!r} 对应平台不兼容") from exc
+        return f"{target_repo}{sep}{int(num_str)}"
+
+    m_qual = _QUALIFIED_PR_REF_RE.fullmatch(text)
+    if m_qual is not None:
+        ref_repo, sep, num_str = m_qual.group(1), m_qual.group(2), m_qual.group(3)
+        if sep == "#" and target_platform == "gitlab":
+            raise ValidationError(f"目标仓库 {target_repo} 为 GitLab，不接受 '#' 分隔符")
+        if sep == "!" and target_platform == "github":
+            raise ValidationError(f"目标仓库 {target_repo} 为 GitHub，不接受 '!' 分隔符")
+        slug_platform = "gitlab" if sep == "!" else "github"
+        try:
+            validate_repo_slug(slug_platform, ref_repo)
+        except ValueError as exc:
+            raise ValidationError("--pr 引用仓库格式非法") from exc
+        if ref_repo.casefold() != target_repo.casefold():
+            raise ValidationError(f"--pr 引用仓库与目标仓库 {target_repo!r} 不一致")
+        return f"{target_repo}{sep}{int(num_str)}"
+
+    raise ValidationError(
+        "非法 --pr 参数（支持正整数编号、#n/!n、<repo>#n/<repo>!n 或完整 GitHub PR / GitLab MR URL）"
+    )
 
 
 def _now_utc() -> datetime:
@@ -456,7 +890,7 @@ def cmd_merge_mainline(
     pending_store = _resolve_pending_store(write_log, forge=forge)
     witness_store = _resolve_witness_store(write_log, forge=forge)
     cli_merge_method = getattr(args, "merge_method", None)
-    requested_pr = (getattr(args, "pr", None) or "").strip() or None
+    raw_pr = getattr(args, "pr", None)
     update_branch = bool(getattr(args, "update_branch", False))
 
     merge_method_notice = None
@@ -486,6 +920,14 @@ def cmd_merge_mainline(
         )
         repos_cfg = config.get("repos_config", {})
         target_platform = _resolve_target_platform(forge, config, target_repo)
+        target_origin = _resolve_target_origin(forge, config, target_repo, target_platform)
+        requested_pr = normalize_mainline_pr_arg(
+            raw_pr,
+            target_repo=target_repo,
+            target_platform=target_platform,
+            target_host=target_origin[1] if target_origin is not None else None,
+            target_scheme=target_origin[0] if target_origin is not None else None,
+        )
         resolved_merge_method = resolve_merge_method_policy(
             target_platform, target_repo, repos_cfg, cli_merge_method=cli_merge_method
         )
