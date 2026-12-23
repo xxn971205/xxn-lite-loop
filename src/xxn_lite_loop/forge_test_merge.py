@@ -68,14 +68,17 @@ def _extract_push_error_detail(stdout: bytes, stderr: bytes, *, extra_secrets: t
     errors = stderr.decode("utf-8", errors="replace").splitlines()
     rejected = [line for line in stdout.decode("utf-8", errors="replace").splitlines()
                 if "[remote rejected]" in line]
-    remote = [line for line in errors if line.startswith("remote:")]
+    remote = [line for line in errors if line.startswith("remote:") and line[7:].strip()]
     if rejected and remote:
         lines = sorted(remote, key=lambda line: not re.search(r"error|fatal|reject|denied|declined|拒绝", line, re.I))
     else:
         lines = rejected + errors
     detail = redact_secrets("\n".join(lines), extra_secrets=extra_secrets)
-    detail = re.sub(r"(://)[^/\s@]+@", r"\1[REDACTED]@", detail)
-    return " ".join(detail.split())[:300]
+    detail = re.sub(r"(://)[^/\s]+@", r"\1[REDACTED]@", detail)
+    detail = " ".join(detail.split())
+    if rejected and remote and len(detail) > 300:
+        return detail[:180] + " … " + detail[-117:]
+    return detail[:300]
 
 
 def prepare_remote_merge(

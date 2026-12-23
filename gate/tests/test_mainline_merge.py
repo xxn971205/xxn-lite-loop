@@ -506,6 +506,23 @@ fi
                 for secret in (token, auth, "account", "password", "credential"):
                     self.assertNotIn(secret, message)
 
+    def test_te3_remote_detail_fallback_and_url_credentials(self):
+        from xxn_lite_loop.forge_test_merge import _extract_push_error_detail
+
+        status = b"[remote rejected] (pre-receive hook declined)"
+        for url in (b"https://user:part@secret@example.test/repo", b"https://user@domain:secret@example.test/repo"):
+            for stdout in (status, b""):
+                with self.subTest(url=url, stdout=stdout):
+                    detail = _extract_push_error_detail(stdout, b"remote: " + url)
+                    self.assertIn("example.test/repo", detail)
+                    for part in ("user", "part", "domain", "secret"):
+                        self.assertNotIn(part, detail)
+        self.assertIn("hook declined", _extract_push_error_detail(status, b"remote:   \nremote:\n"))
+        banner = b"remote: notice\n" * 50
+        detail = _extract_push_error_detail(status, banner + b"remote: please configure corporate email")
+        self.assertIn("remote: please configure corporate email", detail)
+        self.assertLessEqual(len(detail), 300)
+
     def test_te8_real_batch(self):
         from xxn_lite_loop.commands_merge_test import merge_test_batch
 
