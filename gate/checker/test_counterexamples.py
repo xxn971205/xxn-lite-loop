@@ -9288,6 +9288,85 @@ class RepoOwnerContract(unittest.TestCase):
                         with self.assertRaisesRegex(CheckerViolation, "I5"):
                             checker.check_final_state(f.data, f.home, OWNER, config=self.config)
 
+    def test_new_preserves_wrapped_records_and_checks_their_author(self):
+        f = self.main
+        record = checker._parse_comment_record_dict(f.issue["comments"][0])
+        wrapped = dict(record, issue=f.ref, comment_id=f.i, author=f.owner)
+        args = (f.data, f.home, OWNER, ["loop", "new", "--repo", f.repo], f.directory(role="搭档"))
+        for result in ({"records": [wrapped]}, {"records": [record], "written_records": [wrapped]}):
+            check_after_write(*args, {"rc": 0, **result}, config=self.config)
+            with mock.patch.dict(wrapped, author="mallory"), self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
+                check_after_write(*args, {"rc": 0, **result}, config=self.config)
+
+    def test_raw_new_after_write_log_failure_uses_landed_comment_id(self):
+        f = self.main
+        f.remove_last_logged_record()
+        f.auto_log = False
+        record = f.add("intake", "intake", owner=f.owner)
+        comment = f.issue["comments"][0]
+        comment["url"] = f"https://fake.git/o/repo/issues/1#issuecomment-{f.i}"
+        partial = dict(issue=f.ref, stage="B", exit_code=4, comment_id=f.i, landed_comment_ids=[f.i])
+        self.check_raw_new(record, rc=4, **partial)
+        for change in ({"comment_id": 99}, {"landed_comment_ids": [99]},
+                       {"comment_id": 99, "landed_comment_ids": [99]}):
+            with self.subTest(change=change), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.check_raw_new(record, rc=4, **{**partial, **change})
+        with mock.patch.dict(comment, author="mallory"), self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
+            self.check_raw_new(record, rc=4, **partial)
+
+    def check_raw_new(self, record, *, rc=0, **output):
+        f = self.main
+        if rc == 0:
+            output["wakeup"] = V4CheckerContract.wakeup(self)
+        result = {"rc": rc, "records": [record], "stdout": json.dumps(output), "body_changed": True}
+        check_after_write(f.data, f.home, OWNER, ["loop", "new", "--repo", f.repo],
+                          f.directory(role="搭档"), result, config=self.config)
+
+    def test_raw_new_binds_identical_intakes_to_their_own_comments(self):
+        first = self.main
+        record = checker._parse_comment_record_dict(first.issue["comments"][0])
+        first.issue["comments"][0]["url"] = "https://fake.git/o/repo/issues/1#issuecomment-1"
+        self.check_raw_new(record, issue=first.ref, intake_url=first.issue["comments"][0]["url"])
+
+        second = Fixture(self, number=2, owner=first.owner, home=first.home, intake=False)
+        second.i = 2
+        second.add("intake", "intake", owner=first.owner)
+        first.data["repos"][first.repo]["issues"]["2"] = second.issue
+        comment = second.issue["comments"][0]
+        comment["url"] = "https://fake.git/o/repo/issues/2#issuecomment-3"
+        self.check_raw_new(record, issue=second.ref, intake_url=comment["url"])
+        for output in ({}, {"issue": first.ref, "intake_url": comment["url"]},
+                       {"issue": second.ref, "intake_url": first.issue["comments"][0]["url"]}):
+            with self.subTest(output=output), self.assertRaisesRegex(CheckerViolation, "I5"):
+                self.check_raw_new(record, **output)
+        with mock.patch.dict(comment, author="mallory"), self.assertRaisesRegex(CheckerViolation, "I5.*作者"):
+            self.check_raw_new(record, issue=second.ref, intake_url=comment["url"])
+        del comment["url"], first.issue["comments"][0]["url"]
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.check_raw_new(record, issue=second.ref)
+
+    def test_raw_new_rejects_wrong_repo_ambiguous_or_mismatched_intake(self):
+        f = self.main
+        record = checker._parse_comment_record_dict(f.issue["comments"][0])
+        self.check_raw_new(record, issue=f.ref)
+        foreign = checker._parse_comment_record_dict(self.sub.issue["comments"][0])
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.check_raw_new(foreign, issue=self.sub.ref)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.check_raw_new(dict(record, source="other"), issue=f.ref)
+        f.add("intake", "intake", owner=f.owner)
+        with self.assertRaisesRegex(CheckerViolation, "I5"):
+            self.check_raw_new(record, issue=f.ref)
+
+    def test_raw_new_requires_owner_on_platform(self):
+        for fields in ({}, {"owner": "Alice"}):
+            with self.subTest(fields=fields):
+                f = self.main
+                f.remove_last_logged_record()
+                record = f.add("intake", "intake", **fields)
+                with self.assertRaisesRegex(CheckerViolation, "I5.*intake.owner"):
+                    self.check_raw_new(record, issue=f.ref)
+
     def test_wrong_author_for_write_claim_or_close(self):
         for kind in ("plan", "claim", "close"):
             with self.subTest(kind=kind):
