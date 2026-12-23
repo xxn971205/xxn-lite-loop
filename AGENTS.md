@@ -48,6 +48,10 @@
 - **先场景后代码**：新增或修改对外行为前，先补齐最小可复现单测或黑盒场景；细节回归优先下沉 `gate/tests/` 与 `gate/checker/`，避免黑盒场景膨胀。
 - **先硬化后提示词**：发现同类问题反复发生时，优先固化为静态检查、运行时校验或 CI 门禁，确无法静态校验时才补充方法论文字。
 - **4 张防老化清单**：新增 CLI 子命令、动作前缀、记录类型或 Forge/Host 接口方法时，必须同步更新所有消费端与 `gate/tests/test_anti_rot_inventories.py`。
+- **对外表面同变更同步规范**。新增、修改或收紧 CLI 子命令及参数、`.loop-config.json` 或 `preferences.yaml` 配置结构、角色协作边界、守门 Hook 协议、复盘或状态输出契约时，必须在同一变更中更新所有受影响的入口，确保外部用户和角色会话零翻源码即可完成配置和使用。
+  - 逐项核对 `SKILL.md`、`src/xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md`、`src/xxn_lite_loop/skills/xxn-lite-loop-retro/SKILL.md`、`README.md`、`docs/try-it.md`、`src/xxn_lite_loop/config_template.py`、CLI `--help` 和 `src/xxn_lite_loop/methods/*.md`。
+  - 直接说明当前最新单一规则，禁止补丁式历史叙事。运行时检测到本机残留配置或目录时，保留诊断提示。严禁丢失、暗降或隐藏既有公开能力。
+  - `fast` 快检通过 `gate/tests/test_onboarding_docs.py` 和 `gate/tests/test_public_surface_parity.py` 检查上述要求。
 - **场景预算棘轮**：核心场景不超过 58 个，总场景不超过 198 个。遵守 CLI 调用次数预算与耗时软告警/硬熔断（由 `gate/tests/test_scenario_budget_guard.py` 强制守护）。
 - **跨仓通用性**：本仓 CI 作业名、门禁命令与校验器实现细节留在工程层，不写入通用产品和使用文档。校验自由正文时按协议解析结构化字段，避免用本仓关键词误拦外部仓。由 `gate/tests/` 随快检验证文案边界、跨模块协议一致性和外部仓零配置首单。
 - **仓库自举通道**：本仓仅维护 `.xxn-loop/hints.md` 作为轻量入口提醒，不提交 `.xxn-loop/preferences.yaml` 或 `.xxn-loop/redact.yaml`，避免覆盖零个人配置默认基线。
