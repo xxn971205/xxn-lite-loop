@@ -9,16 +9,30 @@ description: 独立复盘一批已结束需求，先只读汇报，等待用户�
 
 ## 第一步 只读盘点
 
-开工先运行 `loop help --method retro --bundle` 加载生效的 `common.md`、`retro.md` 和已有的 `hints.md`。先用 `reframe` 重述问题，用 `sharpen` 收敛假设，用 `benchmark-checklist` 审查混淆变量。再运行 `loop retro metrics --all-ended --since-watermark --json` 与 `loop retro notes --json`。指定起点时用 `--since-issue <仓#号>` 替代水位过滤，单个需求复盘用 `loop retro metrics --issue <仓#号> --json`。
+开工先运行 `loop help --method retro --bundle` 加载生效的 `common.md`、`retro.md` 和已有的 `hints.md`。先确定范围，再写报告。
 
-- 逐仓列出水位区间、实际单号和建议水位。说明 pending_issues 中哪些低号还在途，哪些本轮补入。没有新结单时如实报告。
-- 按质量与缺陷、返工与驳回、耗时与瓶颈、成本与效率列四维客观指标。成本按有效交付、审稿返工、控制面三分账列出。四段耗时分别列有效施工、审稿返工、控制面调度、外部 CI 与人工等待，区分调度活跃与静默空窗，注明样本量、分母和未提供项。对照审稿遏制信号与逃逸缺陷，避免把少审直接视为提效。
-- 将摩擦按工程/引擎、流程/方法论、个人/配置归因。每项给出可复查的单号或便签、影响、建议处置和验证方法，分清事实与推断。
+- 运行 `loop retro metrics --all-ended --since-watermark --json`。按组加 `--group <组名>`，按仓加 `--repo <仓>`，两者互斥。指定起点用 `loop retro metrics --all-ended --since-issue <仓#号> --json`，只取该仓高于指定号码的已结束需求。指定单据用 `loop retro metrics --issue <仓#号> --json`，可重复 `--issue`。
+- 逐仓列出水位区间、实际单号和建议水位。说明 `pending_issues` 中哪些低号仍在途、哪些已结单并补入本轮。没有新结单时如实报告。
+- `loop retro notes --json` 只读盘点，可重复 `--dimension` 过滤。随手便签三维度为 `工程/引擎`、`流程/方法论`、`个人/配置`。日常由搭档或终端用 `loop retro notes --add "<环节与现象>" --dimension 工程/引擎 --issue <仓#号>` 追加，每条最多一个维度和一个需求。盘点时不追加。
+
+按 `loop template retro` 写 5 步科学复盘，分清事实与推断。
+
+1. `problem_framing`。用 `reframe` 重述核心问题，`sharpen` 收敛假设，`benchmark-checklist` 排除复杂度、并发、网络等混淆因素。
+2. `baseline_comparison`。写清基线锚点与对照方式。按质量与缺陷、返工与驳回、耗时与瓶颈、成本与效率列四维指标。成本三分账为有效交付、审稿返工、控制面。四段耗时为有效施工、审稿返工、控制面调度、外部 CI 与人工等待。区分调度活跃与静默空窗，注明样本量和分母，缺数据标「未提供」。
+3. 追到第一出错点。正式报告四路归因为 **工程规范与基建**、**个人规范与偏好**、**Loop 本身**、**本次需求偶发因素**。每项附可复查单号或便签、影响、处置建议和验证方法。偶发因素单列，不加长期规则。
+4. `review_containment_balance`。对照审稿遏制与逃逸缺陷，判断保持、收紧或放松。少审不能单独证明提效。优先工程结构、校验与 CI，其次配置。选文档或提示词时必填 `why_not_hardened`。
+5. `next_experiment`。说明指标、基线锚点、成功与回退判据。
 
 汇报前，将结构化复盘草案写到系统临时目录，运行 `loop retro validate --file <临时草案.json|.md> --json` 自检。修正并通过校验后再汇报，清理临时文件。
+
+拟出仓草案须运行 `loop retro redact --check --file <草案.md> --issue <仓#号> --repo-dir <本地仓路径> --json`。重复传入全部来源需求与本地仓路径。命中时先修订再复查，零命中后仍须用户逐字过目。
 
 **到此停步，等待用户逐项确认。** 盘点回合零工作区和配置修改、零笔记或水位写入、零建单，不把建议当授权。
 
 ## 第二步 按批准项执行
 
-仅在用户明确拍板后，逐项按授权落地改动或建单。要闭环笔记时先预览指定编号，再用同一组参数加 `--apply`。仅在用户批准推进水位后，按仓用 `loop retro notes --set-watermark <仓#号>` 写入已盘点上限，逐个附上 `--pending-issue <仓#号>` 保留在途低号。回读增量结果，说明已执行和保留项。
+用户逐项批准后，由搭档或终端按权限执行。阶段复盘只交回执，不自行落地。
+
+- 落地计划先用 `loop retro apply --plan <计划> --dry-run --json` 核对审批模板，再用 `loop retro apply --plan <计划> --approval <审批单.json> --json` 执行获批项。
+- 闭环笔记先用 `loop retro notes --resolve-id <编号>` 预览。转单用 `--track-id <编号>=<引用>`，不处理用 `--wontfix-id <编号>`。核对后按原选择加 `--apply`，不混用 `--issue`。
+- 仅在用户批准推进水位后，按仓用 `loop retro notes --set-watermark <仓#号>` 写入已盘点上限，逐个附上 `--pending-issue <仓#号>` 保留在途低号。与便签操作分开执行。回读增量结果，说明已执行和保留项。

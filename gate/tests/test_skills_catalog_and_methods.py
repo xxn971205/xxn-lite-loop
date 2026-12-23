@@ -286,7 +286,7 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     ):
                         self.assertIn(anchor, text, f"methods/partner.md missing required clause: {anchor}")
                 elif fname == "intake.md":
-                    for anchor in ("深度可行性", "波及面", "风险评估", "不再要求补齐完整 6 节设计与测试期望", "统一归阶段 2"):
+                    for anchor in ("深度可行性", "波及面", "风险评估", "完整 6 节设计与测试期望统一归阶段 2 产出"):
                         self.assertIn(anchor, text, f"methods/intake.md missing required clause: {anchor}")
                     self.assertNotIn("须补齐 6 个必选章节", text)
                 elif fname == "planning.md":

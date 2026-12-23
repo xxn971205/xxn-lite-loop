@@ -26,6 +26,12 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
+from xxn_lite_loop.commands_merge_mainline import (  # noqa: E402
+    _resolve_target_host,
+    _resolve_target_origin,
+    _safe_pr_display,
+    normalize_mainline_pr_arg,
+)
 from xxn_lite_loop.config_schema import CONFIG_LOCATION_HINT
 from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
 from xxn_lite_loop.engine import evaluate_issue, fold_issue  # noqa: E402
@@ -2106,6 +2112,664 @@ class TestColdHydrationAndControlledReplay(unittest.TestCase):
             forge.reload()
             self.assertEqual(len(forge.get_issue(ref)["comments"]), c_before)
             self.assertEqual(len(wl.load_all_entries()), l_before)
+
+
+class TestMainlinePrArgNormalization(unittest.TestCase):
+    """TE-1 & TE-2: Stage A `--pr` normalization across GitHub, GitLab, FakeForge, and multi-platform configs."""
+
+    def _seed_gitlab_subgroup_issue(
+        self,
+        root: Path,
+        *,
+        gl_repo: str = "group/sub/proj",
+        config_data: dict[str, Any],
+        mr_id: str = "group/sub/proj!7",
+    ) -> tuple[FakeForge, Path, Path, Path, str, str]:
+        partner_dir = root / "roles" / "搭档"
+        partner_dir.mkdir(parents=True, exist_ok=True)
+        store_path = root / "forge.json"
+        config_path = root / "config.json"
+        config_path.write_text(json.dumps(config_data, ensure_ascii=False), encoding="utf-8")
+
+        forge = FakeForge(store_path, default_author=OWNER)
+        iss = forge.create_issue(gl_repo, "GitLab-Subgroup-Mainline", "body", OWNER, labels=["loop"])
+        ref = iss["ref"]
+        baseline = "loop/group+sub+proj-1-main"
+        r_obj = forge._ensure_repo(gl_repo)
+        r_obj["default_branch"] = "main"
+        r_obj["mainline_enforced"] = True
+        r_obj["branch_heads"] = {"main": ANCHOR, baseline: STAGE_LANDED}
+        r_obj["ancestry"] = {STAGE_LANDED: [ANCHOR]}
+        r_obj["baselines"] = {
+            baseline: {
+                "tip": STAGE_LANDED,
+                "commits": [{"sha": STAGE_LANDED, "via_pr": True, "base_branch": baseline}],
+                "require_anchor": True,
+            }
+        }
+        r_obj["extra_prs"] = [
+            {
+                "repo": gl_repo,
+                "pr": mr_id,
+                "head": STAGE_LANDED,
+                "head_branch": baseline,
+                "base_branch": "main",
+                "same_repo": True,
+                "state": "open",
+                "merged": False,
+                "required_ci": {"ci": "pass"},
+            }
+        ]
+        forge.data["repos"][gl_repo]["issues"]["1"]["baseline_anchors"] = {gl_repo: ANCHOR}
+        forge.save()
+
+        wl = JsonlWriteLogStore(path=root / "write-log.jsonl")
+
+        def _add(rec: dict[str, Any], at: str) -> int:
+            full = {"v": 1, "at": at, **rec}
+            body = render_record_comment("GitLab-Subgroup-Mainline", full, rec["kind"])
+            c = forge.add_comment(ref, body, author=OWNER, created_at=at)
+            wl.append(ref, {"id": c["id"], "body": body, "author": OWNER}, full)
+            return int(c["id"])
+
+        stage_mr = f"{gl_repo}!1"
+        _add(
+            {
+                "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [],
+                "owner": OWNER, "source": "用户", "repos": [gl_repo],
+                "brought": {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+            },
+            "2026-12-12T10:00:00Z",
+        )
+        _add(
+            {
+                "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [],
+                "version": 1, "tier": "定型",
+                "stages": [
+                    {"id": "3.1", "name": "交付", "task": "t", "done_when": ["C1"], "repo": gl_repo},
+                    {"id": "5", "name": "上线准备", "task": "t", "done_when": ["C1"]},
+                ],
+                "gates": {"进入阶段交付": "自动", "进入上线准备": "自动"},
+                "confirm": {"确认开工": "关", "合并进基线": "关", "合并主分支": "开"},
+                "review_limit": 2, "retro": False,
+            },
+            "2026-12-12T10:00:01Z",
+        )
+        _add({"kind": "run", "key": "run:1", "by": "搭档", "stage": "", "refs": [], "state": "on"}, "2026-12-12T10:00:02Z")
+        _add({"kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": [], "title": "3.1", "session": "阶段", "repo": gl_repo, "done_when": ["C1"]}, "2026-12-12T10:00:03Z")
+        forge.set_pr(ref, "3.1#1", pr_id=stage_mr, repo=gl_repo, head=SRC_SHA, base_branch=baseline, state="open", required_ci={"ci": "pass"}, squash=True, squash_commit_sha=STAGE_LANDED, landed_sha=STAGE_LANDED, baseline_tip_sha=STAGE_LANDED)
+        _add({"kind": "receipt", "key": "receipt:3.1#1", "by": "阶段", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}], "delivery_pr": {"pr": stage_mr, "head": SRC_SHA}}, "2026-12-12T10:00:04Z")
+        _add({"kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1, "refs": ["brief:3.1#1"], "brief": "brief:3.1#1", "reason": "done"}, "2026-12-12T10:00:05Z")
+        _add({"kind": "confirm", "key": f"confirm:自动:合并进基线:3.1#1:{pr_token(stage_mr)}:{SRC_SHA[:8]}", "by": "偏好", "stage": "3.1", "attempt": 1, "refs": ["receipt:3.1#1"], "decision": "同意", "pr": stage_mr, "head": SRC_SHA}, "2026-12-12T10:00:06Z")
+        forge.mark_pr_merged(ref, "3.1#1", pr_id=stage_mr, repo=gl_repo, head=SRC_SHA, base_branch=baseline, landed_sha=STAGE_LANDED, baseline_tip_sha=STAGE_LANDED, merged_at="2026-12-12T10:00:07Z")
+        _add({"kind": "brief", "key": "brief:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": [], "title": "5", "session": "阶段", "done_when": ["C1"]}, "2026-12-12T10:00:08Z")
+        _add({"kind": "receipt", "key": "receipt:5#1", "by": "阶段", "stage": "5", "attempt": 1, "refs": ["brief:5#1"], "status": "完成", "checks": [{"id": "C1", "ok": True, "evidence": "ok"}]}, "2026-12-12T10:00:09Z")
+        _add({"kind": "stopped", "key": "stopped:brief:5#1", "by": "调度", "stage": "5", "attempt": 1, "refs": ["brief:5#1"], "brief": "brief:5#1", "reason": "done"}, "2026-12-12T10:00:10Z")
+        targets = {gl_repo: {"base_branch": "main", "head": STAGE_LANDED}}
+        _add(
+            {
+                "kind": "ask", "key": "ask:合并主分支:5#1", "by": "调度", "stage": "5", "attempt": 1,
+                "refs": ["receipt:5#1"], "topic": "合并主分支", "options": [], "targets": targets,
+            },
+            "2026-12-12T10:00:11Z",
+        )
+        _add(
+            {
+                "kind": "confirm", "key": "confirm:ask:合并主分支:5#1", "by": "用户",
+                "stage": "5", "attempt": 1, "refs": ["ask:合并主分支:5#1"], "decision": "同意",
+                "delegate_merge": True, "targets": targets,
+            },
+            "2026-12-12T10:00:12Z",
+        )
+        return forge, store_path, config_path, partner_dir, ref, baseline
+
+    def test_te1_github_and_fakeforge_pr_formats_across_reuse_pending_and_already_landed(self) -> None:
+        pr_id = f"{REPO}#1"
+        raw_variants = (
+            "1",
+            "#1",
+            pr_id,
+            "ORG/APP#1",
+            f"https://github.com/{REPO}/pull/1",
+            f"https://github.com/{REPO}/pull/1/",
+            f"https://github.com:443/ORG/APP/pull/1/",
+            f"https://fake.git/{REPO}/pull/1",
+        )
+
+        # 1) Open PR exact reuse (both FakeForge default & explicit github config)
+        for raw_pr in raw_variants:
+            with self.subTest(path="open_reuse", raw_pr=raw_pr), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                forge, store_path, config_path, partner_dir, _, ref, baseline, _ = _seed_stage5_ready_issue(
+                    root, mainline_pr_required_ci={"build": "pass"},
+                )
+                forge.data["repos"][REPO]["extra_prs"] = [
+                    {
+                        "repo": REPO, "pr": pr_id, "head": STAGE_LANDED, "head_branch": baseline,
+                        "base_branch": "main", "same_repo": True, "state": "open", "merged": False,
+                        "required_ci": {"build": "pass"},
+                    }
+                ]
+                forge.save()
+                rc, out, err = _run_cli(
+                    partner_dir, store_path, config_path,
+                    ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", raw_pr, "--json"],
+                    env_home=td,
+                )
+                self.assertEqual(rc, 0, (raw_pr, out, err))
+                payload = json.loads(out)
+                self.assertIs(payload["merged"], True)
+                self.assertEqual(payload["pr"], pr_id)
+                self.assertNotIn("create_mainline_pr", payload["completed_steps"])
+
+        # 2) Pending `executed_verified`, `prepared`, and `already_landed` paths
+        merged_at = "2026-12-12T10:05:00Z"
+        for mode, pr_arg in (
+            ("executed_verified", "1"),
+            ("executed_verified", f"https://github.com/{REPO}/pull/1/"),
+            ("prepared", "#1"),
+            ("prepared", f"https://github.com/{REPO}/pull/1"),
+            ("already_landed", "1"),
+            ("already_landed", f"https://github.com/{REPO}/pull/1/"),
+        ):
+            with self.subTest(path=mode, raw_pr=pr_arg), tempfile.TemporaryDirectory() as td, mock.patch.dict(
+                os.environ, {"XXN_LOOP_HOME": td}, clear=False
+            ):
+                root = Path(td)
+                forge, store_path, config_path, partner_dir, sched_dir, ref, baseline, confirm_cid = _seed_stage5_ready_issue(root)
+                r_obj = forge.data["repos"][REPO]
+                r_obj["branch_heads"].pop(baseline, None)
+                r_obj["branch_heads"]["main"] = MAINLINE_LANDED
+                r_obj["default_branch_head"] = MAINLINE_LANDED
+                r_obj["default_branch_commits"] = [ANCHOR, MAINLINE_LANDED]
+                r_obj["ancestry"][MAINLINE_LANDED] = [ANCHOR, STAGE_LANDED]
+                r_obj["baselines"][baseline]["deleted"] = True
+                r_obj["baselines"][baseline]["deleted_tip"] = STAGE_LANDED
+                r_obj["extra_prs"] = [
+                    {
+                        "repo": REPO, "pr": pr_id, "head": STAGE_LANDED, "head_branch": baseline,
+                        "base_branch": "main", "same_repo": True, "state": "merged", "merged": True,
+                        "squash": True, "landed_sha": MAINLINE_LANDED, "merge_commit_sha": MAINLINE_LANDED,
+                        "squash_commit_sha": MAINLINE_LANDED, "merged_at": merged_at,
+                        "required_ci": {"build": "pass"},
+                    }
+                ]
+                forge.save()
+
+                p_store = MergePendingStore(fallback_dir=root)
+                w_store = MergeWitnessStore(fallback_dir=root)
+                if mode == "executed_verified":
+                    p_store.save_mainline(
+                        ref, repo=REPO, pr_id=pr_id, expected_head=STAGE_LANDED, expected_base_branch="main",
+                        phase="executed_verified", confirm_key="confirm:ask:合并主分支:5#1", confirm_cid=confirm_cid,
+                        merge_method="squash", landed_sha=MAINLINE_LANDED, merged_at=merged_at,
+                    )
+                    rc, out, err = _run_cli(
+                        sched_dir, store_path, config_path,
+                        ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_arg, "--json"],
+                        env_home=td,
+                    )
+                    self.assertEqual(rc, 0, (out, err))
+                    res = json.loads(out)
+                    self.assertIs(res["recovered"], True)
+                    self.assertEqual(res["pr"], pr_id)
+                    self.assertIsNotNone(w_store.load(ref, f"mainline:{REPO}"))
+                elif mode == "prepared":
+                    p_store.save_mainline(
+                        ref, repo=REPO, pr_id=pr_id, expected_head=STAGE_LANDED, expected_base_branch="main",
+                        phase="prepared", confirm_key="confirm:ask:合并主分支:5#1", confirm_cid=confirm_cid,
+                        merge_method="squash",
+                    )
+                    rc, out, err = _run_cli(
+                        partner_dir, store_path, config_path,
+                        ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_arg, "--json"],
+                        env_home=td,
+                    )
+                    self.assertEqual(rc, 0, (out, err))
+                    res = json.loads(out)
+                    self.assertIs(res["already_landed"], True)
+                    self.assertEqual(res["attribution"], "unknown")
+                    self.assertEqual(res["pr"], pr_id)
+                else:
+                    rc, out, err = _run_cli(
+                        partner_dir, store_path, config_path,
+                        ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", pr_arg, "--json"],
+                        env_home=td,
+                    )
+                    self.assertEqual(rc, 0, (out, err))
+                    res = json.loads(out)
+                    self.assertIs(res["already_landed"], True)
+                    self.assertEqual(res["attribution"], "platform_only")
+                    self.assertEqual(res["pr"], pr_id)
+
+    def test_te2_gitlab_subgroup_custom_host_multi_platform_and_stage_a_rejections(self) -> None:
+        gl_repo = "group/sub/proj"
+        mr_id = f"{gl_repo}!7"
+
+        # 1) GitLab multi-level subgroup with custom host:port
+        custom_cfg = {
+            "owner": OWNER,
+            "forge": "gitlab",
+            "host": "gitlab.example.com:8443",
+            "repos": [gl_repo],
+            "repos_config": {gl_repo: {"allow_mainline_merge": True}},
+        }
+        for raw_pr in (
+            "7",
+            "!7",
+            mr_id,
+            "GROUP/SUB/PROJ!7",
+            f"https://gitlab.example.com:8443/{gl_repo}/-/merge_requests/7",
+            f"https://gitlab.example.com:8443/{gl_repo}/-/merge_requests/7/",
+            f"https://gitlab.example.com:8443/{gl_repo}/merge_requests/7",
+        ):
+            with self.subTest(gitlab_valid=raw_pr), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                _, store_path, config_path, partner_dir, ref, _ = self._seed_gitlab_subgroup_issue(
+                    root, gl_repo=gl_repo, config_data=custom_cfg, mr_id=mr_id,
+                )
+                rc, out, err = _run_cli(
+                    partner_dir, store_path, config_path,
+                    ["merge", "--mainline", "--issue", ref, "--repo", gl_repo, "--pr", raw_pr, "--json"],
+                    env_home=td,
+                )
+                self.assertEqual(rc, 0, (raw_pr, out, err))
+                res = json.loads(out)
+                self.assertIs(res["merged"], True)
+                self.assertEqual(res["pr"], mr_id)
+
+        # 2) Multi-platform mixed config: top-level github + custom host, sub-repo forge=gitlab without sub-repo host -> gitlab.com
+        mixed_cfg = {
+            "owner": OWNER,
+            "forge": "github",
+            "host": "ghe.corp.local",
+            "repos": [REPO, gl_repo],
+            "repos_config": {
+                REPO: {"allow_mainline_merge": True},
+                gl_repo: {"forge": "gitlab", "owner": OWNER, "allow_mainline_merge": True},
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge_m, store_path, config_path, partner_dir, ref, _ = self._seed_gitlab_subgroup_issue(
+                root, gl_repo=gl_repo, config_data=mixed_cfg, mr_id=mr_id,
+            )
+            self.assertEqual(_resolve_target_host(forge_m, mixed_cfg, gl_repo, "gitlab"), "gitlab.com")
+            # Cross-host URL pointing to top-level github host MUST fail Stage A rc=1
+            rc_bad, _, err_bad = _run_cli(
+                partner_dir, store_path, config_path,
+                [
+                    "merge", "--mainline", "--issue", ref, "--repo", gl_repo,
+                    "--pr", f"https://ghe.corp.local/{gl_repo}/-/merge_requests/7", "--json",
+                ],
+                env_home=td,
+            )
+            self.assertEqual(rc_bad, 1, err_bad)
+            self.assertIn("主机", err_bad)
+            # Valid default gitlab.com URL MUST succeed
+            rc_ok, out_ok, err_ok = _run_cli(
+                partner_dir, store_path, config_path,
+                [
+                    "merge", "--mainline", "--issue", ref, "--repo", gl_repo,
+                    "--pr", f"https://gitlab.com/{gl_repo}/-/merge_requests/7", "--json",
+                ],
+                env_home=td,
+            )
+            self.assertEqual(rc_ok, 0, (out_ok, err_ok))
+            self.assertEqual(json.loads(out_ok)["pr"], mr_id)
+
+        # 3) Stage A rejections on GitLab target MUST fail rc=1 and NEVER clear existing pending_store
+        gitlab_bad_inputs = (
+            "",
+            "   ",
+            "0",
+            "-1",
+            "#7",
+            f"{gl_repo}#7",
+            "other/repo!7",
+            f"https://gitlab.example.com:8443/{gl_repo}/pull/7",
+            f"https://gitlab.example.com/{gl_repo}/-/merge_requests/7",
+            f"https://evil.example/{gl_repo}/-/merge_requests/7",
+            f"https://u:super_secret_pw@gitlab.example.com:8443/{gl_repo}/-/merge_requests/7",
+            f"ftp://gitlab.example.com:8443/{gl_repo}/-/merge_requests/7",
+            f"https://gitlab.example.com:8443/{gl_repo}/-/merge_requests/7/diffs",
+            f"https://gitlab.example.com:8443/{gl_repo}/-/merge_requests/7?tab=1",
+            f"https://gitlab.example.com:8443/{gl_repo}/-/merge_requests/7#note_1",
+            f"https://gitlab.example.com:8443/other/sub/proj/-/merge_requests/7",
+        )
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge_gl, store_path, config_path, partner_dir, ref, _ = self._seed_gitlab_subgroup_issue(
+                root, gl_repo=gl_repo, config_data=custom_cfg, mr_id=mr_id,
+            )
+            p_store = MergePendingStore(fallback_dir=root)
+            p_store.save_mainline(
+                ref, repo=gl_repo, pr_id=mr_id, expected_head=STAGE_LANDED, expected_base_branch="main",
+                phase="executed_verified", confirm_key="confirm:ask:合并主分支:5#1", confirm_cid=10,
+                merge_method="squash", landed_sha=MAINLINE_LANDED, merged_at="2026-12-12T10:05:00Z",
+            )
+            comments_before = len(forge_gl.get_issue(ref)["comments"])
+            for bad_pr in gitlab_bad_inputs:
+                with self.subTest(gitlab_bad=bad_pr):
+                    rc, _, err = _run_cli(
+                        partner_dir, store_path, config_path,
+                        ["merge", "--mainline", "--issue", ref, "--repo", gl_repo, "--pr", bad_pr, "--json"],
+                        env_home=td,
+                    )
+                    self.assertEqual(rc, 1, f"expected rc=1 for {bad_pr!r}")
+                    self.assertTrue(err.strip(), f"expected stderr reason for {bad_pr!r}")
+                    self.assertNotIn("super_secret_pw", err)
+                    # Existing pending record MUST NOT be cleared!
+                    pending_after = p_store.load(ref, f"mainline:{gl_repo}")
+                    self.assertIsNotNone(pending_after, f"pending_store cleared on invalid --pr={bad_pr!r}")
+                    assert pending_after is not None
+                    self.assertEqual(pending_after["pr_id"], mr_id)
+            forge_gl.reload()
+            self.assertEqual(len(forge_gl.get_issue(ref)["comments"]), comments_before)
+
+        # 4) Stage A rejections on GitHub target (including default-port & scheme mismatch, credentials, suffixes)
+        github_bad_inputs = (
+            "",
+            "   ",
+            "0",
+            "-1",
+            "01",
+            "!7",
+            f"{REPO}!7",
+            "other/repo#7",
+            f"https://github.com/{REPO}/-/merge_requests/7",
+            f"https://github.com/{REPO}/merge_requests/7",
+            f"https://evil.example/{REPO}/pull/7",
+            f"https://github.com:80/{REPO}/pull/7",
+            f"https://github.com:/{REPO}/pull/7",
+            f"https://u:p_secret@github.com/{REPO}/pull/7",
+            f"ssh://git@github.com/{REPO}/pull/7",
+            f"https://github.com/{REPO}/pull/7/files",
+            f"https://github.com/{REPO}/pull/7?tab=1",
+            f"https://github.com/{REPO}/pull/7?",
+            f"https://github.com/{REPO}/pull/7#discussion_r1",
+            f"https://github.com/other/repo/pull/7",
+        )
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            forge_gh, store_path, config_path, partner_dir, _, ref, _, confirm_cid = _seed_stage5_ready_issue(
+                root, repos_config={REPO: {"forge": "github", "host": "github.com"}},
+            )
+            p_store = MergePendingStore(fallback_dir=root)
+            p_store.save_mainline(
+                ref, repo=REPO, pr_id=f"{REPO}#7", expected_head=STAGE_LANDED, expected_base_branch="main",
+                phase="prepared", confirm_key="confirm:ask:合并主分支:5#1", confirm_cid=confirm_cid,
+                merge_method="squash",
+            )
+            for bad_pr in github_bad_inputs:
+                with self.subTest(github_bad=bad_pr):
+                    rc, _, err = _run_cli(
+                        partner_dir, store_path, config_path,
+                        ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", bad_pr, "--json"],
+                        env_home=td,
+                    )
+                    self.assertEqual(rc, 1, f"expected rc=1 for {bad_pr!r}")
+                    self.assertTrue(err.strip())
+                    self.assertNotIn("p_secret", err)
+                    self.assertIsNotNone(p_store.load(ref, f"mainline:{REPO}"))
+
+        # 5) Direct boundary checks: http:80 default port stripping, offline FakeForge host whitelist, and real adapter host priority
+        self.assertEqual(
+            normalize_mainline_pr_arg(
+                f"http://gitlab.local:80/{gl_repo}/-/merge_requests/9",
+                target_repo=gl_repo,
+                target_platform="gitlab",
+                target_host="http://gitlab.local",
+            ),
+            f"{gl_repo}!9",
+        )
+        self.assertEqual(
+            normalize_mainline_pr_arg(
+                f"https://gitlab.com/{gl_repo}/-/merge_requests/9",
+                target_repo=gl_repo,
+                target_platform=None,
+                target_host=None,
+            ),
+            f"{gl_repo}!9",
+        )
+        with self.assertRaises(ValidationError):
+            normalize_mainline_pr_arg(
+                f"https://evil.example/{REPO}/pull/9",
+                target_repo=REPO,
+                target_platform=None,
+                target_host=None,
+            )
+        gl_adapter = GitLabForge(owner=OWNER, host="gitlab.corp.test:8443", pinned_token="tok")
+        self.assertEqual(_resolve_target_host(gl_adapter, {}, gl_repo, "gitlab"), "gitlab.corp.test:8443")
+
+    def test_r1_deep_review_b1_b2_b3_regressions(self) -> None:
+        from types import SimpleNamespace
+
+        gl_repo = "group/sub/proj"
+
+        # B1: Zero untrusted `--pr` raw/slice echo across all Stage A rejection branches
+        # Build synthetic token samples at runtime so Git blobs contain zero platform token literals.
+        gh_tok = ("gh" + "p_") + "SuperSecret1234"
+        gl_tok = ("gl" + "pat-") + "SuperSecret1234"
+        gh_bare_tok = ("gh" + "p_") + "BarePatSecret9876"
+        gl_bare_tok = ("gl" + "pat-") + "BareGitLabSecret9876"
+        gh_fine_tok = ("github_" + "pat_") + "FineGrainedSecret9876"
+        custom_opaque = "OpaqueUnrecognizedSecret42"
+
+        secret_cases = (
+            (f"https://github.com/{REPO}/pull/7?access_token={gh_tok}", gh_tok, "github", "github.com", "https", REPO),
+            (f"https://github.com/{REPO}/pull/7?private_token={gl_tok}", gl_tok, "github", "github.com", "https", REPO),
+            (f"https://github.com/{REPO}/pull/7?token=my_query_secret", "my_query_secret", "github", "github.com", "https", REPO),
+            (f"https:u:super_secret_pw@github.com/{REPO}/pull/7", "super_secret_pw", "github", "github.com", "https", REPO),
+            (f"https:\\\\u:super_secret_pw@github.com\\{REPO}\\pull\\7", "super_secret_pw", "github", "github.com", "https", REPO),
+            (f"ci_bot:super_secret_pw@github.com/{REPO}/pull/7", "super_secret_pw", "github", "github.com", "https", REPO),
+            (gh_bare_tok, gh_bare_tok, "github", "github.com", "https", REPO),
+            (gl_bare_tok, gl_bare_tok, "github", "github.com", "https", REPO),
+            (f"pre_{gh_tok.upper()}_tail", "SUPERSECRET1234", "github", "github.com", "https", REPO),
+            (f"x{gl_tok.upper()}y", "SUPERSECRET1234", "github", "github.com", "https", REPO),
+            (f"{custom_opaque}:foo/bar", custom_opaque.lower(), "github", "github.com", "https", REPO),
+            (f"https://{custom_opaque}.evil.example/{REPO}/pull/7", custom_opaque.lower(), "github", "github.com", "https", REPO),
+            (f"https://{custom_opaque}.evil.example/{REPO}/pull/7", custom_opaque.lower(), None, None, None, REPO),
+            (f"https://github.com/evil/{custom_opaque}/pull/7", custom_opaque, "github", "github.com", "https", REPO),
+            (f"https://gitlab.example.com:8443/evil/{custom_opaque}/-/merge_requests/7", custom_opaque, "gitlab", "gitlab.example.com:8443", "https", gl_repo),
+            (f"evil/{custom_opaque}#7", custom_opaque, "github", "github.com", "https", REPO),
+            (f"evil/{custom_opaque}!7", custom_opaque, "gitlab", "gitlab.example.com:8443", "https", gl_repo),
+            (f"https://github.com/{REPO}/pull/7/{custom_opaque}", custom_opaque, "github", "github.com", "https", REPO),
+            (f"https://{gh_tok}\uff03github.com/{REPO}/pull/1", "SuperSecret1234", "github", "github.com", "https", REPO),
+            (f"https://ci_bot:{custom_opaque}\uff20github.com/{REPO}/pull/1", custom_opaque, "github", "github.com", "https", REPO),
+            (f"https://[{custom_opaque}/{REPO}/pull/1", custom_opaque, "github", "github.com", "https", REPO),
+        )
+        for bad_pr, leaked_token, plat, host, scheme, tgt_repo in secret_cases:
+            with self.subTest(b1_secret=bad_pr):
+                with self.assertRaises(ValidationError) as cm:
+                    normalize_mainline_pr_arg(
+                        bad_pr,
+                        target_repo=tgt_repo,
+                        target_platform=plat,
+                        target_host=host,
+                        target_scheme=scheme,
+                    )
+                msg = str(cm.exception)
+                self.assertIsNone(cm.exception.__cause__)
+                self.assertNotIn(leaked_token, msg)
+                self.assertNotIn(leaked_token.lower(), msg.lower())
+
+        # B1.2: `_safe_pr_display` redacts platform tokens case-insensitively, without `\b`, and routed GitLab tokens
+        gl_routed_tok = ("gl" + "pat-") + "RoutedSecret5678.01.crc99"
+        for sample, needle in (
+            (gh_tok.upper(), "SUPERSECRET1234"),
+            (f"pre_{gh_tok}_post", "SuperSecret1234"),
+            (f"pre_{gh_tok.upper()}_post", "SUPERSECRET1234"),
+            (f"abc{gl_tok}xyz", "SuperSecret1234"),
+            (f"abc{gl_tok.upper()}xyz", "SUPERSECRET1234"),
+            (f"x{gh_fine_tok.upper()}y", "FINEGRAINEDSECRET9876"),
+            (gl_routed_tok, "RoutedSecret5678"),
+            (gl_routed_tok, "crc99"),
+        ):
+            with self.subTest(safe_display=sample):
+                masked = _safe_pr_display(sample)
+                self.assertIn("[REDACTED]", masked)
+                self.assertNotIn(needle, masked)
+                self.assertNotIn(needle.lower(), masked.lower())
+        for bad_cfg_host, secret_frag in (
+            (f"github.com/pre_{gh_tok.upper()}_tail", "supersecret1234"),
+            (f"https://{gh_tok}\uff03github.com", "supersecret1234"),
+            (f"https://[{custom_opaque}", custom_opaque.lower()),
+        ):
+            with self.subTest(bad_cfg_host=bad_cfg_host):
+                with self.assertRaises(ValidationError) as cfg_cm:
+                    _resolve_target_origin(object(), {"forge": "github", "host": bad_cfg_host}, REPO, "github")
+                self.assertNotIn(secret_frag, str(cfg_cm.exception).lower())
+
+        # B1.3: Bare internal hostname `git:<port>` succeeds while malformed `git:repo` stays rejected
+        self.assertEqual(
+            _resolve_target_origin(object(), {"forge": "gitlab", "host": "git:8080"}, gl_repo, "gitlab"),
+            ("https", "git:8080"),
+        )
+        with self.assertRaises(ValidationError):
+            _resolve_target_origin(object(), {"forge": "gitlab", "host": "git:repo"}, gl_repo, "gitlab")
+
+        # B1.4: Public CLI NFKC `--pr` injection fails Stage A rc=1 with zero secret echo & untouched pending_store
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}, clear=False):
+            root = Path(td)
+            _, store_path, config_path, partner_dir, _, ref, _, confirm_cid = _seed_stage5_ready_issue(
+                root, repos_config={REPO: {"forge": "github", "host": "github.com"}},
+            )
+            p_store = MergePendingStore(fallback_dir=root)
+            p_store.save_mainline(
+                ref, repo=REPO, pr_id=f"{REPO}#1", expected_head=STAGE_LANDED, expected_base_branch="main",
+                phase="prepared", confirm_key="confirm:ask:合并主分支:5#1", confirm_cid=confirm_cid,
+                merge_method="squash",
+            )
+            for nfkc_pr, secret_frag in (
+                (f"https://{gh_tok}\uff03github.com/{REPO}/pull/1", "supersecret1234"),
+                (f"https://ci_bot:{custom_opaque}\uff20github.com/{REPO}/pull/1", custom_opaque.lower()),
+                (f"https://[{custom_opaque}/{REPO}/pull/1", custom_opaque.lower()),
+            ):
+                with self.subTest(cli_nfkc_pr=nfkc_pr):
+                    rc, _, err = _run_cli(
+                        partner_dir, store_path, config_path,
+                        ["merge", "--mainline", "--issue", ref, "--repo", REPO, "--pr", nfkc_pr, "--json"],
+                        env_home=td,
+                    )
+                    self.assertEqual(rc, 1, err)
+                    self.assertNotIn(secret_frag, err.lower())
+                    self.assertIsNotNone(p_store.load(ref, f"mainline:{REPO}"))
+
+        # B2: Full (scheme, host_port) origin matching prevents scheme downgrade & preserves http:443
+        for bad_scheme_url in (
+            f"http://github.com/{REPO}/pull/1",
+            f"http://github.com:80/{REPO}/pull/1",
+        ):
+            with self.subTest(b2_downgrade=bad_scheme_url):
+                with self.assertRaises(ValidationError):
+                    normalize_mainline_pr_arg(
+                        bad_scheme_url,
+                        target_repo=REPO,
+                        target_platform="github",
+                        target_host="github.com",
+                        target_scheme="https",
+                    )
+        with self.assertRaises(ValidationError):
+            normalize_mainline_pr_arg(
+                f"https://gitlab.local:443/{gl_repo}/-/merge_requests/9",
+                target_repo=gl_repo,
+                target_platform="gitlab",
+                target_host="http://gitlab.local",
+            )
+        # Valid http + non-default port 443 MUST survive origin resolution and match http://gitlab.local:443
+        http_443_cfg = {
+            "owner": OWNER,
+            "forge": "gitlab",
+            "host": "gitlab.local:443",
+            "scheme": "http",
+            "repos": [gl_repo],
+            "repos_config": {gl_repo: {"allow_mainline_merge": True}},
+        }
+        origin_443 = _resolve_target_origin(object(), http_443_cfg, gl_repo, "gitlab")
+        self.assertEqual(origin_443, ("http", "gitlab.local:443"))
+        self.assertEqual(
+            normalize_mainline_pr_arg(
+                f"http://gitlab.local:443/{gl_repo}/-/merge_requests/7",
+                target_repo=gl_repo,
+                target_platform="gitlab",
+                target_host=origin_443[1],
+                target_scheme=origin_443[0],
+            ),
+            f"{gl_repo}!7",
+        )
+        with self.assertRaises(ValidationError):
+            normalize_mainline_pr_arg(
+                f"http://gitlab.local:80/{gl_repo}/-/merge_requests/7",
+                target_repo=gl_repo,
+                target_platform="gitlab",
+                target_host=origin_443[1],
+                target_scheme=origin_443[0],
+            )
+        # Offline FakeForge (expected_origin=None) also rejects http downgrade
+        with self.assertRaises(ValidationError):
+            normalize_mainline_pr_arg(
+                f"http://github.com/{REPO}/pull/1",
+                target_repo=REPO,
+                target_platform=None,
+                target_host=None,
+            )
+
+        # B3.1: Fail-closed on invalid forge / scheme / host config
+        for bad_cfg in (
+            {"forge": "bitbucket", "repos": [REPO]},
+            {"forge": "github", "repos_config": {REPO: {"forge": "bitbucket"}}},
+            {"forge": "gitlab", "scheme": "ftp", "host": "gitlab.local"},
+            {"forge": "gitlab", "host": "gitlab.corp.local:99999"},
+            {"forge": "gitlab", "host": "https://gitlab.corp.local/subpath"},
+            {"forge": "gitlab", "host": "https://u:p@gitlab.corp.local"},
+        ):
+            with self.subTest(b3_bad_cfg=bad_cfg):
+                with self.assertRaises(ValidationError):
+                    _resolve_target_origin(object(), bad_cfg, REPO, "gitlab")
+
+        # B3.2: Custom GHE host without top-level forge -> cross-platform GitLab sub-repo MUST resolve gitlab.com
+        custom_ghe_mixed = {
+            "owner": OWNER,
+            "host": "git.corp.internal",
+            "repos": [REPO, gl_repo],
+            "repos_config": {
+                REPO: {"allow_mainline_merge": True},
+                gl_repo: {"forge": "gitlab", "owner": OWNER, "allow_mainline_merge": True},
+            },
+        }
+        self.assertEqual(
+            _resolve_target_origin(object(), custom_ghe_mixed, gl_repo, "gitlab"),
+            ("https", "gitlab.com"),
+        )
+
+        # B3.3: MultiRepoForge _repo_targets with api.github.com / api.<tenant>.ghe.com matches browser PR URL
+        for api_host, web_host in (("api.github.com", "github.com"), ("api.acme.ghe.com", "acme.ghe.com")):
+            with self.subTest(b3_api_host=api_host):
+                fake_multi = SimpleNamespace(
+                    _repo_targets={REPO: SimpleNamespace(host=api_host, scheme="https", forge="github")}
+                )
+                resolved_origin = _resolve_target_origin(fake_multi, {}, REPO, "github")
+                self.assertEqual(resolved_origin, ("https", web_host))
+                self.assertEqual(
+                    normalize_mainline_pr_arg(
+                        f"https://{web_host}/{REPO}/pull/12",
+                        target_repo=REPO,
+                        target_platform="github",
+                        target_host=resolved_origin[1],
+                        target_scheme=resolved_origin[0],
+                    ),
+                    f"{REPO}#12",
+                )
+
+        # Non-blocking symmetry: offline target_platform=None rejects 3-segment repo with `#` prefix
+        with self.assertRaises(ValidationError):
+            normalize_mainline_pr_arg(
+                "#7",
+                target_repo=gl_repo,
+                target_platform=None,
+                target_host=None,
+            )
 
 
 if __name__ == "__main__":

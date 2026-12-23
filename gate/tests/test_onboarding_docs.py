@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import re
@@ -31,6 +32,7 @@ README_PATH = REPO_ROOT / "README.md"
 SKILL_PATH = REPO_ROOT / "SKILL.md"
 TRY_IT_PATH = REPO_ROOT / "docs" / "try-it.md"
 HELP_SKILL_PATH = REPO_ROOT / "src" / "xxn_lite_loop" / "skills" / "xxn-lite-loop-help" / "SKILL.md"
+RETRO_SKILL_PATH = HELP_SKILL_PATH.parents[1] / "xxn-lite-loop-retro/SKILL.md"
 
 _INLINE_CLI_CMD_RE = re.compile(r"(?<!`)`(loop [^`\r\n]+|loop-install(?: [^`\r\n]+)?)`(?!`)")
 _ANGLE_PLACEHOLDER_RE = re.compile(r"<([^>\r\n]+)>")
@@ -98,6 +100,34 @@ def expand_doc_loop_commands(raw_cmd: str) -> list[list[str]]:
     return variants
 
 
+def check_public_cli_tokens(parser: argparse.ArgumentParser, tokens: list[str]) -> argparse.ArgumentParser:
+    """Follow the parser tree even for fragments that omit required arguments."""
+    value_expected = False
+    for token in tokens:
+        if token == "--":
+            break
+        if token.startswith("-") and token != "-":
+            flag, equals, _ = token.partition("=")
+            action = parser._option_string_actions.get(flag)
+            if action is None:
+                raise AssertionError(f"{parser.prog}: unknown option {flag}")
+            if action.help == argparse.SUPPRESS:
+                raise AssertionError(f"{parser.prog}: SUPPRESS hidden option {flag}")
+            value_expected = not equals and action.nargs != 0
+        elif value_expected:
+            value_expected = False
+        else:
+            for action in parser._actions:
+                if action.option_strings or not action.choices:
+                    continue
+                if token not in action.choices:
+                    raise AssertionError(f"{parser.prog}: unknown {action.dest} {token!r}")
+                if isinstance(action, argparse._SubParsersAction):
+                    parser = action.choices[token]
+                break
+    return parser
+
+
 def parse_doc_cli_command(raw_cmd: str) -> list[list[str]]:
     """Parse every expanded variant of a documented `loop` or `loop-install` command."""
     variants = expand_doc_loop_commands(raw_cmd)
@@ -117,29 +147,24 @@ def parse_doc_cli_command(raw_cmd: str) -> list[list[str]]:
             with redirect_stdout(out_buf), redirect_stderr(err_buf):
                 parser.parse_args(tokens[1:])
         except SystemExit as exc:
-            if exc.code == 0 and any(flag in _EXIT_ZERO_FLAGS for flag in tokens[1:]):
-                continue
-            raise AssertionError(
-                f"CLI parse failed (exit={exc.code}) for {raw_cmd!r} -> {tokens!r}: {err_buf.getvalue().strip()}"
-            ) from exc
+            if exc.code != 0 or not _EXIT_ZERO_FLAGS.intersection(tokens):
+                raise AssertionError(
+                    f"CLI parse failed (exit={exc.code}) for {raw_cmd!r} -> {tokens!r}: {err_buf.getvalue().strip()}"
+                ) from exc
+        check_public_cli_tokens(parser, tokens[1:])
     return variants
 
 
 def extract_fenced_bash_cli_commands(md_text: str) -> list[str]:
-    """Extract standalone `loop ...` and `loop-install ...` lines from fenced bash/sh/shell blocks."""
-    cmds: list[str] = []
-    in_bash_fence = False
-    for raw_line in md_text.splitlines():
-        stripped = raw_line.strip()
-        if not in_bash_fence:
-            if stripped.startswith("```") and stripped[3:].strip().lower() in {"bash", "sh", "shell"}:
-                in_bash_fence = True
+    """Include shell examples with an environment prefix or an isolated uv run."""
+    cmds = []
+    for fence in re.finditer(r"(?ms)^ *```([^\n]*)\n(.*?)^ *``` *$", md_text):
+        if fence[1].strip().lower() not in {"", "bash", "sh", "shell", "powershell", "text"}:
             continue
-        if stripped.startswith("```"):
-            in_bash_fence = False
-            continue
-        if stripped.startswith("loop ") or stripped == "loop-install" or stripped.startswith("loop-install "):
-            cmds.append(stripped)
+        for line in re.sub(r"\\\n\s*", " ", fence[2]).splitlines():
+            match = re.match(r'\s*(?:\$ )?(?:\w+=(?:"[^"]*"|\S+) )*(?:uv run )?(loop(?:-install)?(?:\s+.*)?)$', line)
+            if match:
+                cmds.append(match[1].strip())
     return cmds
 
 
@@ -244,7 +269,7 @@ class TestOnboardingDocsContract(unittest.TestCase):
             ("SKILL.md", SKILL_PATH),
             ("docs/try-it.md", TRY_IT_PATH),
             ("src/xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", HELP_SKILL_PATH),
-            ("xxn-lite-loop-retro/SKILL.md", HELP_SKILL_PATH.parents[1] / "xxn-lite-loop-retro/SKILL.md"),
+            ("xxn-lite-loop-retro/SKILL.md", RETRO_SKILL_PATH),
         )
         for label, path in targets:
             with self.subTest(doc=label):
@@ -296,35 +321,45 @@ class TestOnboardingDocsContract(unittest.TestCase):
             ("README.md:bootstrap-prompt", readme_block, False),
             ("README.md", readme_text, True),
             ("SKILL.md", SKILL_PATH.read_text(encoding="utf-8"), False),
+            ("xxn-lite-loop-retro/SKILL.md", RETRO_SKILL_PATH.read_text(encoding="utf-8"), False),
             ("docs/try-it.md", TRY_IT_PATH.read_text(encoding="utf-8"), True),
             ("src/xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md", HELP_SKILL_PATH.read_text(encoding="utf-8"), False),
         )
 
-        parsed_counts = {"loop": 0, "loop-install": 0}
-        for label, text, also_scan_bash_fences in sources:
+        for label, text, require_fences in sources:
             inline_cmds = _INLINE_CLI_CMD_RE.findall(text)
             self.assertGreater(len(inline_cmds), 0, f"{label} yielded zero inline backtick CLI commands")
-            all_cmds = list(inline_cmds)
-            if also_scan_bash_fences:
-                fenced_cmds = extract_fenced_bash_cli_commands(text)
+            fenced_cmds = extract_fenced_bash_cli_commands(text)
+            if require_fences:
                 self.assertGreater(len(fenced_cmds), 0, f"{label} yielded zero fenced bash CLI commands")
-                all_cmds.extend(fenced_cmds)
 
             doc_programs: set[str] = set()
-            for raw_cmd in all_cmds:
+            for raw_cmd in inline_cmds + fenced_cmds:
                 with self.subTest(doc=label, cmd=raw_cmd):
                     variants = parse_doc_cli_command(raw_cmd)
-                    prog = variants[0][0]
-                    parsed_counts[prog] += 1
-                    doc_programs.add(prog)
-            self.assertEqual(
-                doc_programs,
-                {"loop", "loop-install"},
-                f"{label} expected both `loop` and `loop-install` commands, got {sorted(doc_programs)}",
-            )
+                    doc_programs.add(variants[0][0])
+            self.assertIn("loop", doc_programs, label)
+            if label != "xxn-lite-loop-retro/SKILL.md":
+                self.assertIn("loop-install", doc_programs, label)
 
-        self.assertGreater(parsed_counts["loop"], 0)
-        self.assertGreater(parsed_counts["loop-install"], 0)
+    def test_te4_fenced_commands_include_isolated_runs_and_continuations(self) -> None:
+        commands = extract_fenced_bash_cli_commands(
+            '```bash\nXXN_LOOP_HOME="$(mktemp -d)" uv run loop doctor --format text\n'
+            'loop new --repo a/b --title t --file f.md \\\n  --json\n```'
+        )
+        self.assertEqual(commands[0], "loop doctor --format text")
+        with self.assertRaisesRegex(AssertionError, "SUPPRESS.*--json"):
+            parse_doc_cli_command(commands[1])
+
+    def test_te4_hidden_flags_are_not_public_examples(self) -> None:
+        for cmd in (
+            "loop new --repo a/b --title t --file f.md --json",
+            "loop design --issue a/b#1 --file d.md --json",
+            "loop --config local.json new --help --json",
+        ):
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(AssertionError, "SUPPRESS.*--json"):
+                parse_doc_cli_command(cmd)
+        parse_doc_cli_command("loop retro notes --json")
 
     def test_te_c4_parser_helper_accepts_version_and_rejects_invalid_commands(self) -> None:
         for good_cmd in (
