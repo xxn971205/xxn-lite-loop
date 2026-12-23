@@ -592,6 +592,7 @@ class Forge(Protocol):
         anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (),
         expected_landed_commits: Sequence[str] = (),
+        known_merged_prs: Sequence[str] = (),
         require_anchor: bool = True,
         target_ref: str | None = None,
         base_branch: str | None = None, release_branch: str | None = None,

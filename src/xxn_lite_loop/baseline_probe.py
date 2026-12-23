@@ -2638,6 +2638,21 @@ def _is_same_github_repo_pr(pr: Mapping[str, Any], repo: str, baseline_branch: s
     return bool(head_full) and head_full.lower() == repo.lower()
 
 
+def _github_known_pr_number(value: Any, repo: str) -> str | None:
+    """Normalize a ledger PR identifier to a positive GitHub PR number for ``repo``."""
+    text = str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+    if not text:
+        return None
+    if "#" in text:
+        prefix, number = text.rsplit("#", 1)
+        if prefix.strip().lower() != repo.lower():
+            return None
+        text = number.strip()
+    if not text.isascii() or not text.isdigit() or int(text) <= 0:
+        return None
+    return str(int(text))
+
+
 def _is_pagination_truncation_error(exc: ForgeError) -> bool:
     text = str(exc).lower()
     return "max_pages" in text or "exceeded" in text or "truncat" in text
@@ -2651,6 +2666,7 @@ def inspect_github_baseline_integrity(
     anchor_sha: str | None = None,
     expected_commits: Sequence[str] = (),
     expected_landed_commits: Sequence[str] = (),
+    known_merged_prs: Sequence[str] = (),
     max_pages: int = DEFAULT_MAX_PAGES,
     require_anchor: bool = True,
     target_ref: str | None = None,
@@ -2695,6 +2711,41 @@ def inspect_github_baseline_integrity(
     sync_merges: dict[str, dict[str, str]] = {}
     resolved_default_branch = ""
     compare_cache = _ProbeCompareCache()
+    known_pr_numbers = list(dict.fromkeys(
+        number for raw in known_merged_prs
+        if (number := _github_known_pr_number(raw, repo)) is not None
+    ))
+    known_pr_cache: dict[str, tuple[str, Mapping[str, Any] | ForgeError | None]] = {}
+
+    def _load_known_prs() -> ForgeError | None:
+        pending = [number for number in known_pr_numbers if number not in known_pr_cache]
+        if not pending:
+            return next((value for kind, value in known_pr_cache.values() if kind == "error" and isinstance(value, ForgeError)), None)
+
+        def _fetch(number: str) -> tuple[str, Mapping[str, Any] | ForgeError | None]:
+            try:
+                raw = client.get_json(f"repos/{repo}/pulls/{number}")
+            except ForgeNotFoundError:
+                return "not_found", None
+            except ForgeError as exc:
+                return "error", exc
+            return "ok", raw if isinstance(raw, Mapping) else None
+
+        for number, (kind, value) in zip(pending, run_readonly_bounded(pending, _fetch)):
+            known_pr_cache[number] = (kind, value)
+        return next((value for kind, value in known_pr_cache.values() if kind == "error" and isinstance(value, ForgeError)), None)
+
+    def _known_pr_matches(sha: str) -> tuple[bool, ForgeError | None]:
+        if not known_pr_numbers:
+            return False, None
+        if (error := _load_known_prs()) is not None:
+            return False, error
+        for kind, value in known_pr_cache.values():
+            if kind != "ok" or not isinstance(value, Mapping):
+                continue
+            if _is_same_github_repo_pr(value, repo, baseline_branch) and _clean_sha(value.get("merge_commit_sha")).lower() == sha.lower():
+                return True, None
+        return False, None
 
     if clean_anchor:
         compare_ep = f"repos/{repo}/compare/{_encode_ref(clean_anchor)}...{_encode_ref(effective_ref)}"
@@ -2786,6 +2837,20 @@ def inspect_github_baseline_integrity(
                     error=f"GitHub 查询提交 {sha[:8]} 关联 PR 失败：{payload}",
                 )
             matched = any(_is_same_github_repo_pr(pr, repo, baseline_branch) for pr in payload if isinstance(pr, Mapping))
+            if not matched:
+                matched, fallback_error = _known_pr_matches(sha)
+                if fallback_error is not None:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        commits_checked=len(compare_shas),
+                        unlinked_commits=unlinked,
+                        pr_commits_verified=verified,
+                        error=f"GitHub 直查已知 PR 失败（提交 {sha[:8]}）：{fallback_error}",
+                    )
             if matched:
                 verified.append(sha)
             else:
@@ -2888,7 +2953,25 @@ def inspect_github_baseline_integrity(
                     default_branch=resolved_default_branch,
                     error=f"GitHub 核验区间外基线落点 {exp_sha[:8]} 关联 PR 失败：{exc}",
                 )
-            if not any(isinstance(pr, Mapping) and _is_same_github_repo_pr(pr, repo, baseline_branch) for pr in exp_pulls):
+            landed_matched = any(isinstance(pr, Mapping) and _is_same_github_repo_pr(pr, repo, baseline_branch) for pr in exp_pulls)
+            if not landed_matched:
+                landed_matched, fallback_error = _known_pr_matches(exp_sha)
+                if fallback_error is not None:
+                    return _make_integrity_result(
+                        repo=repo,
+                        baseline_branch=baseline_branch,
+                        anchor_sha=clean_anchor,
+                        status="unavailable",
+                        truncated=truncated,
+                        commits_checked=len(compare_shas),
+                        unlinked_commits=unlinked,
+                        missing_expected_commits=missing_expected,
+                        pr_commits_verified=verified,
+                        sync_merges=sync_merges,
+                        default_branch=resolved_default_branch,
+                        error=f"GitHub 直查已知 PR 失败（落点 {exp_sha[:8]}）：{fallback_error}",
+                    )
+            if not landed_matched:
                 missing_expected.append(exp_sha)
 
     exp_candidates: list[str] = []
