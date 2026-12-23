@@ -3,11 +3,13 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import copy
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -27,7 +29,8 @@ from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.config_schema import CONFIG_LOCATION_HINT
 from xxn_lite_loop.skills_catalog import check_no_host_or_model_binding
 from xxn_lite_loop.engine import evaluate_issue, fold_issue  # noqa: E402
-from xxn_lite_loop.forge import ForgeConflictError  # noqa: E402
+from xxn_lite_loop.forge import ForgeConflictError, ForgeNetworkError  # noqa: E402
+from xxn_lite_loop.forge_test_merge import prepare_git_merge, prepare_remote_merge
 from xxn_lite_loop.forge_github import GitHubForge  # noqa: E402
 from xxn_lite_loop.forge_gitlab import GitLabForge  # noqa: E402
 from xxn_lite_loop.forge_http import HttpApiResponse  # noqa: E402
@@ -351,9 +354,142 @@ class TestMergeToTest(unittest.TestCase):
         self.assertEqual([r["status"] for r in self.invoke(self.partner, 0)["results"]],
                          ["already_up_to_date", "merged"])
 
+    def git_pair(self):
+        self.enterContext(mock.patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(self.root / "global"), "GIT_CONFIG_NOSYSTEM": "1",
+        }))
+        local = init_main_checkout(self.root / "local", "app", None)
+        run_git(local, "branch", "qa/v1")
+        run_git(local, "commit", "--allow-empty", "-m", "source")
+        branch = "loop/org+app-1-main"
+        run_git(local, "branch", branch)
+        remote = self.root / f"{REPO}.git"
+        remote.parent.mkdir()
+        run_git(local, "clone", "--bare", str(local), str(remote))
+        return local, remote, dict(source_branch=branch, test_branch="qa/v1",
+                                   expected_source_sha=run_git(local, "rev-parse", "HEAD").stdout.strip())
+
+    def email_hook(self, remote):
+        hook = remote / "hooks/pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("""#!/bin/sh
+read old new ref
+echo attempt >> attempts
+if test "$(git show -s --format=%ce "$new")" != allowed@example.test; then
+    echo 'Error: policy rejected' >&2
+    exit 1
+fi
+""", encoding="utf-8", newline="\n")
+        hook.chmod(0o755)
+
+    def test_te1_config_identity_and_email_hook(self):
+        local, remote, params = self.git_pair()
+        self.email_hook(remote)
+        run_git(local, "config", "--global", "user.name", "Global")
+        run_git(local, "config", "--global", "user.email", "global@example.test")
+        run_git(local, "config", "user.name", "Local")
+        run_git(local, "config", "user.email", "allowed@example.test")
+        with prepare_git_merge(str(remote), local_path=str(local), **params) as push:
+            sha = push()
+        self.assertEqual(run_git(remote, "show", "-s", "--format=%an %ae %cn %ce", sha).stdout.strip(),
+                         "Local allowed@example.test Local allowed@example.test")
+
+    def test_te1_remote_identity_fallbacks(self):
+        local, remote, params = self.git_pair()
+        client = mock.Mock(platform="gitlab", scheme="file", host=self.root.as_uri().removeprefix("file://"))
+        token = "fixture-" + "opaque"
+        auth = base64.b64encode(f"oauth2:{token}".encode()).decode()
+        profile = {"name": " Platform ", "email": "user@example.test"}
+        for name, email, response, expected, calls in (
+            ("Global", "global@example.test", profile, "Global global@example.test", 0),
+            ("", "", profile, "Platform user@example.test", 1),
+            ("Global", "", profile, "Global user@example.test", 1),
+            ("", "", ForgeNetworkError("offline"), "Loop loop@localhost", 1),
+            ("Bad\nName", "bad\x01@example.test", {"name": "bad\r", "email": "a\0b", "login": "handle"},
+             "handle loop@localhost", 1),
+            ("", "", [], "Loop loop@localhost", 1),
+        ):
+            with self.subTest(expected=expected):
+                run_git(local, "config", "--global", "user.name", name)
+                run_git(local, "config", "--global", "user.email", email)
+                run_git(remote, "update-ref", "refs/heads/qa/v1", "main^")
+                client.get_json = mock.Mock(side_effect=[response])
+                with mock.patch.object(subprocess, "run", wraps=subprocess.run) as run:
+                    with prepare_remote_merge(client, {REPO: {}}, lambda: (OWNER, token), REPO, **params) as push:
+                        sha = push()
+                actual = run_git(remote, "show", "-s", "--format=%an %ae %cn %ce", sha).stdout.strip()
+                self.assertEqual(actual, f"{expected} {expected}")
+                self.assertEqual(client.get_json.call_args_list, [mock.call("user")] * calls)
+                configs = [c.kwargs["env"] for c in run.call_args_list if "config" in c.args[0]]
+                self.assertTrue(configs)
+                for env in configs:
+                    self.assertNotIn(auth, str(env))
+                    self.assertNotIn(token, str(env))
+
+    def test_te2_policy_rejection_and_partial_push(self):
+        local, remote, params = self.git_pair()
+        other = "org/aux"
+        self.seed(REPO, other)
+        aux = self.root / f"{other}.git"
+        run_git(local, "clone", "--bare", str(local), str(aux))
+        self.email_hook(aux)
+        with prepare_git_merge(str(aux), **params) as push:
+            with self.assertRaisesRegex(ForgeConflictError, "remote: Error: policy rejected"):
+                push()
+
+        def prepare(repo, **kwargs):
+            return prepare_git_merge(str(self.root / f"{repo}.git"), **params)
+
+        with mock.patch.object(FakeForge, "merge_branch_to_test", side_effect=prepare):
+            refused = self.invoke(self.sched, 1, "--repo", other)
+            self.assertIn("remote: Error: policy rejected", refused["error"])
+            partial = self.invoke(self.sched, 4)
+            self.assertIn("remote: Error: policy rejected", str(partial))
+            self.assertEqual(partial["completed_repos"], [REPO])
+            self.assertEqual(partial["failed_repo"], other)
+        self.assertEqual((aux / "attempts").read_text().splitlines(), ["attempt"] * 3)
+        self.assertEqual(run_git(remote, "rev-parse", "qa/v1^2").stdout.strip(), params["expected_source_sha"])
+
+    def test_te2_ref_lock_retry(self):
+        _, remote, params = self.git_pair()
+        original = subprocess.run
+        attempts = []
+
+        def race(cmd, **kwargs):
+            if "push" in cmd:
+                attempts.append(cmd)
+                if len(attempts) == 1:
+                    return subprocess.CompletedProcess(cmd, 1, b"", b"error: cannot lock ref")
+            return original(cmd, **kwargs)
+
+        with prepare_git_merge(str(remote), **params) as push, mock.patch.object(subprocess, "run", race):
+            self.assertTrue(push())
+        self.assertEqual(len(attempts), 2)
+
+    def test_te3_push_diagnostics(self):
+        _, remote, params = self.git_pair()
+        token = "synthetic-" + "opaque"
+        auth = base64.b64encode(f"owner:{token}".encode()).decode()
+        noise = f"{token} {auth} Authorization: Basic {auth} https://account:password@example.test/repo"
+        for status, reason, error in (
+            (b"!\tHEAD:refs/heads/qa/v1\t[remote rejected] (hook declined)", "remote: Error: policy", ForgeConflictError),
+            (b"", "fatal: connection reset", ForgeNetworkError),
+        ):
+            stderr = f"{reason} {noise}\n".encode() + b"\xff" + b"\nremote: more" * 100
+            with self.subTest(reason=reason), prepare_git_merge(str(remote), auth=auth, **params) as push:
+                with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess(
+                    "git", 1, status, stderr,
+                )) as run, self.assertRaises(error) as caught:
+                    push()
+                run.assert_called_once()
+                message = str(caught.exception)
+                self.assertIn(reason, message)
+                self.assertLessEqual(len(message), 320)
+                for secret in (token, auth, "account", "password"):
+                    self.assertNotIn(secret, message)
+
     def test_te8_real_batch(self):
         from xxn_lite_loop.commands_merge_test import merge_test_batch
-        from xxn_lite_loop.forge_test_merge import prepare_git_merge
 
         branch = "loop/org+app-1-main"
         checkout = init_main_checkout(self.root / "app", "app", None)
