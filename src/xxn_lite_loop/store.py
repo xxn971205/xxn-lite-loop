@@ -1630,9 +1630,11 @@ class FakeForge:
     def inspect_baseline_integrity(
         self, repo: str, baseline_branch: str, *, anchor_sha: str | None = None,
         expected_commits: Sequence[str] = (), expected_landed_commits: Sequence[str] = (),
+        known_merged_prs: Sequence[str] = (),
         require_anchor: bool = True, target_ref: str | None = None,
         base_branch: str | None = None, release_branch: str | None = None,
     ) -> dict[str, Any]:
+        del known_merged_prs
         from .baseline_probe import inspect_fake_baseline_integrity
         return inspect_fake_baseline_integrity(
             self.data, repo, baseline_branch, anchor_sha=anchor_sha,

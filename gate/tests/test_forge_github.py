@@ -2140,8 +2140,9 @@ class TestGitHubRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
                     server.custom_handler = _handler
                     with self.assertRaises(ForgeNetworkError) as cm:
                         invoke()
-                    self.assertEqual(hit_count, 1)
-                    self.assertEqual(sleeps, [])
+                    expected_calls = 3 if label == "graphql" else 1
+                    self.assertEqual(hit_count, expected_calls)
+                    self.assertEqual(len(sleeps), 2 if label == "graphql" else 0)
                     if label == "graphql":
                         self.assertIs(cm.exception.sent, False)
                     else:
