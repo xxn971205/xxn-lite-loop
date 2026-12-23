@@ -27,6 +27,7 @@ if str(SRC_DIR) not in sys.path:
 from xxn_lite_loop import commands_session as cs_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.engine import compute_labels, default_baseline_branch, default_workdir, fold_issue  # noqa: E402
+from xxn_lite_loop.baseline_probe import inspect_github_baseline_integrity  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
     ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeError,
     ForgeNetworkError, ForgeNotFoundError, ForgeRateLimitError, HostSessionStore, UnavailableHostSessionStore,
@@ -1393,6 +1394,89 @@ class TestReadonlyGetRetryAndBoundedConcurrency(unittest.TestCase):
             self.assertFalse(fh_mod._HOLDS_READONLY_SLOT.get())
         finally:
             fh_mod._READONLY_GLOBAL_SLOTS = orig_slots
+
+
+class TestGithubBaselineKnownPrFallback(unittest.TestCase):
+    repo = "org/app"
+    baseline = "loop/org+app-323-main"
+    anchor = "a" * 40
+    commit = "b" * 40
+
+    class Client:
+        def __init__(self, outer: "TestGithubBaselineKnownPrFallback", pull: Any) -> None:
+            self.outer, self.pull, self.pull_calls = outer, pull, 0
+
+        def get_json(self, endpoint: str) -> Any:
+            if "/compare/" in endpoint:
+                return {"status": "ahead", "ahead_by": 1, "behind_by": 0, "total_commits": 1,
+                        "commits": [{"sha": self.outer.commit, "parents": [{"sha": self.outer.anchor}]}]}
+            if endpoint == f"repos/{self.outer.repo}/pulls/17":
+                self.pull_calls += 1
+                if isinstance(self.pull, Exception):
+                    raise self.pull
+                if self.pull is None:
+                    raise ForgeNotFoundError("missing PR")
+                return self.pull
+            raise AssertionError(endpoint)
+
+        def paginate_list(self, endpoint: str, *, max_pages: int) -> list[Any]:
+            del max_pages
+            if endpoint.endswith(f"commits/{self.outer.commit}/pulls?per_page=100"):
+                return []
+            raise AssertionError(endpoint)
+
+    def _pr(self, **changes: Any) -> dict[str, Any]:
+        result: dict[str, Any] = {
+            "merged_at": "2026-12-23T00:00:00Z", "merge_commit_sha": self.commit,
+            "base": {"ref": self.baseline, "repo": {"full_name": self.repo}},
+            "head": {"ref": "loopwork/stage", "repo": {"full_name": self.repo}},
+        }
+        result.update(changes)
+        return result
+
+    def test_te1_known_merged_pr_fallback_and_single_fetch(self) -> None:
+        client = self.Client(self, self._pr())
+        result = inspect_github_baseline_integrity(client, self.repo, self.baseline, anchor_sha=self.anchor, known_merged_prs=(f"{self.repo}#17",))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["pr_commits_verified"], [self.commit])
+        self.assertEqual(client.pull_calls, 1)
+
+    def test_te2_known_pr_strict_rejections_and_te3_fail_closed(self) -> None:
+        cases = (
+            self._pr(head={"ref": "loopwork/stage", "repo": {"full_name": "fork/app"}}),
+            self._pr(merged_at=None),
+            self._pr(base={"ref": "main", "repo": {"full_name": self.repo}}),
+            self._pr(merge_commit_sha="c" * 40), None,
+        )
+        for pull in cases:
+            with self.subTest(pull=pull):
+                result = inspect_github_baseline_integrity(self.Client(self, pull), self.repo, self.baseline, anchor_sha=self.anchor, known_merged_prs=(f"{self.repo}#17",))
+                self.assertEqual(result["status"], "mismatch")
+                self.assertEqual(result["unlinked_commits"][0]["sha"], self.commit)
+        result = inspect_github_baseline_integrity(self.Client(self, ForgeNetworkError("temporary 502")), self.repo, self.baseline, anchor_sha=self.anchor, known_merged_prs=(f"{self.repo}#17",))
+        self.assertEqual(result["status"], "unavailable")
+
+    def test_te4_readonly_graphql_retries_and_non_graphql_post_does_not(self) -> None:
+        calls = 0
+
+        def runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal calls
+            calls += 1
+            return _completed(cmd, stdout=_http_bytes("HTTP/2.0 502 Bad Gateway", {}, "err"), returncode=1) if calls < 3 else _completed(cmd, stdout=_http_bytes("HTTP/2.0 200 OK", {"Content-Type": "application/json"}, {}))
+
+        client = CliHttpClient("github", "github.com", pinned_token="tok", runner=runner, retry_sleep=lambda _: None)
+        self.assertEqual(client.request("POST", "graphql", readonly_request=True, json_body={"query": "{}"}).status, 200)
+        self.assertEqual(calls, 3)
+        write_calls = 0
+
+        def write_runner(cmd: Sequence[str], **_: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal write_calls
+            write_calls += 1
+            return _completed(cmd, stdout=_http_bytes("HTTP/2.0 502 Bad Gateway", {}, "err"), returncode=1)
+
+        write_client = CliHttpClient("github", "github.com", pinned_token="tok", runner=write_runner, retry_sleep=lambda _: None)
+        self.assertEqual(write_client.request("POST", "repos/o/r/issues", readonly_request=True, json_body={"title": "x"}).status, 502)
+        self.assertEqual(write_calls, 1)
 
 
 if __name__ == "__main__":
