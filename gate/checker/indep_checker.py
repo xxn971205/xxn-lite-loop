@@ -278,7 +278,10 @@ def _parse_data(store):
 def _issues(store, owner, issue_filter=None, *, config, step):
     wanted = {issue_filter} if isinstance(issue_filter,str) and issue_filter else set(issue_filter) if issue_filter else None
     result=[]
-    for repo_name,repo in _parse_data(store).get("repos",{}).items():
+    projects = config.get("_store_repos")
+    if projects is None:
+        projects = _parse_data(store).get("repos", {})
+    for repo_name,repo in projects.items():
         login = _resolve_repo_owner(config, repo_name, owner)
         for number,issue in repo.get("issues",{}).items():
             ref=issue.get("ref") or f"{repo_name}#{number}"
@@ -304,7 +307,8 @@ def _has_host_sessions(store):
 
 class _Issue:
     def __init__(self, issue_ref, issue, owner, _history_cache=None, exclude_comment_ids=None,
-                 inflight_cids=None, write_log_entries=None, *, allow_unlogged_duplicates=False):
+                 inflight_cids=None, write_log_entries=None, *, allow_unlogged_duplicates=False, config=None):
+        self.config = config or {}
         self.ref,self.issue,self.owner=issue_ref,issue,owner
         self._history_cache={} if _history_cache is None else _history_cache
         self._write_log_entries=None if write_log_entries is None else list(write_log_entries)
@@ -437,6 +441,9 @@ class _Issue:
                     and not _pending(_problem_snapshot(self, rec["_id"])[0])):
                 self.corrupt.append(rec["_id"])
 
+    def project(self, repo):
+        return self.config.get("_projects", {}).get(repo.casefold(), {})
+
     def records_of(self,kind,until=None):
         return [r for r in self.records if r["kind"]==kind and (until is None or r["_id"]<=until)]
     def record(self,key):
@@ -507,7 +514,7 @@ class _Issue:
             self._history_cache[cache_key]=_Issue(
                 self.ref,issue,self.owner,self._history_cache,exclude_comment_ids=exclude,
                 write_log_entries=self._write_log_entries,
-                allow_unlogged_duplicates=self._allow_unlogged_duplicates,
+                allow_unlogged_duplicates=self._allow_unlogged_duplicates, config=self.config,
             )
         return self._history_cache[cache_key]
 
@@ -921,6 +928,318 @@ def _confirm_node(state, node, unit, attempt, evidence, until=None):
             return c
     return None
 
+_TRACK_FIELDS = ("base", "test", "release")
+
+
+def _track_branch(value):
+    return (isinstance(value, str) and value and not value.startswith("-")
+            and not value.lower().startswith(("loop/", "loopwork/"))
+            and not re.search(r"\s", value) and (value == "@" or _valid_branch(value)))
+
+
+def _track_pattern(rule):
+    return re.escape(rule).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+
+
+def _parse_repo_tracks_config(entry, step):
+    if not {"tracks", "default_track"} & entry.keys():
+        return {}
+    tracks = entry.get("tracks")
+    if (not isinstance(tracks, dict) or not tracks or
+            "default_track" in entry and (not isinstance(entry["default_track"], str)
+                                          or entry["default_track"] not in tracks)):
+        _fail("PLAN", step, "tracks 必须非空且 default_track 必须指向已声明的轨道")
+    allowed = set(_TRACK_FIELDS) | {"default_" + k for k in _TRACK_FIELDS}
+    parsed, seen = {}, set()
+    for name, spec in tracks.items():
+        key = name.strip().casefold() if isinstance(name, str) else ""
+        if not key or key in seen or not isinstance(spec, dict) or spec.keys() - allowed:
+            _fail("PLAN", step, f"轨道名重复或配置非法: {name!r}")
+        seen.add(key)
+        patterns = parsed[name] = {}
+        for field in _TRACK_FIELDS:
+            raw = spec.get(field, spec.get("base") if field == "release" else None)
+            rules = [raw] if isinstance(raw, str) else raw
+            if field == "test" and raw is None:
+                rules = []
+            elif not isinstance(rules, list) or not rules:
+                _fail("PLAN", step, f"{name}.{field} 必须提供非空分支规则")
+            for rule in rules:
+                if (not isinstance(rule, str) or "**" in rule or "[" in rule or "]" in rule
+                        or not _track_branch(re.sub(r"[*?]", "x", rule))
+                        or any(re.fullmatch(_track_pattern(rule.split("/")[0]), root, re.I)
+                               for root in ("loop", "loopwork"))):
+                    _fail("PLAN", step, f"{name}.{field} 非法或保留分支规则: {rule!r}")
+            patterns[field] = re.compile("|".join(_track_pattern(rule) for rule in rules))
+            default = "default_" + field
+            if default in spec and (not _track_branch(spec[default]) or not patterns[field].fullmatch(spec[default])):
+                _fail("PLAN", step, f"{name}.{default} 未命中分支规则")
+    return parsed
+
+
+def _plan_repos(state, plan):
+    names = [state.ref.rsplit("#", 1)[0]]
+    for intake in state.records_of("intake", plan.get("_id")):
+        if isinstance(intake.get("repos"), list):
+            names.extend(intake["repos"])
+    names.extend(s.get("repo") for s in plan.get("stages", []) if isinstance(s, dict))
+    repos = {}
+    for name in names:
+        if isinstance(name, str) and name.strip():
+            repos.setdefault(name.strip().casefold(), name.strip())
+    return repos
+
+
+def _bindings(plan):
+    return {name.casefold(): binding for name, binding in (plan or {}).get("repo_tracks", {}).items()}
+
+
+def _anchor_repos(state, until=None):
+    anchors = set()
+    for rec in state.raw_records:
+        if until is not None and rec["_id"] > until:
+            continue
+        if rec.get("kind") not in {"intake", "plan", "brief", "ledger"}:
+            continue
+        if rec["kind"] != "ledger" and rec not in state.records:
+            continue
+        for ref in _refs(rec):
+            match = re.fullmatch(r"baseline-anchor:(.+):([a-fA-F0-9]{40})", str(ref))
+            if match:
+                anchors.add(match[1].casefold())
+        if rec["kind"] != "ledger":
+            anchors.update(k.casefold() for k, v in rec.get("baseline_anchors", {}).items() if _is_sha(v))
+    if until is None:
+        anchors.update(k.casefold() for k, v in state.issue.get("baseline_anchors", {}).items() if _is_sha(v))
+        baseline = _expected_baseline_branch(state)
+        for repo, entry in state.config.get("_anchors", {}).get(state.ref, {}).items():
+            if entry.get("baseline_branch", baseline) == baseline and _is_sha(entry.get("anchor_sha")):
+                anchors.add(repo.casefold())
+    return anchors
+
+
+def _check_frozen_bases(state, plan, step, live):
+    previous = {}
+    until = plan["_id"] - 1
+    for _, prior, _ in state._approved_plans(until):
+        previous.update(dict.fromkeys(_plan_repos(state, prior)))
+        previous.update({k: b["base_branch"] for k, b in _bindings(prior).items()})
+    if not previous:
+        return
+    bindings = _bindings(plan)
+    changed = {k for k in _plan_repos(state, plan)
+               if previous.get(k) != bindings.get(k, {}).get("base_branch")}
+    if not changed:
+        return
+    locked = _anchor_repos(state, None if live else until)
+    for brief in state.records_of("brief", until):
+        unit, _ = _unit_attempt(brief)
+        if _is_delivery_pr_unit(unit):
+            locked.add(_claim_target_repo(state, brief, unit).casefold())
+            repos = brief.get("repos") or next((r.get("repos") for r in state.records_of("intake")), None)
+            locked.update(r.casefold() for r in repos or [state.ref.rsplit("#", 1)[0]] if isinstance(r, str))
+    for repo in changed:
+        if repo in locked or live and state.project(repo).get("branch_heads", {}).get(_expected_baseline_branch(state)):
+            _fail("I3", step, f"{repo} 已发交付或修复简报、已有锚点或远端基线，不能改起点")
+
+
+def _validate_plan_repo_tracks(state, plan, step, *, live=False, historical=False):
+    tracks = state.config.get("_tracks", {})
+    raw = plan.get("repo_tracks", {})
+    repos = _plan_repos(state, plan)
+    if not isinstance(raw, dict):
+        _fail("PLAN", step, "repo_tracks 必须为对象")
+    remaining = set(repos) if historical else repos.keys() & tracks.keys()
+    fields = {"track", "base_branch", "test_branch", "release_branch"}
+    for name, binding in raw.items():
+        if (not isinstance(name, str) or name.strip() != name or name.casefold() not in remaining
+                or not isinstance(binding, dict) or binding.keys() != fields):
+            _fail("PLAN", step, f"{name!r} 必须是配置轨道的参与仓，并提供完整四元组")
+        key = name.casefold()
+        remaining.remove(key)
+        track = binding["track"]
+        if not isinstance(track, str) or not track.strip() or (not historical and track not in tracks[key]):
+            _fail("PLAN", step, f"{name} 未声明轨道 {track!r}")
+        for field in _TRACK_FIELDS:
+            branch = binding[field + "_branch"]
+            if field == "test" and branch is None:
+                continue
+            if not _track_branch(branch) or (not historical and not tracks[key][track][field].fullmatch(branch)):
+                _fail("PLAN", step, f"{name}.{field} 未命中轨道 {track}")
+        if binding["test_branch"] in (binding["base_branch"], binding["release_branch"]):
+            _fail("PLAN", step, f"{name} 测试分支与起点或发布分支同名")
+    if not historical and remaining:
+        _fail("PLAN", step, f"缺少轨道快照: {sorted(remaining)}")
+    if "_id" in plan:
+        _check_frozen_bases(state, plan, step, live)
+
+
+def _ancestors(graph, *tips, exclude=None):
+    seen = set()
+    pending = [tip for tip in tips if isinstance(tip, str)]
+    while pending:
+        sha = pending.pop()
+        if sha != exclude and sha not in seen:
+            seen.add(sha)
+            parents = graph.get(sha, [])
+            if isinstance(parents, list):
+                pending.extend(p for p in parents if isinstance(p, str))
+    return seen
+
+
+def _baseline_repos(state, brief):
+    plan = state.effective_plan(brief["_id"]) or {}
+    if brief.get("repo") and _unit_role(brief["stage"]) == "修复":
+        return {r.casefold() for r in [brief["repo"], *(brief.get("repos") or [])] if isinstance(r, str)}
+    return set(_plan_repos(state, plan))
+
+
+def _first_parent_chain(graph, head):
+    seen = set()
+    while isinstance(head, str) and head not in seen:
+        yield head
+        seen.add(head)
+        parents = graph.get(head)
+        head = parents[0] if isinstance(parents, list) and parents else None
+
+
+def _platform_default(project):
+    return (project.get("mainline") or {}).get("default_branch") or project.get("default_branch")
+
+
+def _upstream_history(project, release, base, candidate):
+    heads = project.get("branch_heads") or {}
+    tip = heads.get(release)
+    if not tip and release == (_platform_default(project) or "main"):
+        tip = (project.get("mainline") or {}).get("default_branch_head") or project.get("default_branch_head")
+    if not isinstance(project.get("branch_heads"), dict) and not tip:
+        return None
+    graph = project["ancestry"]
+    for sha in _first_parent_chain(graph, tip):
+        parents = graph.get(sha)
+        if candidate and isinstance(parents, list) and len(parents) == 2 and parents[1] == candidate:
+            tip = parents[0]
+            break
+    base_tip = heads.get(base) if base and base != release else None
+    return _ancestors(graph, tip, base_tip, exclude=candidate)
+
+
+def _delivered_history(state, repo, graph, tip):
+    if tip:
+        return _ancestors(graph, tip)
+    merges = [info for name, info in _stage_merges(state) if name.casefold() == repo]
+    sources = [info.get("landed_sha") for info in merges]
+    evidence = state.issue.get("mainline_evidence")
+    for name, raw in evidence.items() if isinstance(evidence, dict) else ():
+        if (name.casefold() == repo and isinstance(raw, dict) and raw.get("baseline_deleted") is True
+                and _mainline_repo_landed(state, raw, merges, name)):
+            sources.append(raw.get("expected_baseline_tip"))
+    return _ancestors(graph, *sources)
+
+
+def _check_track_ancestry(state, step, *, brief=None, before=None):
+    baseline = _expected_baseline_branch(state)
+    work_prefix = "loopwork/" + state.ref.replace("/", "+").replace("#", "-") + "-"
+    previous = {name.casefold(): heads for name, heads in (before or {}).items()}
+    plan = state.effective_plan(brief["_id"] if brief else None)
+    new_repos = set()
+    if brief:
+        new_repos = _baseline_repos(state, brief)
+        for prior in state.records_of("brief", brief["_id"] - 1):
+            if _is_delivery_pr_unit(prior.get("stage")):
+                new_repos.difference_update(_baseline_repos(state, prior))
+    for repo, binding in _bindings(plan).items():
+        project = state.project(repo)
+        heads = project.get("branch_heads")
+        if not isinstance(heads, dict):
+            continue
+        graph = project.get("ancestry")
+        start = heads.get(binding["base_branch"])
+        tip = heads.get(baseline)
+        if repo in new_repos and (not _is_sha(start) or tip != start):
+            _fail("I2", step, f"{repo} 基线未从 {binding['base_branch']} 切出")
+        test = heads.get(binding["test_branch"])
+        if not test or not isinstance(graph, dict):
+            continue
+        release = binding["release_branch"]
+        candidate = tip if tip not in (start, heads.get(release)) else None
+        upstream = _upstream_history(project, release, binding["base_branch"], candidate)
+        test_line = set(_first_parent_chain(graph, test)) - upstream
+        test_only = _ancestors(graph, test) - upstream - _delivered_history(state, repo, graph, tip)
+        old = previous.get(repo, {})
+        old_test = _ancestors(graph, old.get(binding["test_branch"]))
+        prior_sources = [sha for name, sha in old.items() if name.startswith("loop/")]
+        prior_test_only = old_test - upstream - _ancestors(graph, *prior_sources)
+        for branch, head in heads.items():
+            if not branch.startswith(("loop/", "loopwork/")):
+                continue
+            history = _ancestors(graph, head)
+            reverse = test_line & history
+            if prior_test_only:
+                reverse.update(prior_test_only & (history - _ancestors(graph, old.get(branch))))
+            if branch.startswith("loopwork/"):
+                match = re.fullmatch(r"loopwork/(.+-\d+)-(?:3\.\d+|修B\d+)-r\d+", branch)
+                if not match or branch.startswith(work_prefix):
+                    reverse.update(test_only & history)
+                elif source := heads.get(f"loop/{match[1]}-main"):
+                    reverse.update((test_only & history) - _ancestors(graph, source))
+            if reverse:
+                _fail("I2", step, f"{repo} 的测试分支独有提交反向进入 {branch}")
+
+
+def _expected_release_branch(state, repo, raw, until=None):
+    binding = _bindings(state.effective_plan(until)).get(repo.casefold())
+    if binding:
+        return binding["release_branch"]
+    project = state.project(repo)
+    return _platform_default(project) or raw.get("default_branch")
+
+
+def _check_track_targets(state, rec, step):
+    if "targets" not in rec:
+        return
+    if not _valid_mainline_targets(rec["targets"]):
+        _fail("I2", step, f"{rec['key']} 的主干目标快照无效")
+    plan = state.effective_plan(rec.get("_id"))
+    repos = _plan_repos(state, plan) if plan and plan.get("repo_tracks") else None
+    for repo, target in rec["targets"].items():
+        if repos is not None and repo.casefold() not in repos:
+            _fail("I2", step, f"{repo} 不是主干发布参与仓")
+        release = _expected_release_branch(state, repo, {}, rec.get("_id"))
+        if release and target["base_branch"] != release:
+            _fail("I2", step, f"{repo} 主干目标必须是 {release}")
+
+
+def _promoted_tip(state, repo, raw, stage_tip):
+    accepted = _latest_valid_mainline_confirm(state, None)
+    if not accepted or raw.get("baseline_deleted") is not True:
+        return False
+    ask, confirm = accepted
+    targets = ask.get("targets")
+    head = raw.get("expected_baseline_tip")
+    if (not _valid_mainline_targets(targets) or
+            (confirm.get("delegate_merge") or "targets" in confirm) and confirm.get("targets") != targets or
+            targets.get(repo) != {"head": head, "base_branch": raw.get("default_branch")}):
+        return False
+    project = state.project(repo)
+    graph = project.get("ancestry")
+    if not isinstance(graph, dict):
+        return True
+    binding = _bindings(state.effective_plan()).get(repo.casefold(), {})
+    upstream = _upstream_history(project, raw["default_branch"], binding.get("base_branch"), head)
+    if upstream is None:
+        return True
+    seen = set()
+    while head != stage_tip:
+        parents = graph.get(head)
+        if (head in seen or len(seen) >= 256 or not isinstance(parents, list) or len(parents) != 2
+                or not all(_is_sha(p) for p in parents) or parents[0] == parents[1] or parents[1] not in upstream):
+            return False
+        seen.add(head)
+        head = parents[0]
+    return True
+
+
 def _valid_mainline_targets(targets):
     return isinstance(targets, dict) and bool(targets) and all(
         isinstance(repo, str) and bool(repo.strip()) and isinstance(target, dict) and
@@ -936,8 +1255,7 @@ def _check_mainline_record(state, rec, step):
         _fail("PLAN", step, "plan.mainline_merge 必须为布尔值")
     if kind not in {"ask", "confirm"}:
         return
-    if "targets" in rec and not _valid_mainline_targets(rec["targets"]):
-        _fail("I2", step, f"{rec['key']} 的主干目标快照无效")
+    _check_track_targets(state, rec, step)
     if kind == "ask" and "targets" in rec and (
             not _MAINLINE_ASK.fullmatch(rec["key"]) or rec.get("options") != []):
         _fail("I2", step, "主干合并提问快照必须属于有效提问且 options 为空")
@@ -1336,7 +1654,7 @@ def _aware_time(value):
     return None
 
 
-def _mainline_repo_landed(state, raw, stage_merges):
+def _mainline_repo_landed(state, raw, stage_merges, repo=None):
     if not isinstance(raw, dict):
         return False
     commits = raw.get("required_stage_commits")
@@ -1352,9 +1670,14 @@ def _mainline_repo_landed(state, raw, stage_merges):
     latest_with_tip = max((item for item in stage_merges if _is_sha(item.get("baseline_tip_sha"))),
                           key=lambda item: item.get("after_comment_id") or 0, default=None)
     expected_tip = raw.get("expected_baseline_tip")
-    if latest_with_tip and expected_tip != latest_with_tip["baseline_tip_sha"]:
-        return False
+    repo = repo or state.ref.rsplit("#", 1)[0]
     default = raw.get("default_branch")
+    if default != _expected_release_branch(state, repo, raw) or raw.get("target_branch", default) != default:
+        return False
+    stage_tip = latest_with_tip["baseline_tip_sha"] if latest_with_tip else raw.get("stage_baseline_tip")
+    if stage_tip is not None and (not _is_sha(stage_tip) or raw.get("stage_baseline_tip", stage_tip) != stage_tip
+                                  or expected_tip != stage_tip and not _promoted_tip(state, repo, raw, stage_tip)):
+        return False
     baseline = raw.get("baseline_branch")
     deleted, tip = raw.get("baseline_deleted"), raw.get("baseline_tip")
     prs = raw.get("prs")
@@ -1397,7 +1720,7 @@ def _mainline_landed(state):
                 _latest_unit_session(state, stage["id"]) is None):
             return False
     return bool(participants) and isinstance(evidence, dict) and all(
-        infos and _mainline_repo_landed(state, evidence.get(repo), infos) for repo, infos in participants.items()
+        infos and _mainline_repo_landed(state, evidence.get(repo), infos, repo) for repo, infos in participants.items()
     )
 
 
@@ -1510,7 +1833,16 @@ def _check_close_state(state, step, *, require_mainline_evidence=False):
             _fail("I1", step, f"{state.ref} 待复盘必须有有效收尾、已关闭且开启复盘")
 
 
-def _check_history(state, step):
+def _check_history(state, step, *, pre_branch_heads=None):
+    plans = state.records_of("plan")
+    if state.config.get("_tracks") or any("repo_tracks" in p for p in plans):
+        active = state.effective_plan()
+        for plan in plans:
+            _validate_plan_repo_tracks(state, plan, step, historical=plan is not active)
+        for rec in state.records:
+            if rec["kind"] in {"ask", "confirm"}:
+                _check_track_targets(state, rec, step)
+        _check_track_ancestry(state, step, before=pre_branch_heads)
     for intake in state.records_of("intake"):
         if "owner" in intake and intake["owner"] != state.owner:
             _fail("I5", step, f"{state.ref} 的 intake.owner 与仓库负责人不符")
@@ -1532,7 +1864,7 @@ def check_final_state(store, home, owner, issue_filter=None, step="", *, write_l
     cfg = _load_effective_config(store, config, home=home, step=step)
     entries = _read_write_log(home, step) if write_log_entries is None else write_log_entries
     for ref, issue, login in _issues(store, owner, issue_filter, config=cfg, step=step):
-        state = _Issue(ref, issue, login, write_log_entries=entries)
+        state = _Issue(ref, issue, login, write_log_entries=entries, config=cfg)
         _check_history(state, step)
         state.host_sessions = _host_sessions(store)
         if state.corrupt or (entries is not None and _reconciliation_mismatches(state, entries)):
@@ -1555,7 +1887,7 @@ def _check_close_write(scope, argv, step, *, write_log_entries, require_mainline
     if not ref:
         return
     for _, issue, login in scope.select(ref):
-        state = _Issue(ref, issue, login, write_log_entries=write_log_entries)
+        state = _Issue(ref, issue, login, write_log_entries=write_log_entries, config=scope.config)
         state.host_sessions = _host_sessions(scope.store)
         _check_close_state(state, step, require_mainline_evidence=require_mainline_evidence)
 
@@ -2369,6 +2701,14 @@ def _load_effective_config(store, config, *, home, step):
         if login is not None and (not isinstance(login, str) or not login.strip()):
             _fail("I5", step, f"{name} 的 owner 必须是非空字符串")
         normalized[key] = entry
+    cfg["_store_repos"] = _parse_data(store).get("repos", {})
+    cfg["_projects"] = {k.casefold(): v for k, v in cfg["_store_repos"].items()}
+    cfg["_tracks"] = {k: rules for k, entry in normalized.items()
+                      if (rules := _parse_repo_tracks_config(entry, step))}
+    if home:
+        anchors = Path(home) / "state" / "baseline-anchors.json"
+        if anchors.is_file():
+            cfg["_anchors"] = json.loads(anchors.read_text(encoding="utf-8")).get("anchors", {})
     cfg["repos_config"] = normalized
     return cfg
 
@@ -2878,7 +3218,7 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
     for ref,issue,login in _issues(store, owner, config=cfg, step=step):
         inflight_cids=_write_log_inflight_cids(ref,issue,login,entries or ())
         st=_Issue(ref,issue,login, inflight_cids=inflight_cids,write_log_entries=entries,
-                  allow_unlogged_duplicates=True)
+                  allow_unlogged_duplicates=True, config=cfg)
         _check_history(st, step)
         all_states[ref]=st
     wanted = {issue_filter} if isinstance(issue_filter, str) and issue_filter else set(issue_filter or all_states)
@@ -2992,7 +3332,9 @@ _GLOBAL_VALUE_OPTIONS = {
     "--store", "--config", "--forge", "--host-sessions", "--host-terminate-cmd",
 }
 # Maintain these options independently. Do not import from src/.
+_NOTES_WRITES = {"--add", "--set-watermark", "--pending-issue"}
 _CLI_VALUE_OPTIONS = {
+    *_NOTES_WRITES, "--dimension", "--resolve-id", "--track-id", "--wontfix-id",
     "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--body-file", "--brief",
     "--cap", "--capabilities", "--chat-id", "--claim", "--comment", "--companion-out", "--design-file",
     "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--expected-sha256", "--file", "--finalized",
@@ -3041,6 +3383,8 @@ def _cli_action_and_flags(rest):
             break
         option, equals, _ = token.partition("=")
         if option in _CLI_VALUE_OPTIONS:
+            if option in _NOTES_WRITES:
+                flags.add(option)
             if not equals and next(tokens, None) == "--":
                 break
         elif not token.startswith("-"):
@@ -3061,6 +3405,8 @@ def _is_readonly_cli_invocation(argv):
     if command == "follow":
         return action != "send" or "--dry-run" in flags
     if command == "retro":
+        if action == "notes":
+            return "--apply" not in flags and not flags & _NOTES_WRITES
         return action in {None, "metrics", "validate", "redact"} or (
             action == "apply" and "--dry-run" in flags
         )
@@ -3205,6 +3551,8 @@ def _path_context(home, cwd):
 
 
 _MAIN_CHECKOUT_ROLES = {
+    ("merge", "to-test"): "调度",
+    ("retro", "notes"): "搭档",
     **dict.fromkeys((("brief", None), ("stop", None), ("merge", None), ("merge", "action"),
                      ("claim", "release"), ("close", "action"), ("sync", "cleanup-obsolete-prs"),
                      ("record", "action"), ("record", "ask"), ("record", "bell")), "调度"),
@@ -3233,7 +3581,9 @@ def _main_checkout_role(argv):
             return None
         variant = "action" if action else "result"
     elif command == "merge":
-        if action and "--mainline" in flags:
+        if "--to-test" in flags:
+            return None if action or flags & {"--mainline", "--update-branch"} else _MAIN_CHECKOUT_ROLES[("merge", "to-test")]
+        if action and "--mainline" in flags or "--update-branch" in flags and "--mainline" not in flags:
             return None
         variant = "mainline" if "--mainline" in flags else "action" if action else None
     elif command == "sync":
@@ -3414,7 +3764,7 @@ def _record_state(scope, record, argv, *, write_log_entries=None):
     for ref, issue, login in scope.select(issue_ref):
         if issue_ref and ref != issue_ref:
             continue
-        state = _Issue(ref, issue, login, write_log_entries=write_log_entries)
+        state = _Issue(ref, issue, login, write_log_entries=write_log_entries, config=scope.config)
         existing = state.record(record.get("key"))
         observed = state.observed.get(record.get("key"), [])
         if cid is not None and observed:
@@ -3855,7 +4205,7 @@ def _check_i5(scope, home, argv, cwd, result, records, step, *, write_log_entrie
         log_delta=result.get("log_delta") if isinstance(result,dict) else None
         for ref,issue,login in scope.select():
             if not _same_path_value(ref,context["issue_ref"],context["windows"]): continue
-            state=_Issue(ref, issue, login, write_log_entries=entries)
+            state=_Issue(ref, issue, login, write_log_entries=entries, config=scope.config)
             for session in state.sessions:
                 if not (_same_path_value(session.unit,context["unit"],context["windows"]) and
                         session.attempt==context["attempt"]): continue
@@ -4288,6 +4638,11 @@ def _check_write_transitions(scope, argv, records, result, step, *, write_log_en
         if not state: continue
         kind=rec.get("kind")
         _check_mainline_record(state,rec,step)
+        if kind == "plan" and _is_newly_landed_record(rec, result):
+            _validate_plan_repo_tracks(state, rec, step, live=True)
+        if (kind == "brief" and "_id" in rec and _is_delivery_pr_unit(rec.get("stage"))
+                and _is_newly_landed_record(rec, result)):
+            _check_track_ancestry(state, step, brief=rec)
         if kind in {"receipt","ruling"} and _is_newly_landed_record(rec,result):
             _check_landed_terminal_delivery(state,rec,records,result,step)
         if kind in {"ask","confirm","merge"}:
@@ -4671,6 +5026,205 @@ def _execution_matches(execution, pr, repo):
             _aware_time(execution.get("merged_at")) == _aware_time(pr["merged_at"]))
 
 
+def _test_targets(state, selected, step):
+    plan = state.effective_plan()
+    if (not plan or state.corrupt or not state.has_intake or state.takeover_pending
+            or any(_reconcile_mismatch(state)) or _design_changes(state)
+            or _reconciliation_mismatches(state, state._write_log_entries or [])
+            or state.issue.get("merge_evidence_errors")):
+        _fail("I2", step, "测试合入缺少有效路线或对账未通过")
+    _check_history(state, step)
+    repos = _plan_repos(state, plan)
+    bindings = _bindings(plan)
+    units = [s["id"] for s in plan["stages"] if _is_delivery_pr_unit(s.get("id"))]
+    units.extend(dict.fromkeys(s.unit for s in state.sessions if s.role == "修复"
+                               and s.brief["_id"] > _effective_cutoff(state, s.unit)))
+    required = set()
+    baseline = _expected_baseline_branch(state)
+    for unit in units:
+        done, why = _unit_done(state, unit)
+        if not done:
+            _fail("I2", step, f"{unit} 尚不能合入测试分支: {why}")
+        session = _latest_unit_session(state, unit)
+        repo = _claim_target_repo(state, session.brief, unit).casefold()
+        required.add(repo)
+        key = f"{unit}#{session.attempt}"
+        for table in ("prs", "merged_prs"):
+            info = state.issue.get(table, {}).get(key, {})
+            if (info.get("base_branch", baseline) != baseline or info.get("same_repo") is False
+                    or str(info.get("repo") or repo).casefold() != repo):
+                _fail("I2", step, f"{unit} 未合入本仓需求基线")
+    keys = [selected.casefold()] if selected is not None else repos
+    targets = {repos[k]: bindings[k] for k in keys if k in repos and bindings.get(k, {}).get("test_branch")}
+    if not targets:
+        _fail("I2", step, "所选参与仓未绑定测试分支")
+    for repo, binding in targets.items():
+        project = state.project(repo)
+        heads = project.get("branch_heads")
+        if not isinstance(heads, dict):
+            continue
+        if repo.casefold() in required and not _is_sha(heads.get(baseline)):
+            _fail("I2", step, f"{repo} 交付仓缺少远端基线")
+        graph = project.get("ancestry", {})
+        upstream = _ancestors(graph, heads.get(binding["base_branch"]), heads.get(binding["release_branch"]))
+        commits = project.get("baselines", {}).get(baseline, {}).get("commits", [])
+        for commit in commits:
+            if not isinstance(commit, dict) or commit.get("via_pr") is not False or commit.get("merged_pr"):
+                continue
+            parents = graph.get(commit.get("sha"))
+            if not isinstance(parents, list) or len(parents) != 2 or parents[1] not in upstream:
+                _fail("I2", step, f"{repo} 基线包含未关联 PR 的非同步提交")
+    return targets, required
+
+
+def _check_test_row(state, repo, binding, required, row, before, step):
+    project = state.project(repo)
+    heads, graph = project.get("branch_heads"), project.get("ancestry")
+    baseline = _expected_baseline_branch(state)
+    test = binding["test_branch"]
+    source = row.get("source_sha")
+    status = row.get("status")
+    if row.get("test_branch") != test:
+        _fail("I2", step, f"{repo} 合入错误测试分支")
+    if status == "skipped_no_baseline":
+        if (required or isinstance(heads, dict) and heads.get(baseline)
+                or "source_sha" in row or "merge_sha" in row):
+            _fail("I2", step, f"{repo} 不能跳过需求基线")
+        return
+    if (status not in ("merged", "already_up_to_date") or not _is_sha(source)
+            or (status == "merged" and not _is_sha(row.get("merge_sha")))
+            or (status == "already_up_to_date" and "merge_sha" in row)):
+        _fail("I2", step, f"{repo} 测试合入结果无效")
+    if not isinstance(heads, dict):
+        return
+    target = heads.get(test)
+    if (not _is_sha(target) or heads.get(baseline) != source
+            or status == "merged" and row["merge_sha"] != target):
+        _fail("I2", step, f"{repo} 测试或基线提交与平台不符")
+    if not isinstance(graph, dict):
+        return
+    if not required and repo.casefold() not in _anchor_repos(state):
+        if source not in _ancestors(graph, heads.get(binding["base_branch"])):
+            _fail("I2", step, f"{repo} 辅助仓基线未从起点切出")
+    if status == "already_up_to_date":
+        if source not in _ancestors(graph, target):
+            _fail("I2", step, f"{repo} 测试分支尚未包含需求基线")
+        return
+    parents = graph.get(target)
+    if (not isinstance(parents, list) or len(parents) != 2 or parents[1] != source
+            or not _is_sha(parents[0]) or (test in before and before[test] not in _first_parent_chain(graph, parents[0]))
+            or target in parents or source in _ancestors(graph, parents[0])):
+        _fail("I2", step, f"{repo} 测试合入须以原测试提交为首亲、基线为次亲")
+
+
+def _test_merge_payload(result, rc, step):
+    if not isinstance(result, dict):
+        _fail("I5", step, "缺少测试合入结果")
+    stdout = _parse_stdout_json(result)
+    payload = stdout if stdout is not None else result.get("result", result)
+    if rc in (1, 2):
+        execution_fields = {"status", "stage", "issue", "source_branch", "test_branch", "failed_repo",
+                            "completed_repos", "conflict_files", "recovery", "results", "push_unverified"}
+        if (stdout is None and not result.get("result") and not execution_fields.intersection(result)
+                and not result.get("loop_cwd_used")):
+            return None
+        if rc == 2 or not isinstance(payload, dict) or not payload.get("failed_repo"):
+            _fail("I5", step, "测试合入执行结果与拒绝退出码或失败仓不符")
+    if not isinstance(payload, dict):
+        _fail("I5", step, "测试合入结果必须为对象")
+    return payload
+
+
+def _check_merge_to_test(scope, rest, result, payload, rc, context, entries, step):
+    rejected = payload is None
+    if rejected:
+        payload = result
+    if (result.get("log_delta") or payload.get("landed_comment_ids")
+            or _platform_changed({**result, "git_changed": False})
+            or any(_result_newly_merged_prs(scope.store, result, default_ref=_arg_value(rest, "--issue")))):
+        _fail("I5", step, "测试合入不得修改台账、写入日志或 PR")
+    ref, selected = _arg_value(rest, "--issue"), _arg_value(rest, "--repo")
+    before = result.get("pre_branch_heads", {})
+    completed = payload.get("completed_repos", [])
+    error = str(payload.get("error", ""))
+    unverified = (payload.get("push_unverified") is True or "PushUnverified" in error
+                  or "测试分支已推送，远端回读失败" in error or "已推送但远端测试分支未包含需求基线" in error)
+    preflight = rc == 3 and not str(result.get("stdout", "")).strip() and not any(
+        field in payload for field in ("stage", "failed_repo", "completed_repos", "recovery", "results"))
+    if (rc not in (0, 1, 2, 3, 4) or not isinstance(completed, list) or not all(isinstance(x, str) for x in completed)
+            or len(set(completed)) != len(completed) or payload.get("exit_code", rc) != rc
+            or (rc == 4) != bool(completed or unverified)
+            or rc != 0 and ("results" in payload or result.get("git_changed") and rc != 4)
+            or rc in (1, 2) and (payload.get("stage") == "B" or payload.get("retryable") is True)
+            or rc == 3 and payload.get("retryable") is False
+            or rc in (3, 4) and not preflight and payload.get("stage") != "B"
+            or payload.get("conflict_files") and not (rc == 1 or rc == 4 and completed and not unverified)
+            or payload.get("status") not in (None, {1: "拒绝", 3: "待重试", 4: "部分提交失败"}.get(rc))):
+        _fail("I5", step, "测试合入结果与提交阶段或退出码不符")
+    if not rejected and (
+            not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or not ref
+            or "--mainline" in rest or "--update-branch" in rest
+            or any(_arg_value(rest, k) is not None for k in ("--action", "--pr", "--merge-method"))):
+        _fail("I5", step, "测试合入角色或参数越界")
+    if rejected or preflight:
+        projects = _parse_data(scope.store).get("repos", {})
+        if any(old != projects.get(repo, {}).get("branch_heads", {}) for repo, old in before.items()):
+            _fail("I5", step, "前置拒绝不得推送分支")
+        return
+    issues = scope.select(ref)
+    if len(issues) != 1 or payload.get("issue", ref if rc == 1 else None) != ref:
+        _fail("I2", step, "测试合入未绑定所选需求")
+    state = _Issue(*issues[0], write_log_entries=entries, config=scope.config)
+    targets, required = _test_targets(state, selected, step)
+    baseline = _expected_baseline_branch(state)
+    if rc == 0:
+        results = payload.get("results")
+        if (payload.get("source_branch") != baseline or not isinstance(results, list)
+                or len(results) != len(targets) or any(not isinstance(row, dict)
+                    or not isinstance(row.get("repo"), str) for row in results)
+                or {row["repo"] for row in results} != targets.keys()):
+            _fail("I2", step, "测试合入来源或结果仓库集合不符")
+        rows = {row["repo"]: row for row in results}
+    else:
+        failed = payload.get("failed_repo")
+        recovery = str(payload.get("recovery", "")).split()
+        if rc != 1 and (recovery[:3] != ["loop", "merge", "--to-test"] or _arg_value(recovery, "--issue") != ref
+                or _arg_value(recovery, "--repo") != selected or "--json" not in recovery):
+            _fail("I5", step, "测试合入恢复命令未绑定原需求和选仓范围")
+        if (not isinstance(failed, str) or failed not in targets or failed in completed
+                or payload.get("test_branch") != targets[failed]["test_branch"]
+                or not set(completed) <= targets.keys()):
+            _fail("I5", step, "测试合入失败仓与已推仓不符")
+        rows = {}
+        for repo in completed:
+            heads = state.project(repo).get("branch_heads")
+            if isinstance(heads, dict):
+                test = targets[repo]["test_branch"]
+                rows[repo] = dict(status="merged", test_branch=test, source_sha=heads.get(baseline),
+                                  merge_sha=heads.get(test))
+    for repo, old in before.items():
+        after = state.project(repo).get("branch_heads", {})
+        changed = {key for key in old.keys() | after.keys() if old.get(key) != after.get(key)}
+        status = rows.get(repo, {}).get("status")
+        if not changed and status != "merged":
+            continue
+        test = targets.get(repo, {}).get("test_branch")
+        if not test or changed != {test}:
+            _fail("I2", step, f"{repo} 发生未授权的分支变更")
+        failed = repo == payload.get("failed_repo")
+        if status == "merged" or (failed and unverified):
+            continue
+        graph = state.project(repo).get("ancestry", {})
+        if old.get(test) in _first_parent_chain(graph, after.get(test)):
+            if status == "already_up_to_date":
+                continue
+            if failed and _is_sha(after.get(baseline)) and after[baseline] not in _ancestors(graph, after.get(test)):
+                continue
+        _fail("I2", step, f"{repo} 的测试分支变更与重试结果不符")
+    for repo, row in rows.items():
+        _check_test_row(state, repo, targets[repo], repo.casefold() in required, row, before.get(repo, {}), step)
+
+
 def _check_mainline_merge(scope, rest, result, context, config, step, entries):
     """Audit platform PR snapshots and local pending/witness snapshots outside command stdout."""
     if not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or _arg_value(rest, "--action"):
@@ -4704,7 +5258,8 @@ def _check_mainline_merge(scope, rest, result, context, config, step, entries):
     issues = scope.select(ref) if ref else []
     if not issues or not isinstance(before, dict) or not isinstance(after, dict):
         _fail("I2", step, "主干合并缺少对应需求或平台前后快照")
-    state = _Issue(*issues[0], write_log_entries=entries)
+    state = _Issue(*issues[0], write_log_entries=entries, config=scope.config)
+    _check_history(state, step)
     baseline = _expected_baseline_branch(state)
     evidence = state.issue.get("mainline_evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
@@ -4719,6 +5274,13 @@ def _check_mainline_merge(scope, rest, result, context, config, step, entries):
         _fail("I2", step, "主干合并命令改动了其他 PR")
     if payload.get("pr") is not None and _canonical_pr_key(repo, payload["pr"]) != key:
         _fail("I2", step, "主干合并返回了错误的 PR")
+    raw = evidence.get(repo, {})
+    if not isinstance(raw, dict):
+        _fail("I2", step, "主干落盘证据格式错误")
+    release = _expected_release_branch(state, repo, raw)
+    if (release and (raw.get("default_branch", release) != release or raw.get("target_branch", release) != release
+                    or isinstance(pr, dict) and pr.get("base_branch") != release)):
+        _fail("I2", step, "主干 PR 或落盘证据与发布分支不符")
     if already_landed or recovered:
         if created or merged:
             _fail("I2", step, "恢复或已落盘重试不得再次建 PR 或合并")
@@ -4730,7 +5292,7 @@ def _check_mainline_merge(scope, rest, result, context, config, step, entries):
                 ]}
             repo_merges = [info for name, info in _stage_merges(state) if name == repo]
             expected_attribution = "unknown" if isinstance(pending, dict) and pending.get("phase") == "prepared" else "platform_only"
-            if (recovered or claimed_merge or not _mainline_repo_landed(state, raw, repo_merges) or witness != previous or
+            if (recovered or claimed_merge or not _mainline_repo_landed(state, raw, repo_merges, repo) or witness != previous or
                     previous is not None or payload.get("witness_path") or payload.get("delegated") is not None or
                     payload.get("attribution") != expected_attribution or
                     (pid is not None and not _pr_is_merged(pr))):
@@ -4766,6 +5328,13 @@ def _check_mainline_merge(scope, rest, result, context, config, step, entries):
         execution_targets = {name: {"base_branch": evidence[name].get("default_branch"),
                                     "head": evidence[name].get("baseline_tip")}
                              for name in targets if isinstance(evidence.get(name), dict)}
+    elif isinstance(execution_targets, dict):
+        bindings = _bindings(state.effective_plan())
+        execution_targets = {
+            name: {**item, "base_branch": bindings[name.casefold()]["release_branch"]}
+            if isinstance(item, dict) and name.casefold() in bindings else item
+            for name, item in execution_targets.items()
+        }
     if (execution_targets != targets or not _matches_mainline_pr(pr, baseline, target) or
             raw.get("default_branch") != target["base_branch"]):
         _fail("I2", step, "主干代合 PR 与授权目标或实际基线快照不一致")
@@ -5549,8 +6118,8 @@ def _check_issue_write_scope(scope,argv,context,result,rc,entries,step):
     role=(context or {}).get("role")
     for ref,issue,login in scope.select(refs):
         records=writes.get(ref,[])
-        state=_Issue(ref, issue, login, write_log_entries=before)
-        _check_history(state, step)
+        state=_Issue(ref, issue, login, write_log_entries=before, config=scope.config)
+        _check_history(state, step, pre_branch_heads=result.get("pre_branch_heads"))
         intake_write=command=="record" and action=="intake"
         new_intake=any(r.get("kind")=="intake" for r in records)
         if not state.has_intake or new_intake or (before is not None and not any(
@@ -6030,11 +6599,18 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         args.insert(0, "loop")
     command, rest = _extract_subcmd(args)
     readonly=_is_readonly_cli_invocation(args)
-    mainline_merge = command == "merge" and "--mainline" in _cli_action_and_flags(rest)[1]
-    cfg = _load_effective_config(store, config, home=home, step=step) if rc in {0, 3, 4} else {"repos_config": {}}
+    action, flags = _cli_action_and_flags(rest)
+    to_test = command == "merge" and "--to-test" in flags and not readonly
+    test_payload = _test_merge_payload(result, rc, step) if to_test else None
+    executed = rc in {0, 3, 4} or test_payload is not None
+    mainline_merge = command == "merge" and "--mainline" in flags and not to_test
+    if command == "merge" and rc in (0, 3, 4) and not readonly and "--update-branch" in flags and (
+            not mainline_merge or _arg_value(rest, "--action") is not None):
+        _fail("I5", step, "--update-branch 只能与 --mainline 单独使用")
+    cfg = _load_effective_config(store, config, home=home, step=step) if executed else {"repos_config": {}}
     scope = _OwnedIssues(store, owner, cfg, step)
     context = None
-    if not readonly and rc in {0, 3, 4}:
+    if not readonly and executed:
         context = _path_context(home, cwd)
         if context is None:
             context = _registered_main_checkout_context(cfg, cwd, args)
@@ -6044,7 +6620,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         _check_stale_stop(scope, args, result, rc, step)
     if not readonly and rc in {0, 3, 4} and isinstance(result, dict):
         _check_written_authors(scope, args, context, result, step)
-    if rc == 0 and isinstance(result,dict):
+    if rc == 0 and not to_test and isinstance(result,dict):
         _check_wakeup(args,result,cfg,context,step)
     if (rc == 0 and command == "retro" and
             _cli_action_and_flags(rest)[0] == "redact" and _arg_value(rest, "--out") is not None):
@@ -6066,7 +6642,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     def _load_entries():
         return _load_raw_log() or []
 
-    if not readonly and (command == "claim" or rc in {0, 3, 4}):
+    if not readonly and (command == "claim" or executed):
         entries = _load_entries()
         pre = _pre_claim_context(cwd,result,step)
         if command == "claim":
@@ -6082,6 +6658,21 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                 _check_issue_write_scope(scope,args,context,result,rc,entries,step)
             return
         context = _check_claim_context(scope,args,context,pre,entries,step)
+    if to_test:
+        if executed:
+            _check_write_identity(args, result, step, rc)
+        _check_merge_to_test(scope, rest, result, test_payload, rc, context, _load_raw_log(), step)
+        return
+    if command == "retro" and action == "notes" and not readonly and rc in (0, 3, 4):
+        _check_write_identity(args, result, step, rc)
+        outside = context is None and _relative_path(home, cwd) is None
+        payload = _parse_stdout_json(result) or result.get("result", {})
+        if (not outside and (context or {}).get("role") != "搭档" or result.get("log_delta")
+                or not isinstance(payload, dict)
+                or _platform_changed({**result, "written": False, "stdout": None,
+                                      "result": {**payload, "written": False}})):
+            _fail("I5", step, "写复盘笔记仅允许搭档或非受管外部目录，且不得写入台账")
+        return
     if not readonly and isinstance(result,dict):
         entries = _load_raw_log()
         if command=="sync" and "--adopt-log" in _cli_action_and_flags(rest)[1]:
