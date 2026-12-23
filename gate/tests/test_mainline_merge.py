@@ -1246,6 +1246,8 @@ class TestGitHubAndGitLabMainlineAdapters(unittest.TestCase):
         def _fake_gl(method: str, path: str, **kwargs: Any) -> HttpApiResponse:
             if method == "GET" and path == "user":
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"username": OWNER, "id": 1}, returncode=0, stderr="")
+            if method == "GET" and path == "version":
+                return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"version": "16.3.0"}, returncode=0, stderr="")
             if method == "GET" and path == "projects/org%2Fapp":
                 return HttpApiResponse(status=200, headers={}, body_text="{}", body_json={"default_branch": "main"}, returncode=0, stderr="")
             if method == "GET" and path == "projects/org%2Fapp/repository/branches/main":

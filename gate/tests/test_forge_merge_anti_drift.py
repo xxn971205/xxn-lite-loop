@@ -1183,6 +1183,8 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
             _, m, ep, hdrs, payload = _parse_glab_cmd(cmd, kwargs.get("input"))
             if m == "GET" and ep == "user":
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", {"id": 101, "username": "alice"}), stderr=b"")
+            if m == "GET" and ep == "version":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_gl_http("HTTP/1.1 200 OK", {"version": "14.0.12"}), stderr=b"")
             if m == "GET" and ep == "projects/acme%2Fdemo-repo/issues/1":
                 return subprocess.CompletedProcess(
                     list(cmd), 0,
@@ -1232,7 +1234,7 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
         self.assertEqual(r_409.status, "head_mismatch")
         self.assertEqual(mr_state["obj"]["state"], "opened")
 
-        # 2) Valid SHA with auto_merge=False & merge_when_pipeline_succeeds=False -> HTTP 200 state=merged
+        # 2) Valid SHA on GitLab 14.0.12 omits auto_merge and sends merge_when_pipeline_succeeds=False -> HTTP 200 state=merged
         mr_state["obj"]["sha"] = real_sha
         mr_state["force_put_409"] = False
         r_ok = forge.merge_pr(
@@ -1243,7 +1245,7 @@ class TestGitLab14MergeFixtureReplay(unittest.TestCase):
         self.assertEqual(r_ok.status, "merged")
         self.assertEqual(
             put_records[-1][1],
-            {"sha": real_sha, "auto_merge": False, "merge_when_pipeline_succeeds": False},
+            {"sha": real_sha, "merge_when_pipeline_succeeds": False},
         )
 
         # 3) Already-merged MR: direct Pre-GET sees merged -> not_open; even if raced into PUT 405 -> Stage-3 rereads merged -> not_open
