@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from .baseline_probe import _clean_git_env
 from .forge import (
@@ -27,31 +27,55 @@ class PushUnverified(ForgeError):
     """Push succeeded, but the remote ancestry could not be confirmed."""
 
 
-def _identity_field(value: object) -> str:
-    return value.strip() if isinstance(value, str) and value.isprintable() else ""
+_GIT_CRUD = " ,:;\"'\\"
 
 
-def _resolve_git_identity(local_path: str | None, client: CliHttpClient | None = None) -> tuple[str, str]:
+def _identity_name(value: object) -> str:
+    if not isinstance(value, str) or not value.isprintable() or "<" in value or ">" in value:
+        return ""
+    name = value.strip(_GIT_CRUD)
+    return name if len(name) <= 256 else ""
+
+
+def _identity_email(value: object) -> str:
+    if not isinstance(value, str) or len(value) > 254 or not value.isprintable():
+        return ""
+    if value != value.strip(_GIT_CRUD) or re.search(r'[\s<>(),:;"\\\[\]]', value):
+        return ""
+    local, _, domain = value.partition("@")
+    return value if local and domain and "@" not in domain else ""
+
+
+def _read_local_git(*args: str) -> bytes:
     keys = {"PATH", "HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SYSTEMROOT", "XDG_CONFIG_HOME",
             "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"}
     env = {k: v for k, v in os.environ.items() if k.upper() in keys}
     env["GIT_TERMINAL_PROMPT"] = "0"
-    command = (["git", "-C", local_path, "config"] if local_path and Path(local_path).is_dir()
-               else ["git", "config", "--global", "--includes"])
+    try:
+        result = subprocess.run(["git", *args], env=env, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return b""
+    return result.stdout if not result.returncode else b""
 
-    def config(key: str) -> str:
-        try:
-            result = subprocess.run([*command, "--null", "--get-all", key], env=env,
-                                    capture_output=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
-            return ""
-        if not result.returncode:
-            for raw in reversed(result.stdout.split(b"\0")):
-                if value := _identity_field(raw.decode("utf-8", errors="replace")):
+
+def _has_local_path(path: object) -> TypeGuard[str]:
+    return isinstance(path, str) and bool(path.strip()) and "\0" not in path
+
+
+def _resolve_git_identity(local_path: str | None, client: CliHttpClient | None = None) -> tuple[str, str]:
+    commands = [["config", "--global", "--includes"]]
+    if _has_local_path(local_path):
+        commands.insert(0, ["-C", local_path, "config"])
+
+    def config(key: str, clean: Callable[[object], str]) -> str:
+        for command in commands:
+            output = _read_local_git(*command, "--null", "--get-all", key)
+            for raw in reversed(output.split(b"\0")):
+                if value := clean(raw.decode("utf-8", errors="surrogateescape")):
                     return value
         return ""
 
-    name, email = config("user.name"), config("user.email")
+    name, email = config("user.name", _identity_name), config("user.email", _identity_email)
     if client is not None and not (name and email):
         try:
             profile = client.get_json("user")
@@ -59,15 +83,26 @@ def _resolve_git_identity(local_path: str | None, client: CliHttpClient | None =
             profile = None
         if isinstance(profile, dict):
             for field in ("name", "username", "login"):
-                name = name or _identity_field(profile.get(field))
-            email = email or _identity_field(profile.get("email"))
+                name = name or _identity_name(profile.get(field))
+            email = email or _identity_email(profile.get("email"))
     return name or "Loop", email or "loop@localhost"
 
 
+_TERMINAL_ESCAPE = re.compile(
+    r"(?:\x1b\[|[\x9b\udc9b])[0-?]*[ -/]*[@-~]"
+    r"|(?:\x1b\]|[\x9d\udc9d])[^\x07\x1b\x9c\udc9c\r\n]*(?:\x07|\x1b\\|[\x9c\udc9c]|(?=[\r\n]|\Z))"
+    r"|\x1b[ -/]*[0-~]"
+)
+
+
+def _push_lines(raw: bytes) -> list[str]:
+    text = _TERMINAL_ESCAPE.sub("", raw.decode("utf-8", errors="surrogateescape"))
+    return "".join(c for c in text if c.isprintable() or c in "\r\n\t").splitlines()
+
+
 def _extract_push_error_detail(stdout: bytes, stderr: bytes, *, extra_secrets: tuple[str, ...] = ()) -> str:
-    errors = stderr.decode("utf-8", errors="replace").splitlines()
-    rejected = [line for line in stdout.decode("utf-8", errors="replace").splitlines()
-                if "[remote rejected]" in line]
+    errors = _push_lines(stderr)
+    rejected = [line for line in _push_lines(stdout) if "[remote rejected]" in line]
     remote = [line for line in errors if line.startswith("remote:") and line[7:].strip()]
     if rejected and remote:
         lines = sorted(remote, key=lambda line: not re.search(r"error|fatal|reject|denied|declined|拒绝", line, re.I))
@@ -169,7 +204,9 @@ def prepare_git_merge(
                 raise ForgeConflictError("测试合入提交双亲校验失败")
             return sha
 
-        reference = ["--reference-if-able", local_path] if local_path else []
+        reference = []
+        if _has_local_path(local_path) and _read_local_git("-C", local_path, "rev-parse", "--git-dir"):
+            reference = ["--reference-if-able", local_path]
         git("clone", "--no-local", "--no-tags", "--no-checkout", "--single-branch", "--branch", test_branch,
             "--template=", *reference, "--", remote, str(work))
         initial = prepare(rev(f"refs/remotes/origin/{test_branch}"))
