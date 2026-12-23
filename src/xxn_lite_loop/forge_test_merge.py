@@ -188,9 +188,7 @@ def prepare_git_merge(
                         raise PushUnverified("测试分支已推送，远端回读失败") from exc
                     raise PushUnverified("已推送但远端测试分支未包含需求基线")
                 rejected = b"[remote rejected]" in result.stdout
-                lock_race = b"cannot lock ref" in result.stderr and (
-                    not rejected or b"[remote rejected] (failed to update ref)" in result.stdout
-                )
+                lock_race = b"cannot lock ref" in result.stderr and b"hook declined)" not in result.stdout
                 if not lock_race and (rejected or b"[rejected]" not in result.stdout):
                     try:
                         token = base64.b64decode(auth, validate=True).decode().partition(":")[2]
