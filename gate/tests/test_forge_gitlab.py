@@ -26,9 +26,11 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from forge_contract_mixin import ForgeContractMixin  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
-from xxn_lite_loop.engine import default_workdir  # noqa: E402
+from xxn_lite_loop.baseline_integrity import evaluate_issue_baseline_integrity  # noqa: E402
+from xxn_lite_loop.baseline_probe import inspect_gitlab_baseline_integrity  # noqa: E402
+from xxn_lite_loop.engine import default_workdir, fold_issue  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
-    CI_PENDING_REASON, ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeNetworkError, ForgeNotFoundError,
+    CI_PENDING_REASON, ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
 )
 from xxn_lite_loop.forge_gitlab import GitLabForge, evaluate_gitlab_ci, normalize_gitlab_mr  # noqa: E402
 from xxn_lite_loop.write_log import JsonlWriteLogStore  # noqa: E402
@@ -645,6 +647,10 @@ class TestGitLab14EmbeddedFixtures(unittest.TestCase):
                 self.assertEqual(headers.get("content-type"), "application/json")
             if method == "GET" and endpoint == "user":
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_USER_HTTP.encode("utf-8"), stderr=b"")
+            if method == "GET" and endpoint == "version":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"version": "14.0.12"}), stderr=b""
+                )
             if method == "GET" and endpoint == "users?username=alice":
                 return subprocess.CompletedProcess(
                     list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [{"id": 101, "username": "alice"}]), stderr=b""
@@ -1639,6 +1645,10 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
             _, method, endpoint, _, payload = _parse_glab_cmd(cmd, input)
             if method == "GET" and endpoint == "user":
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_USER_HTTP.encode("utf-8"), stderr=b"")
+            if method == "GET" and endpoint == "version":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"version": "14.0.12"}), stderr=b""
+                )
             if method == "POST" and endpoint == "projects/acme%2Fdemo-repo/merge_requests":
                 assert isinstance(payload, dict)
                 body = {
@@ -1718,6 +1728,10 @@ class TestGitLabB6B7UserCacheAndReceiptLinkage(unittest.TestCase):
             _, method, endpoint, _, payload = _parse_glab_cmd(cmd, input)
             if method == "GET" and endpoint == "user":
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=GL14_USER_HTTP.encode("utf-8"), stderr=b"")
+            if method == "GET" and endpoint == "version":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"version": "14.0.12"}), stderr=b""
+                )
             if method == "POST" and endpoint == "projects/acme%2Fdemo-repo/merge_requests":
                 assert isinstance(payload, dict)
                 body = {
@@ -2259,6 +2273,569 @@ class TestGitLabRefreshCacheRetryAndBoundedConcurrency(unittest.TestCase):
                         else:
                             forge.merge_mainline_pr(iss["ref"], repo="g/r", pr_id=mr_id, expected_head=sha, expected_base_branch="main")
                     self.assertEqual([c for c in server.calls if c["method"] == "PUT" and c["endpoint"].endswith("/merge")], [])
+
+
+class TestGitLab126Compatibility(unittest.TestCase):
+    """TE-1..TE-5 unit tests for self-hosted GitLab 12.6+ compatibility."""
+
+    def test_te1_server_version_probe_parse_cache_and_fault_tolerance(self) -> None:
+        valid_cases = (
+            ({"version": "12.6.4"}, (12, 6)),
+            ({"version": "12.6.4-ee"}, (12, 6)),
+            ({"version": "14.0.12-jh"}, (14, 0)),
+            ({"version": "16.2.1"}, (16, 2)),
+        )
+        for body, expected in valid_cases:
+            with self.subTest(body=body):
+                calls: list[str] = []
+
+                def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                    calls.append(f"{method} {ep}")
+                    if method == "GET" and ep == "version":
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", body), stderr=b"")
+                    raise AssertionError(f"unexpected {method} {ep}")
+
+                forge = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner, base_env={})
+                self.assertEqual(forge._get_server_version(), expected)
+                self.assertEqual(forge._get_server_version(), expected)
+                self.assertEqual(calls, ["GET version"])
+
+        invalid_cases: tuple[tuple[str, int, bytes], ...] = (
+            ("http_401", 1, _http_bytes("HTTP/1.1 401 Unauthorized", {"message": "401 Unauthorized"})),
+            ("http_403", 1, _http_bytes("HTTP/1.1 403 Forbidden", {"message": "403 Forbidden"})),
+            ("http_404", 1, _http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Not Found"})),
+            ("missing_key", 0, _http_bytes("HTTP/1.1 200 OK", {"revision": "abc123"})),
+            ("non_string_version", 0, _http_bytes("HTTP/1.1 200 OK", {"version": 126})),
+            ("bad_version_str", 0, _http_bytes("HTTP/1.1 200 OK", {"version": "unknown-build"})),
+            ("list_payload", 0, _http_bytes("HTTP/1.1 200 OK", ["12.6.4"])),
+            ("malformed_json", 0, b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{not-json"),
+        )
+        for name, rc, raw_stdout in invalid_cases:
+            with self.subTest(case=name):
+                calls = []
+
+                def err_runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                    _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                    calls.append(f"{method} {ep}")
+                    return subprocess.CompletedProcess(list(cmd), rc, stdout=raw_stdout, stderr=b"")
+
+                forge = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=err_runner, base_env={})
+                self.assertIsNone(forge._get_server_version())
+                self.assertIsNone(forge._get_server_version())
+                self.assertEqual(calls, ["GET version"])
+
+    def test_te2_update_issue_label_version_downgrade_and_400_fallback_cache(self) -> None:
+        # 1) GitLab 12.6.4 sends full `labels` preserving all non-loop labels and omits add_labels/remove_labels
+        put_payloads_126: list[dict[str, Any]] = []
+        version_hits_126 = 0
+        current_labels_126 = ["loop", "bug", "priority::high"]
+
+        def runner_126(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal version_hits_126, current_labels_126
+            _, method, ep, _, payload = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if method == "GET" and ep == "user":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
+            if method == "GET" and ep == "version":
+                version_hits_126 += 1
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"version": "12.6.4"}), stderr=b"")
+            if method == "GET" and ep == "projects/g%2Fr/issues/1":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"iid": 1, "title": "t", "state": "opened", "labels": list(current_labels_126)}), stderr=b""
+                )
+            if method == "PUT" and ep == "projects/g%2Fr/issues/1":
+                assert isinstance(payload, dict)
+                put_payloads_126.append(dict(payload))
+                current_labels_126 = [x for x in str(payload.get("labels") or "").split(",") if x]
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"iid": 1, "title": "t", "state": "opened", "labels": list(current_labels_126)}), stderr=b""
+                )
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        forge_126 = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner_126, base_env={})
+        updated_126 = forge_126.update_issue("g/r#1", labels=["loop", "loop:阶段交付"])
+        self.assertEqual(version_hits_126, 1)
+        self.assertEqual(len(put_payloads_126), 1)
+        self.assertEqual(put_payloads_126[0], {"labels": "bug,loop,loop:阶段交付,priority::high"})
+        self.assertNotIn("add_labels", put_payloads_126[0])
+        self.assertNotIn("remove_labels", put_payloads_126[0])
+        self.assertEqual(updated_126["labels"], ["bug", "loop", "loop:阶段交付", "priority::high"])
+
+        # Non-ASCII, spaces, and colons in non-loop labels are preserved while old loop:* labels are removed
+        current_labels_126 = ["loop", "loop:阶段交付", "客户 需求:高优", "priority::high"]
+        updated_126_2 = forge_126.update_issue("g/r#1", labels=["loop", "loop:已结束"])
+        self.assertEqual(version_hits_126, 1)
+        self.assertEqual(put_payloads_126[1], {"labels": "loop,loop:已结束,priority::high,客户 需求:高优"})
+        self.assertEqual(updated_126_2["labels"], ["loop", "loop:已结束", "priority::high", "客户 需求:高优"])
+
+        # 2) GitLab 14.0.12 uses incremental add_labels and does not send full labels
+        put_payloads_14: list[dict[str, Any]] = []
+
+        def runner_14(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            _, method, ep, _, payload = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if method == "GET" and ep == "user":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
+            if method == "GET" and ep == "version":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"version": "14.0.12"}), stderr=b"")
+            if method == "GET" and ep == "projects/g%2Fr/issues/1":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"iid": 1, "title": "t", "state": "opened", "labels": ["loop", "bug", "priority::high"]}), stderr=b""
+                )
+            if method == "PUT" and ep == "projects/g%2Fr/issues/1":
+                assert isinstance(payload, dict)
+                put_payloads_14.append(dict(payload))
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"iid": 1, "title": "t", "state": "opened", "labels": ["bug", "loop", "loop:阶段交付", "priority::high"]}), stderr=b""
+                )
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        forge_14 = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner_14, base_env={})
+        forge_14.update_issue("g/r#1", labels=["loop", "loop:阶段交付"])
+        self.assertEqual(put_payloads_14, [{"add_labels": "loop:阶段交付"}])
+        self.assertNotIn("labels", put_payloads_14[0])
+
+        # 3) Unknown version (/version 404) encountering HTTP 400 on pure add_labels auto-downgrades once and caches
+        put_payloads_unk: list[dict[str, Any]] = []
+        version_hits_unk = 0
+        current_labels_unk = ["loop", "bug", "priority::high"]
+
+        def runner_unk(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal version_hits_unk, current_labels_unk
+            _, method, ep, _, payload = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if method == "GET" and ep == "user":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
+            if method == "GET" and ep == "version":
+                version_hits_unk += 1
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Not Found"}), stderr=b"")
+            if method == "GET" and ep == "projects/g%2Fr/issues/1":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"iid": 1, "title": "t", "state": "opened", "labels": list(current_labels_unk)}), stderr=b""
+                )
+            if method == "PUT" and ep == "projects/g%2Fr/issues/1":
+                assert isinstance(payload, dict)
+                put_payloads_unk.append(dict(payload))
+                if "add_labels" in payload or "remove_labels" in payload:
+                    return subprocess.CompletedProcess(
+                        list(cmd), 1, stdout=_http_bytes("HTTP/1.1 400 Bad Request", {
+                            "error": "labels is missing, at least one parameter must be provided",
+                        }), stderr=b""
+                    )
+                current_labels_unk = [x for x in str(payload.get("labels") or "").split(",") if x]
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"iid": 1, "title": "t", "state": "opened", "labels": list(current_labels_unk)}), stderr=b""
+                )
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        forge_unk = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner_unk, base_env={})
+        first_res = forge_unk.update_issue("g/r#1", labels=["loop", "loop:阶段交付"])
+        self.assertEqual(version_hits_unk, 1)
+        self.assertEqual(put_payloads_unk, [
+            {"add_labels": "loop:阶段交付"},
+            {"labels": "bug,loop,loop:阶段交付,priority::high"},
+        ])
+        self.assertEqual(first_res["labels"], ["bug", "loop", "loop:阶段交付", "priority::high"])
+
+        # Second label update directly uses full `labels` with zero extra HTTP 400 or /version calls
+        second_res = forge_unk.update_issue("g/r#1", labels=["loop", "loop:待复盘"])
+        self.assertEqual(version_hits_unk, 1)
+        self.assertEqual(len(put_payloads_unk), 3)
+        self.assertEqual(put_payloads_unk[2], {"labels": "bug,loop,loop:待复盘,priority::high"})
+        self.assertEqual(second_res["labels"], ["bug", "loop", "loop:待复盘", "priority::high"])
+
+        # 4) Negative guard: mixed non-label PUT with unknown version + HTTP 400 does NOT blindly retry
+        mixed_puts = 0
+
+        def runner_mixed_400(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal mixed_puts
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if method == "GET" and ep == "user":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
+            if method == "GET" and ep == "version":
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404"}), stderr=b"")
+            if method == "GET" and ep == "projects/g%2Fr/issues/1":
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"iid": 1, "title": "t", "state": "opened", "labels": ["loop"]}), stderr=b""
+                )
+            if method == "PUT" and ep == "projects/g%2Fr/issues/1":
+                mixed_puts += 1
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 400 Bad Request", {"error": "bad description"}), stderr=b"")
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        forge_mixed = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner_mixed_400, base_env={})
+        with self.assertRaises(ForgeError) as cm:
+            forge_mixed.update_issue("g/r#1", body="new body", labels=["loop", "loop:阶段交付"])
+        self.assertEqual(cm.exception.code, "http_400")
+        self.assertEqual(mixed_puts, 1)
+
+    def test_te3_baseline_integrity_two_level_fallback_anti_spoofing_and_fail_closed(self) -> None:
+        repo = "group/repo"
+        enc = "group%2Frepo"
+        baseline = "loop/group+repo-329-main"
+        enc_base = "loop%2Fgroup%2Brepo-329-main"
+        anchor = "a" * 40
+        commit1 = "b" * 40
+        commit2 = "c" * 40
+
+        def _mr(iid: int, **overrides: Any) -> dict[str, Any]:
+            base_mr: dict[str, Any] = {
+                "iid": iid,
+                "project_id": 77,
+                "source_project_id": 77,
+                "target_project_id": 77,
+                "state": "merged",
+                "target_branch": baseline,
+                "source_branch": f"loopwork/stage-{iid}",
+                "sha": "e" * 40,
+                "merge_commit_sha": commit1,
+                "squash_commit_sha": None,
+            }
+            base_mr.update(overrides)
+            return base_mr
+
+        # 1) Level 1: commits/{sha}/merge_requests returns [], known_merged_prs hits same-project merged MR + E2E evaluate_issue_baseline_integrity
+        calls_l1: list[str] = []
+
+        def runner_l1(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            calls_l1.append(f"{method} {ep}")
+            if ep == f"projects/{enc}/repository/compare?from={anchor}&to={enc_base}":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                    "commits": [{"id": commit1}], "compare_timeout": False, "truncated": False, "compare_same_ref": False,
+                }), stderr=b"")
+            if ep == f"projects/{enc}/repository/compare?from={enc_base}&to={anchor}":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                    "commits": [], "compare_timeout": False, "truncated": False,
+                }), stderr=b"")
+            if ep == f"projects/{enc}/repository/commits/{commit1}/merge_requests?per_page=100":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+            if ep == f"projects/{enc}/merge_requests/21":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", _mr(21, merge_commit_sha=commit1.upper())), stderr=b"")
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        gl_l1 = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner_l1, base_env={}, retry_sleep=lambda _: None)
+        res_l1 = gl_l1.inspect_baseline_integrity(
+            repo, baseline, anchor_sha=anchor, known_merged_prs=(f"{repo}!21", "other/repo!99", f"{repo}#21"),
+        )
+        self.assertEqual(res_l1["status"], "ok", res_l1)
+        self.assertEqual(res_l1["pr_commits_verified"], [commit1])
+        self.assertEqual(calls_l1.count(f"GET projects/{enc}/merge_requests/21"), 1)
+        self.assertFalse(any("state=merged" in c for c in calls_l1))
+
+        # End-to-end evaluate_issue_baseline_integrity via GitLabForge
+        calls_l1.clear()
+        intake_body = (
+            "需求\n\n"
+            '<!-- loop:record {"v":1,"kind":"intake","key":"intake","by":"搭档","stage":"",'
+            f'"refs":[],"source":"用户","repos":["{repo}"],"at":"2026-12-23T00:00:00Z"}} -->'
+        )
+        issue_e2e = {
+            "repo": repo,
+            "number": 329,
+            "ref": f"{repo}#329",
+            "title": "GitLab 12.6 fallback E2E",
+            "body": "",
+            "state": "open",
+            "labels": ["loop"],
+            "assignees": ["alice"],
+            "baseline_branch": baseline,
+            "baseline_anchors": {repo: anchor},
+            "comments": [{"id": 1, "author": "alice", "body": intake_body, "created_at": "2026-12-23T00:00:00Z"}],
+            "merged_prs": {
+                "3.1#1": {"repo": repo, "pr": f"{repo}!21", "head": commit1, "landed_sha": commit1},
+            },
+            "prs": {},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            bl_st, bl_mm = evaluate_issue_baseline_integrity(
+                issue_e2e, fold_issue(issue_e2e, "alice"), forge=gl_l1, fallback_dir=Path(tmp)
+            )
+        self.assertEqual((bl_st, bl_mm), ("pass", []))
+        self.assertEqual(calls_l1.count(f"GET projects/{enc}/merge_requests/21"), 1)
+
+        # 2) Level 2: without known_merged_prs (or known MR 404), paginated state=merged&target_branch lookup caches across multiple commits
+        list_calls = 0
+
+        def runner_l2(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            nonlocal list_calls
+            _, method, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+            if ep == f"projects/{enc}/repository/compare?from={anchor}&to={enc_base}":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                    "commits": [{"id": commit1}, {"id": commit2}], "compare_timeout": False, "truncated": False, "compare_same_ref": False,
+                }), stderr=b"")
+            if ep == f"projects/{enc}/repository/compare?from={enc_base}&to={anchor}":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                    "commits": [], "compare_timeout": False, "truncated": False,
+                }), stderr=b"")
+            if ep in {
+                f"projects/{enc}/repository/commits/{commit1}/merge_requests?per_page=100",
+                f"projects/{enc}/repository/commits/{commit2}/merge_requests?per_page=100",
+            }:
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+            if ep == f"projects/{enc}/merge_requests/404":
+                return subprocess.CompletedProcess(list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404"}), stderr=b"")
+            if ep == f"projects/{enc}/merge_requests?state=merged&target_branch={enc_base}&per_page=100":
+                list_calls += 1
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes(
+                        "HTTP/1.1 200 OK",
+                        [_mr(31, merge_commit_sha=commit1)],
+                        headers={"X-Next-Page": "2"},
+                    ), stderr=b""
+                )
+            if ep == f"projects/{enc}/merge_requests?state=merged&target_branch={enc_base}&per_page=100&page=2":
+                list_calls += 1
+                return subprocess.CompletedProcess(
+                    list(cmd), 0, stdout=_http_bytes(
+                        "HTTP/1.1 200 OK",
+                        [_mr(32, merge_commit_sha=None, squash_commit_sha=commit2)],
+                        headers={"X-Next-Page": ""},
+                    ), stderr=b""
+                )
+            raise AssertionError(f"unexpected {method} {ep}")
+
+        gl_l2 = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner_l2, base_env={}, retry_sleep=lambda _: None)
+        res_l2 = gl_l2.inspect_baseline_integrity(repo, baseline, anchor_sha=anchor, known_merged_prs=("!404",))
+        self.assertEqual(res_l2["status"], "ok", res_l2)
+        self.assertEqual(res_l2["pr_commits_verified"], [commit1, commit2])
+        self.assertEqual(list_calls, 2)  # Fetched page 1 + page 2 strictly once across both commits
+
+        # 3) Strict anti-spoofing / anti-fork rejections -> ALL return mismatch
+        reject_cases: tuple[tuple[str, list[dict[str, Any]]], ...] = (
+            ("cross_fork", [_mr(50, source_project_id=999, target_project_id=77)]),
+            ("deleted_fork_null_source_pid", [_mr(51, source_project_id=None, target_project_id=77)]),
+            ("explicit_is_fork_flag", [_mr(52, is_fork=True)]),
+            ("explicit_same_repo_false", [_mr(53, same_repo=False)]),
+            ("mismatched_project_id", [_mr(54, project_id=88)]),
+            ("wrong_target_branch", [_mr(55, target_branch="main")]),
+            ("unmerged_opened", [_mr(56, state="opened")]),
+            ("closed_not_merged", [_mr(57, state="closed")]),
+            ("short_sha", [_mr(58, merge_commit_sha=commit1[:12])]),
+            ("non_hex_sha", [_mr(59, merge_commit_sha="z" * 40)]),
+            ("mismatched_40_sha", [_mr(60, merge_commit_sha="f" * 40)]),
+            ("empty_merge_and_squash_sha_even_if_head_matches", [_mr(61, sha=commit1, merge_commit_sha=None, squash_commit_sha=None)]),
+            ("private_push_no_mr", []),
+        )
+        for case_name, bad_mrs in reject_cases:
+            for via_known in (True, False):
+                with self.subTest(case=case_name, via_known=via_known):
+                    def runner_bad(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                        _, _, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                        if ep == f"projects/{enc}/repository/compare?from={anchor}&to={enc_base}":
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                                "commits": [{"id": commit1, "parent_ids": [anchor]}],
+                                "compare_timeout": False, "truncated": False, "compare_same_ref": False,
+                            }), stderr=b"")
+                        if ep == f"projects/{enc}/repository/compare?from={enc_base}&to={anchor}":
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                                "commits": [], "compare_timeout": False, "truncated": False,
+                            }), stderr=b"")
+                        if ep == f"projects/{enc}/repository/commits/{commit1}/merge_requests?per_page=100":
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+                        if via_known and bad_mrs and ep == f"projects/{enc}/merge_requests/{bad_mrs[0]['iid']}":
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", bad_mrs[0]), stderr=b"")
+                        if ep == f"projects/{enc}/merge_requests?state=merged&target_branch={enc_base}&per_page=100":
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [] if via_known else bad_mrs), stderr=b"")
+                        raise AssertionError(f"unexpected {ep}")
+
+                    gl_bad = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner_bad, base_env={}, retry_sleep=lambda _: None)
+                    known_arg = (f"{repo}!{bad_mrs[0]['iid']}",) if (via_known and bad_mrs) else ()
+                    res_bad = gl_bad.inspect_baseline_integrity(repo, baseline, anchor_sha=anchor, known_merged_prs=known_arg)
+                    self.assertEqual(res_bad["status"], "mismatch", f"{case_name} (via_known={via_known}): {res_bad}")
+                    self.assertEqual(res_bad["pr_commits_verified"], [])
+                    self.assertEqual([u["sha"] for u in res_bad["unlinked_commits"]], [commit1])
+
+        # 4) Strict non-404 fail-closed on single known MR lookup and merged MR list lookup (502 / 429)
+        for fail_target in ("known_mr", "list_mrs"):
+            for status_code, status_text in ((502, "502 Bad Gateway"), (429, "429 Too Many Requests")):
+                with self.subTest(fail_target=fail_target, status_code=status_code):
+                    def runner_err(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                        _, _, ep, _, _ = _parse_glab_cmd(cmd, kwargs.get("input"))
+                        if ep == f"projects/{enc}/repository/compare?from={anchor}&to={enc_base}":
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                                "commits": [{"id": commit1, "parent_ids": [anchor]}],
+                                "compare_timeout": False, "truncated": False, "compare_same_ref": False,
+                            }), stderr=b"")
+                        if ep == f"projects/{enc}/repository/compare?from={enc_base}&to={anchor}":
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                                "commits": [], "compare_timeout": False, "truncated": False,
+                            }), stderr=b"")
+                        if ep == f"projects/{enc}/repository/commits/{commit1}/merge_requests?per_page=100":
+                            return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+                        if fail_target == "known_mr" and ep == f"projects/{enc}/merge_requests/21":
+                            return subprocess.CompletedProcess(
+                                list(cmd), 1, stdout=_http_bytes(f"HTTP/1.1 {status_text}", {"message": status_text}), stderr=b""
+                            )
+                        if fail_target == "list_mrs" and ep == f"projects/{enc}/merge_requests?state=merged&target_branch={enc_base}&per_page=100":
+                            return subprocess.CompletedProcess(
+                                list(cmd), 1, stdout=_http_bytes(f"HTTP/1.1 {status_text}", {"message": status_text}), stderr=b""
+                            )
+                        raise AssertionError(f"unexpected {ep}")
+
+                    gl_err = GitLabForge(host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner_err, base_env={}, retry_sleep=lambda _: None)
+                    known_arg = (f"{repo}!21",) if fail_target == "known_mr" else ()
+                    res_err = gl_err.inspect_baseline_integrity(repo, baseline, anchor_sha=anchor, known_merged_prs=known_arg)
+                    self.assertEqual(res_err["status"], "unavailable", res_err)
+                    self.assertIn(str(status_code), res_err["error"])
+
+    def test_te4_te5_squash_landed_sha_fallback_and_version_aware_merge_body(self) -> None:
+        head_sha = "1" * 40
+        sq_sha = "2" * 40
+        mg_sha = "3" * 40
+        base = "loop/g+r-1-main"
+
+        def _make_merge_forge(
+            *,
+            version_resp: tuple[int, bytes],
+            merge_put_resp: tuple[int, bytes],
+            recorded_puts: list[dict[str, Any]],
+            mode: str,
+        ) -> tuple[GitLabForge, str, str]:
+            def runner(cmd: Sequence[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+                _, method, ep, _, payload = _parse_glab_cmd(cmd, kwargs.get("input"))
+                if method == "GET" and ep == "user":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 1, "username": "alice"}), stderr=b"")
+                if method == "GET" and ep == "version":
+                    return subprocess.CompletedProcess(list(cmd), version_resp[0], stdout=version_resp[1], stderr=b"")
+                if method == "GET" and ep == "projects/g%2Fr":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {"id": 500, "default_branch": "main"}), stderr=b"")
+                if method == "GET" and ep == "projects/g%2Fr/issues/1":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                        "iid": 1, "title": "t", "description": "", "state": "opened", "labels": ["loop"],
+                        "assignees": [{"id": 1, "username": "alice"}],
+                    }), stderr=b"")
+                if method == "GET" and ep.startswith("projects/g%2Fr/issues/1/notes"):
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+                if method == "GET" and ep.split("?", 1)[0] == "projects/g%2Fr/merge_requests/11":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", {
+                        "iid": 11,
+                        "project_id": 500,
+                        "source_project_id": 500,
+                        "target_project_id": 500,
+                        "title": "Stage MR",
+                        "description": "",
+                        "state": "opened",
+                        "sha": head_sha,
+                        "source_branch": base if mode == "merge_mainline_pr" else "loopwork/g+r-1-3.1-r1",
+                        "target_branch": "main" if mode == "merge_mainline_pr" else base,
+                        "has_conflicts": False,
+                        "draft": False,
+                        "work_in_progress": False,
+                        "merge_when_pipeline_succeeds": False,
+                        "merge_status": "can_be_merged",
+                        "diverged_commits_count": 0,
+                    }), stderr=b"")
+                if method == "PUT" and ep == "projects/g%2Fr/merge_requests/11/merge":
+                    assert isinstance(payload, dict)
+                    recorded_puts.append(dict(payload))
+                    return subprocess.CompletedProcess(list(cmd), merge_put_resp[0], stdout=merge_put_resp[1], stderr=b"")
+                raise AssertionError(f"unexpected {method} {ep}")
+
+            fg = GitLabForge(
+                host="gitlab.example.local", owner="alice", pinned_token="tok", runner=runner, base_env={}, retry_sleep=lambda _: None
+            )
+            return fg, "g/r#1", "g/r!11"
+
+        # TE-4: squash=True with squash_commit_sha=None falls back to 40-char merge_commit_sha; prefers squash_commit_sha when present
+        squash_cases = (
+            ("fallback_merge_commit_sha", None, mg_sha, mg_sha),
+            ("prefer_squash_commit_sha", sq_sha, mg_sha, sq_sha),
+            ("both_empty", None, None, ""),
+            ("malformed_non_empty_squash_sha_fail_closed", "short123", mg_sha, ""),
+        )
+        for mode in ("merge_pr", "merge_mainline_pr"):
+            for cname, raw_sq, raw_mg, exp_landed in squash_cases:
+                with self.subTest(te="TE-4", mode=mode, case=cname):
+                    puts: list[dict[str, Any]] = []
+                    merge_resp = _http_bytes("HTTP/1.1 200 OK", {
+                        "iid": 11,
+                        "state": "merged",
+                        "sha": head_sha,
+                        "target_branch": "main" if mode == "merge_mainline_pr" else base,
+                        "squash": True,
+                        "squash_commit_sha": raw_sq,
+                        "merge_commit_sha": raw_mg,
+                        "merged_at": "2026-12-23T10:00:00Z",
+                    })
+                    fg, iref, mrid = _make_merge_forge(
+                        version_resp=(0, _http_bytes("HTTP/1.1 200 OK", {"version": "12.6.4"})),
+                        merge_put_resp=(0, merge_resp),
+                        recorded_puts=puts,
+                        mode=mode,
+                    )
+                    if mode == "merge_pr":
+                        res = fg.merge_pr(iref, "3.1#1", repo="g/r", pr_id=mrid, expected_head=head_sha, expected_base_branch=base, merge_method="squash")
+                    else:
+                        res = fg.merge_mainline_pr(iref, repo="g/r", pr_id=mrid, expected_head=head_sha, expected_base_branch="main", merge_method="squash")
+                    self.assertTrue(res.merged)
+                    self.assertEqual(res.landed_sha, exp_landed)
+                    self.assertEqual(len(puts), 1)
+
+        # TE-5: < 16.0 omits auto_merge; >= 16.0 and unknown keep auto_merge=False; strictly 1 PUT (zero write retry)
+        version_cases = (
+            ("12.6.4", (0, _http_bytes("HTTP/1.1 200 OK", {"version": "12.6.4"})), False),
+            ("14.0.12", (0, _http_bytes("HTTP/1.1 200 OK", {"version": "14.0.12"})), False),
+            ("16.3.0", (0, _http_bytes("HTTP/1.1 200 OK", {"version": "16.3.0"})), True),
+            ("unknown_404", (1, _http_bytes("HTTP/1.1 404 Not Found", {"message": "404"})), True),
+        )
+        for mode in ("merge_pr", "merge_mainline_pr"):
+            for vname, vresp, expect_auto_merge in version_cases:
+                for mmethod in (None, "squash", "merge"):
+                    with self.subTest(te="TE-5", mode=mode, version=vname, merge_method=mmethod):
+                        puts = []
+                        merge_resp = _http_bytes("HTTP/1.1 200 OK", {
+                            "iid": 11,
+                            "state": "merged",
+                            "sha": head_sha,
+                            "target_branch": "main" if mode == "merge_mainline_pr" else base,
+                            "squash": mmethod == "squash",
+                            "squash_commit_sha": None,
+                            "merge_commit_sha": mg_sha,
+                            "merged_at": "2026-12-23T10:00:00Z",
+                        })
+                        fg, iref, mrid = _make_merge_forge(
+                            version_resp=vresp,
+                            merge_put_resp=(0, merge_resp),
+                            recorded_puts=puts,
+                            mode=mode,
+                        )
+                        if mode == "merge_pr":
+                            res = fg.merge_pr(iref, "3.1#1", repo="g/r", pr_id=mrid, expected_head=head_sha, expected_base_branch=base, merge_method=mmethod)
+                        else:
+                            res = fg.merge_mainline_pr(iref, repo="g/r", pr_id=mrid, expected_head=head_sha, expected_base_branch="main", merge_method=mmethod)
+                        self.assertTrue(res.merged)
+                        self.assertEqual(len(puts), 1)
+                        sent_body = puts[0]
+                        self.assertEqual(sent_body["sha"], head_sha)
+                        self.assertIs(sent_body["merge_when_pipeline_succeeds"], False)
+                        if expect_auto_merge:
+                            self.assertIn("auto_merge", sent_body)
+                            self.assertIs(sent_body["auto_merge"], False)
+                        else:
+                            self.assertNotIn("auto_merge", sent_body)
+                        if mmethod == "squash":
+                            self.assertIs(sent_body.get("squash"), True)
+                        elif mmethod == "merge":
+                            self.assertIs(sent_body.get("squash"), False)
+                        else:
+                            self.assertNotIn("squash", sent_body)
+
+        # TE-5 zero write retry on HTTP 400/406 rejection (unknown version never retries PUT without auto_merge)
+        for mode in ("merge_pr", "merge_mainline_pr"):
+            with self.subTest(te="TE-5-no-retry", mode=mode):
+                puts = []
+                fg, iref, mrid = _make_merge_forge(
+                    version_resp=(1, _http_bytes("HTTP/1.1 404 Not Found", {"message": "404"})),
+                    merge_put_resp=(1, _http_bytes("HTTP/1.1 400 Bad Request", {"error": "auto_merge is invalid"})),
+                    recorded_puts=puts,
+                    mode=mode,
+                )
+                with self.assertRaises(ForgeError) as cm:
+                    if mode == "merge_pr":
+                        fg.merge_pr(iref, "3.1#1", repo="g/r", pr_id=mrid, expected_head=head_sha, expected_base_branch=base)
+                    else:
+                        fg.merge_mainline_pr(iref, repo="g/r", pr_id=mrid, expected_head=head_sha, expected_base_branch="main")
+                self.assertEqual(cm.exception.code, "http_400")
+                self.assertEqual(len(puts), 1)
 
 
 if __name__ == "__main__":

@@ -1699,6 +1699,8 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                     else:
                         mr_list = []
                     return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", mr_list), stderr=b"")
+                if ep.startswith(f"projects/{enc}/merge_requests?state=merged&target_branch="):
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", []), stderr=b"")
                 if ep.startswith(f"projects/{enc}/repository/compare?from=main&to="):
                     target_sha = ep.split("&to=", 1)[1]
                     if target_sha in {anchor, m1}:
@@ -1800,6 +1802,8 @@ class TestMainlineBehindAndConflictLoop(unittest.TestCase):
                         gl_puts.append(ep)
                     if method == "GET" and ep == "user":
                         return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", {"username": OWNER}), stderr=b"")
+                    if method == "GET" and ep == "version":
+                        return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", {"version": "16.3.0"}), stderr=b"")
                     if method == "GET" and ep == "projects/org%2Fapp":
                         return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_resp("HTTP/1.1 200 OK", {"id": 7, "default_branch": "main"}), stderr=b"")
                     if method == "GET" and ep == "projects/org%2Fapp/issues/1":

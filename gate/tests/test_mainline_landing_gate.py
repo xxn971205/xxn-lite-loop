@@ -416,12 +416,12 @@ class TestMainlineLandingProbesGitHubAndGitLab(unittest.TestCase):
         )
         self.assertTrue(routed["verified"], routed)
 
-        # 2) GitLab squash=True with empty squash_commit_sha MUST Fail-Closed
+        # 2) GitLab squash=True with empty squash_commit_sha and empty merge_commit_sha MUST Fail-Closed if tip not on main
         routes_no_sq = {
             **base_routes,
             mrs_ep: (
                 200,
-                [{**base_routes[mrs_ep][1][0], "squash_commit_sha": None}],
+                [{**base_routes[mrs_ep][1][0], "squash_commit_sha": None, "merge_commit_sha": None}],
                 {},
             ),
         }
@@ -430,6 +430,82 @@ class TestMainlineLandingProbesGitHubAndGitLab(unittest.TestCase):
             GL_REPO, baseline, anchor_sha=anchor, required_stage_commits=(stage_sha,)
         )
         self.assertFalse(res_nsq["verified"], res_nsq)
+
+        # 2b) TE-4: GitLab squash=True with empty squash_commit_sha safely falls back to 40-char merge_commit_sha
+        mg_sha = "e" * 40
+        routes_sq_fallback_mg = {
+            **base_routes,
+            mrs_ep: (
+                200,
+                [{**base_routes[mrs_ep][1][0], "squash": True, "squash_commit_sha": None, "merge_commit_sha": mg_sha}],
+                {},
+            ),
+            f"projects/{enc}/repository/compare?from=main&to={mg_sha}": (
+                200,
+                {"commits": [], "compare_timeout": False, "truncated": False},
+                {},
+            ),
+            f"projects/{enc}/repository/commits/{mg_sha}": (200, {"id": mg_sha}, {}),
+        }
+        runner_sq_mg, _ = _make_fake_http_runner(routes_sq_fallback_mg)
+        res_sq_mg = GitLabForge(owner=OWNER, pinned_token="tok", runner=runner_sq_mg).inspect_mainline_landing(
+            GL_REPO, baseline, anchor_sha=anchor, required_stage_commits=(stage_sha,)
+        )
+        self.assertTrue(res_sq_mg["verified"], res_sq_mg)
+        self.assertEqual(res_sq_mg["verified_landed_sha"], mg_sha)
+
+        # 2c) TE-4: When both squash_commit_sha and merge_commit_sha are valid 40-char SHAs, squash_commit_sha wins
+        routes_sq_priority = {
+            **routes_sq_fallback_mg,
+            mrs_ep: (
+                200,
+                [{**base_routes[mrs_ep][1][0], "squash": True, "squash_commit_sha": sq_sha, "merge_commit_sha": mg_sha}],
+                {},
+            ),
+        }
+        runner_sq_pri, _ = _make_fake_http_runner(routes_sq_priority)
+        res_sq_pri = GitLabForge(owner=OWNER, pinned_token="tok", runner=runner_sq_pri).inspect_mainline_landing(
+            GL_REPO, baseline, anchor_sha=anchor, required_stage_commits=(stage_sha,)
+        )
+        self.assertTrue(res_sq_pri["verified"], res_sq_pri)
+        self.assertEqual(res_sq_pri["verified_landed_sha"], sq_sha)
+
+        # 2d) TE-4: Non-empty invalid squash_commit_sha fails closed even if merge_commit_sha is valid
+        routes_sq_bad = {
+            **routes_sq_fallback_mg,
+            mrs_ep: (
+                200,
+                [{**base_routes[mrs_ep][1][0], "squash": True, "squash_commit_sha": "short123", "merge_commit_sha": mg_sha}],
+                {},
+            ),
+        }
+        runner_sq_bad, _ = _make_fake_http_runner(routes_sq_bad)
+        res_sq_bad = GitLabForge(owner=OWNER, pinned_token="tok", runner=runner_sq_bad).inspect_mainline_landing(
+            GL_REPO, baseline, anchor_sha=anchor, required_stage_commits=(stage_sha,)
+        )
+        self.assertFalse(res_sq_bad["verified"], res_sq_bad)
+
+        # 2e) TE-4: squash=True with both SHAs empty falls back to fast-forward ancestry check (passes iff pr_head on main)
+        routes_sq_ff = {
+            **base_routes,
+            mrs_ep: (
+                200,
+                [{**base_routes[mrs_ep][1][0], "squash": True, "squash_commit_sha": None, "merge_commit_sha": None}],
+                {},
+            ),
+            f"projects/{enc}/repository/compare?from=main&to={tip_sha}": (
+                200,
+                {"commits": [], "compare_timeout": False, "truncated": False},
+                {},
+            ),
+            f"projects/{enc}/repository/commits/{tip_sha}": (200, {"id": tip_sha}, {}),
+        }
+        runner_sq_ff, _ = _make_fake_http_runner(routes_sq_ff)
+        res_sq_ff = GitLabForge(owner=OWNER, pinned_token="tok", runner=runner_sq_ff).inspect_mainline_landing(
+            GL_REPO, baseline, anchor_sha=anchor, required_stage_commits=(stage_sha,)
+        )
+        self.assertTrue(res_sq_ff["verified"], res_sq_ff)
+        self.assertEqual(res_sq_ff["verified_landed_sha"], tip_sha)
 
         # 3) GitLab FF (squash=False, merge_commit_sha=None, squash_commit_sha=None) passes iff tip_sha on main
         routes_ff = {
