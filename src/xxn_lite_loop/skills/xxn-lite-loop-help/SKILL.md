@@ -20,7 +20,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 先在终端运行只读命令 `loop help --json`，按用户意图补充参数：
 
 - 指定单个需求：`loop help --issue <仓#号> --json`（含已结束需求加 `--include-ended`）
-- 按主题聚焦：`loop help --topic auto|next|stuck|config|partner|skills --json`
+- 按主题聚焦：`loop help --topic auto|next|stuck|config|partner|skills|retro --json`
 - 带入具体问题：`loop help --question "<用户原话>" --json`
 - 定位单个辅助 skill 绝对路径：`loop help --skill <技能名> --json`
 - 列出全部随包或个人覆盖辅助 skill：`loop help --skills --json`
@@ -29,7 +29,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 消费契约：`loop help --json` 为纯增字段契约（`schema_version=1`），**消费方必须忽略未知字段**，只读取本向导关心的字段。
 
-若命令返回非零退出码（例如指定需求不存在、显式配置缺失、认证失败、网络限流或 Git 环境异常），如实把错误原因与输出里的“下一步”转告用户，不伪造状态也不猜测；用户需要接入仓库时可提示改跑离线只读命令 `loop init --dry-run --json`（若刚用 `--repo-dir <路径>` 指定了目标仓，继续带上相同路径：`loop init --dry-run --json --repo-dir <路径>`）。
+若命令返回非零退出码（例如指定需求不存在、显式配置缺失、认证失败、网络限流或 Git 环境异常），如实把错误原因与输出里的“下一步”转告用户，不伪造状态也不猜测；用户需要接入仓库时可提示改跑只读预览（可能探测目标账号与 CI） `loop init --dry-run --json`（若刚用 `--repo-dir <路径>` 指定了目标仓，继续带上相同路径：`loop init --dry-run --json --repo-dir <路径>`）。
 
 ## 2. 按状态字段组织只读答复
 
@@ -51,18 +51,22 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 | 基础设施字段 | 告诉用户什么 |
 | --- | --- |
-| `forge`、`host`、`owner` | 连接哪种托管平台、哪个站点，用哪个账号识别记录。 |
-| `repos`、`repos_config` | 管哪些仓库，每个仓库的本地目录、平台和合并设置是什么。 |
+| `forge`、`host`、`owner` | 顶层指定平台、主机和登录账号。按仓可覆盖。跨平台或跨主机时必须填 `repos_config.<repo>.owner`（B7），缺失会阻止写入，同平台同主机才可沿用顶层账号。 |
+| `repos`、`repos_config`、`local_path` | 已登记仓库、各仓设置和本地主检出路径。用 `loop doctor --json` 核对 `repo_owners`。 |
+| `groups` | 顶层组名映射到非空的已登记仓库列表。同一仓可入多组。 |
+| `tracks`、`default_track` | 按仓列出可用轨道并指定默认轨道。单轨自动选用，多轨无默认时在路线 `repo_tracks` 中按仓填 `track`。 |
 | `required_ci`、`allow_no_ci` | 合并前要通过哪些检查。只有分支无保护、无必需检查且确实没有检查结果时，后者才允许放行。 |
-| `merge_method`、`allow_mainline_merge` | 怎样合并、是否允许代合主干。默认人工合入。代合还要本次确认明确授权且候选版本一致。 |
+| `merge_method`、`allow_mainline_merge` | 怎样合并、是否允许代合主干。默认人工合入。代合要求仓库 `allow_mainline_merge: true`、本次确认 `delegate_merge: true`、`targets` 快照一致。 |
+
+用 `loop config template --scope json` 解释轨道。`base` 限定起点，必填。`test` 可选，`release` 省略则沿用起点规则。分支可写精确名或规则列表。`*`、`?` 只匹配单段内的任意串、单字符，禁 `**`、`[]` 和可匹配 `loop/`、`loopwork/` 的首段。`default_base`、`default_test`、`default_release` 必须是匹配各自规则的确定分支。路线的 `base_branch`、`test_branch`、`release_branch` 可指定具体选择。只配测试规则不会启用联调，需指定测试分支或其默认值。
 
 个人偏好在 `<loop_home>/preferences.yaml`，工程偏好在 `<repo>/.xxn-loop/preferences.yaml`。同一字段以工程设置为准，其次用个人设置，最后用内置默认值。
 
 - `confirm` 选哪些节点等你确认，合主干必须确认。`gates` 选进入阶段时自动继续还是停下。`review_limit` 限制每个单元的评审轮数。
-- `models` 和 `concurrency` 只能配在个人文件里，分别决定角色用什么模型、同时能开多少会话。按 `models_overview` 说明 12 个外环槽位和 1 个可选内环槽位的来源和候选数。`models.subagent` 仅供本机承接、规划、交付和修复的子代理使用。阶段 1 至 5 单独配置时整槽覆盖 `stage`，未配时沿用它。修复、裁决、跟进、复盘、巡检和调度未配时直接用宿主默认。候选可写用途，编码与验收可选不同厂商。核对具体名称用 `loop config show`，答复里不复述模型名。
+- `models` 和 `concurrency` 只能配在个人文件里，分别决定角色用什么模型、同时能开多少会话。按 `models_overview` 说明 12 个外环槽位和 1 个可选内环槽位的来源和候选数。`models.subagent` 仅供本机承接、规划、交付和修复的子代理使用。阶段 1 至 5 单独配置时整槽覆盖 `stage`，未配时沿用它。修复、裁决、跟进、复盘、巡检和调度未配时直接用宿主默认。候选池 `model_candidates` 优先匹配用途 `use`，否则按顺位首选。不可用或耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档或用户。编码与验收可选不同厂商。核对具体名称用 `loop config show`，答复里不复述模型名。
 - 从 `config_summary.effective_summary.concurrency` 读取并发上限。`max_mainline_sessions` 限制全机主线会话数，`max_group_mainline_sessions` 分别限制每个工程组或未分组单仓。共享仓须同时满足所属各组的上限。`max_follow_sessions` 单独限制全机跟进会话数。各项填正整数，默认 `null` 表示不限。两层主线上限都设置时，单组上限不能超过全机上限。
 - `patrol` 控制巡检间隔和提醒阈值，`follow` 控制跟进时段和频率。`prod_verify` 决定是否上线后验证，`retro` 决定是否收尾复盘。
-- 按 `deprecation_notices` 说明哪些旧键已合并，例如测试期望随需求设计一起确认。用 `loop config check --json` 核对冲突。`optional_suggestions` 只列按需建议。
+- 阶段 2 在「需求设计」节点一起确认设计和测试期望。`config_summary.deprecation_notices` 非空时按实转述待清理项。用 `loop config check --json` 核对冲突。`optional_suggestions` 只列按需建议。
 
 可直接发给搭档的话术
 
@@ -70,14 +74,26 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 > 请按编码和验收用不同厂商、巡检和调度优先节省用量的思路，给我一份个人偏好草案。标明哪些阶段沿用默认模型，等我确认后再保存。
 
+### 查不到需求、停在等待或合并受阻
+
+- 先查作用域。`status`、`next`、`patrol`、`retro metrics` 可按 `--repo` 或 `--group` 过滤，二者互斥。`--repo` 可重复、逗号分隔或写 `.`。对比 `loop status --group <组> --json` 和 `loop next --repo <仓> --json` 时先说清范围。启用限流且 `incomplete_repos` 非空时先排查查询失败的仓库。
+- `patrol_capability.mode` 的 `zero_token_ready`、`snapshot_only`、`standard_fallback` 分别表示可预筛、仅有快照、常规巡检。按 `observations` 的 `situation`、`observed_source`、`last_observed_at` 区分已核实在跑、快照未知、退出待巡检、新机待接管。快照未知不判失联。
+- 分别解读 `wakeup.scheduler`、`wakeup.patrol` 的 `needed` 和 `reason`。请搭档核实是否接单，向导不启动会话。守门拦截时核对命令目录 `Cwd`、`cwd`、`workdir`、`working_directory` 是否冲突，顶层 `cwd` 是会话目录。
+- 联调由搭档或调度用 `loop merge --to-test --issue <仓#号>` 单向合入测试分支，禁止反向合回。GitHub 主干仅落后可按授权加 `--update-branch` 正向同步，复核 CI 后请搭档重确认新提交。GitLab 落后转修复。主干纯冲突直修按冲突提问选择「转入3.修解冲突」，保留双亲合回、复测再确认。以上操作会写入。
+- 复盘用 `loop help --topic retro --json`，用 `loop retro notes --json` 看便签。`工程/引擎`、`流程/方法论`、`个人/配置` 是便签维度。
+
+### 搭档能否代拍板或代裁决
+
+按 `methods/partner.md` 解释五项边界。① 显式授权须指定需求或批次。② 仅可在目标与验收不变时确认设计或裁决技术、流程问题。方向和核心范围变化、不可逆影响、恢复用户暂停的外部需求及未决高危安全或数据一致性分歧由用户决定，代合另需授权。③ 分级把关，复用证据，默认单路独立精审，争议或不确定才追加复核。④ 最小修正，局部缺口更新设计。⑤ 透明留痕，记录授权、复核、修订和未触红线的依据，说明结果与风险。
+
 ### 2.2 统一收口项
 
-1. **环境与配置提醒**：仅当 `doctor_summary` 或 `config_summary` 发现工具缺失、配置冲突、旧 JSON 偏好残留或提示词异常时，简明说明影响与只读排查命令。
+1. **环境与配置提醒**：仅当 `doctor_summary` 或 `config_summary` 发现工具缺失、配置冲突、`.loop-config.json` 误写偏好字段或提示词异常时，简明说明影响与只读排查命令。
 2. **结构化 `next_steps`**：按 `next_steps` 顺序转述可执行命令与原因；凡是 `writes` 为 `true` 的命令，必须明确标出“会写入”并交由用户决定是否让搭档执行。
 3. **非阻塞 `pending_setup` 提醒**：若 `pending_setup` 非空（例如 `bootstrap_machine`、`onboard_repo`、`rename_skill_override`），在答复末尾用一句话提醒一次，不打断当前主线；出现 `rename_skill_override` 时，提示用户把个人目录 `<loop_home>/skills/` 下的旧名覆盖目录手动改名为 `xxn-lite-loop-help`。
 4. **非阻塞版本与漂移提醒（`update_summary`）**：读取 `loop help --json` 中只读、零网络、零写入的 `update_summary`，不打断当前主线。
    - 若 `update_summary.update_available` 为 `true`，在答复末尾用一句话提醒发现新版本（对照 `current_version` 与 `latest_version`），给出 `loop-install --changelog` 查看发布内容与 `loop-install --upgrade --dry-run` 预览升级。
-   - 若 `update_summary.skill_drifts` 中存在 `status` 为 `drift`、`missing` 或 `legacy` 的目录项，用一句话说明对应技能目录与当前命令行版本不一致、未安装或残留旧版 v2 目录；普通目录可提示交由搭档运行 `loop-install --target <目录>`（会写入）同步或清理，若该项带 `manual_cleanup_reason`（符号链接或 Git 检出）则明确说明安装器不会自动清理、需手动处理；若给出 `loop-install` 或 `loop-install --upgrade` 等写入命令，必须标明“会写入”并留给用户决定。
+   - 若 `update_summary.skill_drifts` 中存在 `status` 为 `drift`、`missing` 或 `legacy` 的目录项，用一句话说明对应技能目录与当前命令行版本不一致、未安装或存在待清理的遗留技能目录；普通目录可提示交由搭档运行 `loop-install --target <目录>`（会写入）同步或清理，若该项带 `manual_cleanup_reason`（符号链接或 Git 检出）则明确说明安装器不会自动清理、需手动处理；若给出 `loop-install` 或 `loop-install --upgrade` 等写入命令，必须标明“会写入”并留给用户决定。
    - 若用户追问新版改了什么或发布内容，运行 `loop-install --changelog --no-cache`（离线场景用 `loop-install --changelog --offline`）读取真实发布说明后用大白话转述，不猜测未查到的改动。
 
 ## 3. 硬边界（只读零副作用）

@@ -1,4 +1,4 @@
-# 上手指南：Day-0 / Day-1 / Day-N (v4.0.0)
+# 上手指南：Day-0 / Day-1 / Day-N
 
 本指南按实际使用阶段分为三部分：Day-0 本机安装与初始化、Day-1 仓库首次接入与多仓绑定、Day-N 日常推进与只读向导。全程支持零个人配置开箱使用。
 
@@ -18,7 +18,7 @@ loop-install
 
 如需指定非默认技能目录（默认 `~/.agents/skills`）或同时注册 25 个随包辅助技能，可在 `loop-install` 后追加 `--target <目录>` 或 `--with-helper-skills`。
 
-**离线或受限网络兜底**（完全离线环境需预先准备兼容的 Python `>=3.11` 运行时）：
+**离线或受限网络兜底**（完全离线需预先准备 Python `>=3.11`，使用实际的 wheel 文件名）：
 
 - **仅有本地 `.whl` 文件（免源码目录，无需构建依赖，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
 
@@ -82,7 +82,7 @@ loop guard --print-hook-paths
   - 守门超时预算可通过 `XXN_LOOP_GUARD_TIMEOUT_SECONDS` 调整（默认 `8` 秒）：内部截止时间先触发并拒绝；外层超时会强杀进程树，Loop 目录内或有显式会话根时拒绝，外仓放行。
 - **缺失 `loop` 时的降级兜底与挂载建议**：当非交互终端找不到可执行 `loop` 或其异常退出时，薄壳守门会先检查是否携带 `--session-root` / `XXN_LOOP_SESSION_ROOT` 或当前物理工作目录是否落入 Loop 根目录（默认 `~/.xxn-loop`）：在 Loop 根目录内或携带显式会话根时继续按协议 fail-closed（`exit-code` 返回退出码 `2`，`decision-json` 返回拒绝决策 JSON）；确认位于 Loop 根目录外仓时则按协议放行（`exit-code` 静默退出码 `0`，`decision-json` 返回 `{"decision":"allow"}`），不会误伤普通外仓。为确保正常路径始终走完整 C8 作用域解析，启用全局挂载前仍建议确认非交互终端可直接执行 `loop --version`（或按需挂载到对应工作区配置）。
 - **定位说明**：守门脚本的目标是防止协作会话在日常执行中跑偏（如误推受保护分支、越权直连写平台接口或偏离角色目录），并非替代操作系统沙箱隔离恶意对手。
-- **工作区认领与已登记主检出的残余风险边界（D2.5）**：已登记主检出（要求显式配置 `_repos_source == "explicit"` 并命中 `repos` 或 `local_path`，按静态「命令 + 参数 → 角色」表放行管理命令且保持 `user_authorized=False`）与 worktree 认领边界所解决的是「单元会话在自己的 linked worktree 里被当成外部终端」（以及把未登记外仓误当已登记主检出）；该机制并非操作系统沙箱，**不宣称可彻底阻断所有目录切换**——若会话手动 `cd` 切回已登记主检出目录，其残余风险由**远端分支保护**、**精确 head SHA 原子合并校验**以及**用户确认记录（`confirm` / `plan_sha256` 审批单）**共同兜底。
+- **工作区认领与已登记主检出的残余风险边界**：已登记主检出（要求显式配置 `_repos_source == "explicit"` 并命中 `repos` 或 `local_path`，按静态「命令 + 参数 → 角色」表放行管理命令且保持 `user_authorized=False`）与 worktree 认领边界所解决的是「单元会话在自己的 linked worktree 里被当成外部终端」（以及把未登记外仓误当已登记主检出）；该机制并非操作系统沙箱，**不宣称可彻底阻断所有目录切换**——若会话手动 `cd` 切回已登记主检出目录，其残余风险由**远端分支保护**、**精确 head SHA 原子合并校验**以及**用户确认记录（`confirm` / `plan_sha256` 审批单）**共同兜底。
 
 #### 命令行客户端挂载示例（可选）
 
@@ -135,6 +135,17 @@ max_depth = 3
 - **零配置启用（推荐）**：无需创建个人偏好文件，直接进入 Day-1。
 - **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板（`models` 包含 `stage`、`intake`、`planning`、`delivery`、`verification`、`release`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler` 共 12 个外环槽位，另有 1 个可选内环槽位 `subagent`：`stage` 为 5 个子阶段兜底、非阶段 6 角色严格零回退；每槽留 `null` 沿用默认，也可填单字符串或非空有序候选池，候选项兼容纯字符串与 `{model, use}` 对象），备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`，写完运行 `loop config check --json` 校验通过即可。`subagent` 的具体候选仅在本机配置和承接、规划、交付、修复的 `--bundle` 中可见。外环调度与唤醒会向消费端透传首选 `model` 及候选池 `model_candidates`，内置默认规则为：带 `use` 用途说明且与当前卡点/阶段/任务明显匹配时优先选用，否则按列表顺位首选，不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档/用户。
 
+要限制并发，在个人 `preferences.yaml` 中合并以下设置。工程偏好不能设置 `models` 或 `concurrency`。
+
+```yaml
+concurrency:
+  max_mainline_sessions: 4
+  max_group_mainline_sessions: 2
+  max_follow_sessions: 1
+```
+
+上例允许全机同时运行 4 个主线会话，每个工程组或未分组单仓至多 2 个。共享仓同时受所属各组限制。跟进单独计数，全机最多 1 个。各项用正整数或 `null`（不限），同时设置时组上限不能大于全机主线上限。满额时等待名额，不用反复启动。启用限额且 `incomplete_repos` 非空时，先排查查询失败的仓库，调度暂停开新会话。
+
 ## Day-1：仓库首次接入、重入幂等与多仓绑定
 
 ### 1. 先预览，再只回答必须回答的问题
@@ -149,7 +160,7 @@ loop init --dry-run --json
 
 - `registration`：当前登记状态（`unregistered` / `unbound` / `registered`）、仓库清单变化与 `noop` 标志。
 - `known`：已从本机配置或仓库提示中读取到的验证命令与设置。
-- `needs_answers`：尚缺的必填项清单（按固定顺序最多 4 问：单仓/多仓、无 CI 仓是否开启 `allow_no_ci`、是否允许代合主干 `allow_mainline_merge`、本地验证命令）。
+- `needs_answers`：尚缺的必填项清单（最多 5 问，依次为跨平台或跨主机的登录账号 `owner`、单仓或多仓 `mode`、无 CI 仓是否放行 `allow_no_ci`、是否允许代合主干 `allow_mainline_merge`、本地验证命令 `verify_cmd`）。
 - `confirm_argv`：`needs_answers` 为空时给出的可直接执行的确认命令参数列表。
 
 只回答 `needs_answers` 里列出的问题，带答案再预览一次确认无误后执行 `confirm_argv`（或在终端直接交互运行 `loop init`）。
@@ -166,6 +177,71 @@ loop init --dry-run --json
 - **首次以多仓接入**：在主仓预览 `loop init --dry-run --json --mode multi --extra-repo <owner/repo>`，确认后执行。
 - **后续追加附加仓**：在主仓直接运行 `loop init --dry-run --json --extra-repo <owner/repo>`，无需显式再传 `--mode multi`，主仓原有配置和既有附加仓都会完整保留（注意：显式传 `--mode single` 同时传 `--extra-repo` 会被拒绝且零写入）。
 - **绑定附加仓本地路径**：切到附加仓本地克隆目录运行 `loop help`，会识别出本地路径待更新；按提示运行 `loop init --dry-run --json` 确认一次即可补绑 `local_path`，仓库顺序和主仓地位不变。
+
+### 4. 同时管理多个平台和工程组
+
+接入预览可能只读查询目标账号和 CI。若跨平台或跨主机时未探测到账号，在附加仓运行 `loop init --dry-run --json --owner=lin-dev` 再核对。`owner` 是该平台的登录名，可以与仓库路径里的组织名不同。同平台同主机才可沿用顶层账号。跨平台或跨主机缺少 `repos_config.<repo>.owner` 会阻止写入。在 `loop doctor --json` 的 `repo_owners` 核对。
+
+运行 `loop config template --scope json` 查看模板。以下示例让 GitHub 的服务仓同时参加两个组，GitLab 的客户端仓只参加 `shop`。先备份已有配置，把示例中的账号、站点、仓库和 `local_path` 换成实际值，再合入 `<loop_home>/.loop-config.json`。若指定了全局 `--config` 或 `LOOP_CONFIG`，修改对应文件。
+
+```json
+{
+  "forge": "github",
+  "host": "github.com",
+  "owner": "lin",
+  "repos": ["acme/api", "shop/mobile"],
+  "groups": {"shop": ["acme/api", "shop/mobile"], "services": ["acme/api"]},
+  "repos_config": {
+    "acme/api": {
+      "local_path": "/work/api",
+      "required_ci": [],
+      "allow_no_ci": false,
+      "allow_mainline_merge": false,
+      "default_track": "stable",
+      "tracks": {
+        "stable": {"base": "main", "test": "qa", "default_test": "qa", "release": "main"},
+        "release": {
+          "base": ["release/*"], "default_base": "release/v1",
+          "test": ["qa/v?"], "default_test": "qa/v1",
+          "release": ["publish/*"], "default_release": "publish/v1"
+        }
+      }
+    },
+    "shop/mobile": {
+      "forge": "gitlab",
+      "host": "gitlab.example.com",
+      "owner": "lin-dev",
+      "local_path": "/work/mobile",
+      "tracks": {"stable": {"base": "main", "test": "integration", "default_test": "integration"}}
+    }
+  }
+}
+```
+
+`groups` 的组名非空且忽略大小写唯一，每组至少列一个已登记仓库。单仓使用时只保留 `acme/api` 的登记和配置，删掉组内其他仓或直接省略 `groups`。运行 `loop config check --json` 校验，再用 `loop config show` 核对生效值。`required_ci` 按仓填写必需检查。只有分支无保护、无必需检查且确无检查结果时才能用 `allow_no_ci: true`。`merge_method` 可按仓锁定合并方式，命令行不能覆盖，GitLab 不支持 rebase。
+
+### 5. 给这次需求选分支
+
+先用 `loop template plan` 取完整路线模板。将以下片段放入路线文件的顶层，单仓时只保留该仓。示例让服务从 `release/v1` 开发、送 `qa/v1` 联调、发到 `publish/v1`。客户端走自己的稳定轨道。
+
+```yaml
+repo_tracks:
+  acme/api:
+    track: release
+    base_branch: release/v1
+    test_branch: qa/v1
+    release_branch: publish/v1
+  shop/mobile:
+    track: stable
+    base_branch: main
+    test_branch: integration
+    release_branch: main
+```
+
+- `tracks` 的轨道名非空且忽略大小写唯一。单轨自动选定。多轨可用 `default_track` 指定已声明的默认轨道，否则路线必填 `track`。未配置轨道的仓省略绑定，沿用平台默认分支起步和发布，不合测试分支。
+- `base` 必填，`test` 可选，`release` 省略时沿用 `base` 规则。写一个分支名或非空规则列表。`*` 匹配零个或多个字符，`?` 匹配一个字符，均不跨 `/`。禁止 `**`、`[]` 和首段能匹配 `loop` 或 `loopwork` 的规则。
+- `default_base`、`default_test`、`default_release` 必须是符合对应规则的确定分支。单个精确 `base` 可以推断起点，否则没有默认值就要填 `base_branch`。远端起点须存在，基线切出或交付、修复简报发出后不得改起点。
+- `test` 只规定允许哪些分支。`test_branch` 省略取 `default_test`，无默认或显式 `null` 就跳过联调。`release_branch` 省略取 `default_release`，再回退到起点，结果仍须符合发布规则。测试分支不能与起点或发布分支同名。
 
 ## Day-N：日常推进、`loop help` 与 `xxn-lite-loop-help`
 
@@ -192,7 +268,7 @@ loop help --json
 - `xxn-lite-loop-help` 全程只读、零写入，用来把 `loop help --json` 的结果翻译成业务大白话，并给出可直接复制发给搭档的话术。
 - `xxn-lite-loop-retro` 只读汇总已结束需求的指标和便签，给出跨需求复盘建议。用 `loop help --skill xxn-lite-loop-retro --json` 查看步骤和确认边界。
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
-- 用 `loop help --method delivery --bundle` 查看通用与交付方法论，随后是仓库和个人提示词。旧 `<loop_home>/methods/` 文件保留但不再加载。`loop doctor` 和 `loop config check` 会提醒迁移，可把提醒写进 `hints.md`。
+- 用 `loop help --method delivery --bundle` 查看通用与交付方法论，随后是仓库和个人提示词。方法论固定读取随包文件。团队提醒写入 `.xxn-loop/hints.md`，个人提醒写入 `<loop_home>/hints.md`。
 - 用 `loop help --skills` 查看 27 项技能（25 项 MIT 改编技能和 2 项原生技能）。用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。
 
 ### 3. 日常速查与流程档位
@@ -223,7 +299,50 @@ loop pr create --brief <简报key> --title <标题> --json
 - **定型**：适合多阶段设计或跨仓协作。默认在需求设计（含测试期望）、进入环境验证、合并主分支时确认，关闭复盘，评审上限 2 轮。
 - **实证**：关键架构改动或高不确定性任务，强调实跑验证证据与独立审查。
 
-### 4. 版本检查、发布说明与原地升级
+### 4. 按组查看进度和巡检
+
+`status`、`next`、`patrol`、`retro metrics` 都能指定 `--group` 或 `--repo`，两者互斥。`--repo` 可重复、用逗号分隔，或在已登记主检出或已认领工作目录写 `.` 指当前仓。
+
+```bash
+loop status --group shop --json
+loop next --group shop --json
+loop patrol --dry-run --prescreen --group shop --json
+loop retro metrics --all-ended --repo acme/api --json
+```
+
+调度和巡检保持指定范围，按单、仓或组过滤的结果不能用于全仓退场。预筛只更新本机预筛状态，返回 10 就静默等待，0 唤醒同范围正式巡检，1 降级为常规巡检。仅查看时用 `loop patrol --dry-run --group shop --json`。
+
+交回时可通过 `host_wakeup_cmd` 唤醒调度，环境变量 `XXN_LOOP_HOST_WAKEUP_CMD` 优先。唤醒告警不重交回执。可信快照确认范围内没有调度在跑或状态不明时，巡检首次补敲等 `grace_seconds`（默认 120 秒），否则和重复补敲一样等 `bell_reminder_minutes`（默认 15 分钟）。管理会话收到上下文或轮数提醒时，核对台账后交接范围和待办，新窗口续接。停会、合进基线或关单时自动尝试回收已释放的工作树和闲置本地工作分支。工作树不干净或提交无法核实时按告警检查现场。
+
+### 5. 从测试分支到主干确认
+
+用 `loop config plan-defaults` 核对三档默认值。搭档代拍板和代裁决有五项边界。
+
+1. 用户须明确授权到单号或批次。
+2. 目标与验收不变时只代确认设计、裁决技术或流程问题。方向和核心范围变更、不可逆外部影响、重启用户暂停的外部需求、高危安全或数据一致性分歧未决时由用户决定。代合需另行授权。
+3. 复用已有证据，默认单路独立精审，仅对争议、高危分歧或不确定项追加复核。
+4. 局部契约缺口做最小修正并更新设计。
+5. 确认或裁决记录写明授权、复核、修订和未触红线的依据，向用户说明结果和风险。
+
+以下操作会写入。交付和修复均已合进基线后，搭档或调度执行 `loop merge --to-test --issue <仓#号> --json`，只合一个仓时加 `--repo <参与仓>`。先对所有选中仓预合，再逐仓推送。预合冲突全批停步，根据 `conflict_files` 通知相关方复测。部分推送失败时按 `completed_repos` 和恢复命令处理。测试分支只接收需求基线，禁止反向合入 `loop/*` 或 `loopwork/*`。
+
+主干默认人工合入。先核对目标分支、候选版本、改动范围、检查结果和合并方式。受控代合要求仓库 `allow_mainline_merge: true`、当次确认 `delegate_merge: true`、`targets` 快照一致，且门禁通过。
+
+| 看到的状态 | 搭档或调度的下一步 |
+| --- | --- |
+| 已有发布 PR 或 MR | 用 `loop merge --mainline --issue <仓#号> --repo <目标仓> --pr 42 --json` 精确复用。也可用本平台的 `'#42'`、`'acme/api#42'` 或 `'!42'`、`'shop/mobile!42'`，或同仓同站点的完整 PR/MR URL，不带凭据、查询串和锚点。 |
+| GitHub 仅落后无冲突 | `loop merge --mainline --update-branch --issue <仓#号> --repo <目标仓> --json` 触发正向同步。返回 3 时先读结果，确认双亲新提交与 CI，再由搭档用 `loop reask --ask <全限定提问键>` 重确认。GitLab 落后转修复分支正向合并，禁改写历史。 |
+| 主干纯冲突直修 | 阶段 4/5 可在回执填 `mainline_conflict: true`、`conflict_repo`、`conflict_files`。阶段 5 只读，`status` 和 `reason` 均填「卡住」。停会后由搭档引用当前「主干合并冲突」提问，填 `decision: 拒绝` 和 `choice: 转入3.修解冲突`。独立修复分支正向合入发布分支，用 `--merge-method merge` 保留双亲合回基线。复测后重确认新提交。有争议或触限仍须裁决。 |
+
+### 6. 用便签和水位做增量复盘
+
+搭档用 `loop retro notes --add "确认后等了很久才启动" --dimension 流程/方法论 --issue acme/api#42` 记录本机便签。可选维度为 `工程/引擎`、`流程/方法论`、`个人/配置`。跨单复盘由 `models.retro` 指定的独立顶层会话先只读汇报，不在搭档窗口派子任务代跑。
+
+1. 用 `loop retro notes --json` 看便签，`loop retro metrics --all-ended --since-watermark --group shop --json` 看各仓新增和低号补结单。指定起点可改用 `loop retro metrics --all-ended --since-issue acme/api#40 --json`。
+2. 成本三分账看有效交付、审稿返工、控制面。四段耗时看有效施工、审稿返工、控制面调度、外部 CI 与人工等待。把调度活跃和静默空窗分开，缺数据写「未提供」。
+3. 等用户逐项确认。搭档或终端先用 `loop retro notes --resolve-id <编号>` 预览，再按同一选择加 `--apply` 清理。水位单独提交。例如已盘到 48 号，42 号仍在途，用 `loop retro notes --set-watermark acme/api#48 --pending-issue acme/api#42`。每个在途低号都要附上，再查增量，42 号结束时会补入。
+
+### 7. 版本检查、发布说明与原地升级
 
 ```bash
 # 查看当前命令行版本
