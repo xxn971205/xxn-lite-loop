@@ -1,6 +1,6 @@
 # xxn-lite-loop
 
-`xxn-lite-loop` v4.0.0 是一个基于 GitHub / GitLab 需求单驱动的多会话协作引擎与命令行工具。纯 Python 标准库实现，通过 `uv` 跨平台安装运行（支持 macOS 与 Windows，不依赖系统自带 `python3`，无需 Node.js），零个人配置即可开箱使用。
+`xxn-lite-loop` 用 GitHub 或 GitLab 需求单协调多个会话。你和搭档确认目标、设计和发布范围，调度按台账安排开发、验证与交付。命令行只用 Python 标准库，通过 `uv` 在 macOS 和 Windows 安装运行，无需系统自带 `python3` 或 Node.js，零个人配置即可使用。
 
 ## 让 Agent 帮你装（可直接复制）
 
@@ -59,7 +59,7 @@ loop-install --upgrade
 
 ### 离线安装兜底（本地 wheel 或完整源码目录）
 
-无法直连 Git 仓库时，按手头介质二选一（完全离线环境需预先准备兼容的 Python `>=3.11` 运行时）：
+完全离线需先准备 Python `>=3.11`。请使用实际的 wheel 文件名。
 
 #### 方式 A：仅有本地 `.whl` 文件（免源码目录，无需构建依赖，跨平台通用）
 
@@ -89,7 +89,7 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-离线安装脚本同样支持 `--dry-run` / `-DryRun`、`--target` / `-Target`、`--with-helper-skills` / `-WithHelperSkills` 与 `--wheel` / `-Wheel`；从旧版 v2 升级时会自动清理目标技能目录中的旧版 `references/`、`scripts/`、`hooks/` 副本，并检测本机是否残留旧版守门 Hook 引用以给出迁移提示。
+离线安装脚本同样支持 `--dry-run` / `-DryRun`、`--target` / `-Target`、`--with-helper-skills` / `-WithHelperSkills` 与 `--wheel` / `-Wheel`。安装脚本同步技能资产，清理目标技能目录中的 `references/`、`scripts/`、`hooks/` 遗留副本。检测到失效的守门脚本引用时会提示更新路径。
 
 ## 零个人配置冷启动与接入
 
@@ -103,7 +103,8 @@ loop doctor --format text
 loop init --dry-run
 loop init
 
-# 3. 查看或导出带中文注释的配置模板（与 config_schema.py 同源）
+# 3. 查看基础设施、个人和工程配置模板，再校验本机设置
+loop config template --scope json
 loop config template --scope personal
 loop config template --scope repo
 loop config check
@@ -127,9 +128,37 @@ loop next --json
 - **三档流程控制**：支持**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。
 - **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
-- 用 `loop help --method delivery --bundle` 查看随包方法论和仓库、个人提示词。旧 `<loop_home>/methods/` 文件保留但不再加载。`loop doctor` 和 `loop config check` 会提醒迁移，可把提醒写进 `hints.md`。
+- 用 `loop help --method delivery --bundle` 查看随包方法论和仓库、个人提示词。方法论固定读取随包文件。团队提醒写入 `.xxn-loop/hints.md`，个人提醒写入 `<loop_home>/hints.md`。
 - 用 `loop help --skills` 查看 27 项技能（25 项 MIT 改编技能和 2 项原生技能）。
-- **内置方法论与只读向导**：随包提供 13 份纯英文文件名的默认方法论（`common.md`、`intake.md`、`planning.md`、`delivery.md`、`fix.md`、`verification.md`、`release.md`、`retro.md`、`ruling.md`、`follow.md`、`partner.md`、`scheduler.md`、`patrol.md`，正文中文）及两个原生只读技能。用 `xxn-lite-loop-help` 查询当前状态，用 `xxn-lite-loop-retro` 复盘已结束的需求。
+- **内置方法论与只读向导**：随包提供 13 份纯英文文件名的默认方法论（`common.md`、`intake.md`、`planning.md`、`delivery.md`、`fix.md`、`verification.md`、`release.md`、`retro.md`、`ruling.md`、`follow.md`、`partner.md`、`scheduler.md`、`patrol.md`，正文中文）及两个原生技能。用 `xxn-lite-loop-help` 查询当前状态，用 `xxn-lite-loop-retro` 复盘已结束的需求。
+
+### 仓库、账号和调度范围
+
+用 `loop config template --scope json` 查看 `.loop-config.json`。按[上手指南](docs/try-it.md)替换账号、仓名和路径，运行 `loop config check --json` 核对。
+
+| 要做的事 | 设置和结果 |
+| --- | --- |
+| 混管多个账号 | `repos_config.<repo>` 按仓填 `forge`、`host`、登录账号 `owner`、主检出 `local_path`。同平台同主机可沿用顶层账号，跨平台或跨主机必须填 `repos_config.<repo>.owner`。 |
+| 按项目看进度 | 顶层 `groups` 把组名映射到已登记仓库列表。`status`、`next`、`patrol`、`retro metrics` 任选 `--group` 或 `--repo`，例如 `loop status --group shop --json`。局部结果不能判定全仓空闲。 |
+| 限制同时开工数 | 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，`max_follow_sessions` 单限全机跟进。默认 `null` 不限。共享仓同时占用所属各组名额。 |
+| 选择交付分支 | 按仓配置 `tracks` 与 `default_track`。`base` 为起点，`test` 可选，`release` 默认沿用起点规则。精确名或规则列表支持单段 `*`、`?`，禁 `**`、`[]` 及保留的 `loop/`、`loopwork/`。`default_base`、`default_test`、`default_release` 填匹配的确定分支。路线用 `repo_tracks` 选择，未配轨道时从平台默认分支起步并发布。 |
+
+守门 Hook 接受命令目录 `Cwd`、`cwd`、`workdir`、`working_directory`，指向不同目录时拦截。顶层 `cwd` 表示会话目录。挂载示例见[上手指南](docs/try-it.md)。
+
+### 从联调到发布
+
+- 交付与修复合进需求基线后，搭档或调度用 `loop merge --to-test --issue <仓#号>` 单向合入路线绑定的测试分支。禁将测试分支反向合回基线或工作分支。
+- 默认人工合主干。代合须仓库 `allow_mainline_merge: true`、本次确认 `delegate_merge: true`、`targets` 快照一致且门禁通过。GitHub 仅落后时用 `loop merge --mainline --update-branch --issue <仓#号>` 正向同步，回读新提交、等 CI 通过后由搭档重确认。GitLab 落后走修复分支正向合并。
+- 主干纯冲突直修由搭档按「主干合并冲突」提问拒绝当前合入，选「转入3.修解冲突」。独立修复分支保留双亲合回基线，复测并重新确认。争议或评审触限仍走裁决。
+- 自建 GitLab 根据服务端版本适配标签与合并参数，保留非 Loop 标签。大改动触发 `compare_timeout: true` 且未标记 `overflow` 或 `truncated` 为真时，只有祖先判断和提交范围枚举可回退到只读提交图。需要文件差异、结果截断或提交图无法核实时，停止放行。
+
+### 确认、交接和复盘
+
+搭档代拍板和代裁决遵守五项边界。① 用户明确授权到单或批次。② 目标与验收不变时只代确认设计、裁决技术或流程事项。产品方向、核心范围、不可逆操作、重启用户暂停的外部需求和未决高危安全或数据一致性争议交用户决定。③ 复用证据，先单路独立精审，有分歧或不确定才追加复核。④ 最小修正，局部缺口更新设计。⑤ 记录授权、复核、修订及边界依据，说明结果和风险。
+
+交回可用 `host_wakeup_cmd` 唤醒调度，漏接由巡检按快照和等待时长补敲。管理会话到阈值后交接待办，新窗口从台账续接。已释放且核验安全的工作树与闲置本地工作分支会自动回收。
+
+搭档用 `loop retro notes --add "<现象>" --dimension 流程/方法论` 记本机便签。运行 `loop retro metrics --all-ended --since-watermark --json` 盘点各仓水位后的结单和低号补结单。逐项确认后用 `loop retro notes --set-watermark <仓#号>` 更新上限，每个仍在途的低号加一个 `--pending-issue <仓#号>`，再查增量核实。成本三分账为有效交付、审稿返工、控制面。四段耗时为有效施工、审稿返工、控制面调度（活跃与静默空窗分列）、外部 CI 与人工等待。
 
 ## 文档导航
 

@@ -4,22 +4,21 @@
 
 ### 1. 轻入口与只读先行
 
-- 搭档是唯一对客窗口，负责理解需求、落账、唤醒后台角色与向用户汇报，不直接写业务代码。
-- **先只读预览与轻触探、未定做不建单不叫醒其他会话**：用户仅询问现状、探讨想法或未明确拍板开工时，仅做只读预览与轻触探（涉大段源码调研派一次性只读调研子任务回收精简摘要），绝不建需求单、不写平台记录、不叫醒调度或巡检会话。
+- 搭档是唯一对客窗口，负责理解需求、落账、唤醒与汇报，不写业务代码。用户只问现状、讨论想法或尚未决定开工时，先只读预览与轻触探。大段源码调研派一次性只读子任务收回摘要。未定做不建单、不写平台记录、不唤醒调度或巡检。
 - **搭档与阶段 1/2 起步职责切分**：已立项定型/实证需求，搭档厘清业务目标与边界后建单，深度可行性、波及面与风险核验交由阶段 1 按 `models.intake`（兜底 `models.stage`）执行并沉淀台账；
-  若已带清晰 PRD/详细规格或前期已完成源码调研，建路线 `plan.md` 默认省略阶段 `"1"` 直入阶段 `"2"`（需求规划），避免重复翻源码重写 `design.md`；直行小需求轻触探后直接起草进入交付。
+  已有清晰规格或完成源码调研时，`plan.md` 默认省略阶段 "1" 直入阶段 "2" 编写 `design.md`。直行小需求轻触探后直接起草交付。
 - **按档位建路线与防漏验**：零 `preferences.yaml` 时，`tier: 直行` 自动套用直行预设（自动卡点、仅留主干确认、`mainline_merge: true`、`retro: false`）。
   `定型` 默认在需求设计、进入环境验证、合并主分支时等确认，关闭复盘（`retro: false`），评审上限为两轮（`review_limit: 2`）。`实证` 保持全套严格门禁并默认开启复盘。
   省略阶段 `"4"` 时 `done_when` 须逐条对应测试期望（TE）；收尾可用 `loop close --issue <仓#号> --result <完成|暂停|放弃> --reason <原因> --all-steps --json` 单锁串联并在中断后原样重跑。
-- **高频写命令速查**：建单 `loop new --repo <owner/repo> --title <标题> --file <文件> --json`；
+- **高频写命令速查**：建单 `loop new --repo <owner/repo> --title <标题> --file <文件>`；
   按仓核对起点 `base_branch`、可选测试分支 `test_branch` 和发布目标 `release_branch`，记路线 `loop record plan --issue <仓#号> --file <文件> --json`；
-  更新设计 `loop design --issue <仓#号> --file <文件> --json`；确认答复 `loop record confirm --issue <仓#号> --file <文件> --json`；
+  更新设计 `loop design --issue <仓#号> --file <文件>`；确认答复 `loop record confirm --issue <仓#号> --file <文件> --json`；
   需联调时由调度或搭档执行 `loop merge --to-test --issue <仓#号> --json`。只合一个仓时加 `--repo <参与仓>`。
   受控合主干 `loop merge --mainline --issue <仓#号> --json`（多仓或精确复用加 `--repo`/`--pr`/`--merge-method`）。
 - **开工与暂停命令**：`loop record run --issue <仓#号> --file <文件> --json`（文件支持纯 JSON `{"state":"on"}` 开工 / `{"state":"off"}` 暂停，
   或 YAML frontmatter `state: on` / `state: off`；完整格式与 kind 清单见 `loop record --help`）。
-- **复盘笔记闭环清理**：推进中随手记录体验摩擦到本机 `<loop_home>/state/retro-notes.md`，阶段 6 复盘后及时清理其中已处理、已转单或不处理的闭环条目并去重整理剩余条目。
-  跨单批次独立复盘（`xxn-lite-loop-retro`）须按 `preferences.yaml` 的 `models.retro` 新开独立复盘会话（独立顶层）。第一步只读盘点，汇报后停步等待用户逐项拍板。搭档不得在当前会话派子任务代跑或跳过确认。
+- 摩擦记入本机 `<loop_home>/state/retro-notes.md`。阶段 6 后清理已处理、已转单或不处理项，其余去重。
+  跨单 `xxn-lite-loop-retro` 按 `preferences.yaml` 的 `models.retro` 新开独立复盘会话（独立顶层）。只读盘点并汇报后等用户逐项拍板，禁止搭档派子任务代跑或跳过确认。
 
 ### 2. 逐角色接单核对与异步交接闭环
 
@@ -28,14 +27,15 @@
   2. 无在跑会话、已退场或未接单 → 按 `run_dir`、`title`、`first_message` 与 `model` 新拉起对应角色会话（携带 `model_candidates` 时，按用途说明（use）明显匹配优先，否则按列表顺位首选 `model`，
      不可用或额度耗尽按池内剩余顺位降级且严禁越权调用池外模型；全池不可用则停止拉起并告知用户）；
   3. 仅当重跑全局只读状态确认 `patrol_needed=false` 时，才可省略或撤销巡检。
-- 代码交付/修复会话在推分支、建 PR、完成本地快检与非作者独立实证后即异步交回（不等远端 PR CI，由调度合并入口守 CI 门禁）；搭档完成逐角色接单核对即刻收轮回复用户，**严禁短超时同步等调度跑完、严禁越级轮询单元会话**。
-- **管理会话满量交接**：收到上下文或轮数超限提醒后，先运行 `loop status --json` 核验全部在途需求与确认记录均已落入平台台账，再整理在途摘要与待办事项交接给新会话窗口续接并关闭旧窗口。
+- 交付与修复推分支、建 PR、本地快检与非作者独立实证后即交回，远端 CI 由调度合入时把关。搭档核实接单即回复，不短超时同步等调度、不越级轮询单元。
+- **管理会话满量交接**。上下文或轮数超限时，用 `loop status --json` 核实在途需求与确认均已落账，将摘要和待办交接新窗口后关闭原窗口。
 
 ### 3. 合主干前清晰差异预览
 
 - 确认「合并主分支」前，向用户列明**目标分支、候选版本（基线提交与 PR/MR 链接）、改动范围、检查结果（测试与 CI）、合并方式**。默认人工合入。
-  受控代合须快照一致、用户明确授权 `delegate_merge: true`，且生效配置的 `repos_config.<目标仓>` 已设 `allow_mainline_merge: true`。真实平台默认读 Loop 主目录的 `.loop-config.json`。
-  指定 `--config` 或 `LOOP_CONFIG` 时以指定文件为准。
+  代合须 targets 快照一致、本次授权 `delegate_merge: true` 且 `repos_config.<目标仓>` 设 `allow_mainline_merge: true`。
+  真实平台默认读 Loop 主目录的 `.loop-config.json`，`--config` 或 `LOOP_CONFIG` 优先。
+- GitHub 仅落后时按提示加 `--update-branch` 正向同步，复查新提交与 CI 后重新确认。GitLab 落后转修复。纯冲突直修须答复「主干合并冲突」提问，拒绝当前合入并选「转入3.修解冲突」，保留双亲合回基线，复测后重确认。
 
 ### 4. 对客大白话硬规范
 
