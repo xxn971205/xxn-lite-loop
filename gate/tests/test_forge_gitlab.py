@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
 import json
 import os
@@ -15,7 +17,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from unittest import mock
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SRC_DIR = REPO_ROOT / "src"
@@ -27,7 +29,17 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 from forge_contract_mixin import ForgeContractMixin  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.baseline_integrity import evaluate_issue_baseline_integrity  # noqa: E402
-from xxn_lite_loop.baseline_probe import inspect_gitlab_baseline_integrity  # noqa: E402
+from xxn_lite_loop.baseline_probe import (  # noqa: E402
+    GITLAB_COMPARE_MAX_COMMITS,
+    GITLAB_GRAPH_MAX_BACKFILL,
+    _ProbeCompareCache,
+    _gitlab_is_ancestor,
+    _gitlab_is_ancestor_via_merge_base,
+    _gitlab_list_commits_between_via_graph,
+    _gitlab_resolve_ref_to_sha40,
+    inspect_gitlab_baseline_integrity,
+    inspect_remote_default_ancestor,
+)
 from xxn_lite_loop.engine import default_workdir, fold_issue  # noqa: E402
 from xxn_lite_loop.forge import (  # noqa: E402
     CI_PENDING_REASON, ForgeAuthError, ForgeAuthorMismatchError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
@@ -2836,6 +2848,664 @@ class TestGitLab126Compatibility(unittest.TestCase):
                         fg.merge_mainline_pr(iref, repo="g/r", pr_id=mrid, expected_head=head_sha, expected_base_branch="main")
                 self.assertEqual(cm.exception.code, "http_400")
                 self.assertEqual(len(puts), 1)
+
+
+def _ct_sha(label: str) -> str:
+    return hashlib.sha1(label.encode("utf-8")).hexdigest()
+
+
+def _ct_http_resp(
+    cmd: list[str],
+    status: int,
+    body: Any,
+    *,
+    headers: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    reason = "OK" if 200 <= status < 300 else "ERR"
+    lines = [f"HTTP/1.1 {status} {reason}", "Content-Type: application/json"]
+    for k, v in (headers or {}).items():
+        lines.append(f"{k}: {v}")
+    raw = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + json.dumps(body, ensure_ascii=False).encode("utf-8")
+    return subprocess.CompletedProcess(cmd, 0 if 200 <= status < 300 else 1, stdout=raw, stderr=b"")
+
+
+def _ct_blob_sha(content: bytes) -> str:
+    return hashlib.sha1(f"blob {len(content)}\x00".encode("ascii") + content).hexdigest()
+
+
+class _GitLabCompareTimeoutGraphMock:
+    """In-memory GitLab commit DAG + REST v4 mock for compare_timeout pure commit-graph fallback tests."""
+
+    REPO = "org/group/service"
+    ENC_REPO = quote(REPO, safe="")
+    BASELINE = "loop/org+group+service-333-main"
+    ENC_BASELINE = quote(BASELINE, safe="")
+
+    def __init__(self, repo: str = REPO, default_branch: str = "main", project_id: int = 77) -> None:
+        self.repo = repo
+        self.enc = quote(repo, safe="")
+        self.default_branch = default_branch
+        self.project_id = project_id
+        self.commits: dict[str, dict[str, Any]] = {}
+        self.commit_order: list[str] = []
+        self.trees: dict[str, dict[str, tuple[str, bytes]]] = {}
+        self.branches: dict[str, str] = {}
+        self.refs: dict[str, str] = {}
+        self.commit_mrs: dict[str, list[dict[str, Any]]] = {}
+        self.calls: list[str] = []
+        self.compare_overrides: dict[tuple[str, str, bool], tuple[int, Any]] = {}
+        self.merge_base_overrides: dict[tuple[str, str], tuple[int, Any]] = {}
+        self.branch_overrides: dict[str, tuple[int, Any]] = {}
+        self.commit_overrides: dict[str, tuple[int, Any]] = {}
+        self.commits_page_size: int = 100
+        self.commits_list_override: Any = None
+        self.omit_parent_ids_for: set[str] = set()
+        self.bad_parent_ids_for: dict[str, Any] = {}
+
+    def add_commit(
+        self,
+        sha: str,
+        parents: list[str],
+        tree: dict[str, str | tuple[str, bytes]] | None = None,
+    ) -> str:
+        norm_tree: dict[str, tuple[str, bytes]] = {}
+        for p, v in (tree or {}).items():
+            norm_tree[p] = v if isinstance(v, tuple) else ("100644", v.encode("utf-8"))
+        self.commits[sha] = {"id": sha, "parents": list(parents)}
+        self.commit_order.append(sha)
+        self.trees[sha] = norm_tree
+        return sha
+
+    def set_branch(self, name: str, sha: str) -> None:
+        self.branches[name] = sha
+
+    def link_mr(self, sha: str, *, iid: int, target_branch: str = BASELINE) -> None:
+        self.commit_mrs.setdefault(sha, []).append(
+            {
+                "iid": iid,
+                "state": "merged",
+                "target_branch": target_branch,
+                "source_project_id": self.project_id,
+                "target_project_id": self.project_id,
+                "project_id": self.project_id,
+                "merge_commit_sha": sha,
+            }
+        )
+
+    def _resolve(self, ref: str) -> str | None:
+        if ref in self.branches:
+            return self.branches[ref]
+        if ref in self.refs:
+            return self.refs[ref]
+        low = ref.lower()
+        for s in self.commits:
+            if s.lower() == low:
+                return s
+        return None
+
+    def _ancestors_ordered(self, start: str) -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        queue = [start]
+        while queue:
+            cur = queue.pop(0)
+            if cur in seen or cur not in self.commits:
+                continue
+            seen.add(cur)
+            out.append(cur)
+            for p in self.commits[cur]["parents"]:
+                if p not in seen:
+                    queue.append(p)
+        return out
+
+    def _merge_base(self, a: str, b: str) -> str | None:
+        common = set(self._ancestors_ordered(a)) & set(self._ancestors_ordered(b))
+        if not common:
+            return None
+        strict: set[str] = set()
+        for c in common:
+            strict.update(set(self._ancestors_ordered(c)) - {c})
+        lcas = [c for c in common if c not in strict]
+        return lcas[0] if len(lcas) == 1 else None
+
+    def _commit_payload(self, sha: str) -> dict[str, Any]:
+        if sha in self.omit_parent_ids_for:
+            return {"id": sha}
+        if sha in self.bad_parent_ids_for:
+            return {"id": sha, "parent_ids": self.bad_parent_ids_for[sha]}
+        return {"id": sha, "parent_ids": list(self.commits[sha]["parents"])}
+
+    def _diff_entries(self, base_sha: str, head_sha: str) -> list[dict[str, Any]]:
+        tb = self.trees.get(base_sha, {})
+        th = self.trees.get(head_sha, {})
+        diffs: list[dict[str, Any]] = []
+        for path in sorted(set(tb) | set(th)):
+            eb = tb.get(path)
+            eh = th.get(path)
+            if eb is None and eh is not None:
+                diffs.append(
+                    {"old_path": path, "new_path": path, "a_mode": "0", "b_mode": eh[0], "new_file": True, "deleted_file": False, "renamed_file": False}
+                )
+            elif eb is not None and eh is None:
+                diffs.append(
+                    {"old_path": path, "new_path": path, "a_mode": eb[0], "b_mode": "0", "new_file": False, "deleted_file": True, "renamed_file": False}
+                )
+            elif eb != eh:
+                diffs.append(
+                    {"old_path": path, "new_path": path, "a_mode": eb[0], "b_mode": eh[0], "new_file": False, "deleted_file": False, "renamed_file": False}
+                )
+        return diffs
+
+    def make_forge(self) -> GitLabForge:
+        return GitLabForge(
+            host="gitlab.example.local",
+            owner="alice",
+            pinned_token="tok",
+            runner=self.runner(),
+            base_env={},
+            retry_sleep=lambda _: None,
+        )
+
+    def runner(self):
+        prefix = f"projects/{self.enc}"
+
+        def _run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+            ep = cmd[-1]
+            self.calls.append(ep)
+            if ep == prefix:
+                return _ct_http_resp(cmd, 200, {"id": self.project_id, "default_branch": self.default_branch})
+
+            if ep.startswith(f"{prefix}/repository/branches/"):
+                br = unquote(ep[len(f"{prefix}/repository/branches/") :])
+                if br in self.branch_overrides:
+                    st, body = self.branch_overrides[br]
+                    return _ct_http_resp(cmd, st, body)
+                if br in self.branches:
+                    return _ct_http_resp(cmd, 200, {"name": br, "commit": {"id": self.branches[br]}})
+                return _ct_http_resp(cmd, 404, {"message": "404 Branch Not Found"})
+
+            if ep.startswith(f"{prefix}/repository/merge_base?"):
+                qs = parse_qs(ep.split("?", 1)[1])
+                refs = qs.get("refs[]") or []
+                if len(refs) == 2:
+                    r1, r2 = refs[0], refs[1]
+                    if (r1, r2) in self.merge_base_overrides:
+                        st, body = self.merge_base_overrides[(r1, r2)]
+                        return _ct_http_resp(cmd, st, body)
+                    if (r2, r1) in self.merge_base_overrides:
+                        st, body = self.merge_base_overrides[(r2, r1)]
+                        return _ct_http_resp(cmd, st, body)
+                    a = self._resolve(r1)
+                    b = self._resolve(r2)
+                    if a and b:
+                        mb = self._merge_base(a, b)
+                        if mb:
+                            return _ct_http_resp(cmd, 200, {"id": mb})
+                return _ct_http_resp(cmd, 404, {"message": "404 Merge Base Not Found"})
+
+            if ep.startswith(f"{prefix}/repository/compare?"):
+                qs = parse_qs(ep.split("?", 1)[1])
+                from_ref = (qs.get("from") or [""])[0]
+                to_ref = (qs.get("to") or [""])[0]
+                straight = (qs.get("straight") or ["false"])[0].lower() == "true"
+                if (from_ref, to_ref, straight) in self.compare_overrides:
+                    st, body = self.compare_overrides[(from_ref, to_ref, straight)]
+                    return _ct_http_resp(cmd, st, body)
+                left = self._resolve(from_ref)
+                right = self._resolve(to_ref)
+                if left and right and (left, right, straight) in self.compare_overrides:
+                    st, body = self.compare_overrides[(left, right, straight)]
+                    return _ct_http_resp(cmd, st, body)
+                if left is None or right is None:
+                    return _ct_http_resp(cmd, 404, {"message": "404 Ref Not Found"})
+                anc_l = set(self._ancestors_ordered(left))
+                ord_r = self._ancestors_ordered(right)
+                ahead = [s for s in ord_r if s not in anc_l]
+                diff_base = left if straight else (self._merge_base(left, right) or left)
+                return _ct_http_resp(
+                    cmd,
+                    200,
+                    {
+                        "commit": self._commit_payload(right),
+                        "commits": [self._commit_payload(s) for s in reversed(ahead)],
+                        "diffs": self._diff_entries(diff_base, right),
+                        "compare_timeout": False,
+                        "compare_same_ref": left == right,
+                        "truncated": False,
+                        "overflow": False,
+                    },
+                )
+
+            if ep.startswith(f"{prefix}/repository/commits?"):
+                qs = parse_qs(ep.split("?", 1)[1])
+                ref_name = (qs.get("ref_name") or [""])[0]
+                page = int((qs.get("page") or ["1"])[0])
+                if self.commits_list_override is not None:
+                    return self.commits_list_override(cmd, ref_name, page)
+                tip = self._resolve(ref_name)
+                if tip is None:
+                    return _ct_http_resp(cmd, 404, {"message": "404 Ref Not Found"})
+                reachable = set(self._ancestors_ordered(tip))
+                ordered = [s for s in reversed(self.commit_order) if s in reachable]
+                ps = self.commits_page_size
+                start = (page - 1) * ps
+                chunk = ordered[start : start + ps]
+                next_page = str(page + 1) if start + ps < len(ordered) else ""
+                hdrs = {"X-Next-Page": next_page} if next_page else {}
+                return _ct_http_resp(cmd, 200, [self._commit_payload(s) for s in chunk], headers=hdrs)
+
+            if ep.startswith(f"{prefix}/repository/commits/") and ep.endswith("/merge_requests?per_page=100"):
+                sha = unquote(ep[len(f"{prefix}/repository/commits/") : -len("/merge_requests?per_page=100")])
+                return _ct_http_resp(cmd, 200, list(self.commit_mrs.get(sha, [])))
+
+            if ep.startswith(f"{prefix}/repository/commits/"):
+                ref = unquote(ep[len(f"{prefix}/repository/commits/") :])
+                if ref in self.commit_overrides:
+                    st, body = self.commit_overrides[ref]
+                    return _ct_http_resp(cmd, st, body)
+                resolved = self._resolve(ref)
+                if resolved is not None:
+                    return _ct_http_resp(cmd, 200, self._commit_payload(resolved))
+                return _ct_http_resp(cmd, 404, {"message": "404 Commit Not Found"})
+
+            if ep.startswith(f"{prefix}/repository/files/"):
+                path_part, qs_part = ep[len(f"{prefix}/repository/files/") :].split("?", 1)
+                fpath = unquote(path_part)
+                ref = (parse_qs(qs_part).get("ref") or [""])[0]
+                c_sha = self._resolve(ref)
+                if c_sha is None:
+                    return _ct_http_resp(cmd, 404, {"message": "404 Commit Not Found"})
+                ent = self.trees.get(c_sha, {}).get(fpath)
+                if ent is None:
+                    return _ct_http_resp(cmd, 404, {"message": "404 File Not Found"})
+                mode, content = ent
+                return _ct_http_resp(
+                    cmd,
+                    200,
+                    {
+                        "file_path": fpath,
+                        "encoding": "base64",
+                        "content": base64.b64encode(content).decode("ascii"),
+                        "blob_id": _ct_blob_sha(content),
+                        "execute_filemode": mode == "100755",
+                    },
+                )
+
+            if ep.startswith(f"{prefix}/merge_requests?"):
+                return _ct_http_resp(cmd, 200, [])
+
+            return _ct_http_resp(cmd, 404, {"message": f"Unmapped route: {ep}"})
+
+        return _run
+
+
+class TestGitLabCompareTimeoutCommitGraphFallback(unittest.TestCase):
+    """Issue #333 TE-1..TE-4: GitLab compare_timeout pure commit-graph fallback & strict fail-closed bounds."""
+
+    def test_te1_resolve_ref_to_sha40_and_merge_base_ancestry(self) -> None:
+        mock_gl = _GitLabCompareTimeoutGraphMock()
+        enc = mock_gl.ENC_REPO
+        root = mock_gl.add_commit(_ct_sha("te1_root"), [])
+        child = mock_gl.add_commit(_ct_sha("te1_child"), [root])
+        sibling = mock_gl.add_commit(_ct_sha("te1_sibling"), [root])
+        orphan = mock_gl.add_commit(_ct_sha("te1_orphan"), [])
+        slash_br = "feature/team/sub-branch"
+        mock_gl.set_branch(slash_br, child)
+        mock_gl.refs["v1.2.3"] = root
+        mock_gl.refs[root[:10]] = root
+
+        mock_gl.branch_overrides["err/branch"] = (500, {"message": "internal error"})
+        mock_gl.branch_overrides["bad/branch"] = (200, {"name": "bad/branch", "commit": {"id": "not-40-hex"}})
+        mock_gl.branch_overrides["nonobj/branch"] = (200, ["unexpected-list"])
+        mock_gl.commit_overrides["err-tag"] = (500, {"message": "internal error"})
+        mock_gl.commit_overrides["bad-tag"] = (200, {"id": "1234abcd"})
+        bad_sha = _ct_sha("te1_wrong_return")
+        mock_gl.commit_overrides[bad_sha] = (200, {"id": root})
+        malformed_sha = _ct_sha("te1_malformed")
+        mock_gl.commit_overrides[malformed_sha] = (200, {"id": "short"})
+        err_sha = _ct_sha("te1_err_sha")
+        mock_gl.commit_overrides[err_sha] = (500, {"message": "boom"})
+
+        client = mock_gl.make_forge()._client
+        cache = _ProbeCompareCache()
+
+        # 40-char SHA normalized + cached
+        self.assertEqual(_gitlab_resolve_ref_to_sha40(client, enc, root.upper(), cache=cache), ("ok", root))
+        calls_before = len(mock_gl.calls)
+        self.assertEqual(_gitlab_resolve_ref_to_sha40(client, enc, root, cache=cache), ("ok", root))
+        self.assertEqual(len(mock_gl.calls), calls_before)
+
+        # Slash branch, tag, short SHA
+        self.assertEqual(_gitlab_resolve_ref_to_sha40(client, enc, slash_br, cache=cache), ("ok", child))
+        self.assertIn(f"projects/{enc}/repository/branches/{quote(slash_br, safe='')}", mock_gl.calls)
+        self.assertEqual(_gitlab_resolve_ref_to_sha40(client, enc, "v1.2.3", cache=cache), ("ok", root))
+        self.assertEqual(_gitlab_resolve_ref_to_sha40(client, enc, root[:10], cache=cache), ("ok", root))
+
+        # 404 missing vs 500/malformed error
+        self.assertEqual(_gitlab_resolve_ref_to_sha40(client, enc, "no/such/ref", cache=cache), ("missing", ""))
+        self.assertEqual(_gitlab_resolve_ref_to_sha40(client, enc, _ct_sha("missing"), cache=cache), ("missing", ""))
+        for bad_ref in ("", "   ", "err/branch", "bad/branch", "nonobj/branch", "err-tag", "bad-tag", bad_sha, malformed_sha, err_sha):
+            with self.subTest(bad_ref=bad_ref):
+                self.assertEqual(_gitlab_resolve_ref_to_sha40(client, enc, bad_ref, cache=cache), ("error", ""))
+
+        # Equal refs -> (True, True) without calling merge_base
+        mock_gl.calls.clear()
+        self.assertEqual(_gitlab_is_ancestor_via_merge_base(client, enc, child, slash_br), (True, True))
+        self.assertFalse(any("merge_base" in c for c in mock_gl.calls))
+
+        # Slash branch resolved to 40-char SHA BEFORE merge_base
+        mock_gl.calls.clear()
+        self.assertEqual(_gitlab_is_ancestor_via_merge_base(client, enc, root, slash_br), (True, True))
+        mb_calls = [c for c in mock_gl.calls if "repository/merge_base" in c]
+        self.assertEqual(mb_calls, [f"projects/{enc}/repository/merge_base?refs[]={root}&refs[]={child}"])
+
+        # Non-ancestor, 404 no common ancestor, missing refs
+        self.assertEqual(_gitlab_is_ancestor_via_merge_base(client, enc, sibling, slash_br), (False, True))
+        self.assertEqual(_gitlab_is_ancestor_via_merge_base(client, enc, orphan, slash_br), (False, True))
+        self.assertEqual(_gitlab_is_ancestor_via_merge_base(client, enc, _ct_sha("absent"), slash_br), (False, True))
+        self.assertEqual(_gitlab_is_ancestor_via_merge_base(client, enc, root, "missing/branch"), (False, False))
+
+        # 500 & malformed merge_base -> (False, False) fail-closed
+        for status_code, body in (
+            (500, {"message": "500"}),
+            (200, {"id": "not-40-hex"}),
+            (200, ["bad-list"]),
+        ):
+            mock_gl.merge_base_overrides[(root, child)] = (status_code, body)
+            self.assertEqual(_gitlab_is_ancestor_via_merge_base(client, enc, root, child), (False, False))
+
+    def test_te2_is_ancestor_and_remote_default_ancestor_timeout_fallback(self) -> None:
+        mock_gl = _GitLabCompareTimeoutGraphMock()
+        enc = mock_gl.ENC_REPO
+        baseline = mock_gl.BASELINE
+        root = mock_gl.add_commit(_ct_sha("te2_root"), [])
+        base_tip = mock_gl.add_commit(_ct_sha("te2_base"), [root])
+        main_new = mock_gl.add_commit(_ct_sha("te2_main"), [root])
+        work_from_base = mock_gl.add_commit(_ct_sha("te2_work_base"), [base_tip])
+        work_from_main = mock_gl.add_commit(_ct_sha("te2_work_main"), [main_new])
+        mock_gl.set_branch("main", main_new)
+        mock_gl.set_branch(baseline, base_tip)
+        client = mock_gl.make_forge()._client
+        cache = _ProbeCompareCache()
+
+        # Non-timeout paths invoke zero merge_base calls
+        mock_gl.calls.clear()
+        self.assertEqual(_gitlab_is_ancestor(client, enc, root, baseline, cache=cache), (True, True, False))
+        self.assertEqual(
+            inspect_remote_default_ancestor(client, mock_gl.REPO, base_tip, baseline, gitlab=True),
+            {"status": "absent", "ancestor_sha": "", "head_in_base": True},
+        )
+        self.assertFalse(any("merge_base" in c for c in mock_gl.calls))
+
+        # _gitlab_is_ancestor compare_timeout=True fallback (slash branch & 40-char SHA + cache single-flight)
+        mock_gl.compare_overrides[(baseline, root, False)] = (200, {"commits": [], "compare_timeout": True})
+        mock_gl.compare_overrides[(baseline, main_new, False)] = (200, {"commits": [], "compare_timeout": True})
+        mock_gl.compare_overrides[(base_tip, root, False)] = (200, {"commits": [], "compare_timeout": True})
+        self.assertEqual(_gitlab_is_ancestor(client, enc, root, baseline, cache=cache), (True, True, False))
+        self.assertEqual(_gitlab_is_ancestor(client, enc, main_new, baseline, cache=cache), (False, True, False))
+        self.assertEqual(_gitlab_is_ancestor(client, enc, root, base_tip, cache=cache), (True, True, False))
+
+        # inspect_remote_default_ancestor.in_base compare_timeout=True fallback
+        mock_gl.compare_overrides[(baseline, base_tip, False)] = (200, {"commits": [], "compare_timeout": True})
+        self.assertEqual(
+            inspect_remote_default_ancestor(client, mock_gl.REPO, base_tip, baseline, gitlab=True),
+            {"status": "absent", "ancestor_sha": "", "head_in_base": True},
+        )
+        mock_gl.compare_overrides[(baseline, work_from_base, False)] = (200, {"commits": [], "compare_timeout": True})
+        self.assertEqual(
+            inspect_remote_default_ancestor(client, mock_gl.REPO, work_from_base, baseline, gitlab=True),
+            {"status": "absent", "ancestor_sha": ""},
+        )
+        mock_gl.compare_overrides[(baseline, work_from_main, False)] = (200, {"commits": [], "compare_timeout": True})
+        self.assertEqual(
+            inspect_remote_default_ancestor(client, mock_gl.REPO, work_from_main, baseline, gitlab=True),
+            {"status": "confirmed", "ancestor_sha": main_new},
+        )
+
+        # overflow / truncated (alone or alongside compare_timeout=True) -> strict fail-closed without merge_base
+        for extra in (
+            {"overflow": True},
+            {"truncated": True},
+            {"compare_timeout": True, "overflow": True},
+            {"compare_timeout": True, "truncated": True},
+        ):
+            with self.subTest(extra=extra):
+                mock_gl.calls.clear()
+                mock_gl.compare_overrides[(baseline, base_tip, False)] = (200, {"commits": [], **extra})
+                self.assertEqual(_gitlab_is_ancestor(client, enc, base_tip, baseline), (False, False, True))
+                self.assertEqual(
+                    inspect_remote_default_ancestor(client, mock_gl.REPO, base_tip, baseline, gitlab=True),
+                    {"status": "inconclusive", "ancestor_sha": ""},
+                )
+                self.assertFalse(any("merge_base" in c for c in mock_gl.calls))
+
+        # compare_timeout=True + merge_base 500 -> fail-closed
+        mock_gl.compare_overrides[(baseline, root, False)] = (200, {"commits": [], "compare_timeout": True})
+        mock_gl.compare_overrides[(baseline, work_from_base, False)] = (200, {"commits": [], "compare_timeout": True})
+        mock_gl.merge_base_overrides[(root, base_tip)] = (500, {"message": "500"})
+        mock_gl.merge_base_overrides[(work_from_base, base_tip)] = (500, {"message": "500"})
+        self.assertEqual(_gitlab_is_ancestor(client, enc, root, baseline), (False, False, True))
+        self.assertEqual(
+            inspect_remote_default_ancestor(client, mock_gl.REPO, work_from_base, baseline, gitlab=True),
+            {"status": "inconclusive", "ancestor_sha": ""},
+        )
+
+    def test_te3_baseline_integrity_graph_traversal_pruning_divergence_and_fail_closed(self) -> None:
+        baseline = _GitLabCompareTimeoutGraphMock.BASELINE
+        enc = _GitLabCompareTimeoutGraphMock.ENC_REPO
+        enc_bl = _GitLabCompareTimeoutGraphMock.ENC_BASELINE
+
+        # 1) 2-commit linear chain: forward compare_timeout skips duplicate reverse compare; reverse-only timeout also passes
+        mock_lin = _GitLabCompareTimeoutGraphMock()
+        anchor = mock_lin.add_commit(_ct_sha("te3_anchor"), [])
+        c1 = mock_lin.add_commit(_ct_sha("te3_c1"), [anchor])
+        c2 = mock_lin.add_commit(_ct_sha("te3_c2"), [c1])
+        mock_lin.set_branch(baseline, c2)
+        mock_lin.link_mr(c1, iid=11)
+        mock_lin.link_mr(c2, iid=12)
+        mock_lin.compare_overrides[(anchor, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+        mock_lin.compare_overrides[(baseline, anchor, False)] = (500, {"message": "must skip duplicate reverse compare"})
+        res_fwd = mock_lin.make_forge().inspect_baseline_integrity(mock_lin.REPO, baseline, anchor_sha=anchor)
+        self.assertEqual(res_fwd["status"], "ok", res_fwd)
+        self.assertEqual(res_fwd["pr_commits_verified"], [c1, c2])
+        self.assertNotIn(f"projects/{enc}/repository/compare?from={enc_bl}&to={anchor}", mock_lin.calls)
+
+        mock_lin.compare_overrides.clear()
+        mock_lin.calls.clear()
+        mock_lin.compare_overrides[(baseline, anchor, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_rev = mock_lin.make_forge().inspect_baseline_integrity(mock_lin.REPO, baseline, anchor_sha=anchor)
+        self.assertEqual(res_rev["status"], "ok", res_rev)
+        self.assertEqual(res_rev["pr_commits_verified"], [c1, c2])
+
+        # 2A) Merge commit whose second parent IS an anchor ancestor -> safely pruned
+        mock_m1 = _GitLabCompareTimeoutGraphMock()
+        old_r = mock_m1.add_commit(_ct_sha("te3_old_r"), [])
+        old_anc = mock_m1.add_commit(_ct_sha("te3_old_anc"), [old_r])
+        anc_m1 = mock_m1.add_commit(_ct_sha("te3_anc_m1"), [old_anc])
+        cm1 = mock_m1.add_commit(_ct_sha("te3_cm1"), [anc_m1])
+        merge1 = mock_m1.add_commit(_ct_sha("te3_merge1"), [cm1, old_anc])
+        mock_m1.set_branch(baseline, merge1)
+        mock_m1.link_mr(cm1, iid=21)
+        mock_m1.link_mr(merge1, iid=22)
+        mock_m1.compare_overrides[(anc_m1, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_m1 = mock_m1.make_forge().inspect_baseline_integrity(mock_m1.REPO, baseline, anchor_sha=anc_m1)
+        self.assertEqual(res_m1["status"], "ok", res_m1)
+        self.assertEqual(res_m1["pr_commits_verified"], [cm1, merge1])
+
+        # 2B) Merge commit whose second parent is NOT an anchor ancestor -> included for MR check while its older parent is pruned
+        mock_m2 = _GitLabCompareTimeoutGraphMock()
+        old_r2 = mock_m2.add_commit(_ct_sha("te3_old_r2"), [])
+        old_anc2 = mock_m2.add_commit(_ct_sha("te3_old_anc2"), [old_r2])
+        anc_m2 = mock_m2.add_commit(_ct_sha("te3_anc_m2"), [old_anc2])
+        cm2 = mock_m2.add_commit(_ct_sha("te3_cm2"), [anc_m2])
+        side2 = mock_m2.add_commit(_ct_sha("te3_side2"), [old_anc2])
+        merge2 = mock_m2.add_commit(_ct_sha("te3_merge2"), [cm2, side2])
+        mock_m2.set_branch(baseline, merge2)
+        mock_m2.link_mr(cm2, iid=31)
+        mock_m2.link_mr(merge2, iid=32)
+        mock_m2.compare_overrides[(anc_m2, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_m2_miss = mock_m2.make_forge().inspect_baseline_integrity(mock_m2.REPO, baseline, anchor_sha=anc_m2)
+        self.assertEqual(res_m2_miss["status"], "mismatch", res_m2_miss)
+        self.assertEqual([u["sha"] for u in res_m2_miss["unlinked_commits"]], [side2])
+        mock_m2.link_mr(side2, iid=33)
+        res_m2_ok = mock_m2.make_forge().inspect_baseline_integrity(mock_m2.REPO, baseline, anchor_sha=anc_m2)
+        self.assertEqual(res_m2_ok["status"], "ok", res_m2_ok)
+        self.assertEqual(set(res_m2_ok["pr_commits_verified"]), {cm2, side2, merge2})
+
+        # 3) Baseline rollback & force-push divergence -> mismatch (both forward and reverse timeout)
+        mock_div = _GitLabCompareTimeoutGraphMock()
+        pre = mock_div.add_commit(_ct_sha("te3_pre"), [])
+        anc_d = mock_div.add_commit(_ct_sha("te3_anc_d"), [pre])
+        div = mock_div.add_commit(_ct_sha("te3_div"), [pre])
+        mock_div.set_branch(baseline, div)
+        mock_div.compare_overrides[(anc_d, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_div = mock_div.make_forge().inspect_baseline_integrity(mock_div.REPO, baseline, anchor_sha=anc_d)
+        self.assertEqual(res_div["status"], "mismatch", res_div)
+        self.assertTrue(any(u["sha"] == anc_d for u in res_div["unlinked_commits"]), res_div)
+
+        mock_div.compare_overrides.clear()
+        mock_div.set_branch(baseline, pre)
+        mock_div.compare_overrides[(baseline, anc_d, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_rb = mock_div.make_forge().inspect_baseline_integrity(mock_div.REPO, baseline, anchor_sha=anc_d)
+        self.assertEqual(res_rb["status"], "mismatch", res_rb)
+        self.assertTrue(any(u["sha"] == anc_d for u in res_rb["unlinked_commits"]), res_rb)
+
+        # 4a) Missing or malformed parent_ids -> unavailable
+        for mode in ("missing", "malformed"):
+            with self.subTest(parent_mode=mode):
+                mock_bp = _GitLabCompareTimeoutGraphMock()
+                a_bp = mock_bp.add_commit(_ct_sha(f"bp_a_{mode}"), [])
+                c_bp = mock_bp.add_commit(_ct_sha(f"bp_c_{mode}"), [a_bp])
+                mock_bp.set_branch(baseline, c_bp)
+                if mode == "missing":
+                    mock_bp.omit_parent_ids_for.add(c_bp)
+                else:
+                    mock_bp.bad_parent_ids_for[c_bp] = ["short-sha"]
+                mock_bp.compare_overrides[(a_bp, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+                res_bp = mock_bp.make_forge().inspect_baseline_integrity(mock_bp.REPO, baseline, anchor_sha=a_bp)
+                self.assertEqual(res_bp["status"], "unavailable", res_bp)
+
+        # 4b) Pagination truncated boundary non-anchor-ancestors exceeding backfill budget -> unavailable + truncated
+        mock_pag = _GitLabCompareTimeoutGraphMock()
+        a_pag = mock_pag.add_commit(_ct_sha("te3_pag_a"), [])
+        prev = a_pag
+        for idx in range(GITLAB_GRAPH_MAX_BACKFILL + 3):
+            prev = mock_pag.add_commit(_ct_sha(f"te3_pag_{idx}"), [prev])
+        mock_pag.set_branch(baseline, prev)
+        mock_pag.commits_page_size = 1
+        mock_pag.compare_overrides[(a_pag, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_pag = inspect_gitlab_baseline_integrity(
+            mock_pag.make_forge()._client, mock_pag.REPO, baseline, anchor_sha=a_pag, max_pages=1
+        )
+        self.assertEqual(res_pag["status"], "unavailable", res_pag)
+        self.assertTrue(res_pag["truncated"], res_pag)
+
+        # Pagination truncated with boundary parent that IS an anchor ancestor -> pruned cleanly & passes
+        mock_pp = _GitLabCompareTimeoutGraphMock()
+        old_pp = mock_pp.add_commit(_ct_sha("te3_old_pp"), [])
+        anc_pp = mock_pp.add_commit(_ct_sha("te3_anc_pp"), [old_pp])
+        m_pp = mock_pp.add_commit(_ct_sha("te3_m_pp"), [anc_pp, old_pp])
+        mock_pp.set_branch(baseline, m_pp)
+        mock_pp.link_mr(m_pp, iid=41)
+        mock_pp.commits_page_size = 1
+        mock_pp.compare_overrides[(anc_pp, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_pp = inspect_gitlab_baseline_integrity(
+            mock_pp.make_forge()._client, mock_pp.REPO, baseline, anchor_sha=anc_pp, max_pages=1
+        )
+        self.assertEqual(res_pp["status"], "ok", res_pp)
+        self.assertEqual(res_pp["pr_commits_verified"], [m_pp])
+
+        # 4c) Commits reaching GITLAB_COMPARE_MAX_COMMITS (250) -> unavailable + truncated
+        mock_max = _GitLabCompareTimeoutGraphMock()
+        a_max = mock_max.add_commit(_ct_sha("te3_max_a"), [])
+        prev_m = a_max
+        for idx in range(GITLAB_COMPARE_MAX_COMMITS):
+            prev_m = mock_max.add_commit(_ct_sha(f"te3_max_{idx}"), [prev_m])
+        mock_max.set_branch(baseline, prev_m)
+        mock_max.compare_overrides[(a_max, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_max = inspect_gitlab_baseline_integrity(
+            mock_max.make_forge()._client, mock_max.REPO, baseline, anchor_sha=a_max, max_pages=5
+        )
+        self.assertEqual(res_max["status"], "unavailable", res_max)
+        self.assertTrue(res_max["truncated"], res_max)
+
+        # 4d) 502 errors & forged disconnected graph -> unavailable
+        mock_502 = _GitLabCompareTimeoutGraphMock()
+        a5 = mock_502.add_commit(_ct_sha("te3_a502"), [])
+        c5 = mock_502.add_commit(_ct_sha("te3_c502"), [a5])
+        mock_502.set_branch(baseline, c5)
+        mock_502.compare_overrides[(a5, baseline, False)] = (200, {"commits": [], "compare_timeout": True})
+        mock_502.merge_base_overrides[(a5, c5)] = (502, {"message": "502 Bad Gateway"})
+        self.assertEqual(
+            mock_502.make_forge().inspect_baseline_integrity(mock_502.REPO, baseline, anchor_sha=a5)["status"],
+            "unavailable",
+        )
+        mock_502.merge_base_overrides.clear()
+        mock_502.commits_list_override = lambda cmd, _ref, _page: _ct_http_resp(cmd, 502, {"message": "502"})
+        self.assertEqual(
+            mock_502.make_forge().inspect_baseline_integrity(mock_502.REPO, baseline, anchor_sha=a5)["status"],
+            "unavailable",
+        )
+        mock_502.compare_overrides.clear()
+        mock_502.commits_list_override = None
+        mock_502.compare_overrides[(baseline, a5, False)] = (200, {"commits": [], "compare_timeout": True})
+        mock_502.merge_base_overrides[(a5, c5)] = (502, {"message": "502"})
+        res_r502 = mock_502.make_forge().inspect_baseline_integrity(mock_502.REPO, baseline, anchor_sha=a5)
+        self.assertEqual(res_r502["status"], "unavailable", res_r502)
+        self.assertTrue(res_r502["truncated"], res_r502)
+
+        mock_forged = _GitLabCompareTimeoutGraphMock()
+        af = mock_forged.add_commit(_ct_sha("te3_af"), [])
+        hf = mock_forged.add_commit(_ct_sha("te3_hf"), [])
+        mock_forged.merge_base_overrides[(af, hf)] = (200, {"id": af})
+        g_forged = _gitlab_list_commits_between_via_graph(mock_forged.make_forge()._client, enc, af, hf)
+        self.assertFalse(g_forged.ok, g_forged)
+
+    def test_te4_sync_merge_p1_p2_fallback_and_straight_compare_fail_closed(self) -> None:
+        baseline = _GitLabCompareTimeoutGraphMock.BASELINE
+
+        # 1) Normal upstream evolution with compare(P1...P2) compare_timeout=True -> passes
+        mock_ok = _GitLabCompareTimeoutGraphMock()
+        anchor = mock_ok.add_commit(_ct_sha("te4_anchor"), [], {"base.txt": "v0\n"})
+        stage = mock_ok.add_commit(_ct_sha("te4_stage"), [anchor], {"base.txt": "v0\n", "feat.txt": "f\n"})
+        upstream = mock_ok.add_commit(_ct_sha("te4_up"), [anchor], {"base.txt": "v0\n", "up.txt": "u\n"})
+        sync_h = mock_ok.add_commit(
+            _ct_sha("te4_sync"), [stage, upstream], {"base.txt": "v0\n", "feat.txt": "f\n", "up.txt": "u\n"}
+        )
+        mock_ok.set_branch("main", upstream)
+        mock_ok.set_branch(baseline, sync_h)
+        mock_ok.link_mr(stage, iid=101)
+        mock_ok.compare_overrides[(stage, upstream, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_ok = mock_ok.make_forge().inspect_baseline_integrity(mock_ok.REPO, baseline, anchor_sha=anchor)
+        self.assertEqual(res_ok["status"], "ok", res_ok)
+        self.assertFalse(res_ok["truncated"])
+        self.assertIn(sync_h, res_ok.get("sync_merges", {}))
+
+        # 2) No-op sync merge (P2 already ancestor of P1) with compare(P1...P2) compare_timeout=True -> rejected
+        mock_noop = _GitLabCompareTimeoutGraphMock()
+        a_n = mock_noop.add_commit(_ct_sha("te4_na"), [], {"base.txt": "v0\n"})
+        s_n = mock_noop.add_commit(_ct_sha("te4_ns"), [a_n], {"base.txt": "v0\n", "feat.txt": "f\n"})
+        h_n = mock_noop.add_commit(_ct_sha("te4_nh"), [s_n, a_n], {"base.txt": "v0\n", "feat.txt": "f\n"})
+        mock_noop.set_branch("main", a_n)
+        mock_noop.set_branch(baseline, h_n)
+        mock_noop.link_mr(s_n, iid=102)
+        mock_noop.compare_overrides[(s_n, a_n, False)] = (200, {"commits": [], "compare_timeout": True})
+        res_noop = mock_noop.make_forge().inspect_baseline_integrity(mock_noop.REPO, baseline, anchor_sha=a_n)
+        self.assertEqual(res_noop["status"], "mismatch", res_noop)
+        self.assertTrue(any("空转合并拒绝" in u["reason"] for u in res_noop["unlinked_commits"]), res_noop)
+
+        # 3) straight=true diff compares hitting compare_timeout=True MUST remain strictly fail-closed (truncated=True)
+        for pair in ((anchor, stage), (anchor, upstream), (stage, sync_h), (upstream, sync_h)):
+            with self.subTest(straight_pair=pair):
+                mock_ok.compare_overrides.clear()
+                mock_ok.compare_overrides[(pair[0], pair[1], True)] = (
+                    200,
+                    {"commits": [], "diffs": [], "compare_timeout": True},
+                )
+                res_st = mock_ok.make_forge().inspect_baseline_integrity(mock_ok.REPO, baseline, anchor_sha=anchor)
+                self.assertEqual(res_st["status"], "mismatch", res_st)
+                self.assertTrue(res_st["truncated"], res_st)
+                self.assertNotIn(sync_h, res_st.get("sync_merges", {}))
 
 
 if __name__ == "__main__":
