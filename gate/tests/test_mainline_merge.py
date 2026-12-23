@@ -418,6 +418,11 @@ fi
             ("Global", "global@example.test", profile, "Global global@example.test", 0),
             ("", "", profile, "Platform user@example.test", 1),
             ("Global", "", profile, "Global user@example.test", 1),
+            ("<>", "<>", profile, "Platform user@example.test", 1),
+            ("Global", "Alice <a@example.test>", profile, "Global user@example.test", 1),
+            ("", "", {"name": "::", "email": "<>"}, "Loop loop@localhost", 1),
+            ("", "", {"name": '""', "email": "a b@example.test"}, "Loop loop@localhost", 1),
+            ("N" * 257, "a" * 250 + "@test", profile, "Platform user@example.test", 1),
             ("", "", ForgeNetworkError("offline"), "Loop loop@localhost", 1),
             ("Bad\nName", "bad\x01@example.test", {"name": "bad\r", "email": "a\0b", "login": "handle"},
              "handle loop@localhost", 1),
@@ -440,14 +445,33 @@ fi
                     self.assertNotIn(auth, str(env))
                     self.assertNotIn(token, str(env))
 
+    def test_te1_unusable_checkout_uses_included_global_identity(self):
+        local, remote, params = self.git_pair()
+        included = self.root / "identity"
+        included.write_text("[user]\nname = Global\nemail = allowed@example.test\n", encoding="utf-8")
+        run_git(local, "config", "--global", "include.path", included.as_posix())
+        broken = self.root / "broken"
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: missing\n", encoding="utf-8")
+        client = mock.Mock(platform="gitlab", scheme="file", host=self.root.as_uri().removeprefix("file://"))
+        for path in (42, str(broken)):
+            with self.subTest(path=path):
+                run_git(remote, "update-ref", "refs/heads/qa/v1", "main^")
+                with prepare_remote_merge(client, {REPO: {"local_path": path}},
+                                          lambda: (OWNER, "fixture"), REPO, **params) as push:
+                    sha = push()
+                self.assertEqual(run_git(remote, "show", "-s", "--format=%an %ae %cn %ce", sha).stdout.strip(),
+                                 "Global allowed@example.test Global allowed@example.test")
+                client.get_json.assert_not_called()
+
     def test_te2_policy_rejection_and_partial_push(self):
         local, remote, params = self.git_pair()
-        other = "org/aux"
+        other = "org/extra"
         self.seed(REPO, other)
-        aux = self.root / f"{other}.git"
-        run_git(local, "clone", "--bare", str(local), str(aux))
-        self.email_hook(aux)
-        with prepare_git_merge(str(aux), **params) as push:
+        extra = self.root / f"{other}.git"
+        run_git(local, "clone", "--bare", str(local), str(extra))
+        self.email_hook(extra)
+        with prepare_git_merge(str(extra), **params) as push:
             with self.assertRaisesRegex(ForgeConflictError, "remote: Error: policy rejected"):
                 push()
 
@@ -461,7 +485,7 @@ fi
             self.assertIn("remote: Error: policy rejected", str(partial))
             self.assertEqual(partial["completed_repos"], [REPO])
             self.assertEqual(partial["failed_repo"], other)
-        self.assertEqual((aux / "attempts").read_text().splitlines(), ["attempt"] * 3)
+        self.assertEqual((extra / "attempts").read_text().splitlines(), ["attempt"] * 3)
         self.assertEqual(run_git(remote, "rev-parse", "qa/v1^2").stdout.strip(), params["expected_source_sha"])
 
     def test_te2_ref_lock_retry(self):
@@ -509,6 +533,10 @@ fi
         _, remote, params = self.git_pair()
         token = "synthetic-" + "opaque"
         auth = base64.b64encode(f"owner:{token}".encode()).decode()
+        private = "private-" + "fixture"
+        bearer = "bearer-" + "fixture"
+        colored = (f"\x1b[31mPrivate-Token:\x1b[0m {private} Bearer\x1b[0m {bearer}"
+                   "\x1b]0;hidden-title\x07\x1bM\x07\x08\x00\x7f\u009f")
         noise = (f"{token} {auth} Authorization: Basic {auth} "
                  "https://account:password@example.test/repo https://credential@example.test/repo")
         for status, reason, error in (
@@ -517,7 +545,7 @@ fi
             (b"[remote rejected] (protected branch)", "error: failed to push", ForgeConflictError),
             (b"", "fatal: connection reset", ForgeNetworkError),
         ):
-            stderr = f"{reason} {noise}\n".encode() + b"\xff"
+            stderr = f"{reason} {colored} {noise}\n".encode() + b"\xff"
             if reason.startswith("remote:"):
                 stderr = b"remote: banner\n" * 50 + stderr + b"\nremote: more" * 100
             with self.subTest(reason=reason), prepare_git_merge(str(remote), auth=auth, **params) as push:
@@ -531,7 +559,8 @@ fi
                 if b"protected branch" in status:
                     self.assertIn("protected branch", message)
                 self.assertLessEqual(len(message), 320)
-                for secret in (token, auth, "account", "password", "credential"):
+                self.assertTrue(message.isprintable(), repr(message))
+                for secret in (private, bearer, "hidden-title", token, auth, "account", "password", "credential"):
                     self.assertNotIn(secret, message)
 
     def test_te3_remote_detail_fallback_and_url_credentials(self):
@@ -546,6 +575,7 @@ fi
                     for part in ("user", "part", "domain", "secret"):
                         self.assertNotIn(part, detail)
         self.assertIn("hook declined", _extract_push_error_detail(status, b"remote:   \nremote:\n"))
+        self.assertIn("hook declined", _extract_push_error_detail(status, b"remote: \x1b[0m\n"))
         banner = b"remote: notice\n" * 50
         detail = _extract_push_error_detail(status, banner + b"remote: please configure corporate email")
         self.assertIn("remote: please configure corporate email", detail)
