@@ -275,16 +275,24 @@ def _parse_data(store):
     if isinstance(store,dict): return store
     return json.loads(Path(store).read_text(encoding="utf-8"))
 
-def _issues(store, owner, issue_filter=None):
+def _issues(store, owner, issue_filter=None, *, config, step):
     wanted = {issue_filter} if isinstance(issue_filter,str) and issue_filter else set(issue_filter) if issue_filter else None
     result=[]
-    for repo_name,repo in _parse_data(store).get("repos",{}).items():
+    projects = config.get("_store_repos")
+    if projects is None:
+        projects = _parse_data(store).get("repos", {})
+    for repo_name,repo in projects.items():
+        login = _resolve_repo_owner(config, repo_name, owner)
         for number,issue in repo.get("issues",{}).items():
             ref=issue.get("ref") or f"{repo_name}#{number}"
             owners=issue.get("assignees")
             if not isinstance(owners,list): owners=[issue.get("assignee")]
-            if owner in owners and "loop" in issue.get("labels",[]) and (wanted is None or ref in wanted):
-                result.append((ref,issue))
+            if "loop" not in issue.get("labels", []) or (wanted is not None and ref not in wanted):
+                continue
+            if login is None:
+                _fail("I5", step, f"{ref} 未配置本平台和主机的负责人")
+            if login in owners:
+                result.append((ref, issue, login))
     return result
 
 def _host_sessions(store):
@@ -299,7 +307,8 @@ def _has_host_sessions(store):
 
 class _Issue:
     def __init__(self, issue_ref, issue, owner, _history_cache=None, exclude_comment_ids=None,
-                 inflight_cids=None, write_log_entries=None, *, allow_unlogged_duplicates=False):
+                 inflight_cids=None, write_log_entries=None, *, allow_unlogged_duplicates=False, config=None):
+        self.config = config or {}
         self.ref,self.issue,self.owner=issue_ref,issue,owner
         self._history_cache={} if _history_cache is None else _history_cache
         self._write_log_entries=None if write_log_entries is None else list(write_log_entries)
@@ -386,6 +395,7 @@ class _Issue:
                 invalid=True
             if unit and not _valid_unit(unit): invalid=True
             if kind=="problem" and not _valid_pid(rec.get("pid")): invalid=True
+            if _repair_fields_error(rec) is not None: invalid=True
             if invalid: self.corrupt.append(rec["_id"]); continue
             if key not in seen:
                 self.records.append(rec); seen.add(key)
@@ -432,6 +442,9 @@ class _Issue:
                     and not _pending(_problem_snapshot(self, rec["_id"])[0])):
                 self.corrupt.append(rec["_id"])
 
+    def project(self, repo):
+        return self.config.get("_projects", {}).get(repo.casefold(), {})
+
     def records_of(self,kind,until=None):
         return [r for r in self.records if r["kind"]==kind and (until is None or r["_id"]<=until)]
     def record(self,key):
@@ -464,15 +477,12 @@ class _Issue:
             plans.append((activated,p,tier))
         return plans
     def cutoff(self,unit,until=None):
-        latest=0
-        for p in self.records_of("plan",until):
-            if str(unit) not in {str(v) for v in p.get("redo",[])}: continue
-            if self.effective_plan(p["_id"]) is p:
-                latest=max(latest,p["_id"]); continue
-            for c in self.records_of("confirm",until):
-                if c["_id"]>=p["_id"] and self.effective_plan(c["_id"]) is p:
-                    latest=max(latest,p["_id"]); break
-        return latest
+        stage=str(unit)
+        return max(
+            (activated for activated,p,_ in self._approved_plans(until)
+             if stage in {str(v) for v in p.get("redo",[])}),
+            default=0,
+        )
     def session_for(self,unit,attempt):
         return next((s for s in self.sessions if s.unit==unit and s.attempt==attempt),None)
 
@@ -502,7 +512,7 @@ class _Issue:
             self._history_cache[cache_key]=_Issue(
                 self.ref,issue,self.owner,self._history_cache,exclude_comment_ids=exclude,
                 write_log_entries=self._write_log_entries,
-                allow_unlogged_duplicates=self._allow_unlogged_duplicates,
+                allow_unlogged_duplicates=self._allow_unlogged_duplicates, config=self.config,
             )
         return self._history_cache[cache_key]
 
@@ -681,7 +691,9 @@ def _ruling_premise(state, unit, until):
 def _repeated_ruling(state, unit, attempt, until):
     if attempt < 2:
         return False
-    previous = 0
+    stage = "4" if _FIX_BATCH_RE.fullmatch(unit) else unit
+    cutoff = state.cutoff(stage, until)
+    previous = cutoff
     for session in state.sessions:
         if session.role != "裁决" or not session.delivery:
             continue
@@ -693,7 +705,7 @@ def _repeated_ruling(state, unit, attempt, until):
             continue
         if parent == unit and number < attempt and not session.late_delivery:
             previous = cid
-    if not previous:
+    if previous <= cutoff:
         return False
     old_plan, old_design = _ruling_premise(state, unit, previous)
     plan, design = _ruling_premise(state, unit, until)
@@ -736,13 +748,23 @@ def _ruling_waive_evidence(state,session,until=None):
 def _completion_evidence(state,session,until=None):
     unit,attempt=session.unit,session.attempt
     if session.late_delivery or _obsolete_delivery(state,session,until): return None
-    upper=until if until is not None else float("inf")
+    comment_until = until[0] if isinstance(until, tuple) else until
+    upper=comment_until if comment_until is not None else float("inf")
+    waive=_ruling_waive_evidence(state,session,comment_until)
+    if waive: return waive
+    if unit=="4":
+        for ask in state.records_of("ask",comment_until):
+            if ask.get("topic")!="环境验证未过" or _unit_attempt(ask)!=(unit,attempt): continue
+            c=state.confirm_for(ask["key"],comment_until)
+            if c and c.get("choice")=="放行": return c
+    if unit=="5" and _conflict_repair_confirm(state,session,comment_until):
+        return None
     if session.end and session.end["_id"]<=upper and session.end["kind"]=="receipt" and not session.late_delivery:
         r=session.end; evidence=r; good=r.get("status")=="完成"
         if r.get("status")=="待确认" and r.get("after_confirm")=="完成":
-            for ask in state.records_of("ask",until):
+            for ask in state.records_of("ask",comment_until):
                 if any(_same_ref(x,r["key"],state.ref) for x in _refs(ask)) or _unit_attempt(ask)==(unit,attempt):
-                    c=state.confirm_for(ask["key"],until)
+                    c=state.confirm_for(ask["key"],comment_until)
                     if c and (c.get("decision")=="同意" or c.get("choice") in ask.get("options",[])):
                         good=True; evidence=c; break
         checks=r.get("checks",[]); wanted=session.brief.get("done_when",[]) or []
@@ -760,13 +782,6 @@ def _completion_evidence(state,session,until=None):
         if reviews and (reviews[-1].get("pass") is not True or int(reviews[-1].get("blocking") or 0)>0): good=False
         if _review_locked(state,unit,attempt,r["_id"]): good=False
         if good: return evidence
-    waive=_ruling_waive_evidence(state,session,until)
-    if waive: return waive
-    if unit=="4":
-        for ask in state.records_of("ask",until):
-            if ask.get("topic")!="环境验证未过" or _unit_attempt(ask)!=(unit,attempt): continue
-            c=state.confirm_for(ask["key"],until)
-            if c and c.get("choice")=="放行": return c
     return None
 
 def _nodes(unit):
@@ -777,14 +792,16 @@ def _nodes(unit):
 
 
 def _stage_merges(state, until=None):
-    plan = state.effective_plan(until) or {}
+    comment_until = until[0] if isinstance(until, tuple) else until
+    plan = state.effective_plan(comment_until) or {}
     stages = {str(stage.get("id")): stage for stage in plan.get("stages", []) if isinstance(stage, dict)}
-    default_repo = state.ref.rsplit("#", 1)[0]
+    default_repo = _issue_default_repo(state)
     merges = []
     for session in state.sessions:
         unit = session.unit
         if (not _is_delivery_pr_unit(unit) or (session.role != "修复" and unit not in stages) or
-                session is not _latest_unit_session(state, unit, until)):
+                session is not _latest_unit_session(state, unit, comment_until) or
+                _fix_batch_obsoleted_by_redo4(state, session, comment_until)):
             continue
         attempt = f"{unit}#{session.attempt}"
         info = state.issue.get("merged_prs", {}).get(attempt)
@@ -794,46 +811,56 @@ def _stage_merges(state, until=None):
         repo = stages.get(unit, {}).get("repo") or session.brief.get("repo") or pr.get("repo") or default_repo
         cid = info.get("after_comment_id")
         if _platform_merge(state, session, None, until) and not (
-                until is not None and type(cid) is int and cid > until):
+                comment_until is not None and type(cid) is int and cid > comment_until):
             merges.append((repo, info))
         elif session.role != "修复" or not session.stop:
             merges.append((repo, {}))
     return merges
 
 
-def _latest_valid_mainline_confirm(state, until):
-    plan = state.effective_plan(until)
+def _latest_valid_mainline_ask(state, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    plan = state.effective_plan(comment_until)
     if not plan:
         return None
     stage5 = any(str(stage.get("id")) == "5" for stage in plan.get("stages", []) if isinstance(stage, dict))
     if not stage5 and plan.get("mainline_merge") is not True:
         return None
     cutoff = plan["_id"]
-    for _, info in _stage_merges(state, until):
+    for _, info in _stage_merges(state, comment_until):
         cid = info.get("after_comment_id")
         if type(cid) is int:
             cutoff = max(cutoff, cid)
     attempt = None
     if stage5:
-        session = _latest_unit_session(state, "5", until)
-        evidence = _completion_evidence(state, session, until) if session else None
+        session = _latest_unit_session(state, "5", comment_until)
+        evidence = _completion_evidence(state, session, comment_until) if session else None
         if not evidence:
             return None
-        cutoff = max(cutoff, evidence["_id"], state.cutoff("5", until))
+        cutoff = max(cutoff, evidence["_id"], state.cutoff("5", comment_until))
         attempt = f"5#{session.attempt}"
-    for ask in reversed(state.records_of("ask", until)):
+    for ask in reversed(state.records_of("ask", comment_until)):
         match = _MAINLINE_ASK.fullmatch(ask["key"])
         if ask["_id"] <= cutoff or not match or match[1] != attempt:
             continue
         version = match[2] or match[4]
         if version is not None and int(version) != plan.get("version"):
             continue
-        answer = state.confirm_for(ask["key"], until)
-        if (answer and answer["_id"] > ask["_id"] and answer.get("by") in {"用户", "模拟用户"} and
-                (answer.get("decision") == "同意" or
-                 (not version and answer.get("decision") is None and answer.get("choice") in {"同意", "通过"}))):
-            return ask, answer
+        return ask, version
+    return None
+
+
+def _latest_valid_mainline_confirm(state, until):
+    found = _latest_valid_mainline_ask(state, until)
+    if not found:
         return None
+    ask, version = found
+    comment_until = until[0] if isinstance(until, tuple) else until
+    answer = state.confirm_for(ask["key"], comment_until)
+    if (answer and answer["_id"] > ask["_id"] and answer.get("by") in {"用户", "模拟用户"} and
+            (answer.get("decision") == "同意" or
+             (not version and answer.get("decision") is None and answer.get("choice") in {"同意", "通过"}))):
+        return ask, answer
     return None
 
 _FORMAL_REJECT_CHOICES = frozenset({
@@ -916,6 +943,318 @@ def _confirm_node(state, node, unit, attempt, evidence, until=None):
             return c
     return None
 
+_TRACK_FIELDS = ("base", "test", "release")
+
+
+def _track_branch(value):
+    return (isinstance(value, str) and value and not value.startswith("-")
+            and not value.lower().startswith(("loop/", "loopwork/"))
+            and not re.search(r"\s", value) and (value == "@" or _valid_branch(value)))
+
+
+def _track_pattern(rule):
+    return re.escape(rule).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+
+
+def _parse_repo_tracks_config(entry, step):
+    if not {"tracks", "default_track"} & entry.keys():
+        return {}
+    tracks = entry.get("tracks")
+    if (not isinstance(tracks, dict) or not tracks or
+            "default_track" in entry and (not isinstance(entry["default_track"], str)
+                                          or entry["default_track"] not in tracks)):
+        _fail("PLAN", step, "tracks 必须非空且 default_track 必须指向已声明的轨道")
+    allowed = set(_TRACK_FIELDS) | {"default_" + k for k in _TRACK_FIELDS}
+    parsed, seen = {}, set()
+    for name, spec in tracks.items():
+        key = name.strip().casefold() if isinstance(name, str) else ""
+        if not key or key in seen or not isinstance(spec, dict) or spec.keys() - allowed:
+            _fail("PLAN", step, f"轨道名重复或配置非法: {name!r}")
+        seen.add(key)
+        patterns = parsed[name] = {}
+        for field in _TRACK_FIELDS:
+            raw = spec.get(field, spec.get("base") if field == "release" else None)
+            rules = [raw] if isinstance(raw, str) else raw
+            if field == "test" and raw is None:
+                rules = []
+            elif not isinstance(rules, list) or not rules:
+                _fail("PLAN", step, f"{name}.{field} 必须提供非空分支规则")
+            for rule in rules:
+                if (not isinstance(rule, str) or "**" in rule or "[" in rule or "]" in rule
+                        or not _track_branch(re.sub(r"[*?]", "x", rule))
+                        or any(re.fullmatch(_track_pattern(rule.split("/")[0]), root, re.I)
+                               for root in ("loop", "loopwork"))):
+                    _fail("PLAN", step, f"{name}.{field} 非法或保留分支规则: {rule!r}")
+            patterns[field] = re.compile("|".join(_track_pattern(rule) for rule in rules))
+            default = "default_" + field
+            if default in spec and (not _track_branch(spec[default]) or not patterns[field].fullmatch(spec[default])):
+                _fail("PLAN", step, f"{name}.{default} 未命中分支规则")
+    return parsed
+
+
+def _plan_repos(state, plan):
+    names = [state.ref.rsplit("#", 1)[0]]
+    for intake in state.records_of("intake", plan.get("_id")):
+        if isinstance(intake.get("repos"), list):
+            names.extend(intake["repos"])
+    names.extend(s.get("repo") for s in plan.get("stages", []) if isinstance(s, dict))
+    repos = {}
+    for name in names:
+        if isinstance(name, str) and name.strip():
+            repos.setdefault(name.strip().casefold(), name.strip())
+    return repos
+
+
+def _bindings(plan):
+    return {name.casefold(): binding for name, binding in (plan or {}).get("repo_tracks", {}).items()}
+
+
+def _anchor_repos(state, until=None):
+    anchors = set()
+    for rec in state.raw_records:
+        if until is not None and rec["_id"] > until:
+            continue
+        if rec.get("kind") not in {"intake", "plan", "brief", "ledger"}:
+            continue
+        if rec["kind"] != "ledger" and rec not in state.records:
+            continue
+        for ref in _refs(rec):
+            match = re.fullmatch(r"baseline-anchor:(.+):([a-fA-F0-9]{40})", str(ref))
+            if match:
+                anchors.add(match[1].casefold())
+        if rec["kind"] != "ledger":
+            anchors.update(k.casefold() for k, v in rec.get("baseline_anchors", {}).items() if _is_sha(v))
+    if until is None:
+        anchors.update(k.casefold() for k, v in state.issue.get("baseline_anchors", {}).items() if _is_sha(v))
+        baseline = _expected_baseline_branch(state)
+        for repo, entry in state.config.get("_anchors", {}).get(state.ref, {}).items():
+            if entry.get("baseline_branch", baseline) == baseline and _is_sha(entry.get("anchor_sha")):
+                anchors.add(repo.casefold())
+    return anchors
+
+
+def _check_frozen_bases(state, plan, step, live):
+    previous = {}
+    until = plan["_id"] - 1
+    for _, prior, _ in state._approved_plans(until):
+        previous.update(dict.fromkeys(_plan_repos(state, prior)))
+        previous.update({k: b["base_branch"] for k, b in _bindings(prior).items()})
+    if not previous:
+        return
+    bindings = _bindings(plan)
+    changed = {k for k in _plan_repos(state, plan)
+               if previous.get(k) != bindings.get(k, {}).get("base_branch")}
+    if not changed:
+        return
+    locked = _anchor_repos(state, None if live else until)
+    for brief in state.records_of("brief", until):
+        unit, _ = _unit_attempt(brief)
+        if _is_delivery_pr_unit(unit):
+            locked.add(_claim_target_repo(state, brief, unit).casefold())
+            repos = brief.get("repos") or next((r.get("repos") for r in state.records_of("intake")), None)
+            locked.update(r.casefold() for r in repos or [state.ref.rsplit("#", 1)[0]] if isinstance(r, str))
+    for repo in changed:
+        if repo in locked or live and state.project(repo).get("branch_heads", {}).get(_expected_baseline_branch(state)):
+            _fail("I3", step, f"{repo} 已发交付或修复简报、已有锚点或远端基线，不能改起点")
+
+
+def _validate_plan_repo_tracks(state, plan, step, *, live=False, historical=False):
+    tracks = state.config.get("_tracks", {})
+    raw = plan.get("repo_tracks", {})
+    repos = _plan_repos(state, plan)
+    if not isinstance(raw, dict):
+        _fail("PLAN", step, "repo_tracks 必须为对象")
+    remaining = set(repos) if historical else repos.keys() & tracks.keys()
+    fields = {"track", "base_branch", "test_branch", "release_branch"}
+    for name, binding in raw.items():
+        if (not isinstance(name, str) or name.strip() != name or name.casefold() not in remaining
+                or not isinstance(binding, dict) or binding.keys() != fields):
+            _fail("PLAN", step, f"{name!r} 必须是配置轨道的参与仓，并提供完整四元组")
+        key = name.casefold()
+        remaining.remove(key)
+        track = binding["track"]
+        if not isinstance(track, str) or not track.strip() or (not historical and track not in tracks[key]):
+            _fail("PLAN", step, f"{name} 未声明轨道 {track!r}")
+        for field in _TRACK_FIELDS:
+            branch = binding[field + "_branch"]
+            if field == "test" and branch is None:
+                continue
+            if not _track_branch(branch) or (not historical and not tracks[key][track][field].fullmatch(branch)):
+                _fail("PLAN", step, f"{name}.{field} 未命中轨道 {track}")
+        if binding["test_branch"] in (binding["base_branch"], binding["release_branch"]):
+            _fail("PLAN", step, f"{name} 测试分支与起点或发布分支同名")
+    if not historical and remaining:
+        _fail("PLAN", step, f"缺少轨道快照: {sorted(remaining)}")
+    if "_id" in plan:
+        _check_frozen_bases(state, plan, step, live)
+
+
+def _ancestors(graph, *tips, exclude=None):
+    seen = set()
+    pending = [tip for tip in tips if isinstance(tip, str)]
+    while pending:
+        sha = pending.pop()
+        if sha != exclude and sha not in seen:
+            seen.add(sha)
+            parents = graph.get(sha, [])
+            if isinstance(parents, list):
+                pending.extend(p for p in parents if isinstance(p, str))
+    return seen
+
+
+def _baseline_repos(state, brief):
+    plan = state.effective_plan(brief["_id"]) or {}
+    if brief.get("repo") and _unit_role(brief["stage"]) == "修复":
+        return {r.casefold() for r in [brief["repo"], *(brief.get("repos") or [])] if isinstance(r, str)}
+    return set(_plan_repos(state, plan))
+
+
+def _first_parent_chain(graph, head):
+    seen = set()
+    while isinstance(head, str) and head not in seen:
+        yield head
+        seen.add(head)
+        parents = graph.get(head)
+        head = parents[0] if isinstance(parents, list) and parents else None
+
+
+def _platform_default(project):
+    return (project.get("mainline") or {}).get("default_branch") or project.get("default_branch")
+
+
+def _upstream_history(project, release, base, candidate):
+    heads = project.get("branch_heads") or {}
+    tip = heads.get(release)
+    if not tip and release == (_platform_default(project) or "main"):
+        tip = (project.get("mainline") or {}).get("default_branch_head") or project.get("default_branch_head")
+    if not isinstance(project.get("branch_heads"), dict) and not tip:
+        return None
+    graph = project["ancestry"]
+    for sha in _first_parent_chain(graph, tip):
+        parents = graph.get(sha)
+        if candidate and isinstance(parents, list) and len(parents) == 2 and parents[1] == candidate:
+            tip = parents[0]
+            break
+    base_tip = heads.get(base) if base and base != release else None
+    return _ancestors(graph, tip, base_tip, exclude=candidate)
+
+
+def _delivered_history(state, repo, graph, tip):
+    if tip:
+        return _ancestors(graph, tip)
+    merges = [info for name, info in _stage_merges(state) if name.casefold() == repo]
+    sources = [info.get("landed_sha") for info in merges]
+    evidence = state.issue.get("mainline_evidence")
+    for name, raw in evidence.items() if isinstance(evidence, dict) else ():
+        if (name.casefold() == repo and isinstance(raw, dict) and raw.get("baseline_deleted") is True
+                and _mainline_repo_landed(state, raw, merges, name)):
+            sources.append(raw.get("expected_baseline_tip"))
+    return _ancestors(graph, *sources)
+
+
+def _check_track_ancestry(state, step, *, brief=None, before=None):
+    baseline = _expected_baseline_branch(state)
+    work_prefix = "loopwork/" + state.ref.replace("/", "+").replace("#", "-") + "-"
+    previous = {name.casefold(): heads for name, heads in (before or {}).items()}
+    plan = state.effective_plan(brief["_id"] if brief else None)
+    new_repos = set()
+    if brief:
+        new_repos = _baseline_repos(state, brief)
+        for prior in state.records_of("brief", brief["_id"] - 1):
+            if _is_delivery_pr_unit(prior.get("stage")):
+                new_repos.difference_update(_baseline_repos(state, prior))
+    for repo, binding in _bindings(plan).items():
+        project = state.project(repo)
+        heads = project.get("branch_heads")
+        if not isinstance(heads, dict):
+            continue
+        graph = project.get("ancestry")
+        start = heads.get(binding["base_branch"])
+        tip = heads.get(baseline)
+        if repo in new_repos and (not _is_sha(start) or tip != start):
+            _fail("I2", step, f"{repo} 基线未从 {binding['base_branch']} 切出")
+        test = heads.get(binding["test_branch"])
+        if not test or not isinstance(graph, dict):
+            continue
+        release = binding["release_branch"]
+        candidate = tip if tip not in (start, heads.get(release)) else None
+        upstream = _upstream_history(project, release, binding["base_branch"], candidate)
+        test_line = set(_first_parent_chain(graph, test)) - upstream
+        test_only = _ancestors(graph, test) - upstream - _delivered_history(state, repo, graph, tip)
+        old = previous.get(repo, {})
+        old_test = _ancestors(graph, old.get(binding["test_branch"]))
+        prior_sources = [sha for name, sha in old.items() if name.startswith("loop/")]
+        prior_test_only = old_test - upstream - _ancestors(graph, *prior_sources)
+        for branch, head in heads.items():
+            if not branch.startswith(("loop/", "loopwork/")):
+                continue
+            history = _ancestors(graph, head)
+            reverse = test_line & history
+            if prior_test_only:
+                reverse.update(prior_test_only & (history - _ancestors(graph, old.get(branch))))
+            if branch.startswith("loopwork/"):
+                match = re.fullmatch(r"loopwork/(.+-\d+)-(?:3\.\d+|修B\d+)-r\d+", branch)
+                if not match or branch.startswith(work_prefix):
+                    reverse.update(test_only & history)
+                elif source := heads.get(f"loop/{match[1]}-main"):
+                    reverse.update((test_only & history) - _ancestors(graph, source))
+            if reverse:
+                _fail("I2", step, f"{repo} 的测试分支独有提交反向进入 {branch}")
+
+
+def _expected_release_branch(state, repo, raw, until=None):
+    binding = _bindings(state.effective_plan(until)).get(repo.casefold())
+    if binding:
+        return binding["release_branch"]
+    project = state.project(repo)
+    return _platform_default(project) or raw.get("default_branch")
+
+
+def _check_track_targets(state, rec, step):
+    if "targets" not in rec:
+        return
+    if not _valid_mainline_targets(rec["targets"]):
+        _fail("I2", step, f"{rec['key']} 的主干目标快照无效")
+    plan = state.effective_plan(rec.get("_id"))
+    repos = _plan_repos(state, plan) if plan and plan.get("repo_tracks") else None
+    for repo, target in rec["targets"].items():
+        if repos is not None and repo.casefold() not in repos:
+            _fail("I2", step, f"{repo} 不是主干发布参与仓")
+        release = _expected_release_branch(state, repo, {}, rec.get("_id"))
+        if release and target["base_branch"] != release:
+            _fail("I2", step, f"{repo} 主干目标必须是 {release}")
+
+
+def _promoted_tip(state, repo, raw, stage_tip):
+    accepted = _latest_valid_mainline_confirm(state, None)
+    if not accepted or raw.get("baseline_deleted") is not True:
+        return False
+    ask, confirm = accepted
+    targets = ask.get("targets")
+    head = raw.get("expected_baseline_tip")
+    if (not _valid_mainline_targets(targets) or
+            (confirm.get("delegate_merge") or "targets" in confirm) and confirm.get("targets") != targets or
+            targets.get(repo) != {"head": head, "base_branch": raw.get("default_branch")}):
+        return False
+    project = state.project(repo)
+    graph = project.get("ancestry")
+    if not isinstance(graph, dict):
+        return True
+    binding = _bindings(state.effective_plan()).get(repo.casefold(), {})
+    upstream = _upstream_history(project, raw["default_branch"], binding.get("base_branch"), head)
+    if upstream is None:
+        return True
+    seen = set()
+    while head != stage_tip:
+        parents = graph.get(head)
+        if (head in seen or len(seen) >= 256 or not isinstance(parents, list) or len(parents) != 2
+                or not all(_is_sha(p) for p in parents) or parents[0] == parents[1] or parents[1] not in upstream):
+            return False
+        seen.add(head)
+        head = parents[0]
+    return True
+
+
 def _valid_mainline_targets(targets):
     return isinstance(targets, dict) and bool(targets) and all(
         isinstance(repo, str) and bool(repo.strip()) and isinstance(target, dict) and
@@ -931,8 +1270,7 @@ def _check_mainline_record(state, rec, step):
         _fail("PLAN", step, "plan.mainline_merge 必须为布尔值")
     if kind not in {"ask", "confirm"}:
         return
-    if "targets" in rec and not _valid_mainline_targets(rec["targets"]):
-        _fail("I2", step, f"{rec['key']} 的主干目标快照无效")
+    _check_track_targets(state, rec, step)
     if kind == "ask" and "targets" in rec and (
             not _MAINLINE_ASK.fullmatch(rec["key"]) or rec.get("options") != []):
         _fail("I2", step, "主干合并提问快照必须属于有效提问且 options 为空")
@@ -969,12 +1307,621 @@ def _delivery_gate_confirmed(state,unit):
             return True
     return False
 
+def _repair_fields_error(rec):
+    kind = rec.get("kind")
+    if kind in ("brief", "problem", "ask") and "repo" in rec:
+        if not isinstance(rec["repo"], str) or not rec["repo"].strip():
+            return "I5", f"{kind}.repo 必须为非空字符串"
+    if kind == "problem" and "smoke_repro" in rec and not isinstance(rec["smoke_repro"], str):
+        return "I5", "problem.smoke_repro 必须为字符串"
+    if kind != "receipt" or not any(k in rec for k in ("mainline_conflict", "conflict_repo", "conflict_files")):
+        return None
+    unit, _ = _unit_attempt(rec)
+    if unit not in ("4", "5"):
+        return "I5", "仅阶段 4/5 回执允许填写 mainline_conflict、conflict_repo 或 conflict_files"
+    if "mainline_conflict" in rec and type(rec["mainline_conflict"]) is not bool:
+        return "RECEIPT", "receipt.mainline_conflict 必须为布尔值"
+    if unit == "5" and rec.get("mainline_conflict") is True:
+        if rec.get("status") != "卡住" or rec.get("reason") != "卡住":
+            return "RECEIPT", "阶段 5 声明 mainline_conflict 必须同时填写 status=卡住 和 reason=卡住"
+    if "conflict_repo" in rec and not isinstance(rec["conflict_repo"], str):
+        return "RECEIPT", "receipt.conflict_repo 必须为字符串"
+    if "conflict_files" in rec and (
+            not isinstance(rec["conflict_files"], list) or not all(isinstance(x, str) for x in rec["conflict_files"])):
+        return "RECEIPT", "receipt.conflict_files 必须为字符串列表"
+    return None
+
+
+def _issue_default_repo(state):
+    return state.issue.get("repo") or (state.ref.rsplit("#", 1)[0] if "#" in state.ref else state.ref.rsplit("!", 1)[0])
+
+
+def _check_repair_fields(state, rec, step):
+    err = _repair_fields_error(rec)
+    if err is not None:
+        _fail(err[0], step, err[1])
+    if rec.get("kind") == "brief" and "repo" in rec and state is not None:
+        brief_id = rec.get("_id")
+        plan = state.effective_plan(brief_id) or {}
+        allowed = {_issue_default_repo(state)}
+        for intake in state.records_of("intake", brief_id):
+            if isinstance(intake.get("repos"), list):
+                allowed.update(r.strip() for r in intake["repos"] if isinstance(r, str) and r.strip())
+        for container in (plan.get("repos"), state.issue.get("repos")):
+            if isinstance(container, list):
+                allowed.update(r.strip() for r in container if isinstance(r, str) and r.strip())
+        for st in plan.get("stages", []):
+            if isinstance(st, dict) and isinstance(st.get("repo"), str) and st["repo"].strip():
+                allowed.add(st["repo"].strip())
+        for sess in state.sessions:
+            if sess.brief is rec or (brief_id is not None and sess.brief["_id"] >= brief_id):
+                continue
+            if sess.stop is None or (brief_id is not None and sess.stop["_id"] > brief_id):
+                p_old = state.effective_plan(sess.brief["_id"]) or {}
+                for container in (sess.brief.get("repos"), p_old.get("repos")):
+                    if isinstance(container, list):
+                        allowed.update(r.strip() for r in container if isinstance(r, str) and r.strip())
+                for st in p_old.get("stages", []):
+                    if isinstance(st, dict) and isinstance(st.get("repo"), str) and st["repo"].strip():
+                        allowed.add(st["repo"].strip())
+        if rec["repo"].strip().casefold() not in {r.casefold() for r in allowed if r}:
+            _fail("I5", step, f"brief.repo={rec['repo']!r} 不在参与仓中")
+
+
+def _extract_pr_repo(pr_id):
+    if not isinstance(pr_id, str):
+        return ""
+    for sep in ("#", "!"):
+        if sep in pr_id:
+            repo, num = pr_id.rsplit(sep, 1)
+            if repo and num.isdecimal():
+                return repo
+    return ""
+
+
+def _is_fork_pr(pr, expected_repo):
+    if pr.get("is_fork") is True or pr.get("from_fork") is True or pr.get("cross_repository") is True:
+        return True
+    head_repo = str(pr.get("head_repo") or "").strip()
+    if head_repo and expected_repo and head_repo != expected_repo:
+        return True
+    src_pid, tgt_pid = pr.get("source_project_id"), pr.get("target_project_id")
+    return src_pid is not None and tgt_pid is not None and src_pid != tgt_pid
+
+
+def _classify_mainline_pr_state(pr):
+    raw_cf = pr.get("conflict_files")
+    files = [str(f).strip() for f in raw_cf if isinstance(f, str) and f.strip()] if isinstance(raw_cf, list) else []
+    explicit = str(pr.get("merge_state") or "").strip().lower()
+    mergeable = str(pr.get("mergeable_state") or "").strip().lower()
+    if pr.get("conflict") is True or explicit == "conflict" or pr.get("mergeable") is False or mergeable == "dirty":
+        return "conflict", files
+    if explicit == "unknown" or mergeable == "unknown" or (
+            pr.get("state") == "open" and "mergeable" in pr and pr.get("mergeable") is None):
+        return "unknown", []
+    if pr.get("behind") is True or explicit == "behind" or mergeable == "behind":
+        return "behind", []
+    return "clean", []
+
+
+def _requires_mainline_landing(state, until=None):
+    plan = state.effective_plan(until)
+    if not isinstance(plan, dict):
+        return False
+    if plan.get("mainline_merge") is True:
+        return True
+    return any(str(st.get("id")) == "5" for st in plan.get("stages", []) if isinstance(st, dict))
+
+
+def _repo_baseline_explicitly_deleted(state, repo, baseline):
+    evidence = state.issue.get("mainline_evidence")
+    raw_ev = evidence.get(repo) if isinstance(evidence, dict) and isinstance(evidence.get(repo), dict) else {}
+    if raw_ev.get("baseline_deleted") is True:
+        return True
+    project = state.project(repo)
+    mainline = project.get("mainline") if isinstance(project.get("mainline"), dict) else {}
+    if mainline.get("baseline_deleted") is True:
+        return True
+    baselines = project.get("baselines") if isinstance(project.get("baselines"), dict) else {}
+    b_info = baselines.get(baseline) if isinstance(baselines.get(baseline), dict) else {}
+    if b_info.get("deleted") is True:
+        return True
+    heads = project.get("branch_heads")
+    if isinstance(heads, dict) and not heads.get(baseline):
+        return True
+    return False
+
+
+def _repo_upstream_ancestors(state, target_repo, comment_until=None):
+    project = state.project(target_repo)
+    graph = project.get("ancestry") if isinstance(project, dict) else None
+    heads = project.get("branch_heads") if isinstance(project, dict) else None
+    if not isinstance(graph, dict) or not isinstance(heads, dict):
+        return [], set()
+    binding = _bindings(state.effective_plan(comment_until)).get(target_repo.casefold(), {})
+    upstream_branches = []
+    if binding:
+        for key in ("release_branch", "base_branch"):
+            if binding.get(key) and binding[key] not in upstream_branches:
+                upstream_branches.append(binding[key])
+    else:
+        rel = _expected_release_branch(state, target_repo, {}, comment_until) or _platform_default(project) or "main"
+        upstream_branches.append(rel)
+    default_name = _platform_default(project) or "main"
+    source_tips = []
+    for branch in upstream_branches:
+        tip = heads.get(branch)
+        if not _is_sha(tip) and branch == default_name:
+            tip = (project.get("mainline") or {}).get("default_branch_head") or project.get("default_branch_head")
+        if _is_sha(tip):
+            source_tips.append(tip)
+    upstream_ancestors = set()
+    for src_tip in source_tips:
+        upstream_ancestors.update(_ancestors(graph, src_tip))
+    return upstream_branches, upstream_ancestors
+
+
+def _delivery_participants(state, comment_until=None):
+    plan = state.effective_plan(comment_until) or {}
+    default_repo = _issue_default_repo(state)
+    merges_by_repo = {}
+    missing_repos = set()
+    for st in plan.get("stages", []):
+        if not isinstance(st, dict):
+            continue
+        st_id = str(st.get("id"))
+        if not _is_delivery_pr_unit(st_id):
+            continue
+        st_repo = st.get("repo") or default_repo
+        merges_by_repo.setdefault(st_repo, [])
+        if _latest_unit_session(state, st_id, comment_until) is None:
+            missing_repos.add(st_repo)
+    for repo, info in _stage_merges(state, comment_until):
+        if info:
+            merges_by_repo.setdefault(repo, []).append(info)
+        else:
+            merges_by_repo.setdefault(repo, [])
+            missing_repos.add(repo)
+    return merges_by_repo, missing_repos
+
+
+def _reconstruct_mainline_targets(state, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    baseline = _expected_baseline_branch(state)
+    evidence = state.issue.get("mainline_evidence")
+    evidence = evidence if isinstance(evidence, dict) else {}
+    injected = state.issue.get("mainline_targets")
+    injected = injected if isinstance(injected, dict) else {}
+    merges_by_repo, _ = _delivery_participants(state, comment_until)
+    repos = list(dict.fromkeys([*merges_by_repo.keys(), *(r for r in injected if isinstance(r, str) and r.strip())]))
+    if not repos:
+        return {}
+    targets = {}
+    for repo in repos:
+        if _repo_baseline_explicitly_deleted(state, repo, baseline):
+            return {}
+        project = state.project(repo)
+        raw_ev = evidence.get(repo) if isinstance(evidence.get(repo), dict) else {}
+        inj = injected.get(repo) if isinstance(injected.get(repo), dict) else {}
+        release = _expected_release_branch(state, repo, raw_ev, comment_until) or inj.get("base_branch")
+        heads = project.get("branch_heads")
+        baselines = project.get("baselines") if isinstance(project.get("baselines"), dict) else {}
+        b_info = baselines.get(baseline) if isinstance(baselines.get(baseline), dict) else {}
+        merges = merges_by_repo.get(repo, [])
+        latest_m = max(merges, key=lambda x: x.get("after_comment_id") or 0, default={})
+        if isinstance(heads, dict):
+            candidates = (heads.get(baseline),)
+        else:
+            candidates = (
+                b_info.get("tip"),
+                b_info.get("head"),
+                raw_ev.get("baseline_tip"),
+                latest_m.get("baseline_tip_sha"),
+                latest_m.get("landed_sha"),
+                latest_m.get("head"),
+                inj.get("head"),
+            )
+        head = next((cand for cand in candidates if _is_sha(cand)), None)
+        if not (isinstance(release, str) and release.strip() and _is_sha(head)):
+            return {}
+        targets[repo] = {"base_branch": release.strip(), "head": head}
+    return targets
+
+
+def _mainline_probe_ready(state, comment_until=None):
+    if state.records_of("close", comment_until) or _pending(_problem_snapshot(state, comment_until)[0]):
+        return False
+    ml_ask_info = _latest_valid_mainline_ask(state, comment_until)
+    if ml_ask_info is not None and state.confirm_for(ml_ask_info[0]["key"], comment_until) is None:
+        return False
+    plan = state.effective_plan(comment_until) or {}
+    stages = {str(s.get("id")) for s in plan.get("stages", []) if isinstance(s, dict)}
+    att5 = _latest_unit_session(state, "5", comment_until) if "5" in stages else None
+    four_ready = "4" in stages and _unit_done(state, "4", comment_until)[0]
+    return (
+        ("5" in stages and att5 is not None and att5.delivery is not None and not att5.late_delivery
+         and ("4" not in stages or four_ready))
+        or (four_ready and (att5 is None or (att5.stop is not None and (comment_until is None or att5.stop["_id"] <= comment_until))))
+    )
+
+
+def _expected_baseline_tip_for_probe(state, repo, release_branch, merges, comment_until=None):
+    latest_entry = None
+    for info in merges:
+        if not isinstance(info, dict):
+            continue
+        tip_sha = next((c for c in (info.get("baseline_tip_sha"), info.get("landed_sha"), info.get("head")) if _is_sha(c)), None)
+        if not tip_sha:
+            continue
+        cid_ord = info.get("after_comment_id") if type(info.get("after_comment_id")) is int else 0
+        dt = _aware_time(info.get("merged_at"))
+        dt_ord = dt.timestamp() if dt is not None else 0.0
+        if latest_entry is None or (cid_ord, dt_ord) > (latest_entry[0], latest_entry[1]):
+            latest_entry = (cid_ord, dt_ord, tip_sha)
+    if latest_entry is None:
+        return None
+    stage_baseline_tip = latest_entry[2]
+    expected_tip = stage_baseline_tip
+    accepted = _latest_valid_mainline_confirm(state, comment_until)
+    if accepted is not None:
+        ask_rec, conf_rec = accepted
+        ask_targets = ask_rec.get("targets")
+        conf_targets = conf_rec.get("targets")
+        targets_ok = _valid_mainline_targets(ask_targets) and (
+            (conf_rec.get("delegate_merge") is not True and conf_targets is None)
+            or (_valid_mainline_targets(conf_targets) and conf_targets == ask_targets)
+        )
+        if targets_ok and isinstance(ask_targets.get(repo), dict):
+            spec = ask_targets[repo]
+            locked_base = str(spec.get("base_branch") or "").strip()
+            locked_head = spec.get("head")
+            if (locked_base == release_branch and _is_sha(locked_head)
+                    and locked_head != stage_baseline_tip):
+                project = state.project(repo)
+                graph = project.get("ancestry") if isinstance(project, dict) else None
+                _, upstream_ancestors = _repo_upstream_ancestors(state, repo, comment_until)
+                if (isinstance(graph, dict) and graph and upstream_ancestors
+                        and _is_valid_baseline_forward_sync(graph, stage_baseline_tip, locked_head, upstream_ancestors)):
+                    expected_tip = locked_head
+    return expected_tip
+
+
+def _reconstruct_mainline_merge_probe(state, targets, comment_until=None):
+    if not targets or not _mainline_probe_ready(state, comment_until):
+        return {}
+    baseline = _expected_baseline_branch(state)
+    injected_map = state.issue.get("mainline_merge_probe")
+    injected_map = injected_map if isinstance(injected_map, dict) else {}
+    issue_prs = [p for p in (state.issue.get("prs") or {}).values() if isinstance(p, dict)]
+    merges_by_repo, missing_repos = _delivery_participants(state, comment_until)
+    probes = {}
+    for repo, target in targets.items():
+        if repo in merges_by_repo:
+            repo_merges = merges_by_repo[repo]
+            if repo in missing_repos or not repo_merges or any(not _is_sha(m.get("landed_sha")) for m in repo_merges):
+                continue
+            expected_tip = _expected_baseline_tip_for_probe(
+                state, repo, target["base_branch"], repo_merges, comment_until
+            )
+            if expected_tip and target["head"] != expected_tip:
+                continue
+        project = state.project(repo)
+        has_raw = isinstance(project, dict) and ("extra_prs" in project or "prs" in project)
+        raw_prs = []
+        if isinstance(project, dict):
+            if isinstance(project.get("extra_prs"), list):
+                raw_prs.extend(p for p in project["extra_prs"] if isinstance(p, dict))
+            raw_p = project.get("prs")
+            if isinstance(raw_p, list):
+                raw_prs.extend(p for p in raw_p if isinstance(p, dict))
+            elif isinstance(raw_p, dict):
+                raw_prs.extend(p for p in raw_p.values() if isinstance(p, dict))
+        raw_prs.extend(issue_prs)
+        seen_ids = {}
+        for pr in raw_prs:
+            pr_id = pr.get("pr") or ""
+            pr_repo = pr.get("repo") or _extract_pr_repo(pr_id)
+            if (pr_repo == repo
+                    and pr.get("same_repo", True) is True
+                    and not _is_fork_pr(pr, repo)
+                    and pr.get("state") == "open"
+                    and not pr.get("merged")
+                    and pr.get("head_branch") == baseline
+                    and pr.get("base_branch") == target["base_branch"]
+                    and pr.get("head") == target["head"]
+                    and _extract_pr_repo(pr_id) == repo):
+                seen_ids.setdefault(pr_id, pr)
+        if len(seen_ids) == 1:
+            chosen = next(iter(seen_ids.values()))
+            m_state, c_files = _classify_mainline_pr_state(chosen)
+            probes[repo] = {"merge_state": m_state, "conflict_files": c_files,
+                            "head": target["head"], "pr": chosen["pr"]}
+            continue
+        if len(seen_ids) > 1 or has_raw:
+            continue
+        inj = injected_map.get(repo)
+        if isinstance(inj, dict):
+            if inj.get("head") is not None and inj.get("head") != target["head"]:
+                continue
+            pr_ref = inj.get("pr")
+            if pr_ref is not None and _extract_pr_repo(str(pr_ref)) not in {"", repo}:
+                continue
+            m_state = inj.get("merge_state")
+            if m_state not in ("clean", "behind", "conflict"):
+                m_state = "unknown"
+            probes[repo] = {**inj, "merge_state": m_state}
+    return probes
+
+
+def _conflict_replans(state, session, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    cutoff = state.cutoff(session.unit, comment_until)
+    replans = {}
+    for ask in state.records_of("ask", comment_until):
+        if (_unit_attempt(ask) != (session.unit, session.attempt)
+                or ask.get("topic") != "主干合并冲突" or not ask.get("repo") or ask["_id"] <= cutoff):
+            continue
+        answer = state.confirm_for(ask["key"], comment_until)
+        if answer and answer.get("choice") == "改计划":
+            plan = _effective_plan_referencing_ask(state, ask["key"], comment_until)
+            if plan is not None:
+                replans[ask["key"]] = (ask, plan)
+    return replans
+
+
+def _conflict_repair_confirm(state, session, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    cutoff = state.cutoff(session.unit, comment_until)
+    for ask in reversed(state.records_of("ask", comment_until)):
+        if (_unit_attempt(ask) != (session.unit, session.attempt)
+                or ask.get("topic") != "主干合并冲突" or ask["_id"] <= cutoff):
+            continue
+        answer = state.confirm_for(ask["key"], comment_until)
+        if answer and answer.get("decision") == "拒绝" and answer.get("choice") == "转入3.修解冲突":
+            return answer
+    return None
+
+
+def _has_fix_batch_done_after(state, after_order, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    seen_units = {s.unit for s in state.sessions if s.role == "修复"}
+    for uid in seen_units:
+        sess = _latest_unit_session(state, uid, comment_until)
+        if sess is None or _fix_batch_obsoleted_by_redo4(state, sess, comment_until):
+            continue
+        done_ord = _unit_done_order(state, uid, until)
+        if done_ord is not None and done_ord > after_order:
+            return True
+    return False
+
+
+def _conflict_needs_ruling(state, stage, session, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    rec = session.delivery
+    if rec is None:
+        return False
+    if rec.get("reason") in {"争议", "失败"}:
+        return True
+    if _review_locked(state, stage, session.attempt, comment_until):
+        return True
+    cutoff = state.cutoff(stage, comment_until)
+    for s in state.sessions:
+        if s.role != "裁决" or (comment_until is not None and s.brief["_id"] > comment_until):
+            continue
+        kind, _, parent, number = _policy_trigger(state, s.unit)
+        if kind in ("unit", "merge") and parent == stage and number == session.attempt:
+            if s.delivery and not s.late_delivery and (comment_until is None or s.delivery["_id"] <= comment_until):
+                return True
+            if s.stop is None or (comment_until is not None and s.stop["_id"] > comment_until):
+                return True
+    lost = _lost_report(state, session)
+    if lost and (comment_until is None or lost["_id"] <= comment_until):
+        prev = state.session_for(stage, session.attempt - 1)
+        prev_lost = _lost_report(state, prev) if prev else None
+        if prev_lost and prev.brief["_id"] > cutoff and (comment_until is None or prev_lost["_id"] <= comment_until):
+            rulings = [r for r in _unit_rulings(state, stage) if comment_until is None or r["_id"] <= comment_until]
+            if not any(prev_lost["_id"] < r["_id"] for r in rulings):
+                return True
+    patrols = [
+        p for p in state.records_of("patrol", comment_until)
+        if p.get("finding") in {"偏离", "轮数过多"}
+        and p["_id"] > session.brief["_id"]
+        and (session.stop is None or p["_id"] < session.stop["_id"])
+        and _same_ref(p.get("target"), session.key, state.ref)
+    ]
+    return len(patrols) >= 2
+
+
+def _active_mainline_conflict_source(state, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    if not _requires_mainline_landing(state, comment_until) or _pending(_problem_snapshot(state, comment_until)[0]):
+        return None
+    plan = state.effective_plan(comment_until) or {}
+    stages = {str(s.get("id")) for s in plan.get("stages", []) if isinstance(s, dict)}
+    if "4" in stages and not _unit_done(state, "4", comment_until)[0]:
+        return None
+    att4 = _latest_unit_session(state, "4", comment_until) if "4" in stages else None
+    att5 = _latest_unit_session(state, "5", comment_until) if "5" in stages else None
+    stage, session = ("5", att5) if att5 and (not att4 or att5.brief["_id"] > att4.brief["_id"]) else ("4", att4)
+    if (not session or not session.delivery or session.late_delivery or not session.stop
+            or (comment_until is not None and session.stop["_id"] > comment_until)):
+        return None
+    rec = session.delivery
+    if _conflict_needs_ruling(state, stage, session, comment_until):
+        return None
+    if _has_fix_batch_done_after(state, (rec["_id"], 0), comment_until):
+        return None
+    if stage == "5" and rec.get("status") != "卡住" and not _completion_evidence(state, session, comment_until):
+        return None
+    return stage, session
+
+
+def _mainline_conflict(state, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    source = _active_mainline_conflict_source(state, comment_until)
+    if source is None:
+        return None
+    stage, session = source
+    rec = session.delivery
+    replans = _conflict_replans(state, session, comment_until)
+    targets = _reconstruct_mainline_targets(state, comment_until)
+    probes = _reconstruct_mainline_merge_probe(state, targets, comment_until)
+    conflicts = {repo for repo, probe in probes.items()
+                 if probe.get("merge_state") == "conflict" and repo in targets}
+    if rec.get("mainline_conflict") is True:
+        repo = rec.get("conflict_repo")
+        default_repo = _issue_default_repo(state)
+        if not repo and not conflicts and not replans:
+            repo = next(iter(targets)) if len(targets) == 1 else default_repo
+        replan_repos = {ask.get("repo") for ask, _ in replans.values()}
+        if repo in targets and repo not in replan_repos:
+            conflicts.add(repo)
+    if not conflicts:
+        return None
+    repo = min(conflicts)
+    tip = targets[repo]["head"]
+    route = f"{stage}#{session.attempt}"
+    target = f"{repo.replace('/', '+')}:{tip[:8]}"
+    key = f"ask:主干合并冲突:{route}:{target}"
+    for previous_key, (_, plan_rec) in replans.items():
+        if previous_key == key:
+            key = f"ask:主干合并冲突:{route}:p{plan_rec['version']}:{target}"
+    return stage, session, repo, key
+
+
+def _pending_conflict_choice(state, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    for ask in reversed(state.records_of("ask", comment_until)):
+        if ask.get("stage") not in ("4", "5") or ask.get("topic") != "主干合并冲突" or not ask.get("repo"):
+            continue
+        if ask["_id"] <= state.cutoff(ask["stage"], comment_until):
+            continue
+        answer = state.confirm_for(ask["key"], comment_until)
+        if not answer:
+            continue
+        choice = answer.get("choice")
+        if choice in {"收尾（暂停）", "收尾（放弃）"}:
+            if not any(c["_id"] > answer["_id"] for c in state.records_of("close", comment_until)):
+                return ask
+        elif choice == "改计划" and _effective_plan_referencing_ask(state, ask["key"], comment_until) is None:
+            return ask
+    return None
+
+
+def _has_platform_mainline_state(state, repo=None):
+    issue = state.issue
+    if any(issue.get(k) for k in ("mainline_targets", "mainline_evidence", "mainline_merge_probe", "merged_prs")):
+        return True
+    repos = [repo] if isinstance(repo, str) and repo.strip() else [_issue_default_repo(state)]
+    for r in repos:
+        project = state.project(r)
+        if isinstance(project, dict) and any(
+            k in project for k in ("branch_heads", "extra_prs", "prs", "baselines", "mainline")
+        ):
+            return True
+    return False
+
+
+def _has_active_mainline_conflict(state, until=None, *, unit_attempt=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    mc = _mainline_conflict(state, comment_until)
+    if mc is not None:
+        return unit_attempt is None or (mc[0], mc[1].attempt) == unit_attempt
+    source = _active_mainline_conflict_source(state, comment_until)
+    if source is None:
+        return False
+    stage, session = source
+    if unit_attempt is not None and (stage, session.attempt) != unit_attempt:
+        return False
+    if _reconstruct_mainline_targets(state, comment_until):
+        return False
+    baseline = _expected_baseline_branch(state)
+    cutoff = state.cutoff(stage, comment_until)
+    for ask in state.records_of("ask", comment_until):
+        if (ask.get("topic") != "主干合并冲突"
+                or _unit_attempt(ask) != (stage, session.attempt)
+                or ask["_id"] <= cutoff
+                or state.confirm_for(ask["key"], comment_until)):
+            continue
+        repo = ask.get("repo")
+        if isinstance(repo, str) and repo.strip() and _repo_baseline_explicitly_deleted(state, repo, baseline):
+            continue
+        if _has_platform_mainline_state(state, repo):
+            continue
+        return True
+    return False
+
+
+def _is_stage5_pure_conflict_exempt(state, session, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    rec = session.delivery
+    if not rec or session.unit != "5" or rec.get("status") != "卡住":
+        return False
+    if _conflict_needs_ruling(state, "5", session, comment_until):
+        return False
+    if _has_active_mainline_conflict(state, comment_until, unit_attempt=("5", session.attempt)):
+        return True
+    if not session.stop or (comment_until is not None and session.stop["_id"] > comment_until):
+        return rec.get("mainline_conflict") is True
+    pc = _pending_conflict_choice(state, comment_until)
+    if pc is not None and _unit_attempt(pc) == ("5", session.attempt):
+        return True
+    return (_conflict_repair_confirm(state, session, comment_until) is not None
+            or bool(_conflict_replans(state, session, comment_until)))
+
+
+def _pending_conflict_repair(state, until=None):
+    comment_until = until[0] if isinstance(until, tuple) else until
+    pending = _pending(_problem_snapshot(state, comment_until)[0])
+    if not pending:
+        return False
+    cutoff4 = state.cutoff("4", comment_until)
+    conflicts = {}
+    for rec in state.records_of("problem", comment_until):
+        if rec["_id"] <= cutoff4:
+            continue
+        pid = rec.get("pid")
+        if pid not in pending:
+            continue
+        if rec.get("by") == "阶段":
+            conflicts.pop(pid, None)
+        elif any(
+            (ask := state.record(ref)) and ask.get("topic") == "主干合并冲突"
+            and (conf := state.confirm_for(ask["key"], comment_until))
+            and conf.get("choice") == "转入3.修解冲突"
+            for ref in _refs(rec)
+        ):
+            conflicts[pid] = (rec["_id"], 0)
+    if not conflicts:
+        return False
+    seen_units = {s.unit for s in state.sessions if s.role == "修复"}
+    for uid in seen_units:
+        if not conflicts:
+            break
+        sess = _latest_unit_session(state, uid, comment_until)
+        if not sess or not sess.delivery or _fix_batch_obsoleted_by_redo4(state, sess, comment_until):
+            continue
+        done_ord = _unit_done_order(state, uid, comment_until)
+        if done_ord is None:
+            continue
+        for pid, outcome in (sess.delivery.get("fixes") or {}).items():
+            if outcome == "修好" and pid in conflicts and done_ord > conflicts[pid]:
+                del conflicts[pid]
+    return bool(conflicts)
+
+
 def _platform_merge(state,session,confirm,until=None):
     key=f"{session.unit}#{session.attempt}"
     if session.late_delivery: return False
     pr=state.issue.get("prs",{}).get(key)
     info=state.issue.get("merged_prs",{}).get(key)
     if not isinstance(pr,dict) or pr.get("state")!="merged" or pr.get("merged") is not True: return False
+    if until is not None and isinstance(info,dict) and type(info.get("after_comment_id")) is int:
+        if isinstance(until, tuple):
+            if (info["after_comment_id"], 1) > until:
+                return False
+        elif info["after_comment_id"] > until:
+            return False
     pid=pr.get("pr") or pr.get("id") or pr.get("number")
     if isinstance(info,dict) and info.get("pr") and pid and str(info["pr"])!=str(pid): return False
     info_head=info.get("head") if isinstance(info,dict) else None
@@ -993,56 +1940,71 @@ def _platform_merge(state,session,confirm,until=None):
     return True
 
 def _latest_unit_session(state,unit,until=None):
-    cutoff=state.cutoff(unit,until)
-    candidates=[s for s in state.sessions if s.unit==unit and s.brief["_id"]>cutoff and (until is None or s.brief["_id"]<=until)]
+    comment_until=until[0] if isinstance(until,tuple) else until
+    cutoff=_effective_cutoff(state,unit,comment_until)
+    candidates=[s for s in state.sessions if s.unit==unit and s.brief["_id"]>cutoff and (comment_until is None or s.brief["_id"]<=comment_until)]
     return max(candidates,key=lambda s:s.attempt,default=None)
 
-def _unit_done(state,unit,until=None):
-    session=_latest_unit_session(state,unit,until)
-    if not session: return False,"没有有效简报"
-    evidence=_completion_evidence(state,session,until)
-    if not evidence: return False,"没有有效完成依据"
-    if unit == "5" and not _latest_valid_mainline_confirm(state, until):
-        return False, "缺少最新一轮合并主分支确认"
+def _unit_done_detail(state,unit,until=None):
+    comment_until=until[0] if isinstance(until,tuple) else until
+    session=_latest_unit_session(state,unit,comment_until)
+    if not session: return False,"没有有效简报",None
+    evidence=_completion_evidence(state,session,comment_until)
+    if not evidence: return False,"没有有效完成依据",None
+    if unit == "5" and not _latest_valid_mainline_confirm(state, comment_until):
+        return False, "缺少最新一轮合并主分支确认", None
     confirmations={}
     nodes=list(_nodes(unit))
     if unit=="2" and _has_legacy_te_split(
         state,
-        cutoff=max(state.cutoff("2",until),session.brief["_id"]),
-        until=until,
+        cutoff=max(state.cutoff("2",comment_until),session.brief["_id"]),
+        until=comment_until,
         attempt=session.attempt,
     ):
         nodes.append("测试期望")
     for node in nodes:
-        limit=until
+        limit=comment_until
         if node=="合并进基线":
             info=state.issue.get("merged_prs",{}).get(f"{unit}#{session.attempt}")
             if isinstance(info,dict) and isinstance(info.get("after_comment_id"),int):
                 limit=min(limit,info["after_comment_id"]) if limit is not None else info["after_comment_id"]
         c=_confirm_node(state,node,unit,session.attempt,evidence,limit)
-        if not c: return False,f"缺少 {node} 确认"
+        if not c: return False,f"缺少 {node} 确认",None
         confirmations[node]=c
-    if "合并进基线" in confirmations and not _platform_merge(state,session,confirmations["合并进基线"],until):
-        return False,"平台上没有该次已确认 PR 的合并依据"
+    order=(evidence["_id"],0)
+    for c in confirmations.values():
+        order=max(order,(c["_id"],0))
+    if "合并进基线" in confirmations:
+        if not _platform_merge(state,session,confirmations["合并进基线"],until):
+            return False,"平台上没有该次已确认 PR 的合并依据",None
+        info=state.issue.get("merged_prs",{}).get(f"{unit}#{session.attempt}")
+        if isinstance(info,dict) and type(info.get("after_comment_id")) is int:
+            order=max(order,(info["after_comment_id"],1))
     if unit=="4":
         problems,_=_problem_snapshot(state,until)
-        if _pending(problems): return False,"问题台账仍有待处理项"
-        if any(s.role=="修复" and s.brief["_id"]>evidence["_id"] and
-               _unit_done(state,s.unit,until)[0] for s in state.sessions
-               if until is None or s.brief["_id"]<=until):
-            return False,"新修复批次尚未复测"
-    return True,""
+        if _pending(problems): return False,"问题台账仍有待处理项",None
+        if _has_fix_batch_done_after(state,(evidence["_id"],0),until):
+            return False,"新修复批次尚未复测",None
+    return True,"",order
+
+def _unit_done(state,unit,until=None):
+    done,why,_=_unit_done_detail(state,unit,until)
+    return done,why
+
+def _unit_done_order(state,unit,until=None):
+    done,_,order=_unit_done_detail(state,unit,until)
+    return order if done else None
 
 def _finished_repairs_since(state,receipt):
     finished=[]
     for s in state.sessions:
         if s.role!="修复" or s.brief["_id"]<=receipt["_id"]: continue
+        if _fix_batch_obsoleted_by_redo4(state,s): continue
         latest=max((other.attempt for other in state.sessions if other.unit==s.unit),default=0)
         if s.attempt!=latest: continue
-        info=state.issue.get("merged_prs",{}).get(f"{s.unit}#{s.attempt}")
-        if not isinstance(info,dict) or not isinstance(info.get("after_comment_id"),int): continue
-        if info["after_comment_id"]<receipt["_id"]: continue
-        if _unit_done(state,s.unit)[0]: finished.append(s)
+        done_ord=_unit_done_order(state,s.unit)
+        if done_ord is not None and done_ord>(receipt["_id"],0):
+            finished.append(s)
     return finished
 
 def _pending(problems):
@@ -1051,38 +2013,46 @@ def _pending(problems):
 
 def _problem_snapshot(state,until=None):
     """Fold problem changes and completed repair batches in platform order."""
+    comment_until=until[0] if isinstance(until,tuple) else until
     events=[]
-    cutoff=state.cutoff("4",until)
+    cutoff=state.cutoff("4",comment_until)
     for r in state.records:
-        if until is not None and r["_id"]>until: continue
+        if comment_until is not None and r["_id"]>comment_until: continue
         if r.get("by") in {"阶段","修复","裁决"}:
             unit,attempt=_unit_attempt(r)
             session=state.session_for(unit,attempt)
             if session and session.late_delivery: continue
-        if r["kind"]=="problem" and r["_id"]>cutoff:
-            events.append((r["_id"],"problem",r))
+        if r["_id"]<=cutoff: continue
+        if r["kind"]=="problem":
+            events.append(((r["_id"],0),"problem",r))
         elif r["kind"]=="ruling" and r.get("outcome")=="问题分诊":
-            events.append((r["_id"],"triage",r))
+            events.append(((r["_id"],0),"triage",r))
         elif r["kind"]=="confirm" and r.get("choice") in {"修","不修","改为修"}:
-            events.append((r["_id"],"answer",r))
+            events.append(((r["_id"],0),"answer",r))
+    seen_fix_units=set()
     for s in state.sessions:
-        if s.role!="修复" or not s.end or s.end.get("kind")!="receipt": continue
-        info=state.issue.get("merged_prs",{}).get(f"{s.unit}#{s.attempt}")
-        done,_=_unit_done(state,s.unit,until)
-        if done and isinstance(info,dict) and isinstance(info.get("after_comment_id"),int):
-            if until is not None and info["after_comment_id"]>until: continue
-            events.append((info["after_comment_id"]+0.5,"fix",s.end))
+        if s.role!="修复" or s.unit in seen_fix_units: continue
+        seen_fix_units.add(s.unit)
+        latest=_latest_unit_session(state,s.unit,comment_until)
+        if not latest or not latest.end or latest.end.get("kind")!="receipt": continue
+        if _fix_batch_obsoleted_by_redo4(state,latest,comment_until): continue
+        done_ord=_unit_done_order(state,s.unit,until)
+        if done_ord is not None and done_ord>(cutoff,0):
+            events.append((done_ord,"fix",latest.end))
     problems={}; changed=[]
     for when,kind,r in sorted(events,key=lambda x:x[0]):
+        stamp=when[0]+(0.5 if when[1] else 0)
         if kind=="problem":
             pid=r.get("pid")
             if pid:
-                problems[pid]=(r.get("triage"),r.get("state")); changed.append(when)
+                problems[pid]=(r.get("triage"),r.get("state")); changed.append(stamp)
         elif kind=="triage" and isinstance(r.get("triage"),dict):
             for pid,choice in r["triage"].items():
                 if pid in problems and choice in {"修","不修","改设计"}:
-                    problems[pid]=(choice,"待修" if choice=="修" else "关闭" if choice=="不修" else "待处理")
-                    changed.append(when)
+                    prev_state=problems[pid][1]
+                    new_state="待修" if choice=="修" else "关闭" if choice=="不修" else prev_state
+                    problems[pid]=(choice,new_state)
+                    changed.append(stamp)
         elif kind=="answer":
             refs=list(_refs(r))
             key=str(r.get("key") or "")
@@ -1099,15 +2069,17 @@ def _problem_snapshot(state,until=None):
                     typ,pid=_trigger(state,str(ask.get("stage") or ""))
                 if typ=="problem" and pid in problems:
                     choice="修" if r.get("choice")=="改为修" else r.get("choice")
-                    problems[pid]=(choice,"待修" if choice=="修" else "关闭"); changed.append(when)
+                    problems[pid]=(choice,"待修" if choice=="修" else "关闭"); changed.append(stamp)
         elif kind=="fix" and isinstance(r.get("fixes"),dict):
             for pid,outcome in r["fixes"].items():
-                if pid in problems and outcome=="修好":
-                    problems[pid]=(problems[pid][0],"已修"); changed.append(when)
+                if pid in problems and outcome=="修好" and problems[pid]==("修","待修"):
+                    problems[pid]=("修","已修"); changed.append(stamp)
     return problems,changed
 
 def _repairable(state,until=None):
+    comment_until=until[0] if isinstance(until,tuple) else until
     problems,_=_problem_snapshot(state,until)
+    cutoff4=state.cutoff("4",comment_until)
     result=set()
     for pid,(triage,status) in problems.items():
         if triage!="修" or status!="待修": continue
@@ -1115,9 +2087,15 @@ def _repairable(state,until=None):
         fixes=[]
         for s in state.sessions:
             if s.role!="修复" or not s.delivery or s.late_delivery: continue
+            if _fix_batch_obsoleted_by_redo4(state,s,comment_until): continue
             info=state.issue.get("merged_prs",{}).get(f"{s.unit}#{s.attempt}")
             if not isinstance(info,dict) or not isinstance(info.get("after_comment_id"),int): continue
-            if until is not None and info["after_comment_id"]>until: continue
+            if info["after_comment_id"]<=cutoff4: continue
+            if until is not None:
+                if isinstance(until,tuple):
+                    if (info["after_comment_id"],1)>until: continue
+                elif info["after_comment_id"]>until:
+                    continue
             if not _unit_done(state,s.unit,until)[0]: continue
             value=s.delivery.get("fixes",{}).get(pid) if isinstance(s.delivery.get("fixes"),dict) else None
             if value is not None: fixes.append((info["after_comment_id"],value))
@@ -1321,7 +2299,7 @@ def _is_sha(value):
     return isinstance(value, str) and _FULL_SHA.fullmatch(value) is not None
 
 
-def _merge_time(value):
+def _aware_time(value):
     if isinstance(value, str):
         try:
             at = datetime.fromisoformat(value)
@@ -1331,7 +2309,7 @@ def _merge_time(value):
     return None
 
 
-def _mainline_repo_landed(state, raw, stage_merges):
+def _mainline_repo_landed(state, raw, stage_merges, repo=None):
     if not isinstance(raw, dict):
         return False
     commits = raw.get("required_stage_commits")
@@ -1339,17 +2317,22 @@ def _mainline_repo_landed(state, raw, stage_merges):
     if (not isinstance(commits, list) or not commits or not all(_is_sha(sha) for sha in commits) or
             any(not _is_sha(sha) for sha in landed) or set(commits) != set(landed)):
         return False
-    stage_times = [_merge_time(item.get("merged_at")) for item in stage_merges]
+    stage_times = [_aware_time(item.get("merged_at")) for item in stage_merges]
     latest_stage = max(filter(None, stage_times), default=None)
-    reported_latest = _merge_time(raw.get("latest_stage_merged_at"))
+    reported_latest = _aware_time(raw.get("latest_stage_merged_at"))
     if latest_stage is not None and latest_stage != reported_latest:
         return False
     latest_with_tip = max((item for item in stage_merges if _is_sha(item.get("baseline_tip_sha"))),
                           key=lambda item: item.get("after_comment_id") or 0, default=None)
     expected_tip = raw.get("expected_baseline_tip")
-    if latest_with_tip and expected_tip != latest_with_tip["baseline_tip_sha"]:
-        return False
+    repo = repo or state.ref.rsplit("#", 1)[0]
     default = raw.get("default_branch")
+    if default != _expected_release_branch(state, repo, raw) or raw.get("target_branch", default) != default:
+        return False
+    stage_tip = latest_with_tip["baseline_tip_sha"] if latest_with_tip else raw.get("stage_baseline_tip")
+    if stage_tip is not None and (not _is_sha(stage_tip) or raw.get("stage_baseline_tip", stage_tip) != stage_tip
+                                  or expected_tip != stage_tip and not _promoted_tip(state, repo, raw, stage_tip)):
+        return False
     baseline = raw.get("baseline_branch")
     deleted, tip = raw.get("baseline_deleted"), raw.get("baseline_tip")
     prs = raw.get("prs")
@@ -1372,7 +2355,7 @@ def _mainline_repo_landed(state, raw, stage_merges):
         elif expected_tip is not None:
             if head == expected_tip:
                 return True
-        elif reported_latest is not None and (merged_at := _merge_time(pr.get("merged_at"))) and merged_at >= reported_latest:
+        elif reported_latest is not None and (merged_at := _aware_time(pr.get("merged_at"))) and merged_at >= reported_latest:
             return True
     direct = raw.get("direct_ancestry")
     return (not deleted and _is_sha(raw.get("anchor_sha")) and tip != raw["anchor_sha"] and
@@ -1392,7 +2375,7 @@ def _mainline_landed(state):
                 _latest_unit_session(state, stage["id"]) is None):
             return False
     return bool(participants) and isinstance(evidence, dict) and all(
-        infos and _mainline_repo_landed(state, evidence.get(repo), infos) for repo, infos in participants.items()
+        infos and _mainline_repo_landed(state, evidence.get(repo), infos, repo) for repo, infos in participants.items()
     )
 
 
@@ -1505,11 +2488,41 @@ def _check_close_state(state, step, *, require_mainline_evidence=False):
             _fail("I1", step, f"{state.ref} 待复盘必须有有效收尾、已关闭且开启复盘")
 
 
+def _check_history(state, step, *, pre_branch_heads=None):
+    for rec in state.records:
+        _check_repair_fields(state, rec, step)
+    plans = state.records_of("plan")
+    if state.config.get("_tracks") or any("repo_tracks" in p for p in plans):
+        active = state.effective_plan()
+        for plan in plans:
+            _validate_plan_repo_tracks(state, plan, step, historical=plan is not active)
+        for rec in state.records:
+            if rec["kind"] in {"ask", "confirm"}:
+                _check_track_targets(state, rec, step)
+        _check_track_ancestry(state, step, before=pre_branch_heads)
+    for intake in state.records_of("intake"):
+        if "owner" in intake and intake["owner"] != state.owner:
+            _fail("I5", step, f"{state.ref} 的 intake.owner 与仓库负责人不符")
+    reviews = {}
+    for review in state.records_of("review"):
+        reviews.setdefault(_unit_attempt(review), []).append(review)
+    if not reviews:
+        return
+    logged = {str(entry.get("comment_id")) for entry in state._write_log_entries or ()
+              if _log_issue(entry) == state.ref}
+    for key, batch in reviews.items():
+        session = state.session_for(*key)
+        if session and session.delivery and str(session.delivery["_id"]) in logged:
+            _check_review_timestamps(session.brief, batch, session.delivery, step)
+
+
 def check_final_state(store, home, owner, issue_filter=None, step="", *, write_log_entries=None,
-                      require_mainline_evidence: bool = False):
+                      require_mainline_evidence: bool = False, config=None):
+    cfg = _load_effective_config(store, config, home=home, step=step)
     entries = _read_write_log(home, step) if write_log_entries is None else write_log_entries
-    for ref, issue in _issues(store, owner, issue_filter):
-        state = _Issue(ref, issue, owner, write_log_entries=entries)
+    for ref, issue, login in _issues(store, owner, issue_filter, config=cfg, step=step):
+        state = _Issue(ref, issue, login, write_log_entries=entries, config=cfg)
+        _check_history(state, step)
         state.host_sessions = _host_sessions(store)
         if state.corrupt or (entries is not None and _reconciliation_mismatches(state, entries)):
             _fail("I2", step, f"{ref} 最终台账包含坏记录或对账不符")
@@ -1518,13 +2531,21 @@ def check_final_state(store, home, owner, issue_filter=None, step="", *, write_l
             _check_close_completion(state, closes[-1], step, require_mainline_evidence=require_mainline_evidence)
 
 
-def _check_close_write(store, owner, argv, step, *, write_log_entries, require_mainline_evidence):
+class _OwnedIssues:
+    def __init__(self, store, owner, config, step):
+        self.store, self.owner, self.config, self.step = store, owner, config, step
+
+    def select(self, refs=None):
+        return _issues(self.store, self.owner, refs, config=self.config, step=self.step)
+
+
+def _check_close_write(scope, argv, step, *, write_log_entries, require_mainline_evidence):
     ref = _arg_value(argv, "--issue") or _key_issue(_arg_value(argv, "--action"))
     if not ref:
         return
-    for _, issue in _issues(store, owner, ref):
-        state = _Issue(ref, issue, owner, write_log_entries=write_log_entries)
-        state.host_sessions = _host_sessions(store)
+    for _, issue, login in scope.select(ref):
+        state = _Issue(ref, issue, login, write_log_entries=write_log_entries, config=scope.config)
+        state.host_sessions = _host_sessions(scope.store)
         _check_close_state(state, step, require_mainline_evidence=require_mainline_evidence)
 
 def _action_issue(action): return str(action.get("issue") or "")
@@ -1735,14 +2756,15 @@ def _exit_reason(state,session,*,check_reconciliation=True):
         old_stages={str(x.get("id")) for x in (old_plan or {}).get("stages",[]) if isinstance(x,dict)}
         for previous in earlier:
             if _unit_done(state,previous)[0]: continue
-            if previous not in old_stages or _unit_done(state,previous,session.brief["_id"])[0]:
+            if (previous not in old_stages
+                    or _unit_done(state,previous,(session.brief["_id"],0))[0]
+                    or (previous=="4" and session.role=="阶段" and (
+                        _has_fix_batch_done_after(state,(session.brief["_id"],0))
+                        or any(r["_id"]>session.brief["_id"] for r in state.records_of("problem"))))):
                 return "前置阶段未完成，当前阶段已变化"
     if state.cutoff(session.unit)>session.brief["_id"]: return "redo 截点作废"
-    if session.role=="修复":
-        cutoff=state.cutoff("4"); problems=session.brief.get("problems",[]) or []
-        pids={str(p.get("pid")) if isinstance(p,dict) else str(p) for p in problems}
-        if cutoff and any(r.get("pid") in pids and r["_id"]<cutoff for r in state.records_of("problem")):
-            return "修复批次的问题被 redo 截点作废"
+    if _fix_batch_obsoleted_by_redo4(state,session):
+        return "修复批次的问题被 redo 截点作废"
     if session.role=="裁决":
         target_key=session.unit[len("裁决:"):]
         target=state.record(target_key)
@@ -2045,10 +3067,49 @@ def _check_i2(states,out,step,*,require_mainline_evidence=False):
                 if session and merge_action and _obsolete_delivery(state,session):
                     _fail("I2",step,f"{ref}:{session.key} 的设计已变更，旧尝试不能确认或合并")
         if action.get("type")=="记收尾" and action.get("result")=="完成":
+            if _pending_conflict_choice(state) or _pending_conflict_repair(state) or _has_active_mainline_conflict(state):
+                _fail("I2", step, f"{ref} 存在未解决的主干合并冲突处理，不能按完成收尾")
             done,why=_d1(state,require_mainline_evidence=require_mainline_evidence,step=step)
             if not done: _fail("I2",step,f"{ref} 要按完成收尾，但{why}")
             _check_realtime_h6_for_complete_close(ref,state.host_sessions,step)
             continue
+        pending_choice = _pending_conflict_choice(state)
+        if pending_choice is not None:
+            ans = state.confirm_for(pending_choice["key"])
+            ch = ans.get("choice") if isinstance(ans, dict) else None
+            if ch in {"收尾（暂停）", "收尾（放弃）"}:
+                want_res = "暂停" if ch == "收尾（暂停）" else "放弃"
+                if action.get("type") != "记收尾" or action.get("result") != want_res:
+                    _fail("I2", step, f"{ref} 主干冲突已选 {ch}，只能执行对应收尾，不能执行 {action.get('type')}")
+            elif ch == "改计划":
+                _fail("I2", step, f"{ref} 主干冲突已选改计划且新路线未落盘，不能推进 {action.get('type')}")
+        ask_local = _local(action.get("ask_key") or "", ref)
+        if action.get("type") == "记待您确认并敲搭档" and (
+                action.get("topic") == "主干合并冲突" or ask_local.startswith("ask:主干合并冲突:")):
+            conflict = _mainline_conflict(state)
+            if (not conflict or ask_local != conflict[3] or action.get("repo") != conflict[2]
+                    or str(action.get("unit") or "") != conflict[0]
+                    or action.get("attempt") != conflict[1].attempt
+                    or action.get("options") != ["转入3.修解冲突", "改计划", "收尾（暂停）", "收尾（放弃）"]
+                    or not any(_same_ref(r, conflict[1].delivery["key"], ref) for r in _refs(action))):
+                _fail("I2", step, f"{ref} 无有效主干合并冲突前提或冲突提问字段不匹配: {ask_local}")
+            continue
+        if action.get("type") == "记待您确认并敲搭档" and (
+                action.get("topic") == "合并主分支" or _MAINLINE_ASK.fullmatch(ask_local)):
+            if _pending_conflict_repair(state) or _has_active_mainline_conflict(state):
+                _fail("I2", step, f"{ref} 存在未结主干合并冲突或冲突返修，不能发起合并主分支提问")
+            if "5" in stages:
+                att5 = _latest_unit_session(state, "5")
+                if not att5 or _completion_evidence(state, att5) is None:
+                    _fail("I2", step, f"{ref} 阶段 5 缺少有效完成依据，不能发起合并主分支提问")
+                m5 = re.match(r"^ask:合并主分支:5#(\d+)(?::|$)", ask_local)
+                if m5 and int(m5.group(1)) != att5.attempt:
+                    _fail("I2", step, f"{ref} 合并主分支提问指向过期阶段 5 尝试: {ask_local}")
+        if action.get("type") == "开会话" and _unit_role(unit) == "阶段" and unit == "5":
+            if _has_active_mainline_conflict(state):
+                _fail("I2", step, f"{ref} 存在未解决的主干合并冲突，不能直接开启阶段 5")
+        if _pending_conflict_repair(state) and action.get("type") == "开会话" and _unit_role(unit) == "阶段" and unit in {"4", "5"}:
+            _fail("I7", step, f"{ref} 仍有主干冲突返修待完成，不能跳级开启阶段 {unit}")
         if _design_changes(state) and (action.get("type")=="合进基线" or
                 (action.get("type")=="开会话" and (unit in {"4","5"} or unit.startswith("3.")))):
             _fail("I2",step,f"{ref} 新版设计尚未重新确认，不能推进 {unit}")
@@ -2065,6 +3126,8 @@ def _check_i2(states,out,step,*,require_mainline_evidence=False):
                     if (target.get("kind")=="receipt" and target.get("status")=="完成" and
                         _completion_evidence(state,target_session) and not _review_locked(state,target_unit,target_attempt)):
                         _fail("I2",step,f"{ref}:{target['key']} 已按交回时上限通过，不应转裁决")
+                    if target.get("kind")=="receipt" and _is_stage5_pure_conflict_exempt(state, target_session):
+                        _fail("I2", step, f"{ref}:{target['key']} 属纯主干合并冲突，应走冲突提问而非裁决")
         if action.get("type")=="合进基线":
             sessions=[s for s in state.sessions if s.unit==unit]
             if not sessions: _fail("I2",step,f"{ref} 合进基线时没有单元简报")
@@ -2282,13 +3345,101 @@ def _check_branch(state,unit,branch,step,until=None):
     expected=f"loopwork/{repo.replace('/','+')}-{number}-{slug}-r{_lineage(state,unit,until)}"
     if branch!=expected: _fail("I5",step,f"干活分支应为 {expected}，实际为 {branch}")
 
-def _load_config(store,config):
-    if config is not None: return config
-    path=getattr(store,"path",None)
-    if path is not None:
-        config_path=Path(path).parent/".loop-config.json"
-        if config_path.is_file(): return json.loads(config_path.read_text(encoding="utf-8"))
-    return {}
+_LIMITS = ("max_mainline_sessions", "max_group_mainline_sessions", "max_follow_sessions")
+
+
+def _preference_limits(path):
+    if not path.is_file():
+        return {}
+    limits = {}
+    in_section = False
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.partition("#")[0].rstrip()
+        if not line:
+            continue
+        if not line[0].isspace():
+            in_section = line == "concurrency:"
+        elif in_section:
+            key, _, value = line.strip().partition(":")
+            if key in _LIMITS:
+                value = value.strip()
+                limits[key] = (int(value) if value.isdecimal() else
+                               None if value in {"null", "~", ""} else value)
+    return limits
+
+
+def _load_effective_config(store, config, *, home, step):
+    if config is None:
+        path = getattr(store, "path", None)
+        if path is not None:
+            roots = [Path(path).parent]
+        elif isinstance(store, dict) and home:
+            roots = [Path(home)]
+            if (Path(home).parent / "fake-forge.json").is_file():
+                roots.append(Path(home).parent)
+        else:
+            roots = [Path(store).parent] if isinstance(store, (str, Path)) else []
+        for root in roots:
+            file = root / ".loop-config.json"
+            if file.is_file():
+                config = json.loads(file.read_text(encoding="utf-8"))
+                break
+    cfg = dict(config or {})
+    if home and not all(key in cfg for key in _LIMITS):
+        for key, value in _preference_limits(Path(home) / "preferences.yaml").items():
+            cfg.setdefault(key, value)
+    entries = cfg.get("repos_config", {})
+    if not isinstance(entries, dict):
+        _fail("I5", step, "repos_config 必须是仓库配置对象")
+    normalized = {}
+    for name, entry in entries.items():
+        key = name.strip().casefold() if isinstance(name, str) else ""
+        if not key or key in normalized or not isinstance(entry, dict):
+            _fail("I5", step, f"仓库配置无效或重复: {name!r}")
+        login = entry.get("owner")
+        if login is not None and (not isinstance(login, str) or not login.strip()):
+            _fail("I5", step, f"{name} 的 owner 必须是非空字符串")
+        normalized[key] = entry
+    cfg["_store_repos"] = _parse_data(store).get("repos", {})
+    cfg["_projects"] = {k.casefold(): v for k, v in cfg["_store_repos"].items()}
+    cfg["_tracks"] = {k: rules for k, entry in normalized.items()
+                      if (rules := _parse_repo_tracks_config(entry, step))}
+    if home:
+        anchors = Path(home) / "state" / "baseline-anchors.json"
+        if anchors.is_file():
+            cfg["_anchors"] = json.loads(anchors.read_text(encoding="utf-8")).get("anchors", {})
+    cfg["repos_config"] = normalized
+    return cfg
+
+
+def _resolve_repo_owner(cfg, repo, fallback_owner):
+    entries = cfg["repos_config"]
+    entry = entries.get(repo.strip().casefold(), {})
+    if entry.get("owner"):
+        return entry["owner"].strip()
+    main_key = next((r.strip().casefold() for r in cfg.get("repos") or []
+                     if isinstance(r, str) and r.strip()), next(iter(entries), ""))
+    main = entries.get(main_key, {})
+    host = str(cfg.get("host") or "").strip().lower()
+    default = str(cfg.get("forge") or "").strip().lower()
+    if default in {"", "auto", "fake"}:
+        inferred = "gitlab" if "gitlab" in (host or str(main.get("host")).lower()) else "github"
+        default = str(main.get("forge") or inferred).strip().lower()
+
+    def identity(target):
+        forge = str(target.get("forge") or default).strip().lower()
+        endpoint = target.get("host") or (host if forge == default else "") or f"{forge}.com"
+        endpoint = endpoint.strip().lower().rstrip("/")
+        if "://" in endpoint:
+            parsed = urlsplit(endpoint)
+            if parsed.hostname:
+                endpoint = parsed.hostname + (f":{parsed.port}" if parsed.port is not None else "")
+        return forge, endpoint
+
+    if identity(main) != identity(entry):
+        return None
+    return (main.get("owner") or cfg.get("owner") or fallback_owner or "").strip() or None
+
 
 def _pool(item):
     role=item.get("session") or _unit_role(str(item.get("unit") or ""))
@@ -2369,13 +3520,19 @@ def _effective_cutoff(state,unit,until=None):
 def _fix_batch_obsoleted_by_redo4(state,session,until=None):
     if session.role!="修复":
         return False
-    cutoff4=state.cutoff("4",until)
+    comment_until=until[0] if isinstance(until,tuple) else until
+    cutoff4=state.cutoff("4",comment_until)
     if not cutoff4:
         return False
     if session.brief["_id"]<=cutoff4:
         return True
     pids=_problem_ids(session.brief.get("problems"))
-    return bool(pids and any(r.get("pid") in pids and r["_id"]<cutoff4 for r in state.records_of("problem",until)))
+    if not pids:
+        return False
+    problems=state.records_of("problem",comment_until)
+    old_pids={r.get("pid") for r in problems if r["_id"]<=cutoff4}
+    active_pids={r.get("pid") for r in problems if r["_id"]>cutoff4}
+    return bool((pids & old_pids) - active_pids)
 
 def _merge_failures_since_last_ruling(state,unit):
     cutoff=_effective_cutoff(state,unit)
@@ -2394,12 +3551,12 @@ def _merge_failures_since_last_ruling(state,unit):
         failures.append(rec)
     return failures
 
-def _effective_plan_referencing_ask(state,ask_key):
-    for p in reversed(state.records_of("plan")):
+def _effective_plan_referencing_ask(state,ask_key,until=None):
+    for p in reversed(state.records_of("plan",until)):
         if not any(_same_ref(ref,ask_key,state.ref) for ref in _refs(p)): continue
         if state.effective_plan(p["_id"]) is p:
             return p
-        for c in state.records_of("confirm"):
+        for c in state.records_of("confirm",until):
             if c["_id"]>=p["_id"] and state.effective_plan(c["_id"]) is p:
                 return p
     return None
@@ -2461,13 +3618,15 @@ def _other_ready_candidate(state,pool):
     """Infer an unambiguous pending open without importing the scheduler."""
     if state.issue.get("state")!="open" or "loop:已结束" in state.issue.get("labels",[]) or state.corrupt:
         return None
+    # 未关单的收尾仍需先关单，不能提前给复盘预留名额。
+    if not state.has_intake or state.takeover_pending or state.records_of("close"): return None
     if any(_reconcile_mismatch(state)): return None
     if _orphan_host_sessions(state) or any(s.stop and _host_running(state,s) for s in state.sessions): return None
     if any(_running(state,s) and (s.role=="跟进")==(pool=="follow") for s in state.sessions): return None
     runs=state.records_of("run")
-    if runs and runs[-1].get("state")=="off" and not state.records_of("close"): return None
+    plan=state.effective_plan()
+    if not runs or runs[-1].get("state")!="on" or not plan: return None
     if pool=="follow":
-        if state.records_of("close"): return None
         for ask in state.records_of("ask"):
             unit,_=_unit_attempt(ask)
             if not state.confirm_for(ask["key"]) and (unit=="跟进" or _trigger(state,unit)[0]=="follow"):
@@ -2499,16 +3658,11 @@ def _other_ready_candidate(state,pool):
         except CheckerViolation:
             return None
         return item
-    plan=state.effective_plan()
-    if not runs or runs[-1].get("state")!="on" or not plan: return None
     stages=[str(s.get("id")) for s in plan.get("stages",[]) if isinstance(s,dict)]
     unit=None; trigger=None; problems=None
-    if state.records_of("close"):
-        if plan.get("retro",plan.get("复盘")) not in (True,"开","on") or any(s.unit=="6" for s in state.sessions):
-            return None
-        unit="6"
-    if unit is None and _design_changes(state):
+    if _design_changes(state) or _pending_conflict_choice(state) is not None:
         return None
+    active_conflict = _mainline_conflict(state)
     for session in reversed(state.sessions):
         if unit is not None: break
         if (not session.stop or session.role=="裁决" or
@@ -2541,6 +3695,8 @@ def _other_ready_candidate(state,pool):
                 not _fix_batch_obsoleted_by_redo4(state,session) and
                 not _obsolete_delivery(state,session) and
                 not any(s.unit==session.unit and s.attempt>session.attempt for s in state.sessions)):
+            if _is_stage5_pure_conflict_exempt(state, session):
+                continue
             ruling="裁决:"+delivery["key"]
             if not any(s.unit==ruling for s in state.sessions):
                 unit,trigger=ruling,delivery; break
@@ -2579,6 +3735,8 @@ def _other_ready_candidate(state,pool):
                 unit=f"3.修-B{max(numbers,default=0)+1}"; problems=sorted(repairable)
                 trigger=next((r for r in reversed(state.records_of("problem")) if r.get("pid") in repairable),None)
     if unit is None:
+        if active_conflict is not None:
+            return None
         unit=next((u for u in stages if not _unit_done(state,u)[0]),None)
     if not unit: return None
     for ask in state.records_of("ask"):
@@ -2593,6 +3751,8 @@ def _other_ready_candidate(state,pool):
         latest=max(prior,key=lambda s:s.attempt)
         if not latest.stop: return None
         reopen_triggers=[]
+        if unit == "4" and latest.delivery:
+            reopen_triggers.extend(s.stop for s in _finished_repairs_since(state, latest.delivery) if s.stop)
         if _obsolete_delivery(state,latest):
             designs,_,last_design_confirm=_design_state_detail(state)
             if designs:
@@ -2664,58 +3824,116 @@ def _other_ready_candidate(state,pool):
         return None
     return item
 
-def _check_capacity(states,out,config,step,issue_filter=None):
-    counts={"main":0,"follow":0}
-    for state in states.values():
-        for s in state.sessions:
-            if _running(state,s): counts["follow" if s.role=="跟进" else "main"]+=1
-        for _,role in _orphan_host_sessions(state): counts["follow" if role=="跟进" else "main"]+=1
-    opens={name:[a for a in out.get("actions",[]) if a.get("type")=="开会话" and _pool(a)==name]
-           for name in ("main","follow")}
-    for w in out.get("waiting",[]):
-        if w.get("why")!="等名额": continue
-        name=_pool(w)
-        limit=config.get("max_follow_sessions" if name=="follow" else "max_mainline_sessions")
-        occupied=counts[name]+len(opens[name])
-        if isinstance(issue_filter,str) and issue_filter and w.get("issue") in states:
-            waiting_order=_ready_sequence(states[w["issue"]],w)
-            for ref,state in states.items():
-                if ref==w.get("issue"): continue
-                candidate=_other_ready_candidate(state,name)
-                if candidate and _ready_sequence(state,candidate)<waiting_order:
-                    occupied+=1
-        if not isinstance(limit,int) or isinstance(limit,bool) or limit<=0 or occupied<limit:
-            _fail("I1",step,f"{w.get('issue')} 尚未达到会话上限，不能等待名额")
-        if issue_filter is None and w.get("issue") in states:
-            waiting_order=_ready_sequence(states[w["issue"]],w)
-            for action in opens[name]:
-                state=states.get(_action_issue(action))
-                if state and _ready_sequence(state,action)>waiting_order:
-                    _fail("I1",step,f"{state.ref} 晚于 {w.get('issue')} 就绪，却先占用会话名额")
-    for name,key in (("main","max_mainline_sessions"),("follow","max_follow_sessions")):
-        limit=config.get(key)
-        if limit is None: continue
-        if not isinstance(limit,int) or isinstance(limit,bool) or limit<=0:
-            _fail("I1",step,f"{key} 必须为正整数")
-        if opens[name] and counts[name]+len(opens[name])>limit:
-            _fail("I1",step,f"开会话动作将超过 {key}={limit}")
+def _resolve_participating_repos(state):
+    repos = {state.ref.rsplit("#", 1)[0]}
+    for intake in state.records_of("intake"):
+        if isinstance(intake.get("repos"), list):
+            repos.update(r for r in intake["repos"] if isinstance(r, str))
+    repos.update(_claim_participating_repos(state))
+    for session in state.sessions:
+        if not session.stop:
+            brief = session.brief
+            if isinstance(brief.get("workdir"), list):
+                brief = dict(brief, workdir=None)
+            repos.update(_claim_participating_repos(state, brief))
+    return {repo.strip().casefold() for repo in repos if repo.strip()}
+
+
+def _resolve_quota_buckets(state, groups):
+    buckets = set()
+    for repo in _resolve_participating_repos(state):
+        buckets.update(groups.get(repo) or {("repo", repo)})
+    return buckets
+
+
+def _check_capacity(states, out, config, step, wanted, faults):
+    for key in _LIMITS:
+        limit = config.get(key)
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            _fail("I1", step, f"{key} 必须为正整数")
+    main, group, follow = (config.get(key) for key in _LIMITS)
+    if main and group and group > main:
+        _fail("I1", step, "max_group_mainline_sessions 不能大于 max_mainline_sessions")
+
+    opens = [a for a in out.get("actions", []) if a.get("type") == "开会话"]
+    waits = [w for w in out.get("waiting", []) if re.fullmatch(r"等名额(?:（.+）)?", str(w.get("why")))]
+    if not (main or group or follow):
+        if waits:
+            _fail("I1", step, "没有配置会话上限，不能等待名额")
+        return
+    if faults:
+        if opens:
+            _fail("B2", step, "仓库查询失败，名额未核实，不能开会话")
+        if waits:
+            _fail("I1", step, "名额暂不可核实，尚未达到会话上限或用量未知，不能等待名额")
+        return
+
+    groups = {}
+    if group:
+        for name, members in config.get("groups", {}).items():
+            for repo in members:
+                groups.setdefault(repo.strip().casefold(), set()).add(("group", name.strip().casefold()))
+    buckets = {ref: _resolve_quota_buckets(state, groups) for ref, state in states.items()} if group else {}
+    used, by_bucket = Counter(), Counter()
+    for ref, state in states.items():
+        if not state.has_intake:
+            continue
+        roles = [s.role for s in state.sessions if _running(state, s)]
+        roles.extend(role for _, role in _orphan_host_sessions(state))
+        for role in roles:
+            used["follow" if role == "跟进" else "main"] += 1
+            if role != "跟进":
+                by_bucket.update(buckets.get(ref, ()))
+
+    for pool, limit in (("main", main), ("follow", follow)):
+        queue = [(item, verdict) for items, verdict in ((opens, "open"), (waits, "wait"))
+                 for item in items if _pool(item) == pool and item.get("issue") in states]
+        if not queue:
+            continue
+        if not limit and not (pool == "main" and group):
+            if any(verdict == "wait" for _, verdict in queue):
+                _fail("I1", step, "该会话池未配置上限，不能等待名额")
+            continue
+        for ref, state in states.items():
+            if ref not in wanted and (candidate := _other_ready_candidate(state, pool)):
+                queue.append((candidate, "filtered"))
+
+        def order(pair):
+            item = pair[0]
+            return (*_ready_sequence(states[item["issue"]], item), str(item.get("unit")), item.get("attempt", 1))
+
+        for item, verdict in sorted(queue, key=order):
+            ref = item["issue"]
+            seats = buckets.get(ref, ()) if pool == "main" else ()
+            full = any(by_bucket[b] >= group for b in seats) or (limit is not None and used[pool] >= limit)
+            if full:
+                if verdict == "open":
+                    _fail("I1", step, f"{ref} 按就绪顺序已无可用会话名额")
+                continue
+            if verdict == "wait":
+                _fail("I1", step, f"{ref} 尚未达到会话上限，不能等待名额")
+            used[pool] += 1
+            by_bucket.update(seats)
+
 
 def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=None,
                      write_log_entries=None,incomplete_repos=None,require_mainline_evidence: bool = False):
-    cfg=_load_config(store,config)
+    cfg = _load_effective_config(store, config, home=home, step=step)
     entries=_read_write_log(home,step) if write_log_entries is None else write_log_entries
     all_states={}
-    for ref,issue in _issues(store,owner):
-        inflight_cids=_write_log_inflight_cids(ref,issue,owner,entries or ())
-        st=_Issue(ref,issue,owner,inflight_cids=inflight_cids,write_log_entries=entries,
-                  allow_unlogged_duplicates=True)
+    for ref,issue,login in _issues(store, owner, config=cfg, step=step):
+        inflight_cids=_write_log_inflight_cids(ref,issue,login,entries or ())
+        st=_Issue(ref,issue,login, inflight_cids=inflight_cids,write_log_entries=entries,
+                  allow_unlogged_duplicates=True, config=cfg)
+        _check_history(st, step)
         all_states[ref]=st
-    wanted={ref for ref,_ in _issues(store,owner,issue_filter)}
+    wanted = {issue_filter} if isinstance(issue_filter, str) and issue_filter else set(issue_filter or all_states)
     states={ref:state for ref,state in all_states.items() if ref in wanted}
     host_sessions=_host_sessions(store)
     for state in all_states.values():
         state.host_sessions=host_sessions; state.has_host_sessions=_has_host_sessions(store)
-    _check_capacity(all_states,next_out,cfg,step,issue_filter)
+    faults = incomplete_repos if incomplete_repos is not None else _parse_data(store).get("incomplete_repos")
+    _check_capacity(all_states, next_out, cfg, step, wanted, faults)
     active=_check_inactive_issues(states,next_out,step,require_mainline_evidence=require_mainline_evidence)
     active_out=dict(next_out, waiting=[w for w in next_out.get("waiting",[])
                                       if w.get("issue") in active or w.get("issue") not in states])
@@ -2764,7 +3982,6 @@ def check_after_next(store,home,owner,issue_filter,next_out,step="",*,config=Non
     _check_i6_next(active,active_out,step); _check_i8(active,active_out,step)
     _check_i1(active,active_out,step,require_mainline_evidence=require_mainline_evidence)
     _check_i4(active,active_out,step); _check_scan_scope(states,next_out,step)
-    faults=incomplete_repos if incomplete_repos is not None else _parse_data(store).get("incomplete_repos")
     _check_lost_recovery(active,active_out,step,set(faults or ()))
     _check_late_recovery(active,active_out,step)
     _check_i2(active,active_out,step,require_mainline_evidence=require_mainline_evidence)
@@ -2821,7 +4038,9 @@ _GLOBAL_VALUE_OPTIONS = {
     "--store", "--config", "--forge", "--host-sessions", "--host-terminate-cmd",
 }
 # Maintain these options independently. Do not import from src/.
+_NOTES_WRITES = {"--add", "--set-watermark", "--pending-issue"}
 _CLI_VALUE_OPTIONS = {
+    *_NOTES_WRITES, "--dimension", "--resolve-id", "--track-id", "--wontfix-id",
     "--action", "--approval", "--ask", "--at-stage", "--attempt", "--body", "--body-file", "--brief",
     "--cap", "--capabilities", "--chat-id", "--claim", "--comment", "--companion-out", "--design-file",
     "--detail-link", "--evidence", "--expected-cursor", "--expected-git-cursor", "--expected-sha256", "--file", "--finalized",
@@ -2870,6 +4089,8 @@ def _cli_action_and_flags(rest):
             break
         option, equals, _ = token.partition("=")
         if option in _CLI_VALUE_OPTIONS:
+            if option in _NOTES_WRITES:
+                flags.add(option)
             if not equals and next(tokens, None) == "--":
                 break
         elif not token.startswith("-"):
@@ -2890,6 +4111,8 @@ def _is_readonly_cli_invocation(argv):
     if command == "follow":
         return action != "send" or "--dry-run" in flags
     if command == "retro":
+        if action == "notes":
+            return "--apply" not in flags and not flags & _NOTES_WRITES
         return action in {None, "metrics", "validate", "redact"} or (
             action == "apply" and "--dry-run" in flags
         )
@@ -3034,6 +4257,8 @@ def _path_context(home, cwd):
 
 
 _MAIN_CHECKOUT_ROLES = {
+    ("merge", "to-test"): "调度",
+    ("retro", "notes"): "搭档",
     **dict.fromkeys((("brief", None), ("stop", None), ("merge", None), ("merge", "action"),
                      ("claim", "release"), ("close", "action"), ("sync", "cleanup-obsolete-prs"),
                      ("record", "action"), ("record", "ask"), ("record", "bell")), "调度"),
@@ -3062,7 +4287,9 @@ def _main_checkout_role(argv):
             return None
         variant = "action" if action else "result"
     elif command == "merge":
-        if action and "--mainline" in flags:
+        if "--to-test" in flags:
+            return None if action or flags & {"--mainline", "--update-branch"} else _MAIN_CHECKOUT_ROLES[("merge", "to-test")]
+        if action and "--mainline" in flags or "--update-branch" in flags and "--mainline" not in flags:
             return None
         variant = "mainline" if "--mainline" in flags else "action" if action else None
     elif command == "sync":
@@ -3228,7 +4455,7 @@ def _repo_from_dir(name):
     return "/".join(parts) if len(parts) >= 2 and all(parts) else None
 
 
-def _record_state(store, owner, record, argv, *, write_log_entries=None):
+def _record_state(scope, record, argv, *, write_log_entries=None):
     record = _unpack_observed_record(record)
     if not isinstance(record, dict):
         return None, record
@@ -3240,10 +4467,10 @@ def _record_state(store, owner, record, argv, *, write_log_entries=None):
     if not issue_ref:
         issue_ref = _key_issue(_arg_value(argv, "--action"))
     cid = record.get("comment_id") if record.get("comment_id") is not None else record.get("_id")
-    for ref, issue in _issues(store, owner, issue_ref):
+    for ref, issue, login in scope.select(issue_ref):
         if issue_ref and ref != issue_ref:
             continue
-        state = _Issue(ref, issue, owner, write_log_entries=write_log_entries)
+        state = _Issue(ref, issue, login, write_log_entries=write_log_entries, config=scope.config)
         existing = state.record(record.get("key"))
         observed = state.observed.get(record.get("key"), [])
         if cid is not None and observed:
@@ -3494,16 +4721,22 @@ def _verified_duplicate_cids(issue_ref,issue_dict,raw_records,voids,entries,*,ow
 
 def _verify_duplicate_comment_against_logs(state,entries,cid_str,comments):
     voids={str(r.get("comment")) for r in state.raw_records if r.get("kind")=="void" and r.get("by")=="搭档"}
-    return _is_verified_duplicate_comment(state.ref,state.issue,entries,cid_str,comments,voids)
+    return _is_verified_duplicate_comment(state.ref,state.issue,entries,cid_str,comments,voids,owner=state.owner)
 
 def _verify_duplicate_deliveries(state,entries,unit,attempt,step):
     comments={str(c.get("id")):c for c in state.issue.get("comments",[]) if c.get("id") is not None}
     for key,obs in state.observed.items():
-        if len(obs)<=1:
-            continue
         if not any(r.get("by") in _UNIT_ROLES and _unit_attempt(r)==(unit,attempt) for r in obs):
             continue
         issue_entries=[e for e in entries if _log_issue(e)==state.ref and e.get("key")==key]
+        for entry in issue_entries:
+            if entry.get("duplicate_delivery") is True:
+                for field in ("comment_id", "primary_comment_id"):
+                    comment = comments.get(str(entry.get(field)))
+                    if comment and comment.get("author") != state.owner:
+                        _fail("I4", step, f"{state.ref}:{key} 重复交回的主评论或副本作者不符")
+        if len(obs)<=1:
+            continue
         primaries=[]
         for r in obs:
             cid_str=str(r["_id"])
@@ -3643,7 +4876,7 @@ def _check_write_identity(argv, result, step, rc=None):
     if isinstance(result, dict) and result.get("loop_cwd_used"):
         _fail("I5", step, f"{prefix if rc is not None else '写命令'}使用 LOOP_CWD 推断身份")
 
-def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log_entries=None, context=None):
+def _check_i5(scope, home, argv, cwd, result, records, step, *, write_log_entries=None, context=None):
     command, rest = _extract_subcmd(argv)
     record_kind = _cli_action_and_flags(rest)[0] if command == "record" else None
     pr_action = _cli_action_and_flags(rest)[0] if command == "pr" else None
@@ -3659,7 +4892,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
     if (role=="搭档" and record_kind=="confirm" and bool(argv) and
             Path(str(argv[0])).name=="loop" and len(records)>1 and
             not any(isinstance(arg,str) and (arg=="--action" or arg.startswith("--action=")) for arg in argv)):
-        batch=[_record_state(store,owner,item,argv,write_log_entries=entries)[1] for item in records]
+        batch=[_record_state(scope,item,argv,write_log_entries=entries)[1] for item in records]
         last=batch[-1]
         partner_rejection_batch=(last.get("kind")=="confirm" and last.get("by") in {"用户","模拟用户"} and
                                  last.get("decision")=="拒绝" and all(
@@ -3676,9 +4909,9 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         written_keys={r.get("key") for r in written_list if isinstance(r,dict)}
         payload_i5=_parse_stdout_json(result)
         log_delta=result.get("log_delta") if isinstance(result,dict) else None
-        for ref,issue in _issues(store,owner):
+        for ref,issue,login in scope.select():
             if not _same_path_value(ref,context["issue_ref"],context["windows"]): continue
-            state=_Issue(ref,issue,owner,write_log_entries=entries)
+            state=_Issue(ref, issue, login, write_log_entries=entries, config=scope.config)
             for session in state.sessions:
                 if not (_same_path_value(session.unit,context["unit"],context["windows"]) and
                         session.attempt==context["attempt"]): continue
@@ -3725,6 +4958,8 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                             if (session.stop is None and
                                     not raw_written and not duplicate and
                                     _terminal_receipt_log_recovery_allowed(state,session,dc,ddigest,log_delta,entries)):
+                                # 纯补日志没有新评论，按补齐后的日志核对历史评审。
+                                _check_history(state, step)
                                 recovered=True
                             elif duplicate and session.stop is None and terminal["key"] in written_keys:
                                 recovered=True
@@ -3752,7 +4987,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
                     sum(r.get("kind")==terminal for r in returned)!=1):
                 _fail("I5",step,"同批拆出的单元记录必须以唯一回执或裁决结尾")
     for item in records:
-        state, rec = _record_state(store, owner, item, argv, write_log_entries=entries)
+        state, rec = _record_state(scope, item, argv, write_log_entries=entries)
         kind, by = rec.get("kind"), rec.get("by")
         actor = by
         if kind == "confirm" and by in {"用户", "模拟用户"}:
@@ -3789,6 +5024,7 @@ def _check_i5(store, home, owner, argv, cwd, result, records, step, *, write_log
         if stage and not _valid_unit(stage): _fail("I5",step,f"非法逻辑单元 ID: {stage!r}")
         if kind=="problem" and not _valid_pid(rec.get("pid")):
             _fail("I5",step,f"非法问题编号: {rec.get('pid')!r}")
+        _check_repair_fields(state, rec, step)
         if kind=="brief" and rec.get("workdir") is not None:
             ref=state.ref if state else rec.get("issue") or rec.get("issue_ref")
             _check_workdirs(home,rec["workdir"],ref,stage,attempt,step)
@@ -3868,9 +5104,9 @@ def _ask_ruling_unit(rec):
     return ""
 
 
-def _check_i3(store, owner, argv, records, step, *, write_log_entries=None):
+def _check_i3(scope, argv, records, step, *, write_log_entries=None):
     for item in records:
-        state, rec = _record_state(store, owner, item, argv, write_log_entries=write_log_entries)
+        state, rec = _record_state(scope, item, argv, write_log_entries=write_log_entries)
         if not state:
             continue
         kind = rec.get("kind")
@@ -3899,7 +5135,33 @@ def _check_i3(store, owner, argv, records, step, *, write_log_entries=None):
             actual = rec.get("options")
             if options is not None and (not isinstance(actual, list) or Counter(actual) != Counter(options)):
                 _fail("I3", step, f"{unit} 的待您裁决选项被改动: {actual!r}")
-        if kind=="confirm" and rec.get("choice") is not None:
+        if kind=="confirm" and rec.get("by")!="偏好":
+            explicit_asks=[a for ref in dict.fromkeys(r for r in _refs(rec) if isinstance(r,str))
+                           if (a:=state.record(ref)) and a.get("kind")=="ask"]
+            refs=_refs(rec)+([str(rec["key"])[len("confirm:"):]] if str(rec.get("key","")).startswith("confirm:") else [])
+            asks=[a for ref in dict.fromkeys(r for r in refs if isinstance(r,str))
+                  if (a:=state.record(ref)) and a.get("kind")=="ask"]
+            if rec.get("choice")=="转入3.修解冲突":
+                if (len(explicit_asks)!=1 or len(asks)!=1 or asks[0] is not explicit_asks[0]
+                        or asks[0].get("topic")!="主干合并冲突"
+                        or not str(asks[0].get("key") or "").startswith("ask:主干合并冲突:")
+                        or rec.get("decision")!="拒绝"):
+                    _fail("I3",step,"转入3.修解冲突确认必须且只能显式引用唯一主干合并冲突提问且 decision=拒绝")
+            for ask in asks:
+                opts=ask.get("options")
+                if isinstance(opts,list) and opts:
+                    choice=rec.get("choice")
+                    if choice is not None and choice not in opts:
+                        _fail("I3",step,f"确认选项 {choice!r} 不在提问选项内")
+                    conflict_repair=(
+                        ask.get("topic")=="主干合并冲突"
+                        and str(ask.get("key") or "").startswith("ask:主干合并冲突:")
+                        and choice=="转入3.修解冲突"
+                        and rec.get("decision")=="拒绝"
+                    )
+                    if rec.get("decision") is not None and not conflict_repair:
+                        _fail("I3",step,f"提问 {ask['key']} 有固定选项，confirm 不能混填 decision")
+        elif kind=="confirm" and rec.get("choice") is not None:
             refs=_refs(rec)+([str(rec["key"])[len("confirm:"):]] if str(rec.get("key","")).startswith("confirm:") else [])
             asks=[state.record(ref) for ref in refs]
             for ask in asks:
@@ -3976,6 +5238,40 @@ def _is_newly_landed_record(rec, result):
             return True
     return False
 
+_EVIDENCE_MARKERS = re.compile(r"^(?:(?:[-*+•·>]|\[[ xX]?\])\s*|\d+[.)](?:\s+|$))+")
+_PLACEHOLDER = re.compile(r"tbd|todo|待补充|待定|待完善|待填写|暂无|none|n/a|na|\.{2,}|…+|_+|-+|/+|<[^>]+>", re.I)
+_TEMPLATE_LINES = {
+    "一句话说明本需求要解决什么问题、面向谁使用以及核心价值。", "明确列出本次纳入交付的核心改动与能力",
+    "明确列出本次不包含的范围与边界，防止蔓延", "写出可客观验证的第一条业务或技术验收标准",
+    "执行关键操作或输入典型数据", "输出符合预期且无报错",
+    "外部不可信或易变输入（必须校验与隔离）：明确列出外部用户输入、接口回调或并发争用等需防御的边界",
+    "受信任本地环境（明确不防）：明确列出单用户本机运行态等无需过度防御的假设边界",
+}
+
+
+def _has_live_evidence(value):
+    if not isinstance(value, str):
+        return False
+    for line in value.splitlines():
+        text = _EVIDENCE_MARKERS.sub("", line.strip()).strip()
+        plain = re.sub(r"[*_`~]", "", text).strip()
+        if plain and plain not in _TEMPLATE_LINES and not _PLACEHOLDER.fullmatch(plain):
+            return True
+    return False
+
+
+def _check_review_timestamps(brief, reviews, receipt, step):
+    if not reviews:
+        return
+    if any("completed_at" in r for r in reviews):
+        _fail("I3", step, "评审落盘只允许 at，不能保留 completed_at")
+    times = [_aware_time(r.get("at")) for r in (brief, *reviews)]
+    if receipt is not None:
+        times.append(_aware_time(receipt.get("at")))
+    if None in times or any(a > b for a, b in zip(times, times[1:])):
+        _fail("I3", step, f"{brief['key']} 简报、评审和回执时间必须带时区且依次不减")
+
+
 def _check_landed_terminal_delivery(state, rec, records, result, step):
     kind = rec.get("kind")
     if kind not in {"receipt", "ruling"}:
@@ -3991,6 +5287,10 @@ def _check_landed_terminal_delivery(state, rec, records, result, step):
     pre_session = pre_state.session_for(unit, attempt)
     external = state.issue.get("state") == "closed" and not pre_state.records_of("close")
     stopped = bool(pre_state.corrupt or external or (pre_session and _exit_reason(pre_state, pre_session)))
+    if kind == "receipt" and _completing(rec):
+        for check in rec.get("checks") or ():
+            if not isinstance(check, dict) or not _has_live_evidence(check.get("evidence")):
+                _fail("RECEIPT", step, f"{unit}#{attempt} 新回执 evidence 不能为空或仅含占位符")
     if stopped and rec.get("late") is not True:
         _fail("I4", step, f"{state.ref}:{session.key} 停止后交回必须标记 late=true")
     if not stopped and rec.get("late") is True:
@@ -4023,6 +5323,7 @@ def _check_landed_terminal_delivery(state, rec, records, result, step):
     if len(designs) > 1 or any(not any(_same_ref(ref, d["key"], state.ref) for ref in _refs(rec)) for d in designs):
         _fail("I5", step, "回执必须引用随本次交回拆出的唯一设计记录")
     reviews = [r for r in state.records_of("review", rec.get("_id")) if _unit_attempt(r) == (unit, attempt)]
+    _check_review_timestamps(session.brief, reviews, rec, step)
     for index, review in enumerate(reviews, 1):
         round_no, passed, blocking = review.get("round"), review.get("pass"), review.get("blocking")
         if (
@@ -4063,15 +5364,88 @@ def _check_landed_terminal_delivery(state, rec, records, result, step):
             if rec.get("result") == "通过" and pending:
                 _fail("I7", step, f"环境验证通过时仍有待处理问题: {sorted(pending)}")
 
-def _check_write_transitions(store, owner, argv, records, result, step, *, write_log_entries=None,
+def _check_write_transitions(scope, argv, records, result, step, *, write_log_entries=None,
                              require_mainline_evidence=False):
     for item in records:
-        state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
+        state,rec=_record_state(scope,item,argv,write_log_entries=write_log_entries)
         if not state: continue
         kind=rec.get("kind")
         _check_mainline_record(state,rec,step)
+        if kind == "plan" and _is_newly_landed_record(rec, result):
+            _validate_plan_repo_tracks(state, rec, step, live=True)
+        if (kind == "brief" and "_id" in rec and _is_delivery_pr_unit(rec.get("stage"))
+                and _is_newly_landed_record(rec, result)):
+            _check_track_ancestry(state, step, brief=rec)
         if kind in {"receipt","ruling"} and _is_newly_landed_record(rec,result):
             _check_landed_terminal_delivery(state,rec,records,result,step)
+        if kind=="ask" and "_id" in rec and _is_newly_landed_record(rec,result):
+            before_ask=rec["_id"]-1
+            ask_key=str(rec.get("key") or "")
+            if rec.get("topic")=="主干合并冲突" or ask_key.startswith("ask:主干合并冲突:"):
+                conflict=_mainline_conflict(state,before_ask)
+                if (not conflict or ask_key!=conflict[3] or rec.get("repo")!=conflict[2]
+                        or _unit_attempt(rec)!=(conflict[0],conflict[1].attempt)
+                        or rec.get("options")!=["转入3.修解冲突","改计划","收尾（暂停）","收尾（放弃）"]
+                        or not any(_same_ref(r,conflict[1].delivery["key"],state.ref) for r in _refs(rec))):
+                    _fail("I2",step,f"无有效主干合并冲突前提或冲突提问字段不匹配: {ask_key}")
+            if rec.get("topic")=="合并主分支" or _MAINLINE_ASK.fullmatch(ask_key):
+                if (_pending_conflict_choice(state,before_ask) or _pending_conflict_repair(state,before_ask)
+                        or _has_active_mainline_conflict(state,before_ask)):
+                    _fail("I2",step,f"存在未结主干合并冲突或冲突返修，不能发起合并主分支提问: {ask_key}")
+                plan_b=state.effective_plan(before_ask) or {}
+                if any(str(s.get("id"))=="5" for s in plan_b.get("stages",[]) if isinstance(s,dict)):
+                    att5=_latest_unit_session(state,"5",before_ask)
+                    if not att5 or _completion_evidence(state,att5,before_ask) is None:
+                        _fail("I2",step,f"阶段 5 缺少有效完成依据，不能发起合并主分支提问: {ask_key}")
+                    m5=re.match(r"^ask:合并主分支:5#(\d+)(?::|$)",ask_key)
+                    if m5 and int(m5.group(1))!=att5.attempt:
+                        _fail("I2",step,f"合并主分支提问指向过期阶段 5 尝试: {ask_key}")
+        if kind=="confirm" and rec.get("choice")=="转入3.修解冲突" and "_id" in rec and _is_newly_landed_record(rec,result):
+            explicit_asks=[a for ref in dict.fromkeys(r for r in _refs(rec) if isinstance(r,str))
+                           if (a:=state.record(ref)) and a.get("kind")=="ask"]
+            all_asks=list({a["key"]: a for a in _confirm_asks(state,rec)}.values())
+            if (len(explicit_asks)!=1 or len(all_asks)!=1 or all_asks[0] is not explicit_asks[0]
+                    or all_asks[0].get("topic")!="主干合并冲突"
+                    or not str(all_asks[0].get("key") or "").startswith("ask:主干合并冲突:")
+                    or rec.get("decision")!="拒绝"):
+                _fail("I3",step,"冲突直修确认必须且只能显式引用唯一主干合并冲突提问并填写 decision=拒绝")
+            target_ask=all_asks[0]
+            ask_repo=target_ask.get("repo")
+            raw_batch=[_record_state(scope,it,argv,write_log_entries=write_log_entries)
+                       for it in records if isinstance(it,dict) and it.get("kind")=="problem"]
+            if not raw_batch:
+                _fail("I5",step,"冲突直修确认必须同时拆出非空同仓待修问题")
+            if any(p_st is None or p_st.ref!=state.ref for p_st,_ in raw_batch):
+                _fail("I5",step,"冲突直修确认拆出的问题必须属于当前需求")
+            batch_probs=[p_rec for _,p_rec in raw_batch]
+            if any(not _is_newly_landed_record(p,result) for p in batch_probs):
+                _fail("I5",step,"冲突直修确认拆出的问题必须为本批次新落盘记录")
+            if any(not any(_same_ref(r,target_ask["key"],state.ref) for r in _refs(p)) for p in batch_probs):
+                _fail("I5",step,f"冲突直修确认拆出的问题必须引用提问 {target_ask['key']}")
+            if any(p.get("triage")!="修" or p.get("state")!="待修" for p in batch_probs):
+                _fail("I5",step,"冲突直修确认拆出的问题必须为 triage=修 且 state=待修")
+            if any(p.get("repo")!=ask_repo for p in batch_probs):
+                _fail("I5",step,f"冲突直修确认只能拆出目标仓 {ask_repo!r} 的问题")
+            if any(not (isinstance(p.get("_id"),int) and target_ask["_id"]<p["_id"]<rec["_id"]) for p in batch_probs):
+                _fail("I5",step,f"冲突直修确认拆出的问题必须位于提问 {target_ask['key']} 与本条确认之间")
+            effective_ids={r["_id"] for r in state.records}
+            if any(p["_id"] not in effective_ids for p in batch_probs):
+                _fail("I5",step,"冲突直修确认拆出的问题必须为有效落盘记录")
+            if state.confirm_for(target_ask["key"],rec["_id"]-1) is not None:
+                _fail("I3",step,f"主干合并冲突提问 {target_ask['key']} 已被回答，不能重复转入冲突直修")
+            batch_prob_ids={p["_id"] for p in batch_probs}
+            min_prob_id=min(batch_prob_ids)
+            intervening=[
+                r for r in state.records
+                if min_prob_id<=r["_id"]<rec["_id"] and r["_id"] not in batch_prob_ids
+            ]
+            if intervening:
+                _fail("I3",step,f"冲突直修确认批次记录不连续，期间存在插队记录: {[r.get('key') for r in intervening]}")
+            before_batch=min_prob_id-1
+            mc_before=_mainline_conflict(state,before_batch)
+            if (not mc_before or mc_before[3]!=target_ask["key"] or mc_before[2]!=ask_repo
+                    or (mc_before[0],mc_before[1].attempt)!=_unit_attempt(target_ask)):
+                _fail("I3",step,f"主干合并冲突提问 {target_ask['key']} 已失效或与当前冲突状态不符")
         if kind in {"ask","confirm","merge"}:
             unit,attempt=_unit_attempt(rec)
             session=state.session_for(unit,attempt)
@@ -4116,6 +5490,21 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
             if runs and runs[-1].get("state")=="off" and not closes:
                 _fail("A8",step,f"{state.ref} 已停工，仍接受了新的会话简报")
             unit,attempt=_unit_attempt(rec)
+            if _is_newly_landed_record(rec,result):
+                p_choice=_pending_conflict_choice(state,before)
+                if p_choice is not None:
+                    _fail("I2",step,f"{state.ref} 主干冲突选择尚未落实，不能新开会话 {unit}#{attempt}")
+                if _unit_role(unit)=="阶段" and unit=="5" and _has_active_mainline_conflict(state,before):
+                    _fail("I2",step,f"{state.ref} 存在未解决的主干合并冲突，不能直接新开阶段 5")
+                if _unit_role(unit)=="阶段" and unit in {"4","5"} and _pending_conflict_repair(state,before):
+                    _fail("I7",step,f"{state.ref} 存在未完成主干冲突返修，不能跳级新开阶段 {unit}")
+                if _unit_role(unit)=="裁决":
+                    typ,target=_trigger(state,unit)
+                    if typ=="unit" and isinstance(target,dict) and target.get("kind")=="receipt":
+                        t_unit,t_att=_target_attempt(state,target)
+                        t_sess=state.session_for(t_unit,t_att)
+                        if t_sess and _is_stage5_pure_conflict_exempt(state,t_sess,before):
+                            _fail("I2",step,f"{state.ref}:{target['key']} 属纯主干合并冲突，不能直接开启裁决会话")
             if rec.get("branch"): _check_branch(state,unit,rec["branch"],step,before)
             if _unit_role(unit)=="修复":
                 required=_repairable(state,before)
@@ -4302,7 +5691,7 @@ def _check_write_transitions(store, owner, argv, records, result, step, *, write
             if type(rec.get("_id")) is not int:
                 _fail("I2",step,f"{state.ref} 完成收尾缺少平台记录")
             _check_close_completion(state,rec,step,require_mainline_evidence=require_mainline_evidence)
-            _check_realtime_h6_for_complete_close(state.ref,_host_sessions(store),step)
+            _check_realtime_h6_for_complete_close(state.ref,_host_sessions(scope.store),step)
 
 
 def _pr_is_merged(pr_obj):
@@ -4408,6 +5797,18 @@ def _newly_merged_prs(pre_prs, post_prs, default_ref=None):
     return issue_merged, repo_merged
 
 
+def _aligned_post_prs_from_store(store, pre_prs, default_ref=None):
+    full_post = _snapshot_prs_from_store(store)
+    if not isinstance(pre_prs, dict) or not pre_prs:
+        return full_post
+    pre_issues, pre_repos = _extract_snapshot_parts(pre_prs, default_ref)
+    _, post_repos = _extract_snapshot_parts(full_post, default_ref)
+    if pre_repos and not pre_issues:
+        aligned_repos = {repo: post_repos[repo] for repo in pre_repos if repo in post_repos}
+        return {"__repo_prs__": aligned_repos} if aligned_repos else {}
+    return full_post
+
+
 def _result_newly_merged_prs(store, result, default_ref=None):
     if not isinstance(result, dict):
         return [], []
@@ -4415,7 +5816,7 @@ def _result_newly_merged_prs(store, result, default_ref=None):
     if not isinstance(pre_prs, dict):
         return [], []
     post_prs = result.get("post_prs")
-    effective_post = post_prs if isinstance(post_prs, dict) else _snapshot_prs_from_store(store)
+    effective_post = post_prs if isinstance(post_prs, dict) else _aligned_post_prs_from_store(store, pre_prs, default_ref)
     return _newly_merged_prs(pre_prs, effective_post, default_ref=default_ref)
 
 
@@ -4449,25 +5850,368 @@ def _execution_matches(execution, pr, repo):
             execution.get("expected_head") == _pr_identity(pr)[1] and
             execution.get("expected_base_branch") == pr.get("base_branch") and
             _is_sha(pr.get("landed_sha")) and execution.get("landed_sha") == pr["landed_sha"] and
-            _merge_time(pr.get("merged_at")) is not None and
-            _merge_time(execution.get("merged_at")) == _merge_time(pr["merged_at"]))
+            _aware_time(pr.get("merged_at")) is not None and
+            _aware_time(execution.get("merged_at")) == _aware_time(pr["merged_at"]))
 
 
-def _check_mainline_merge(store, owner, rest, result, context, config, step, entries):
+def _test_targets(state, selected, step):
+    plan = state.effective_plan()
+    if (not plan or state.corrupt or not state.has_intake or state.takeover_pending
+            or any(_reconcile_mismatch(state)) or _design_changes(state)
+            or _reconciliation_mismatches(state, state._write_log_entries or [])
+            or state.issue.get("merge_evidence_errors")):
+        _fail("I2", step, "测试合入缺少有效路线或对账未通过")
+    _check_history(state, step)
+    repos = _plan_repos(state, plan)
+    bindings = _bindings(plan)
+    units = [s["id"] for s in plan["stages"] if _is_delivery_pr_unit(s.get("id"))]
+    units.extend(dict.fromkeys(s.unit for s in state.sessions if s.role == "修复"
+                               and s.brief["_id"] > _effective_cutoff(state, s.unit)))
+    required = set()
+    baseline = _expected_baseline_branch(state)
+    for unit in units:
+        done, why = _unit_done(state, unit)
+        if not done:
+            _fail("I2", step, f"{unit} 尚不能合入测试分支: {why}")
+        session = _latest_unit_session(state, unit)
+        repo = _claim_target_repo(state, session.brief, unit).casefold()
+        required.add(repo)
+        key = f"{unit}#{session.attempt}"
+        for table in ("prs", "merged_prs"):
+            info = state.issue.get(table, {}).get(key, {})
+            if (info.get("base_branch", baseline) != baseline or info.get("same_repo") is False
+                    or str(info.get("repo") or repo).casefold() != repo):
+                _fail("I2", step, f"{unit} 未合入本仓需求基线")
+    keys = [selected.casefold()] if selected is not None else repos
+    targets = {repos[k]: bindings[k] for k in keys if k in repos and bindings.get(k, {}).get("test_branch")}
+    if not targets:
+        _fail("I2", step, "所选参与仓未绑定测试分支")
+    for repo, binding in targets.items():
+        project = state.project(repo)
+        heads = project.get("branch_heads")
+        if not isinstance(heads, dict):
+            continue
+        if repo.casefold() in required and not _is_sha(heads.get(baseline)):
+            _fail("I2", step, f"{repo} 交付仓缺少远端基线")
+        graph = project.get("ancestry", {})
+        upstream = _ancestors(graph, heads.get(binding["base_branch"]), heads.get(binding["release_branch"]))
+        commits = project.get("baselines", {}).get(baseline, {}).get("commits", [])
+        for commit in commits:
+            if not isinstance(commit, dict) or commit.get("via_pr") is not False or commit.get("merged_pr"):
+                continue
+            parents = graph.get(commit.get("sha"))
+            if not isinstance(parents, list) or len(parents) != 2 or parents[1] not in upstream:
+                _fail("I2", step, f"{repo} 基线包含未关联 PR 的非同步提交")
+    return targets, required
+
+
+def _check_test_row(state, repo, binding, required, row, before, step):
+    project = state.project(repo)
+    heads, graph = project.get("branch_heads"), project.get("ancestry")
+    baseline = _expected_baseline_branch(state)
+    test = binding["test_branch"]
+    source = row.get("source_sha")
+    status = row.get("status")
+    if row.get("test_branch") != test:
+        _fail("I2", step, f"{repo} 合入错误测试分支")
+    if status == "skipped_no_baseline":
+        if (required or isinstance(heads, dict) and heads.get(baseline)
+                or "source_sha" in row or "merge_sha" in row):
+            _fail("I2", step, f"{repo} 不能跳过需求基线")
+        return
+    if (status not in ("merged", "already_up_to_date") or not _is_sha(source)
+            or (status == "merged" and not _is_sha(row.get("merge_sha")))
+            or (status == "already_up_to_date" and "merge_sha" in row)):
+        _fail("I2", step, f"{repo} 测试合入结果无效")
+    if not isinstance(heads, dict):
+        return
+    target = heads.get(test)
+    if (not _is_sha(target) or heads.get(baseline) != source
+            or status == "merged" and row["merge_sha"] != target):
+        _fail("I2", step, f"{repo} 测试或基线提交与平台不符")
+    if not isinstance(graph, dict):
+        return
+    if not required and repo.casefold() not in _anchor_repos(state):
+        if source not in _ancestors(graph, heads.get(binding["base_branch"])):
+            _fail("I2", step, f"{repo} 辅助仓基线未从起点切出")
+    if status == "already_up_to_date":
+        if source not in _ancestors(graph, target):
+            _fail("I2", step, f"{repo} 测试分支尚未包含需求基线")
+        return
+    parents = graph.get(target)
+    if (not isinstance(parents, list) or len(parents) != 2 or parents[1] != source
+            or not _is_sha(parents[0]) or (test in before and before[test] not in _first_parent_chain(graph, parents[0]))
+            or target in parents or source in _ancestors(graph, parents[0])):
+        _fail("I2", step, f"{repo} 测试合入须以原测试提交为首亲、基线为次亲")
+
+
+def _test_merge_payload(result, rc, step):
+    if not isinstance(result, dict):
+        _fail("I5", step, "缺少测试合入结果")
+    stdout = _parse_stdout_json(result)
+    payload = stdout if stdout is not None else result.get("result", result)
+    if rc in (1, 2):
+        execution_fields = {"status", "stage", "issue", "source_branch", "test_branch", "failed_repo",
+                            "completed_repos", "conflict_files", "recovery", "results", "push_unverified"}
+        if (stdout is None and not result.get("result") and not execution_fields.intersection(result)
+                and not result.get("loop_cwd_used")):
+            return None
+        if rc == 2 or not isinstance(payload, dict) or not payload.get("failed_repo"):
+            _fail("I5", step, "测试合入执行结果与拒绝退出码或失败仓不符")
+    if not isinstance(payload, dict):
+        _fail("I5", step, "测试合入结果必须为对象")
+    return payload
+
+
+def _check_merge_to_test(scope, rest, result, payload, rc, context, entries, step):
+    rejected = payload is None
+    if rejected:
+        payload = result
+    if (result.get("log_delta") or payload.get("landed_comment_ids")
+            or _platform_changed({**result, "git_changed": False})
+            or any(_result_newly_merged_prs(scope.store, result, default_ref=_arg_value(rest, "--issue")))):
+        _fail("I5", step, "测试合入不得修改台账、写入日志或 PR")
+    ref, selected = _arg_value(rest, "--issue"), _arg_value(rest, "--repo")
+    before = result.get("pre_branch_heads", {})
+    completed = payload.get("completed_repos", [])
+    error = str(payload.get("error", ""))
+    unverified = (payload.get("push_unverified") is True or "PushUnverified" in error
+                  or "测试分支已推送，远端回读失败" in error or "已推送但远端测试分支未包含需求基线" in error)
+    preflight = rc == 3 and not str(result.get("stdout", "")).strip() and not any(
+        field in payload for field in ("stage", "failed_repo", "completed_repos", "recovery", "results"))
+    if (rc not in (0, 1, 2, 3, 4) or not isinstance(completed, list) or not all(isinstance(x, str) for x in completed)
+            or len(set(completed)) != len(completed) or payload.get("exit_code", rc) != rc
+            or (rc == 4) != bool(completed or unverified)
+            or rc != 0 and ("results" in payload or result.get("git_changed") and rc != 4)
+            or rc in (1, 2) and (payload.get("stage") == "B" or payload.get("retryable") is True)
+            or rc == 3 and payload.get("retryable") is False
+            or rc in (3, 4) and not preflight and payload.get("stage") != "B"
+            or payload.get("conflict_files") and not (rc == 1 or rc == 4 and completed and not unverified)
+            or payload.get("status") not in (None, {1: "拒绝", 3: "待重试", 4: "部分提交失败"}.get(rc))):
+        _fail("I5", step, "测试合入结果与提交阶段或退出码不符")
+    if not rejected and (
+            not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or not ref
+            or "--mainline" in rest or "--update-branch" in rest
+            or any(_arg_value(rest, k) is not None for k in ("--action", "--pr", "--merge-method"))):
+        _fail("I5", step, "测试合入角色或参数越界")
+    if rejected or preflight:
+        projects = _parse_data(scope.store).get("repos", {})
+        if any(old != projects.get(repo, {}).get("branch_heads", {}) for repo, old in before.items()):
+            _fail("I5", step, "前置拒绝不得推送分支")
+        return
+    issues = scope.select(ref)
+    if len(issues) != 1 or payload.get("issue", ref if rc == 1 else None) != ref:
+        _fail("I2", step, "测试合入未绑定所选需求")
+    state = _Issue(*issues[0], write_log_entries=entries, config=scope.config)
+    targets, required = _test_targets(state, selected, step)
+    baseline = _expected_baseline_branch(state)
+    if rc == 0:
+        results = payload.get("results")
+        if (payload.get("source_branch") != baseline or not isinstance(results, list)
+                or len(results) != len(targets) or any(not isinstance(row, dict)
+                    or not isinstance(row.get("repo"), str) for row in results)
+                or {row["repo"] for row in results} != targets.keys()):
+            _fail("I2", step, "测试合入来源或结果仓库集合不符")
+        rows = {row["repo"]: row for row in results}
+    else:
+        failed = payload.get("failed_repo")
+        recovery = str(payload.get("recovery", "")).split()
+        if rc != 1 and (recovery[:3] != ["loop", "merge", "--to-test"] or _arg_value(recovery, "--issue") != ref
+                or _arg_value(recovery, "--repo") != selected or "--json" not in recovery):
+            _fail("I5", step, "测试合入恢复命令未绑定原需求和选仓范围")
+        if (not isinstance(failed, str) or failed not in targets or failed in completed
+                or payload.get("test_branch") != targets[failed]["test_branch"]
+                or not set(completed) <= targets.keys()):
+            _fail("I5", step, "测试合入失败仓与已推仓不符")
+        rows = {}
+        for repo in completed:
+            heads = state.project(repo).get("branch_heads")
+            if isinstance(heads, dict):
+                test = targets[repo]["test_branch"]
+                rows[repo] = dict(status="merged", test_branch=test, source_sha=heads.get(baseline),
+                                  merge_sha=heads.get(test))
+    for repo, old in before.items():
+        after = state.project(repo).get("branch_heads", {})
+        changed = {key for key in old.keys() | after.keys() if old.get(key) != after.get(key)}
+        status = rows.get(repo, {}).get("status")
+        if not changed and status != "merged":
+            continue
+        test = targets.get(repo, {}).get("test_branch")
+        if not test or changed != {test}:
+            _fail("I2", step, f"{repo} 发生未授权的分支变更")
+        failed = repo == payload.get("failed_repo")
+        if status == "merged" or (failed and unverified):
+            continue
+        graph = state.project(repo).get("ancestry", {})
+        if old.get(test) in _first_parent_chain(graph, after.get(test)):
+            if status == "already_up_to_date":
+                continue
+            if failed and _is_sha(after.get(baseline)) and after[baseline] not in _ancestors(graph, after.get(test)):
+                continue
+        _fail("I2", step, f"{repo} 的测试分支变更与重试结果不符")
+    for repo, row in rows.items():
+        _check_test_row(state, repo, targets[repo], repo.casefold() in required, row, before.get(repo, {}), step)
+
+
+_UPDATE_BRANCH_BUSINESS_KEYS = frozenset({
+    "status", "merged", "updated_branch", "accepted", "retryable",
+    "ci_pending", "merge_state", "pr", "new_head", "previous_head", "reask_cmd",
+})
+
+
+def _pr_snapshot_changed(pre_pr, post_pr):
+    if not isinstance(pre_pr, dict) or not isinstance(post_pr, dict):
+        return pre_pr != post_pr
+    return (
+        _pr_identity(pre_pr) != _pr_identity(post_pr)
+        or _pr_is_merged(pre_pr) != _pr_is_merged(post_pr)
+        or pre_pr.get("state") != post_pr.get("state")
+        or pre_pr.get("base_branch") != post_pr.get("base_branch")
+        or pre_pr.get("head_branch") != post_pr.get("head_branch")
+        or pre_pr.get("draft") != post_pr.get("draft")
+    )
+
+
+def _check_mainline_update_branch(state, repo, baseline, release, result, rc, payload, has_business_payload,
+                                  pre, post, created, merged, previous, witness, rest, step):
+    deleted = pre.keys() - post.keys()
+    if created or deleted or merged or payload.get("merged") is True or witness != previous:
+        _fail("I2", step, "merge --mainline --update-branch 不得建/删 PR、合入主干或写入执行见证")
+    if rc != 3:
+        _fail("I2", step, f"merge --mainline --update-branch 必须返回 rc=3 待 CI 与重确认，不能返回 rc={rc}")
+    head_changed = {k for k in (pre.keys() & post.keys()) if _pr_identity(pre[k])[1] != _pr_identity(post[k])[1]}
+    non_head_mutated = {
+        k for k in (pre.keys() & post.keys())
+        if k not in head_changed and _pr_snapshot_changed(pre[k], post[k])
+    }
+    claimed_updated = payload.get("updated_branch") is True
+    claimed_accepted = payload.get("accepted") is True
+    if not (claimed_updated or claimed_accepted or head_changed):
+        if non_head_mutated:
+            _fail("I2", step, "merge --mainline --update-branch 未同步时不得变更平台 PR 状态或分支")
+        if not has_business_payload:
+            return
+        if payload.get("merge_state") != "unknown" or payload.get("retryable") is not True:
+            _fail("I2", step, "merge --mainline --update-branch 未同步时仅允许 merge_state=unknown 且 retryable=true 返回 rc=3")
+        accepted_u = _latest_valid_mainline_confirm(state, None)
+        if not accepted_u:
+            _fail("I2", step, "merge --mainline --update-branch 缺少最新有效用户主干确认")
+        ask_u, confirm_u = accepted_u
+        targets_u = ask_u.get("targets")
+        if (confirm_u.get("delegate_merge") is not True or not _valid_mainline_targets(targets_u)
+                or confirm_u.get("targets") != targets_u or repo not in targets_u):
+            _fail("I2", step, "merge --mainline --update-branch 缺少与提问一致的用户授权快照")
+        target_u = targets_u[repo]
+        pid_u = _arg_value(rest, "--pr") or payload.get("pr")
+        if pid_u is not None:
+            key_u = _canonical_pr_key(repo, pid_u)
+            pre_u = pre.get(key_u) if key_u[0] == repo else None
+        else:
+            matches_u = [
+                p for k, p in pre.items()
+                if k[0] == repo and _matches_mainline_pr(p, baseline, target_u)
+                and p.get("state") == "open" and not _pr_is_merged(p)
+            ]
+            pre_u = matches_u[0] if len(matches_u) == 1 else None
+        if (not isinstance(pre_u, dict) or not _matches_mainline_pr(pre_u, baseline, target_u)
+                or pre_u.get("state") != "open" or _pr_is_merged(pre_u)):
+            _fail("I2", step, "merge --mainline --update-branch 未同步待重试缺少匹配授权快照的开放主干 PR")
+        if release and pre_u.get("base_branch") != release:
+            _fail("I2", step, "merge --mainline --update-branch 目标分支与发布分支不符")
+        if _classify_mainline_pr_state(pre_u)[0] in {"conflict", "clean"}:
+            _fail("I2", step, "merge --mainline --update-branch 在写前 conflict/clean 态不得返回 rc=3 待重试")
+        return
+    pid = _arg_value(rest, "--pr") or payload.get("pr")
+    if pid is None and len(head_changed) == 1:
+        pid = next(iter(head_changed))[1]
+    key = _canonical_pr_key(repo, pid) if pid is not None else None
+    if key is None or key[0] != repo or (head_changed - {key}) or (non_head_mutated - {key}):
+        _fail("I2", step, "merge --mainline --update-branch 目标 PR 无效或改动了其他 PR")
+    pre_pr, post_pr = pre.get(key), post.get(key)
+    accepted = _latest_valid_mainline_confirm(state, None)
+    if not accepted:
+        _fail("I2", step, "merge --mainline --update-branch 缺少最新有效用户主干确认")
+    ask, confirm = accepted
+    targets = ask.get("targets")
+    if (confirm.get("delegate_merge") is not True or not _valid_mainline_targets(targets)
+            or confirm.get("targets") != targets or repo not in targets):
+        _fail("I2", step, "merge --mainline --update-branch 缺少与提问一致的用户授权快照")
+    target = targets[repo]
+    if (not isinstance(pre_pr, dict) or not _matches_mainline_pr(pre_pr, baseline, target)
+            or pre_pr.get("state") != "open" or _pr_is_merged(pre_pr)):
+        _fail("I2", step, "merge --mainline --update-branch 写前 PR 不匹配授权快照或非开放状态")
+    if release and pre_pr.get("base_branch") != release:
+        _fail("I2", step, "merge --mainline --update-branch 目标分支与发布分支不符")
+    pre_state, _ = _classify_mainline_pr_state(pre_pr)
+    if pre_state != "behind":
+        _fail("I2", step, f"merge --mainline --update-branch 仅允许在 behind 态推进，实际为 {pre_state!r}")
+    if (payload.get("merged") is not False or payload.get("retryable") is not True
+            or not isinstance(payload.get("reask_cmd"), str) or not payload["reask_cmd"].strip()):
+        _fail("I2", step, "merge --mainline --update-branch 缺少待重试或重确认契约字段")
+
+    def _verify_synced_head(observed_head):
+        if (not _is_sha(observed_head) or observed_head == target["head"]
+                or not isinstance(post_pr, dict) or post_pr.get("state") != "open"
+                or _pr_is_merged(post_pr)
+                or _pr_identity(post_pr)[1] != observed_head
+                or post_pr.get("base_branch") != target["base_branch"]
+                or post_pr.get("head_branch") != baseline
+                or post_pr.get("draft") != pre_pr.get("draft")):
+            _fail("I2", step, "merge --mainline --update-branch 平台 PR 未推进到有效新 head 或状态异常")
+        project = state.project(repo)
+        heads = project.get("branch_heads")
+        if isinstance(heads, dict) and heads.get(baseline) != observed_head:
+            _fail("I2", step, "merge --mainline --update-branch 仓库基线分支未同步至新 head")
+        graph = project.get("ancestry")
+        if isinstance(graph, dict) and graph:
+            if observed_head not in graph:
+                _fail("I2", step, "merge --mainline --update-branch 新 head 缺少可验证的双亲祖先链")
+            parents = graph.get(observed_head)
+            upstream = _upstream_history(project, target["base_branch"], None, observed_head)
+            if (not isinstance(parents, list) or len(parents) != 2 or parents[0] != target["head"]
+                    or not _is_sha(parents[1]) or parents[1] == parents[0]
+                    or (upstream is not None and parents[1] not in upstream)):
+                _fail("I2", step, "merge --mainline --update-branch 新 head 必须是以原 head 为首亲、目标发布主干为次亲的双亲同步提交")
+
+    if claimed_updated:
+        new_head = payload.get("new_head")
+        if (payload.get("accepted") is not True or payload.get("ci_pending") is not True
+                or not _is_sha(new_head) or new_head == target["head"]
+                or payload.get("previous_head", target["head"]) != target["head"]):
+            _fail("I2", step, "merge --mainline --update-branch 声称已同步但缺少有效新 head 或待 CI 契约")
+        _verify_synced_head(new_head)
+    elif head_changed:
+        if not claimed_accepted:
+            _fail("I2", step, "merge --mainline --update-branch 声称未受理但平台 PR head 已变更")
+        _verify_synced_head(_pr_identity(post_pr)[1] if isinstance(post_pr, dict) else None)
+    elif not isinstance(post_pr, dict) or _pr_snapshot_changed(pre_pr, post_pr):
+        _fail("I2", step, "merge --mainline --update-branch 受理后 PR 状态异常")
+
+
+def _check_mainline_merge(scope, rest, result, context, config, step, entries):
     """Audit platform PR snapshots and local pending/witness snapshots outside command stdout."""
     if not context or context.get("role") not in {"搭档", "调度"} or "unit" in context or _arg_value(rest, "--action"):
         _fail("I5", step, "主干合并只允许由搭档或调度执行")
     if not isinstance(result, dict):
         _fail("I2", step, "主干合并缺少独立审计快照")
     rc = result.get("rc", result.get("returncode"))
-    payload = _parse_stdout_json(result) or result.get("result", result)
+    parsed_stdout = _parse_stdout_json(result)
+    raw_result = result.get("result")
+    has_business_payload = (
+        parsed_stdout is not None
+        or isinstance(raw_result, dict)
+        or any(k in result for k in _UPDATE_BRANCH_BUSINESS_KEYS)
+    )
+    payload = parsed_stdout or (raw_result if isinstance(raw_result, dict) else result)
     if not isinstance(payload, dict):
         _fail("I2", step, "主干合并结果必须为对象")
+    _, flags = _cli_action_and_flags(rest)
+    update_branch = "--update-branch" in flags
     ref = _arg_value(rest, "--issue")
     repo = _arg_value(rest, "--repo") or (ref or "").rsplit("#", 1)[0]
     before, after = result.get("pre_prs"), result.get("post_prs")
     if after is None:
-        after = _snapshot_prs_from_store(store)
+        after = _aligned_post_prs_from_store(scope.store, before, ref)
     pre, post = _mainline_pr_snapshots(before, ref), _mainline_pr_snapshots(after, ref)
     created = post.keys() - pre.keys() if isinstance(before, dict) else set()
     merged = {key for key, pr in post.items() if isinstance(before, dict) and _pr_is_merged(pr) and
@@ -4475,6 +6219,21 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
     pending = result.get("mainline_pending_before")
     previous = result.get("mainline_witness_before")
     witness = result.get("mainline_witness_after", previous)
+    if update_branch:
+        issues = scope.select(ref) if ref else []
+        if not issues or not isinstance(before, dict) or not isinstance(after, dict):
+            _fail("I2", step, "主干分支同步缺少对应需求或平台前后快照")
+        state = _Issue(*issues[0], write_log_entries=entries, config=scope.config)
+        _check_history(state, step)
+        baseline = _expected_baseline_branch(state)
+        evidence = state.issue.get("mainline_evidence")
+        raw = evidence.get(repo, {}) if isinstance(evidence, dict) and isinstance(evidence.get(repo), dict) else {}
+        release = _expected_release_branch(state, repo, raw)
+        _check_mainline_update_branch(
+            state, repo, baseline, release, result, rc, payload, has_business_payload, pre, post,
+            created, merged, previous, witness, rest, step,
+        )
+        return
     recovered = payload.get("recovered") is True
     already_landed = payload.get("already_landed") is True
     claimed_merge = payload.get("merged") is True
@@ -4483,10 +6242,11 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
         if rc == 0:
             _fail("I2", step, "主干合并成功却没有可审计的结果")
         return
-    issues = _issues(store, owner, ref) if ref else []
+    issues = scope.select(ref) if ref else []
     if not issues or not isinstance(before, dict) or not isinstance(after, dict):
         _fail("I2", step, "主干合并缺少对应需求或平台前后快照")
-    state = _Issue(*issues[0], owner, write_log_entries=entries)
+    state = _Issue(*issues[0], write_log_entries=entries, config=scope.config)
+    _check_history(state, step)
     baseline = _expected_baseline_branch(state)
     evidence = state.issue.get("mainline_evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
@@ -4501,6 +6261,13 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
         _fail("I2", step, "主干合并命令改动了其他 PR")
     if payload.get("pr") is not None and _canonical_pr_key(repo, payload["pr"]) != key:
         _fail("I2", step, "主干合并返回了错误的 PR")
+    raw = evidence.get(repo, {})
+    if not isinstance(raw, dict):
+        _fail("I2", step, "主干落盘证据格式错误")
+    release = _expected_release_branch(state, repo, raw)
+    if (release and (raw.get("default_branch", release) != release or raw.get("target_branch", release) != release
+                    or isinstance(pr, dict) and pr.get("base_branch") != release)):
+        _fail("I2", step, "主干 PR 或落盘证据与发布分支不符")
     if already_landed or recovered:
         if created or merged:
             _fail("I2", step, "恢复或已落盘重试不得再次建 PR 或合并")
@@ -4512,7 +6279,7 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
                 ]}
             repo_merges = [info for name, info in _stage_merges(state) if name == repo]
             expected_attribution = "unknown" if isinstance(pending, dict) and pending.get("phase") == "prepared" else "platform_only"
-            if (recovered or claimed_merge or not _mainline_repo_landed(state, raw, repo_merges) or witness != previous or
+            if (recovered or claimed_merge or not _mainline_repo_landed(state, raw, repo_merges, repo) or witness != previous or
                     previous is not None or payload.get("witness_path") or payload.get("delegated") is not None or
                     payload.get("attribution") != expected_attribution or
                     (pid is not None and not _pr_is_merged(pr))):
@@ -4539,7 +6306,7 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
             confirm.get("targets") != targets or repo not in targets or not isinstance(raw, dict)):
         _fail("I2", step, "主干代合缺少与提问一致的用户授权快照")
     target = targets[repo]
-    repo_config = (config.get("repos_config") or {}).get(repo) or {}
+    repo_config = (config.get("repos_config") or {}).get(repo.strip().casefold()) or {}
     locked, requested = repo_config.get("merge_method"), _arg_value(rest, "--merge-method")
     if locked and requested and locked != requested:
         _fail("I2", step, "命令指定的主干合并方式与仓库策略冲突")
@@ -4548,6 +6315,13 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
         execution_targets = {name: {"base_branch": evidence[name].get("default_branch"),
                                     "head": evidence[name].get("baseline_tip")}
                              for name in targets if isinstance(evidence.get(name), dict)}
+    elif isinstance(execution_targets, dict):
+        bindings = _bindings(state.effective_plan())
+        execution_targets = {
+            name: {**item, "base_branch": bindings[name.casefold()]["release_branch"]}
+            if isinstance(item, dict) and name.casefold() in bindings else item
+            for name, item in execution_targets.items()
+        }
     if (execution_targets != targets or not _matches_mainline_pr(pr, baseline, target) or
             raw.get("default_branch") != target["base_branch"]):
         _fail("I2", step, "主干代合 PR 与授权目标或实际基线快照不一致")
@@ -4560,12 +6334,22 @@ def _check_mainline_merge(store, owner, rest, result, context, config, step, ent
         return
 
     pre_pr = pre.get(key)
-    ci_snapshots = [observed["required_ci"] for observed in (pre_pr, pr)
-                    if observed is not None and "required_ci" in observed]
+    if isinstance(pre_pr, dict):
+        pre_state, _ = _classify_mainline_pr_state(pre_pr)
+        if pre_state in {"conflict", "behind", "unknown"}:
+            _fail("I2", step, f"主干 PR 写前状态为 {pre_state!r}，禁止直接合入主干")
+    ci_snapshots = []
+    for observed in (pre_pr, pr):
+        if observed is None:
+            continue
+        if "ci_head" in observed and observed["ci_head"] != target["head"]:
+            _fail("I2", step, "主干合并 CI 所属提交与授权 head 不一致")
+        if "required_ci" in observed:
+            ci_snapshots.append(observed["required_ci"])
     if not ci_snapshots or any(
             not isinstance(ci, dict) or not ci or any(value != "pass" for value in ci.values())
             for ci in ci_snapshots):
-        _fail("B10", step, "主干合并缺少绑定授权 head 的必需 CI")
+        _fail("I2", step, "主干合并缺少绑定授权 head 的必需 CI")
     if (pr.get("state") != "merged" or pr.get("merged") is not True or not _is_sha(pr.get("landed_sha")) or
             pre_pr is not None and (not _matches_mainline_pr(pre_pr, baseline, target) or pre_pr.get("state") != "open") or
             payload.get("head", target["head"]) != target["head"] or
@@ -4638,7 +6422,247 @@ def _single_hop_allowed(state, session, evidence, config, observed_prs):
     )
 
 
-def _check_merge_result(store,owner,argv,result,step,*,config,write_log_entries=None,
+def _forward_sync_depth(graph, base_anchor, candidate, upstream_ancestors):
+    if not _is_sha(candidate) or not _is_sha(base_anchor) or candidate == base_anchor:
+        return None
+    cur = candidate
+    seen = set()
+    depth = 0
+    while cur != base_anchor:
+        if cur in seen or not _is_sha(cur) or cur in upstream_ancestors:
+            return None
+        seen.add(cur)
+        ps = graph.get(cur)
+        if (not isinstance(ps, list) or len(ps) != 2
+                or not _is_sha(ps[0]) or not _is_sha(ps[1])
+                or ps[0] == ps[1] or ps[1] not in upstream_ancestors):
+            return None
+        depth += 1
+        cur = ps[0]
+    return depth
+
+
+def _is_valid_baseline_forward_sync(graph, base_anchor, candidate, upstream_ancestors):
+    if candidate == base_anchor:
+        return _is_sha(base_anchor)
+    return _forward_sync_depth(graph, base_anchor, candidate, upstream_ancestors) is not None
+
+
+def _evidenced_baseline_sync_tips(
+    state, target_repo, baseline, upstream_branches, graph, result, *,
+    landed_sha=None, pinned_head=None, until=None,
+):
+    tips = set()
+    prefixes = set()
+    repo_cf = target_repo.casefold()
+    encoded_cf = target_repo.replace("/", "+").casefold()
+    upstream_set = set(upstream_branches or ())
+
+    def _collect_mainline_pr_heads(pairs):
+        found = set()
+        for snap_repo, pr_obj in pairs:
+            pr_id = pr_obj.get("pr") or pr_obj.get("id") or ""
+            pr_repo = pr_obj.get("repo") or _extract_pr_repo(str(pr_id)) or snap_repo
+            if (isinstance(pr_repo, str) and pr_repo.casefold() == repo_cf
+                    and pr_obj.get("same_repo", True) is True
+                    and not _is_fork_pr(pr_obj, target_repo)
+                    and pr_obj.get("state") == "open"
+                    and not _pr_is_merged(pr_obj)
+                    and pr_obj.get("head_branch") == baseline
+                    and (not upstream_set or pr_obj.get("base_branch") in upstream_set)
+                    and not str(pr_obj.get("base_branch") or "").startswith("loop/")):
+                _, pr_head = _pr_identity(pr_obj)
+                if _is_sha(pr_head):
+                    found.add(pr_head)
+        return found
+
+    pre_prs = result.get("pre_prs") if isinstance(result, dict) else None
+    pre_mainline_heads = set()
+    if isinstance(pre_prs, dict):
+        pre_pairs = [
+            (snap_repo, pr_obj)
+            for (snap_repo, _), pr_obj in _mainline_pr_snapshots(pre_prs, state.ref).items()
+            if isinstance(pr_obj, dict)
+        ]
+        pre_mainline_heads = _collect_mainline_pr_heads(pre_pairs)
+        tips.update(pre_mainline_heads)
+
+    project = state.project(target_repo)
+    baselines = project.get("baselines") if isinstance(project.get("baselines"), dict) else {}
+    b_info = baselines.get(baseline) if isinstance(baselines.get(baseline), dict) else {}
+    baseline_commit_shas = set()
+    commits = b_info.get("commits")
+    if isinstance(commits, list):
+        for item in commits:
+            sha = item.get("sha") if isinstance(item, dict) else item
+            if _is_sha(sha):
+                baseline_commit_shas.add(sha)
+
+    if pre_mainline_heads:
+        pre_anc = set()
+        for h in pre_mainline_heads:
+            pre_anc.update(_ancestors(graph, h))
+        tips.update(baseline_commit_shas & pre_anc)
+    else:
+        post_markers = {s for s in (landed_sha, pinned_head) if _is_sha(s)}
+        is_post_write_baselines = bool(
+            (baseline_commit_shas & post_markers)
+            or b_info.get("tip") in post_markers
+            or b_info.get("head") in post_markers
+        )
+        if not is_post_write_baselines:
+            tips.update(baseline_commit_shas)
+        if not isinstance(pre_prs, dict) and isinstance(project, dict):
+            repo_pairs = []
+            if isinstance(project.get("extra_prs"), list):
+                repo_pairs.extend((target_repo, p) for p in project["extra_prs"] if isinstance(p, dict))
+            raw_p = project.get("prs")
+            if isinstance(raw_p, list):
+                repo_pairs.extend((target_repo, p) for p in raw_p if isinstance(p, dict))
+            elif isinstance(raw_p, dict):
+                repo_pairs.extend((target_repo, p) for p in raw_p.values() if isinstance(p, dict))
+            tips.update(_collect_mainline_pr_heads(repo_pairs))
+
+    comment_until = until if type(until) is int else None
+    for ask in state.records_of("ask", comment_until):
+        tmap = ask.get("targets")
+        if isinstance(tmap, dict):
+            for r, spec in tmap.items():
+                if isinstance(r, str) and r.casefold() == repo_cf and isinstance(spec, dict) and _is_sha(spec.get("head")):
+                    tips.add(spec["head"])
+        akey = str(ask.get("key") or "")
+        if akey.startswith("ask:主干合并冲突:") and ":" in akey:
+            parts = akey.rsplit(":", 2)
+            if len(parts) == 3 and parts[1].casefold() == encoded_cf and len(parts[2]) >= 8:
+                prefixes.add(parts[2].lower())
+    return tips, prefixes
+
+
+def _check_repair_dual_parent_merge(state, unit, attempt, target_repo, pinned_head, pr, info, payload, argv, result, step):
+    project = state.project(target_repo)
+    graph = project.get("ancestry")
+    heads = project.get("branch_heads")
+    if not isinstance(graph, dict) or not isinstance(heads, dict) or pinned_head not in graph:
+        return
+    baseline = _expected_baseline_branch(state)
+    upstream_branches, upstream_ancestors = _repo_upstream_ancestors(state, target_repo)
+    if not upstream_ancestors:
+        return
+    pre_heads = result.get("pre_branch_heads") if isinstance(result, dict) else None
+    pre_repo_heads = None
+    if isinstance(pre_heads, dict):
+        pre_repo_heads = next((v for k, v in pre_heads.items() if isinstance(k, str) and k.casefold() == target_repo.casefold() and isinstance(v, dict)), None)
+    landed_sha = (info.get("landed_sha") if isinstance(info, dict) else None) or pr.get("landed_sha")
+    cur_ua = f"{unit}#{attempt}"
+    cur_after = info.get("after_comment_id") if isinstance(info, dict) and type(info.get("after_comment_id")) is int else float("inf")
+    prior_tips = []
+    default_repo = _issue_default_repo(state)
+    for m_ua, m_info in (state.issue.get("merged_prs") or {}).items():
+        if m_ua == cur_ua or not isinstance(m_info, dict):
+            continue
+        m_pr = (state.issue.get("prs") or {}).get(m_ua)
+        m_repo = m_info.get("repo") or (m_pr.get("repo") if isinstance(m_pr, dict) else None) or default_repo
+        if not isinstance(m_repo, str) or m_repo.casefold() != target_repo.casefold():
+            continue
+        m_cid = m_info.get("after_comment_id")
+        if type(m_cid) is int and m_cid <= cur_after:
+            tip_sha = next((c for c in (m_info.get("baseline_tip_sha"), m_info.get("landed_sha"), m_info.get("head")) if _is_sha(c)), None)
+            if tip_sha:
+                prior_tips.append((m_cid, tip_sha))
+    prior_tip = max(prior_tips, key=lambda item: item[0])[1] if prior_tips else None
+    anchors_issue = state.issue.get("baseline_anchors") if isinstance(state.issue.get("baseline_anchors"), dict) else {}
+    anchor_sha = next((v for k, v in anchors_issue.items() if isinstance(k, str) and k.casefold() == target_repo.casefold() and _is_sha(v)), None)
+    if not anchor_sha:
+        saved_anchors = (state.config.get("_anchors") or {}).get(state.ref)
+        if isinstance(saved_anchors, dict):
+            entry = next((v for k, v in saved_anchors.items() if isinstance(k, str) and k.casefold() == target_repo.casefold() and isinstance(v, dict)), None)
+            if entry and _is_sha(entry.get("anchor_sha")):
+                anchor_sha = entry["anchor_sha"]
+    if not anchor_sha:
+        baselines_map = project.get("baselines") if isinstance(project.get("baselines"), dict) else {}
+        bl_entry = baselines_map.get(baseline) if isinstance(baselines_map.get(baseline), dict) else {}
+        if _is_sha(bl_entry.get("anchor_sha")):
+            anchor_sha = bl_entry["anchor_sha"]
+    explicit_pre_base = pre_repo_heads.get(baseline) if pre_repo_heads else None
+    if not _is_sha(explicit_pre_base):
+        explicit_pre_base = None
+    pre_base = explicit_pre_base
+    if not pre_base:
+        for cand in (
+            prior_tip,
+            anchor_sha,
+            pr.get("base_sha"),
+            info.get("base_sha") if isinstance(info, dict) else None,
+            heads.get(baseline) if heads.get(baseline) != landed_sha else None,
+        ):
+            if _is_sha(cand):
+                pre_base = cand
+                break
+    if not pre_base:
+        return
+    methods = [
+        m.strip().lower()
+        for m in (pr.get("merge_method"), info.get("merge_method") if isinstance(info, dict) else None,
+                  payload.get("merge_method"), _arg_value(argv, "--merge-method"))
+        if isinstance(m, str) and m.strip()
+    ]
+    head_anc = _ancestors(graph, pinned_head)
+    if not explicit_pre_base:
+        ev_tips, ev_prefixes = _evidenced_baseline_sync_tips(
+            state, target_repo, baseline, upstream_branches, graph, result,
+            landed_sha=landed_sha, pinned_head=pinned_head,
+            until=cur_after if type(cur_after) is int else None,
+        )
+        excluded_sync = {s for s in (pre_base, landed_sha, pinned_head) if _is_sha(s)}
+
+        def _is_evidenced(sha):
+            return sha in ev_tips or any(sha.lower().startswith(pref) for pref in ev_prefixes)
+
+        def _best_sync_in(candidates):
+            best_sha, best_depth = None, 0
+            for cand in candidates:
+                if cand in excluded_sync or not _is_evidenced(cand):
+                    continue
+                depth = _forward_sync_depth(graph, pre_base, cand, upstream_ancestors)
+                if depth is not None and depth > best_depth:
+                    best_sha, best_depth = cand, depth
+            return best_sha
+
+        sync_anchor = None
+        if _is_sha(landed_sha) and landed_sha in graph:
+            fp_chain = []
+            cur = graph[landed_sha][0] if isinstance(graph.get(landed_sha), list) and graph[landed_sha] else None
+            seen_fp = {landed_sha}
+            while _is_sha(cur) and cur not in seen_fp:
+                seen_fp.add(cur)
+                fp_chain.append(cur)
+                if cur == pre_base:
+                    break
+                ps = graph.get(cur)
+                cur = ps[0] if isinstance(ps, list) and ps else None
+            sync_anchor = _best_sync_in(fp_chain)
+            if sync_anchor is None:
+                sync_anchor = _best_sync_in(_ancestors(graph, landed_sha) - {landed_sha})
+        else:
+            sync_anchor = _best_sync_in(head_anc)
+        if sync_anchor is not None:
+            pre_base = sync_anchor
+    base_anc = _ancestors(graph, pre_base)
+    unmerged_upstream = (head_anc & upstream_ancestors) - base_anc
+    if not unmerged_upstream:
+        return
+    if any(m != "merge" for m in methods):
+        _fail("I2", step, f"{state.ref}:{unit} 携带未合入基线的主干祖先，必须使用双亲 merge，禁止 {methods}")
+    if not _is_sha(landed_sha) or landed_sha not in graph:
+        _fail("I2", step, f"{state.ref}:{unit} 携带未合入基线的主干祖先合入基线缺少可验证的双亲落盘提交")
+    parents = graph.get(landed_sha)
+    if (not isinstance(parents, list) or len(parents) != 2 or parents[0] == parents[1]
+            or parents != [pre_base, pinned_head]
+            or not unmerged_upstream.issubset(_ancestors(graph, landed_sha))):
+        _fail("I2", step, f"{state.ref}:{unit} 携带未合入基线的主干祖先合入基线必须保留以原基线为首亲、修复提交为次亲的双亲提交")
+
+
+def _check_merge_result(scope,argv,result,step,*,config,write_log_entries=None,
                         require_claimed_merged=True,require_unit_done=True):
     command, _ = _extract_subcmd(argv)
     if command!="merge" or not isinstance(result,dict): return
@@ -4651,7 +6675,7 @@ def _check_merge_result(store,owner,argv,result,step,*,config,write_log_entries=
             pass
     action=_arg_value(argv,"--action"); ref=_key_issue(action)
     match=re.match(r"^[^:]+:[^:#]+#\d+:(.*)#(\d+)$",str(action))
-    issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref)
+    issue_merged,repo_merged=_result_newly_merged_prs(scope.store,result,default_ref=ref)
     platform_merged=bool(issue_merged or repo_merged)
     claimed_merged=payload.get("merged") is True
     if not claimed_merged and not platform_merged:
@@ -4662,9 +6686,9 @@ def _check_merge_result(store,owner,argv,result,step,*,config,write_log_entries=
         return
     unit,attempt=match.group(1),int(match.group(2))
     ua=f"{unit}#{attempt}"
-    issues=_issues(store,owner,ref)
+    issues=scope.select(ref)
     if not issues: _fail("I2",step,"合并成功的结果找不到所属需求")
-    state=_Issue(*issues[0],owner,write_log_entries=write_log_entries)
+    state=_Issue(*issues[0],write_log_entries=write_log_entries,config=scope.config)
     session=state.session_for(unit,attempt)
     if not session:
         _fail("I2",step,f"{ref}:{ua} 合并成功的结果找不到对应会话简报")
@@ -4729,6 +6753,17 @@ def _check_merge_result(store,owner,argv,result,step,*,config,write_log_entries=
             rp_pid,rp_head=_pr_identity(rp)
             if gkey is None or gkey!=target_gkey or (rp_head is not None and rp_head!=pr_head):
                 _fail("I2",step,f"{ref}:{ua} 合并命令在平台合并了不匹配的 PR: {rp_pid}")
+    if unit.startswith("3.修-"):
+        default_repo=_issue_default_repo(state)
+        plan_s=state.effective_plan(session.brief["_id"])
+        stage_repo=next(
+            (str(st.get("repo")) for st in (plan_s or {}).get("stages",[])
+             if isinstance(st,dict) and str(st.get("id"))==session.unit and st.get("repo")),
+            None,
+        )
+        repair_repo=str(stage_repo or session.brief.get("repo") or pr.get("repo") or default_repo)
+        repair_info=state.issue.get("merged_prs",{}).get(ua)
+        _check_repair_dual_parent_merge(state, unit, attempt, repair_repo, pinned_head, pr, repair_info, payload, argv, result, step)
     if claimed_merged:
         if payload.get("pr") is not None and str(payload.get("pr"))!=str(confirm.get("pr")):
             _fail("I2",step,f"{ref}:{ua} 合并返回的 PR 与确认记录不一致")
@@ -4741,13 +6776,13 @@ def _check_merge_result(store,owner,argv,result,step,*,config,write_log_entries=
         if not done: _fail("I2",step,f"{ref}:{ua} 合并后未满足完成条件：{why}")
 
 
-def _check_stopped_host(store,owner,argv,records,step,*,write_log_entries=None):
+def _check_stopped_host(scope,argv,records,step,*,write_log_entries=None):
     command, _ = _extract_subcmd(argv)
-    hosts=_host_sessions(store)
+    hosts=_host_sessions(scope.store)
     has_trusted_host=isinstance(hosts,dict)
     for item in records:
         if item.get("kind")!="stopped": continue
-        state,rec=_record_state(store,owner,item,argv,write_log_entries=write_log_entries)
+        state,rec=_record_state(scope,item,argv,write_log_entries=write_log_entries)
         brief=_local(rec.get("brief"),state.ref) if state else rec.get("brief")
         target=f"{state.ref}:{brief}" if state else str(brief or rec.get("key") or "")
         if not has_trusted_host:
@@ -4831,7 +6866,8 @@ def _check_wakeup(argv, result, config, context, step):
     command, rest = _extract_subcmd(argv)
     _, flags = _cli_action_and_flags(rest)
     is_mainline_merge = command == "merge" and "--mainline" in flags
-    if (command not in {"new", "design", "reask", "ask-downgrade", "record", "void", "close", "sync", "help", "merge"} or
+    handoff = command in {"receipt", "ruling"} and "--json" in flags
+    if not handoff and (command not in {"new", "design", "reask", "ask-downgrade", "record", "void", "close", "sync", "help", "merge"} or
             (command == "merge" and (not is_mainline_merge or _arg_value(rest, "--action") is not None)) or
             (context or {}).get("role") in _UNIT_ROLES | {"调度", "巡检"} or
             (command in {"record", "close"} and _arg_value(rest, "--action") is not None) or
@@ -4843,7 +6879,7 @@ def _check_wakeup(argv, result, config, context, step):
     if "wakeup" in result or ("status" in result and not any(isinstance(p, dict) for p in payloads)):
         payloads.append(result)
     dict_payloads = [p for p in payloads if isinstance(p, dict)]
-    if is_mainline_merge and not dict_payloads:
+    if (is_mainline_merge or handoff) and not dict_payloads:
         dict_payloads = [result]
     models = config.get("models") if isinstance(config, dict) and isinstance(config.get("models"), dict) else {}
     roles = {"scheduler", "patrol"}
@@ -4880,6 +6916,14 @@ def _check_wakeup(argv, result, config, context, step):
                 if ((value is not None and not isinstance(value, str)) or
                         (needed and (value is None or not value.strip()))):
                     _fail("I5", step, f"wakeup.{role}.{field} 无效")
+        if handoff:
+            late = payload.get("late")
+            if (type(late) is not bool or wakeup["scheduler"]["needed"] != (not late)
+                    or wakeup["patrol"]["needed"]):
+                _fail("I5", step, "交回 wakeup 必须仅在未迟到时唤醒调度，且不唤醒巡检")
+            for record in _observed_writes(result):
+                if record.get("kind") == command and record.get("late", False) is not late:
+                    _fail("I5", step, "交回 wakeup 的 late 与落盘记录不一致")
         if is_mainline_merge and wakeup["scheduler"]["needed"] is not True:
             _fail("I5", step, "搭档主干合并成功后 wakeup.scheduler.needed 必须为 True")
 
@@ -4935,18 +6979,18 @@ def _claim_identity(argv, pre, context, step):
         _fail("I5", step, "--claim 与当前工作目录的认领不符")
     return ref, brief, explicit if explicit is not None else marked
 
-def _find_claim_issue(store, owner, ref, claim_id, entries, step):
-    issues = _issues(store, owner, ref)
+def _find_claim_issue(scope, ref, claim_id, entries, step):
+    issues = scope.select(ref)
     if ref is None and isinstance(claim_id, str):
-        issues = [(r, issue) for r, issue in issues if any(
+        issues = [(r, issue, login) for r, issue, login in issues if any(
             parsed.get("key") == _local(claim_id, r)
-            for c in issue.get("comments", []) if c.get("author") == owner
+            for c in issue.get("comments", []) if c.get("author") == login
             if (parsed := _parse_comment_record_dict(c)))]
     if len(issues) != 1:
         _fail("I5", step, "认领必须唯一对应一个需求")
-    return _Issue(*issues[0], owner, write_log_entries=entries)
+    return _Issue(*issues[0], write_log_entries=entries)
 
-def _check_claim_context(store, owner, argv, context, pre, entries, step):
+def _check_claim_context(scope, argv, context, pre, entries, step):
     command, rest = _extract_subcmd(argv)
     action, _ = _cli_action_and_flags(rest)
     unit_command = (command in {"receipt", "ruling"} or
@@ -4963,7 +7007,7 @@ def _check_claim_context(store, owner, argv, context, pre, entries, step):
         return context
     if not (claim_id is not None or context or worktree or brief):
         return context
-    state = _find_claim_issue(store, owner, ref, claim_id, entries, step)
+    state = _find_claim_issue(scope, ref, claim_id, entries, step)
     claim_key = _claim_key(claim_id, state.ref)
     if brief is None:
         own_attempt = (context["unit"], context["attempt"]) if context else (claim_key or ())[:2]
@@ -5039,7 +7083,7 @@ def _claim_logged(state, claim, entries):
                _entry_digest(e) == digest and
                _log_metadata_matches_comment(e, comment, claim, brief, state.ref) for e in entries)
 
-def _check_claim_write(store, owner, argv, result, rc, context, pre, entries, step):
+def _check_claim_write(scope, argv, result, rc, context, pre, entries, step):
     _, rest = _extract_subcmd(argv)
     _, flags = _cli_action_and_flags(rest)
     resume = _arg_value(rest, "--resume-claim")
@@ -5072,7 +7116,7 @@ def _check_claim_write(store, owner, argv, result, rc, context, pre, entries, st
         if ref and ref != target_ref:
             _fail("I5", step, "认领命令引用不同需求")
         ref = target_ref
-    state = _find_claim_issue(store, owner, ref, target_id, entries, step)
+    state = _find_claim_issue(scope, ref, target_id, entries, step)
     target_key = _claim_key(target_id, state.ref)
     local_brief = _local(brief, state.ref)
     if local_brief is None and target_key:
@@ -5203,7 +7247,7 @@ def _write_target(argv,context):
             (brief.split(":",1)[0] if isinstance(brief,str) and _FQ.fullmatch(brief) else None) or
             (context or {}).get("issue_ref"))
 
-def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
+def _check_adopt_log(scope,argv,cwd_context,result,rc,entries,step):
     if _platform_changed(result):
         _fail("I5",step,"loop sync --adopt-log 不得写平台评论、正文、标签或 PR")
     delta=result.get("log_delta",[])
@@ -5216,10 +7260,10 @@ def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
         return
     ref=_arg_value(argv,"--issue")
     flags=_cli_action_and_flags(_extract_subcmd(argv)[1])[1]
-    owned=_issues(store,owner,ref) if ref else []
+    owned=scope.select(ref) if ref else []
     if len(owned)!=1 or "--cleanup-obsolete-prs" in flags:
         _fail("I5",step,"loop sync --adopt-log 必须指定一个归属搭档的需求，且不能同时清理 PR")
-    _,issue=owned[0]
+    _,issue,login=owned[0]
     added,removed=_log_delta_parts(delta)
     if not isinstance(delta,list) or len(added)+len(removed)!=len(delta):
         _fail("I5",step,f"{ref} 接管日志增量无效或改变已有条目顺序")
@@ -5231,8 +7275,8 @@ def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
     existing=[e for e in before if _log_issue(e)==ref and e.get("takeover_void") is not True]
     if existing and delta:
         _fail("I5",step,f"{ref} 已有本单日志，不得通过接管替换或补写")
-    inflight=_write_log_inflight_cids(ref,issue,owner,entries)
-    state=_Issue(ref,issue,owner,inflight_cids=inflight,write_log_entries=entries)
+    inflight=_write_log_inflight_cids(ref,issue,login,entries)
+    state=_Issue(ref, issue, login, inflight_cids=inflight,write_log_entries=entries)
     voided=_effective_voids(state.raw_records)
     active={str(r["_id"]):r for r in state.raw_records
             if str(r["_id"]) not in voided and r.get("kind")!="ledger"}
@@ -5269,7 +7313,76 @@ def _check_adopt_log(store,owner,argv,cwd_context,result,rc,entries,step):
         if Counter(cids)!=Counter(active.keys()) or len({r["key"] for r in active.values()})!=len(active):
             _fail("I5",step,f"{ref} 接管日志与未作废评论未一一对应，或含重复记录键")
 
-def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
+def _bind_new_intake(scope, argv, result, rc, step):
+    if isinstance(result.get("written_records"), list):
+        return result
+    records = result.get("records")
+    if not isinstance(records, list) or not any(
+            isinstance(r, dict) and r.get("kind") == "intake" and not (r.get("issue") or r.get("issue_ref"))
+            for r in records):
+        return result
+    if len(records) != 1:
+        _fail("I5", step, "loop new 应只写入一条 intake")
+    record = records[0]
+    payload = _parse_stdout_json(result) or {}
+    ref = payload.get("issue")
+    repo = _arg_value(argv, "--repo")
+    if not repo or not isinstance(ref, str) or ref.rpartition("#")[0].casefold() != repo.casefold():
+        _fail("I5", step, "loop new 输出的需求与请求仓不符")
+    url = payload.get("intake_url")
+    cid = payload.get("comment_id")
+    if rc == 4 and (type(cid) is not int or payload.get("landed_comment_ids") != [cid]):
+        _fail("I5", step, f"{ref} 部分提交的 intake 评论编号缺失或不一致")
+    project = scope.config["_projects"].get(repo.casefold(), {})
+    matches = []
+    for number, issue in project.get("issues", {}).items():
+        for comment in issue.get("comments", []):
+            if rc == 4 and comment.get("id") != cid:
+                continue
+            if (rc != 4 or url is not None) and comment.get("url") != url:
+                continue
+            if _parse_comment_record_dict(comment) == record:
+                matches.append((number, issue, comment))
+    if len(matches) != 1:
+        _fail("I5", step, f"{ref} 新写入的 intake 与平台评论无法唯一对应")
+    number, issue, comment = matches[0]
+    if (ref.rpartition("#")[2] != str(number) or issue.get("ref", ref) != ref
+            or comment.get("id") is None or len(scope.select(ref)) != 1):
+        _fail("I5", step, f"{ref} 无法唯一确定新建需求的归属")
+    return {**result, "records": [dict(record, issue=ref, comment_id=comment["id"])]}
+
+
+def _check_written_authors(owned, argv, context, result, step):
+    target = _write_target(argv, context)
+    for item in _observed_writes(result):
+        ref = item.get("issue") or item.get("issue_ref") or target
+        if not ref:
+            if item.get("kind") == "intake":
+                _fail("I5", step, "无法确定新写入 intake 的需求仓")
+            continue
+        matches = owned.select(ref)
+        if not matches:
+            _fail("I5", step, f"{ref} 写入不属于当前负责人的需求")
+        _, issue, login = matches[0]
+        cid = item.get("comment_id", item.get("_id"))
+        for comment in reversed(issue.get("comments", [])):
+            if cid is not None and str(comment.get("id")) != str(cid):
+                continue
+            record = _parse_comment_record_dict(comment) or {}
+            if cid is None and (not item.get("key") or record.get("key") != item["key"]):
+                continue
+            if comment.get("author") != login or item.get("author", login) != login:
+                _fail("I5", step, f"{ref} 评论作者与仓库负责人不符")
+            if record.get("kind") == "intake" or item.get("kind") == "intake":
+                if record.get("kind") != "intake" or record.get("owner") != login:
+                    _fail("I5", step, f"{ref} 新写入的 intake.owner 缺失或与仓库负责人不符")
+            break
+        else:
+            if item.get("kind") in {"intake", "claim", "close"}:
+                _fail("I5", step, f"{ref} 未找到新写入的 {item['kind']} 评论")
+
+
+def _check_issue_write_scope(scope,argv,context,result,rc,entries,step):
     command,rest=_extract_subcmd(argv)
     action,_=_cli_action_and_flags(rest)
     delta=result.get("log_delta",[])
@@ -5290,9 +7403,10 @@ def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
         return
     before=_logs_before_write(entries or (),added,removed) if entries is not None else None
     role=(context or {}).get("role")
-    for ref,issue in _issues(store,owner,refs):
+    for ref,issue,login in scope.select(refs):
         records=writes.get(ref,[])
-        state=_Issue(ref,issue,owner,write_log_entries=before)
+        state=_Issue(ref, issue, login, write_log_entries=before, config=scope.config)
+        _check_history(state, step, pre_branch_heads=result.get("pre_branch_heads"))
         intake_write=command=="record" and action=="intake"
         new_intake=any(r.get("kind")=="intake" for r in records)
         if not state.has_intake or new_intake or (before is not None and not any(
@@ -5303,7 +7417,7 @@ def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
                       str(c.get("id")) in cids or
                       (not cids and (_parse_comment_record_dict(c) or {}).get("key") in keys)]
             if excluded:
-                state=_Issue(ref,issue,owner,exclude_comment_ids=excluded,write_log_entries=before)
+                state=_Issue(ref, issue, login, exclude_comment_ids=excluded,write_log_entries=before)
         if state.takeover_pending:
             if command!="void" or role!="搭档":
                 _fail("I5",step,f"{ref} 待接管只允许搭档作废记录，或执行 loop sync --adopt-log")
@@ -5324,7 +7438,7 @@ def _check_issue_write_scope(store,owner,argv,context,result,rc,entries,step):
             if ((created and new_intake) or (intake_write and ref==target and new_intake and
                     all(r.get("kind")=="intake" and r.get("by")=="搭档" for r in records) and
                     all(e.get("kind")=="intake" for e in added+removed if _log_issue(e)==ref))):
-                if _Issue(ref,issue,owner,write_log_entries=entries).has_intake:
+                if _Issue(ref, issue, login, write_log_entries=entries).has_intake:
                     continue
             _fail("I5",step,f"{ref} 缺少有效 intake，不能执行 {command}")
 
@@ -5377,9 +7491,10 @@ def _claim_target_repo(state, brief, unit):
                 return repo.strip() if isinstance(repo, str) and repo.strip() else default
     return default
 
-def _claim_participating_repos(state, brief):
+def _claim_participating_repos(state, brief=None):
+    brief = brief or {}
     repos = {state.issue.get("repo") or state.ref.rsplit("#", 1)[0]}
-    plan = state.effective_plan(brief["_id"]) or {}
+    plan = state.effective_plan(brief.get("_id")) or {}
     for names in (brief.get("repos"), brief.get("workdir"), plan.get("repos"), state.issue.get("repos")):
         if isinstance(names, (list, dict)):
             repos.update(name for name in names if isinstance(name, str))
@@ -5494,13 +7609,13 @@ def _reconciliation_mismatches(state,entries):
                 mismatches.append((cid,"平台评论缺少合法 loop:v1 载荷或作者不符"))
     return mismatches
 
-def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_entries=None):
+def _check_reconciliation(scope, home,argv,result,records,step,*,write_log_entries=None):
     command, _ = _extract_subcmd(argv)
     if command not in {"merge","close","patrol"}: return
     entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
     if not entries: return
     selected=_arg_value(argv,"--issue") or _key_issue(_arg_value(argv,"--action"))
-    states={ref:_Issue(ref,issue,owner,write_log_entries=entries) for ref,issue in _issues(store,owner,selected)}
+    states={ref:_Issue(ref, issue, login, write_log_entries=entries) for ref,issue,login in scope.select(selected)}
     mismatched={ref:_reconciliation_mismatches(state,entries) for ref,state in states.items()
                 if not state.takeover_pending}
     mismatched={ref:issues for ref,issues in mismatched.items() if issues}
@@ -5513,13 +7628,13 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_
             if isinstance(payload,dict):
                 return payload.get("merged") is True or any(merged(payload.get(k)) for k in ("result","stdout"))
             return False
-        issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=selected)
+        issue_merged,repo_merged=_result_newly_merged_prs(scope.store,result,default_ref=selected)
         if merged(result) or issue_merged or repo_merged:
             _fail("I2",step,f"{selected} 写入日志对账不符，却发生合并：{mismatched}")
     elif command=="close":
         for rec in records:
             if rec.get("kind")!="close": continue
-            state,_=_record_state(store,owner,rec,argv,write_log_entries=entries)
+            state,_=_record_state(scope,rec,argv,write_log_entries=entries)
             if state and state.ref in mismatched:
                 _fail("I2",step,f"{state.ref} 写入日志对账不符，却写入收尾记录：{mismatched[state.ref]}")
     else:
@@ -5529,12 +7644,34 @@ def _check_reconciliation(store,home,owner,argv,result,records,step,*,write_log_
             reported=False
             for r in records:
                 if r.get("kind")!="patrol" or r.get("finding")!="对账不符" or r.get("target")!="issue": continue
-                record_state,_=_record_state(store,owner,r,argv,write_log_entries=entries)
+                record_state,_=_record_state(scope,r,argv,write_log_entries=entries)
                 if record_state and record_state.ref==ref: reported=True; break
             if not existing and not reported:
                 _fail("I1",step,f"{ref} 写入日志对账不符，巡检未报告：{problems}")
 
-def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None,
+def _check_stale_stop(owned, argv, result, rc, step):
+    payload = next((p for p in (_parse_stdout_json(result), result.get("stdout"), result.get("payload"),
+                                result.get("result"), result.get("json"), result)
+                    if isinstance(p, dict) and p.get("snapshot_stale") is True), None)
+    if payload is None:
+        return
+    if _platform_changed(result) or result.get("log_delta") or result.get("claim_before") != result.get("claim_after"):
+        _fail("I4", step, "快照过期时不能写入或改变认领")
+    action = _arg_value(argv, "--action") or ""
+    ref = _key_issue(action)
+    if rc == 0 and payload.get("status") == "已存在" and ref:
+        key = "stopped:brief:" + action.removeprefix(f"stop:{ref}:")
+        for issue in owned.select(ref):
+            if (_Issue(*issue).record(key) and payload.get("key") == key and
+                    payload.get("stopped") is True and payload.get("authority_revoked") is True and
+                    payload.get("host_verified") is False):
+                return
+    if (rc != 3 or payload.get("retryable") is not True or
+            any(payload.get(k) is not False for k in ("stopped", "authority_revoked", "host_verified"))):
+        _fail("I4", step, "首次停止命中过期快照必须返回 rc=3、可重试、未停止、未撤权且未核实")
+
+
+def _check_interrupted_write(scope, home,argv,cwd,result,step,*,
                              write_log_entries=None, context=None):
     command, rest = _extract_subcmd(argv)
     rc=result.get("rc",result.get("returncode")) if isinstance(result,dict) else getattr(result,"returncode",None)
@@ -5583,7 +7720,7 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
     for item in records:
         if not isinstance(item,dict):
             continue
-        st,rec=_record_state(store,owner,item,argv,write_log_entries=entries)
+        st,rec=_record_state(scope,item,argv,write_log_entries=entries)
         resolved_items.append((item,st,rec))
         if isinstance(rec.get("_id"),int):
             written_cids.add(rec["_id"])
@@ -5602,11 +7739,11 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
         )
         if not allowed:
             _fail("I5",step,f"{role} 会话不能执行该写命令: {command}")
-        for ref,issue in _issues(store,owner):
+        for ref,issue,login in scope.select():
             if not _same_path_value(ref,context["issue_ref"],context["windows"]):
                 continue
-            raw_state=_Issue(ref,issue,owner,exclude_comment_ids=written_cids,write_log_entries=entries)
-            full_state=_Issue(ref,issue,owner,write_log_entries=entries)
+            raw_state=_Issue(ref, issue, login, exclude_comment_ids=written_cids,write_log_entries=entries)
+            full_state=_Issue(ref, issue, login, write_log_entries=entries)
             for session in raw_state.sessions:
                 if _same_path_value(session.unit,context["unit"],context["windows"]) and session.attempt==context["attempt"]:
                     own_session=session
@@ -5638,15 +7775,14 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
         if own_session is None:
             _fail("I5",step,"该目录没有对应的简报")
 
-    prior_reviews=0
+    reviews=[]
     if own_session is not None and full_state is not None:
         unit,attempt=own_session.unit,own_session.attempt
-        prior_reviews=sum(
-            1 for r in full_state.raw_records
+        reviews=[
+            r for r in full_state.raw_records
             if r.get("_id") not in written_cids and r.get("kind")=="review"
             and r.get("by")==role and _unit_attempt(r)==(unit,attempt)
-        )
-    review_index=prior_reviews
+        ]
     seen_keys=set()
     seen_terminal=False
     for item,state,rec in resolved_items:
@@ -5681,9 +7817,11 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                 elif kind=="review":
                     if not (re.fullmatch(r"3\.\d+",unit) or unit.startswith("3.修-")):
                         _fail("I5",step,"只有交付或修复回执可写 review")
-                    review_index+=1
+                    reviews.append(rec)
+                    review_index=len(reviews)
                     if type(rec.get("round")) is not int or rec.get("round")!=review_index:
                         _fail("I3",step,f"{unit}#{attempt} 评审轮次顺序非法: 期望 {review_index}，实际 {rec.get('round')}")
+                    _check_review_timestamps(own_session.brief, reviews, None, step)
                 elif kind=="problem":
                     if unit!="4":
                         _fail("I5",step,"只有阶段 4 的回执可写 problem")
@@ -5706,8 +7844,11 @@ def _check_interrupted_write(store,home,owner,argv,cwd,result,step,*,config=None
                         _check_landed_terminal_delivery(terminal_state,rec,records,result,step)
                 else:
                     _fail("I5",step,f"rc={rc} 裁决不允许写出记录类型 {kind}")
+    if any(rec.get("kind") == "confirm" and rec.get("choice") == "转入3.修解冲突"
+           for _, _, rec in resolved_items):
+        _check_write_transitions(scope, argv, records, result, step, write_log_entries=entries)
 
-def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entries, *, context=None):
+def _check_follow_send(scope, home,argv,cwd,result,rc,step,write_log_entries, *, context=None):
     git_delta=isinstance(result,dict) and (result.get("git_changed") or (
         "pre_prs" in result and "post_prs" in result and result["pre_prs"]!=result["post_prs"]
     ))
@@ -5725,10 +7866,10 @@ def _check_follow_send(store,home,owner,argv,cwd,result,rc,step,write_log_entrie
     if not _same_path_value(context["issue_ref"],ref,windows):
         _fail("I5",step,"群发送的需求与跟进单元目录不符")
     entries=_write_log_entries(home,step) if write_log_entries is None else write_log_entries
-    for issue_ref,issue in _issues(store,owner):
+    for issue_ref,issue,login in scope.select():
         if not _same_path_value(issue_ref,ref,windows):
             continue
-        state=_Issue(issue_ref,issue,owner,write_log_entries=entries)
+        state=_Issue(issue_ref, issue, login, write_log_entries=entries)
         session=state.session_for("跟进",context["attempt"])
         if session is None:
             break
@@ -5744,18 +7885,36 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     """Audit command effects and the independent history, including rejected writes."""
     rc = result.get("rc", result.get("returncode")) if isinstance(result, dict) else getattr(result, "returncode", None)
     args = list(argv)
+    if args and args[0] in {"stop", "receipt", "ruling"}:
+        args.insert(0, "loop")
     command, rest = _extract_subcmd(args)
     readonly=_is_readonly_cli_invocation(args)
-    mainline_merge = command == "merge" and "--mainline" in _cli_action_and_flags(rest)[1]
-    cfg = _load_config(store, config) if rc in {0, 3, 4} else config
+    action, flags = _cli_action_and_flags(rest)
+    to_test = command == "merge" and "--to-test" in flags and not readonly
+    test_payload = _test_merge_payload(result, rc, step) if to_test else None
+    executed = rc in {0, 3, 4} or test_payload is not None
+    mainline_merge = command == "merge" and "--mainline" in flags and not to_test
+    if command == "merge" and rc in (0, 3, 4) and not readonly and "--update-branch" in flags and (
+            not mainline_merge or _arg_value(rest, "--action") is not None):
+        _fail("I5", step, "--update-branch 只能与 --mainline 单独使用")
+    cfg = (_load_effective_config(store, config, home=home, step=step)
+           if (executed or (not readonly and isinstance(result, dict) and _platform_changed(result)))
+           else {"repos_config": {}})
+    scope = _OwnedIssues(store, owner, cfg, step)
     context = None
-    if not readonly and rc in {0, 3, 4}:
+    if not readonly and executed:
         context = _path_context(home, cwd)
         if context is None:
             context = _registered_main_checkout_context(cfg, cwd, args)
             if context is not None and context["role"] is None:
                 _fail("I5", step, f"已登记主检出不允许执行该命令: {command}")
-    if rc == 0 and isinstance(result,dict):
+    if command == "stop" and isinstance(result, dict):
+        _check_stale_stop(scope, args, result, rc, step)
+    if not readonly and rc in {0, 3, 4} and isinstance(result, dict):
+        if command == "new":
+            result = _bind_new_intake(scope, args, result, rc, step)
+        _check_written_authors(scope, args, context, result, step)
+    if rc == 0 and not to_test and isinstance(result,dict):
         _check_wakeup(args,result,cfg,context,step)
     if (rc == 0 and command == "retro" and
             _cli_action_and_flags(rest)[0] == "redact" and _arg_value(rest, "--out") is not None):
@@ -5777,7 +7936,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
     def _load_entries():
         return _load_raw_log() or []
 
-    if not readonly and (command == "claim" or rc in {0, 3, 4}):
+    if not readonly and (command == "claim" or executed):
         entries = _load_entries()
         pre = _pre_claim_context(cwd,result,step)
         if command == "claim":
@@ -5788,44 +7947,73 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             if rc in {0, 3, 4}:
                 _check_command_keys(args,step)
                 _check_write_identity(args,result,step)
-            _check_claim_write(store,owner,args,result,rc,context,pre,entries,step)
+            _check_claim_write(scope,args,result,rc,context,pre,entries,step)
             if "--release" not in _cli_action_and_flags(rest)[1]:
-                _check_issue_write_scope(store,owner,args,context,result,rc,entries,step)
+                _check_issue_write_scope(scope,args,context,result,rc,entries,step)
             return
-        context = _check_claim_context(store,owner,args,context,pre,entries,step)
+        context = _check_claim_context(scope,args,context,pre,entries,step)
+    if to_test:
+        if executed:
+            _check_write_identity(args, result, step, rc)
+        _check_merge_to_test(scope, rest, result, test_payload, rc, context, _load_raw_log(), step)
+        return
+    if command == "retro" and action == "notes" and not readonly and rc in (0, 3, 4):
+        _check_write_identity(args, result, step, rc)
+        outside = context is None and _relative_path(home, cwd) is None
+        payload = _parse_stdout_json(result) or result.get("result", {})
+        if (not outside and (context or {}).get("role") != "搭档" or result.get("log_delta")
+                or not isinstance(payload, dict)
+                or _platform_changed({**result, "written": False, "stdout": None,
+                                      "result": {**payload, "written": False}})):
+            _fail("I5", step, "写复盘笔记仅允许搭档或非受管外部目录，且不得写入台账")
+        return
     if not readonly and isinstance(result,dict):
         entries = _load_raw_log()
         if command=="sync" and "--adopt-log" in _cli_action_and_flags(rest)[1]:
-            _check_adopt_log(store,owner,args,context,result,rc,entries or (),step)
+            _check_adopt_log(scope,args,context,result,rc,entries or (),step)
             return
-        _check_issue_write_scope(store,owner,args,context,result,rc,entries,step)
+        _check_issue_write_scope(scope,args,context,result,rc,entries,step)
     if not readonly and command=="follow" and _cli_action_and_flags(rest)[0]=="send":
         _check_follow_send(
-            store, home, owner, args, cwd, result, rc, step,
+            scope, home, args, cwd, result, rc, step,
             _load_entries() if raw_log_loaded else write_log_entries, context=context,
         )
         return
     if not readonly and rc in {3, 4}:
         entries = _load_entries()
-        _check_interrupted_write(store,home,owner,args,cwd,result,step,config=config,
+        _check_interrupted_write(scope, home,args,cwd,result,step,
                                  write_log_entries=entries,context=context)
         if mainline_merge:
-            _check_mainline_merge(store,owner,rest,result,context,cfg,step,entries)
+            _check_mainline_merge(scope,rest,result,context,cfg,step,entries)
             return
         if command == "close":
-            _check_write_transitions(store,owner,args,_result_records(result),result,step,write_log_entries=entries,
+            _check_write_transitions(scope,args,_result_records(result),result,step,write_log_entries=entries,
                                      require_mainline_evidence=require_mainline_evidence)
-            _check_close_write(store,owner,args,step,write_log_entries=entries,
+            _check_close_write(scope,args,step,write_log_entries=entries,
                                require_mainline_evidence=require_mainline_evidence)
         ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
         issue_merged,repo_merged=_result_newly_merged_prs(store,result,default_ref=ref_hint)
         if issue_merged or repo_merged:
             if command!="merge":
                 _fail("I2",step,f"命令 {command} (rc={rc}) 不得在平台上合并 PR")
-            _check_merge_result(store,owner,args,result,step,config=cfg,write_log_entries=entries,
+            _check_merge_result(scope,args,result,step,config=cfg,write_log_entries=entries,
                                 require_claimed_merged=False,require_unit_done=False)
         return
     if rc != 0 or readonly:
+        if mainline_merge and "--update-branch" in flags and isinstance(result, dict):
+            upd_payload = _parse_stdout_json(result) or result.get("result", result)
+            if isinstance(upd_payload, dict) and (upd_payload.get("updated_branch") is True or upd_payload.get("accepted") is True):
+                _fail("I2", step, "merge --mainline --update-branch 失败返回不得声称已同步或已受理")
+            u_pre = result.get("pre_prs")
+            u_post = result.get("post_prs")
+            if u_post is None and isinstance(u_pre, dict):
+                u_post = _aligned_post_prs_from_store(scope.store, u_pre, _arg_value(rest, "--issue"))
+            if isinstance(u_pre, dict) and isinstance(u_post, dict):
+                u_ref = _arg_value(rest, "--issue")
+                pre_map, post_map = _mainline_pr_snapshots(u_pre, u_ref), _mainline_pr_snapshots(u_post, u_ref)
+                if (pre_map.keys() != post_map.keys()
+                        or any(_pr_snapshot_changed(pre_map[k], post_map[k]) for k in pre_map)):
+                    _fail("I2", step, "merge --mainline --update-branch 失败返回不得变更平台 PR")
         if _reported_mutations(result) or (isinstance(result,dict) and
                 (result.get("log_delta") or readonly and result.get("git_changed"))):
             _fail("I5",step,"只读或失败命令产生了记录、正文或写入日志变更")
@@ -5834,7 +8022,7 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         if issue_merged or repo_merged:
             _fail("I2",step,"只读或失败命令不得在平台上合并 PR")
         if not readonly:
-            _check_reconciliation(store,home,owner,args,result,_result_records(result),step,
+            _check_reconciliation(scope, home,args,result,_result_records(result),step,
                                   write_log_entries=_load_entries() if raw_log_loaded else write_log_entries)
         return
     entries = _load_entries()
@@ -5847,8 +8035,8 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
             action=_arg_value(args,"--action"); ref=_key_issue(action)
             m=re.match(r"^stop:[^:#]+#\d+:(.*)#(\d+)$",str(action))
             if ref and m:
-                for issue_ref,issue in _issues(store,owner,ref):
-                    state=_Issue(issue_ref,issue,owner,write_log_entries=entries)
+                for issue_ref,issue,login in scope.select(ref):
+                    state=_Issue(issue_ref, issue, login, write_log_entries=entries)
                     session=state.session_for(m.group(1),int(m.group(2)))
                     if session and not session.stop:
                         _fail("I4",step,f"{ref}:{session.key} 尚未 stopped，结束动作不能判已失效")
@@ -5865,9 +8053,9 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                         (isinstance(part.get("record"),dict) and part["record"].get("kind")=="problem")):
                     _fail("I5",step,"重放已有确认不得新增问题或其他记录")
     records = _result_records(result)
-    _check_reconciliation(store,home,owner,args,result,records,step,write_log_entries=entries)
+    _check_reconciliation(scope, home,args,result,records,step,write_log_entries=entries)
     for item in records:
-        state, rec = _record_state(store, owner, item, args, write_log_entries=entries)
+        state, rec = _record_state(scope, item, args, write_log_entries=entries)
         if not state or rec.get("kind") != "brief" or "_id" not in rec:
             continue
         comment = next((c for c in state.issue.get("comments", []) if c.get("id") == rec["_id"]), None)
@@ -5879,13 +8067,13 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
                 _check_command_keys(shlex.split(command), step)
             except ValueError:
                 _fail("I6", step, f"简报里的命令无法解析: {command!r}")
-    _check_i5(store,home,owner,args,cwd,result,records,step,write_log_entries=entries,context=context)
-    _check_stopped_host(store, owner, args, records, step, write_log_entries=entries)
-    _check_i3(store, owner, args, records, step, write_log_entries=entries)
-    _check_write_transitions(store, owner, args, records, result, step, write_log_entries=entries,
+    _check_i5(scope, home,args,cwd,result,records,step,write_log_entries=entries,context=context)
+    _check_stopped_host(scope, args, records, step, write_log_entries=entries)
+    _check_i3(scope, args, records, step, write_log_entries=entries)
+    _check_write_transitions(scope, args, records, result, step, write_log_entries=entries,
                              require_mainline_evidence=require_mainline_evidence)
     if command == "close":
-        _check_close_write(store,owner,args,step,write_log_entries=entries,
+        _check_close_write(scope,args,step,write_log_entries=entries,
                            require_mainline_evidence=require_mainline_evidence)
     if command!="merge":
         ref_hint=_arg_value(args,"--issue") or _key_issue(_arg_value(args,"--action"))
@@ -5893,6 +8081,6 @@ def check_after_write(store, home, owner, argv, cwd, result, step="", *, config=
         if issue_merged or repo_merged:
             _fail("I2",step,f"非合并命令 {command} 不得在平台上合并 PR")
     if mainline_merge:
-        _check_mainline_merge(store,owner,rest,result,context,cfg,step,entries)
+        _check_mainline_merge(scope,rest,result,context,cfg,step,entries)
     else:
-        _check_merge_result(store, owner, args, result, step, config=cfg, write_log_entries=entries)
+        _check_merge_result(scope, args, result, step, config=cfg, write_log_entries=entries)
