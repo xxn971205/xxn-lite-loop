@@ -6338,8 +6338,14 @@ def _check_mainline_merge(scope, rest, result, context, config, step, entries):
         pre_state, _ = _classify_mainline_pr_state(pre_pr)
         if pre_state in {"conflict", "behind", "unknown"}:
             _fail("I2", step, f"主干 PR 写前状态为 {pre_state!r}，禁止直接合入主干")
-    ci_snapshots = [observed["required_ci"] for observed in (pre_pr, pr)
-                    if observed is not None and "required_ci" in observed]
+    ci_snapshots = []
+    for observed in (pre_pr, pr):
+        if observed is None:
+            continue
+        if "ci_head" in observed and observed["ci_head"] != target["head"]:
+            _fail("I2", step, "主干合并 CI 所属提交与授权 head 不一致")
+        if "required_ci" in observed:
+            ci_snapshots.append(observed["required_ci"])
     if not ci_snapshots or any(
             not isinstance(ci, dict) or not ci or any(value != "pass" for value in ci.values())
             for ci in ci_snapshots):
@@ -7799,6 +7805,9 @@ def _check_interrupted_write(scope, home,argv,cwd,result,step,*,
                         _check_landed_terminal_delivery(terminal_state,rec,records,result,step)
                 else:
                     _fail("I5",step,f"rc={rc} 裁决不允许写出记录类型 {kind}")
+    if any(rec.get("kind") == "confirm" and rec.get("choice") == "转入3.修解冲突"
+           for _, _, rec in resolved_items):
+        _check_write_transitions(scope, argv, records, result, step, write_log_entries=entries)
 
 def _check_follow_send(scope, home,argv,cwd,result,rc,step,write_log_entries, *, context=None):
     git_delta=isinstance(result,dict) and (result.get("git_changed") or (

@@ -10471,6 +10471,25 @@ class MainlineConflictAndDerivedStateContract(unittest.TestCase):
                            choice="转入3.修解冲突", decision="拒绝")
         with self.assertRaisesRegex(CheckerViolation, "I5"):
             self.write(f_cross, ["record", "confirm", "--issue", f_cross.ref], records=[p_wrong, c_ok])
+        for repo in ("o/repo", "o/lib"):
+            f, ak = make_asked()
+            args = ["record", "confirm", "--issue", f.ref]
+            p = f.add("problem", "problem:CONFLICT-1:1", "4", 1, by="搭档", pid="CONFLICT-1",
+                      triage="修", state="待修", repo=repo, refs=[ak])
+            if repo == f.repo:
+                self.write(f, args, rc=4, written_records=[p])
+            f.auto_log = False
+            c = f.add("confirm", "confirm:" + ak, "4", 1, by="用户", refs=[ak],
+                      choice="转入3.修解冲突", decision="拒绝")
+            batch = [{"issue": f.ref, "comment_id": f.i - 1, "record": p},
+                     {"issue": f.ref, "comment_id": f.i, "record": c}]
+            for rc in (3, 4):
+                with self.subTest(repo=repo, rc=rc):
+                    if repo == f.repo:
+                        self.write(f, args, rc=rc, written_records=batch)
+                    else:
+                        with self.assertRaisesRegex(CheckerViolation, "I5"):
+                            self.write(f, args, rc=rc, written_records=batch)
         f_empty, ak = make_asked()
         c_empty = f_empty.add("confirm", "confirm:" + ak, "4", 1, by="用户", refs=[ak],
                               choice="转入3.修解冲突", decision="拒绝")
@@ -10733,6 +10752,14 @@ class MainlineConflictAndDerivedStateContract(unittest.TestCase):
                 self.write(f, ml_args, role="调度", result=ml_res, mainline_witness_after=witness_new,
                            pre_prs={"__repo_prs__": {f.repo: [self.ml_pr(f.repo, head=self.SYNC, merge_state=nonclean)]}},
                            post_prs={"__repo_prs__": {f.repo: [merged_new]}})
+        for before, after in ((self.STAGE, self.STAGE), (self.STAGE, self.SYNC), (self.SYNC, self.STAGE)):
+            with self.subTest(before=before, after=after), self.assertRaisesRegex(CheckerViolation, "I2"):
+                self.write(f, ml_args, role="调度", result=ml_res, mainline_witness_after=witness_new,
+                           pre_prs={"__repo_prs__": {f.repo: [dict(post_pr, ci_head=before)]}},
+                           post_prs={"__repo_prs__": {f.repo: [dict(merged_new, ci_head=after)]}})
+        self.write(f, ml_args, role="调度", result=ml_res, mainline_witness_after=witness_new,
+                   pre_prs={"__repo_prs__": {f.repo: [dict(post_pr, ci_head=self.SYNC)]}},
+                   post_prs={"__repo_prs__": {f.repo: [dict(merged_new, ci_head=self.SYNC)]}})
         self.write(f, ml_args, role="调度", result=ml_res, mainline_witness_after=witness_new,
                    pre_prs={"__repo_prs__": {f.repo: [post_pr]}},
                    post_prs={"__repo_prs__": {f.repo: [merged_new]}})
