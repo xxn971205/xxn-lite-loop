@@ -153,7 +153,7 @@ loop next --json
 - **内环子代理**。个人 `models.subagent` 仅在本机配置和承接、规划、交付、修复的 `--bundle` 中展示具体候选。未配时在独立上下文沿用当前会话默认模型，已有工程或个人路由时可沿用。
 
 - **双平台原生适配**：支持 GitHub（`gh`）与 GitLab（`glab`，含自建 GitLab 12.6+），零个人配置冷启动时自动从 `git remote get-url origin` 与当前登录账号解析上下文。详见 [docs/forge-adapters.md](docs/forge-adapters.md)。
-- **入单前分流与三档流程控制**：极小改动（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义）命中**免走 Loop（搭档直改）**可免建单，仍须独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 按精确提交合入（同中「直行」、波及扩大或需留账则转「直行」建单）；其余需求走**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。
+- **入单前分流与三档流程控制**：极小改动（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义）命中**免走 Loop（搭档直改）**可免建单，仍须独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 按精确提交合入（同中「免走 Loop」与「直行」归「直行」；直改中途范围扩大、触高危面或需留账则立刻停手转入标准 Loop 按三档判据建单）；其余需求走**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。
 - **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
 - 用 `loop help --method delivery --bundle` 查看随包方法论。提示词依次加载团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 和个人全局 `<loop_home>/hints.md`。把分仓文件加入主检出的 `.git/info/exclude`，避免提交个人提醒。

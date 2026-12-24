@@ -82,7 +82,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 - 全局查询只返回查到的需求。若内网仓设置了 `repos_config.<repo>.allow_offline`（布尔值，默认 `false`），值为 `true` 时离线只列入 `offline_skipped_repos`，不冻结其他仓。要核实该仓，请接通网络后显式指定 `--repo` 查询，仍离线会报错。
 - 先查作用域。`status`、`next`、`patrol`、`retro metrics` 可按 `--repo` 或 `--group` 过滤，二者互斥。`--repo` 可重复、逗号分隔或写 `.`。对比 `loop status --group <组> --json` 和 `loop next --repo <仓> --json` 时先说清范围。启用限流且 `incomplete_repos` 非空时先排查查询失败的仓库。按 `--issue` 过滤不得退场，过滤结果不能触发全仓退场或影响其他组；专职 `--group`/`--repo` 调度或巡检仅按同范围确认空闲并复查一次后自行退场（巡检仅卸载本范围预筛并停删自身窗口定时器，不动全局或其他组）。换窗交接禁复用旧窗定时或 Webhook，已冻结或已退场旧巡检窗再被唤醒须当场停删自身定时并卸载预筛。
-- 极小改动（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义，如纯文档/提示词/错别字/版本号发版/显而易见单点小修）可按 `common.md` 命中「免走 Loop（搭档直改）」免建单直接走独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 交付；同中「直行」、中途波及扩大、触高危面或用户要求留账时立刻转「直行」建单。
+- 极小改动（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义，如纯文档/提示词/错别字/版本号发版/显而易见单点小修）可按 `common.md` 命中「免走 Loop（搭档直改）」免建单直接走独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 交付；同中「免走 Loop」与「直行」归「直行」；直改中途范围扩大、触高危面或用户要求留账时立刻停手转入标准 Loop 按三档判据建单。
 - `patrol_capability.mode` 的 `zero_token_ready`、`snapshot_only`、`standard_fallback` 分别表示可预筛、仅有快照、常规巡检。按 `observations` 的 `situation`、`observed_source`、`last_observed_at` 区分已核实在跑、快照未知、退出待巡检、新机待接管。快照未知不判失联。
 - 暂停时，`paused_suspended` 表示会话已挂起，等待巡检不代表失联。搭档恢复开工时，按 `resumable_briefs` 优先唤醒原会话。
 - 客户端不能自动跨窗口编排时，可零个人配置手动接力。请用户在指定工作树开新窗口，原样粘贴交付或修复简报，回执落账后把门铃转给调度。指定模型时只填当前客户端支持的标识。

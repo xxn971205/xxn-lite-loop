@@ -7,7 +7,7 @@
 ### 新增
 - 仓库级离线容错开关 `repos_config.<repo>.allow_offline`（`#367`，PR `#368`、`#369`，提交 `d6caa7a8`）：新增可选布尔配置（默认 `false`）；设为 `true` 的仓库在线可达时行为与普通仓完全一致，离线且非显式目标查询时仅记入可选字段 `offline_skipped_repos`、不写入阻断性 `incomplete_repos`，从而不冻结其余健康仓并发名额，也不阻断空闲时巡检退场；显式 `--issue` / `--repo` / `--group` 指向该仓仍返回退出码 `3`。
 - 入单前分流「免走 Loop（搭档直改）」边界与专职分组自主退场/旧窗自停规范（PR `#371`，提交 `636772d7`）：
-  - 在 `common.md`、`partner.md`、`SKILL.md`、`README.md`、`docs/try-it.md` 与 `xxn-lite-loop-help/SKILL.md` 明确「免走 Loop（搭档直改）」边界（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义，仍守独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 按精确提交合入，拿不准或超界立刻转「直行」建单）。
+  - 在 `common.md`、`partner.md`、`SKILL.md`、`README.md`、`docs/try-it.md` 与 `xxn-lite-loop-help/SKILL.md` 明确「免走 Loop（搭档直改）」边界（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义，仍守独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 按精确提交合入，拿不准归「直行」，直改中途范围扩大、触高危面或用户要求留账时立刻停手转入标准 Loop 按三档判据建单）。
   - 在 `patrol.md`、`scheduler.md` 与 `wakeup.py` 明确全仓与专职 `--group` / `--repo` 分组巡检/调度按同范围复查空闲后自主退场（不动其他组，按 `--issue` 过滤不得退场），并新增换窗禁复用旧定时/Webhook 与冻结旧窗被误唤时必须当场停删定时唤醒并卸载预筛彻底下线的硬协议。
 
 ### 变更

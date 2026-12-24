@@ -243,14 +243,22 @@ class PublicSurfaceParity(unittest.TestCase):
             (common_md, "common.md"),
             (SKILL_PATH.read_text(encoding="utf-8"), "SKILL.md"),
         ):
-            for anchor in ("免走 Loop（搭档直改）", "同中「免走 Loop」与「直行」一律归「直行」", "不裸推主干"):
+            for anchor in (
+                "免走 Loop（搭档直改）",
+                "同中「免走 Loop」与「直行」一律归「直行」",
+                "不裸推主干",
+                "转入标准 Loop 按三档判据建单",
+            ):
                 self.assertIn(anchor, doc, f"{name} missing {anchor}")
+            self.assertNotIn("转「直行」", doc, f"{name} still contains stale escalation wording")
         self.assertIn("免走 Loop", partner_md)
         self.assertIn("超界或拿不准立即转入标准 Loop 建单", partner_md)
 
         for path in (TRY_IT_PATH, HELP_SKILL_PATH, README_PATH):
             text = path.read_text(encoding="utf-8")
             self.assertIn("免走 Loop", text, str(path))
+            self.assertIn("转入标准 Loop 按三档判据建单", text, str(path))
+            self.assertNotIn("转「直行」", text, str(path))
             self.assertIn("专职", text, str(path))
             self.assertIn("按 `--issue` 过滤不得退场", text, str(path))
 
