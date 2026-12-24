@@ -163,14 +163,16 @@ def _parse_git_config_value(raw_val: str) -> str:
     return "".join(out).rstrip() if not in_quotes else "".join(out)
 
 
-def _inspect_common_dir_config(common_dir: Path) -> tuple[str | None, bool]:
+def _inspect_common_dir_config(common_dir: Path, *, strict: bool = False) -> tuple[str | None, bool]:
     """Inspect `<common_dir>/config` `[core]` for `worktree` and `bare` before falling back to `.git` parent."""
     config_file = common_dir / "config"
-    if not config_file.is_file():
+    if not strict and not config_file.is_file():
         return None, False
     try:
         lines = config_file.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
+        if strict:
+            raise
         return None, False
     in_core = False
     is_bare = False

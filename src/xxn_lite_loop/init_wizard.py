@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlparse, urlunparse
 
+from .repo_dot_loop import resolve_repo_dot_loop_file
 from .doctor import run_doctor
 from .forge import ForgeError
 from .forge_factory import (
@@ -507,7 +508,7 @@ def run_init(
 
     repo_root_str = scan["repo_root"] if (scan and scan["is_git_repo"]) else None
     known_verify_cmd = (
-        read_verify_hint(Path(repo_root_str) / ".xxn-loop" / "hints.md")
+        read_verify_hint(resolve_repo_dot_loop_file(repo_root_str, "hints.md", loop_home=home_path))
         if (not env_only and repo_root_str is not None)
         else None
     )

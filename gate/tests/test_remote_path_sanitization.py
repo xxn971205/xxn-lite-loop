@@ -379,6 +379,8 @@ class TestSourceEliminations(unittest.TestCase):
             (repo_dir / ".xxn-loop").mkdir(parents=True)
             (repo_dir / ".xxn-loop" / "hints.md").write_text("仓库提示词正文", encoding="utf-8")
 
+            (repo_dir / ".xxn-loop" / "hints.local.md").write_text("本机分仓提示正文", encoding="utf-8")
+
             # Loader contract preserved for doctor.py
             loaded = load_methods_for_unit("阶段", "3.1", loop_home=str(loop_home))
             self.assertTrue(Path(loaded["common_path"]).is_file())
@@ -408,6 +410,7 @@ class TestSourceEliminations(unittest.TestCase):
             self.assertNotIn("个人通用方法论正文", body)
             self.assertNotIn("个人提示词正文", body)
             self.assertNotIn("仓库提示词正文", body)
+            self.assertNotIn("本机分仓提示正文", body)
 
     def test_cmd_design_and_receipt_omit_origin_writes_logical_origin(self) -> None:
         with tempfile.TemporaryDirectory() as td:

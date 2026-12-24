@@ -60,6 +60,10 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 用 `loop config template --scope json` 解释轨道。`base` 限定起点，必填。`test` 可选，`release` 省略则沿用起点规则。分支可写精确名或规则列表。`*`、`?` 只匹配单段内的任意串、单字符，禁 `**`、`[]` 和可匹配 `loop/`、`loopwork/` 的首段。`default_base`、`default_test`、`default_release` 必须是匹配各自规则的确定分支。路线的 `base_branch`、`test_branch`、`release_branch` 可指定具体选择。只配测试规则不会启用联调，需指定测试分支或其默认值。
 
+独立工作树逐个读取 `.xxn-loop/` 下的提示词、`preferences.yaml` 和模板。缺文件时自动回退到主检出，包括被 Git 忽略的文件。复盘脱敏对两边的 `redact.yaml` 取并集，任一侧异常都会阻止出仓。
+
+用 `loop help --method delivery --bundle` 依次查看团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 和个人全局 `<loop_home>/hints.md`。把分仓文件加入主检出的 `.git/info/exclude`，避免提交。用 `loop config check --json` 查看可选的 `hints_summary.repo_local`，答复里不复述私密正文。
+
 个人偏好在 `<loop_home>/preferences.yaml`，工程偏好在 `<repo>/.xxn-loop/preferences.yaml`。同一字段以工程设置为准，其次用个人设置，最后用内置默认值。
 
 - `confirm` 选哪些节点等你确认，合主干必须确认。`gates` 选进入阶段时自动继续还是停下。`review_limit` 限制每个单元的评审轮数。
