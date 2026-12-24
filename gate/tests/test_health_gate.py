@@ -2731,7 +2731,7 @@ class TestOfflineObserveAndHygiene(unittest.TestCase):
             "steps": [
                 _step("Verify loop CLI entrypoint", 0, 5),
                 _step("Run fast gate", 5, 205),
-                _step("Build 4.1.0 wheel", 205, 210),
+                _step("Build 4.1.1 wheel", 205, 210),
                 _step("Stage cleanroom bundle outside source tree (POSIX)", 210, 212),
                 _step("Cold-install and verify outside source tree without system python3 (POSIX)", 212, 242),
                 _step("Run non-core scenarios gate", 242, 842),
