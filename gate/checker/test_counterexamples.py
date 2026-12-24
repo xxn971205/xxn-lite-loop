@@ -1419,6 +1419,18 @@ class Counterexamples(unittest.TestCase):
                     f.next(f.out([f.action("4")]))
                     self.violation("D7",lambda:f.next(f.out([f.action("4","认不出")])))
 
+    def test_R4_retriage_after_merge_requires_a_new_attempt(self):
+        f=self.first_repair()
+        unit="裁决:problem:P1:1"
+        f.brief(unit)
+        f.add("ruling",f"ruling:{unit}#1",unit,1,outcome="问题分诊",triage={"P1":"改设计"})
+        f.stopped(unit)
+        self.violation("D6",lambda:f.next(f.out([f.action("4")])))
+        ask=f.add("ask","ask:改设计:problem:P1:1","4",1,topic="改设计")
+        f.add("confirm","confirm:"+ask["key"],"4",1,refs=[ask["key"]],choice="改为修")
+        self.violation("D6",lambda:f.next(f.out([f.action("4")])))
+        f.next(f.out([f.action("3.修-B2",extra={"problems":["P1","P2"]})]))
+
     def test_R4_invalid_second_batch_does_not_count_as_attempt(self):
         for case in ("未合入","作废","迟交"):
             with self.subTest(case=case):
