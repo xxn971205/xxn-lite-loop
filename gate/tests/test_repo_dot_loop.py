@@ -22,6 +22,13 @@ from xxn_lite_loop.retro_redact import load_redact_yaml_union
 from xxn_lite_loop.schema import ValidationError
 
 
+def rewrite_pointer(path: Path, data: bytes) -> None:
+    # Windows rejects opening Git's hidden .git file in truncate-on-open mode.
+    with path.open("r+b") as pointer:
+        pointer.write(data)
+        pointer.truncate()
+
+
 class RepoDotLoopTest(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -184,7 +191,7 @@ class RepoDotLoopTest(unittest.TestCase):
         for separator in ("/", "\\"):
             def relative(target, start):
                 return Path(os.path.relpath(target, start)).as_posix().replace("/", separator)
-            (self.wt / ".git").write_text(f"gitdir: {relative(admin, self.wt)}\n", encoding="utf-8")
+            rewrite_pointer(self.wt / ".git", f"gitdir: {relative(admin, self.wt)}\n".encode())
             (admin / "gitdir").write_text(relative(self.wt / ".git", admin), encoding="utf-8")
             (admin / "commondir").write_text(relative(self.main / ".git", admin), encoding="utf-8")
             self.assertIn("MainHint", self.cli("help", "--method", "delivery", "--bundle"))
@@ -196,11 +203,11 @@ class RepoDotLoopTest(unittest.TestCase):
         for pointer, bad in ((admin / "commondir", str(self.root)), (admin / "gitdir", str(self.root / ".git")),
                              (self.wt / ".git", "gitdir: ../missing"), (self.wt / ".git", "broken")):
             original = pointer.read_bytes()
-            pointer.write_text(bad, encoding="utf-8")
+            rewrite_pointer(pointer, bad.encode())
             with self.subTest(pointer=pointer, value=bad):
                 self.assertNotIn("WrongMain", self.cli("help", "--method", "delivery", "--bundle"))
                 self.assert_blocked()
-            pointer.write_bytes(original)
+            rewrite_pointer(pointer, original)
 
     def test_bare_common_dir_has_no_main_checkout(self):
         bare = self.root / "unused/.git"
@@ -229,7 +236,7 @@ class RepoDotLoopTest(unittest.TestCase):
 
     def test_unrelated_gitdir_is_not_a_valid_source(self):
         self.checkout()
-        (self.wt / ".git").write_text("gitdir: ../other\n", encoding="utf-8")
+        rewrite_pointer(self.wt / ".git", b"gitdir: ../other\n")
         (self.root / "other").mkdir()
         self.assert_blocked()
 
@@ -286,5 +293,5 @@ class RepoDotLoopTest(unittest.TestCase):
         self.assertIn("HealthyMain", self.cli("help", "--method", "delivery", "--bundle"))
         self.check_draft("HealthySecret", 2)
         self.check_draft("public", 0)
-        (self.main / ".git").write_text("gitdir: ../moved\n", encoding="utf-8")
+        rewrite_pointer(self.main / ".git", b"gitdir: ../moved\n")
         self.assert_blocked()
