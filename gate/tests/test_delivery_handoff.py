@@ -11,9 +11,11 @@ from unittest import mock
 from gate.scenarios.r4_scenarios import _open_stage4
 from gate.scenarios.r5_scenarios import _open_stage31
 from gate.scenarios.run_scenarios import (
-    OWNER, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, InProcessCliRunner, _confirm_md, _plan_md, _receipt_done_md, _receipt_fix_md,
+    OWNER, REPO, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, InProcessCliRunner,
+    _confirm_md, _plan_md, _receipt_done_md, _receipt_fix_md,
     _receipt_stuck_md, _run_md,
 )
+from gate.tests.claim_git_helpers import init_offline_repo, run_git
 from xxn_lite_loop.engine import default_baseline_branch, default_workdir, fold_issue, is_unit_done
 from xxn_lite_loop.schema import parse_comment_record, pr_token, render_record_comment
 
@@ -685,3 +687,115 @@ class TestDeliveryHandoff(unittest.TestCase):
                         brief["fq_key"], _receipt_done_md(), workdir=brief["workdir"], prepare_pr=False,
                     )
                     self.assertEqual(self._record(h, issue, "receipt:3.1#1")["delivery_pr"]["head"], pr["head"])
+
+
+class Stage4PendingRepairs(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.h = Harness(root, "pending-repairs", cli_worker=InProcessCliRunner())
+        self.issue, verify = _open_stage4(self.h, "阶段 4 修复期间补录问题", retro=False)
+        problems = [
+            {"pid": pid, "triage": "修", "state": "待修", "baseline": "s1", "body": pid}
+            for pid in ("P1", "P2")
+        ]
+        self.h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=problems),
+                              workdir=verify["workdir"])
+        self.first = self.h.drain_auto_open(self.issue)
+        self.assertEqual(self.first["key"], "brief:3.修-B1#1")
+
+    def add_problem(self, pid):
+        self.h.record("problem", self.issue, f"---\npid: {pid}\nbaseline: s1\nrepro: 点击超时\n---\n补录 {pid}",
+                      cwd_role=ROLE_PARTNER)
+
+    def test_new_problems_during_repair_precede_retest(self):
+        h, first = self.h, self.first
+        main, _ = init_offline_repo(h.dir / "git", "demo", remote_url=f"https://github.com/{REPO}.git",
+                                    baseline_branch=first["baseline_branch"])
+        wt = h.dir / "repair"
+        run_git(main, "worktree", "add", "--detach", str(wt), "HEAD")
+        h.cli("claim", "--brief", first["fq_key"], real_cwd=wt)
+        self.add_problem("P3")
+        self.add_problem("P4")
+        h.submit_receipt(first["fq_key"], _receipt_fix_md({"P1": "修好", "P2": "没修好"}), real_cwd=wt)
+        h.drain_merge_auto_confirm(self.issue, "3.修-B1")
+        action, = h.next(self.issue)["actions"]
+        self.assertEqual(action["key"], f"open:{self.issue}:3.修-B2#1")
+        self.assertEqual(action["problems"], ["P2", "P3", "P4"])
+        second = h.execute_action(action)
+        h.submit_receipt(second["fq_key"], _receipt_fix_md({"P2": "修好", "P3": "修好", "P4": "没修好"}),
+                         workdir=second["workdir"])
+        h.drain_merge_auto_confirm(self.issue, "3.修-B2")
+        retest, = h.next(self.issue)["actions"]
+        self.assertEqual(retest["key"], f"open:{self.issue}:4#2")
+        h.check_final(self.issue)
+
+    def finish_first(self, p2="修好"):
+        self.h.submit_receipt(self.first["fq_key"], _receipt_fix_md({"P1": "修好", "P2": p2}),
+                              workdir=self.first["workdir"])
+        self.h.drain_merge_auto_confirm(self.issue, "3.修-B1")
+
+    def test_all_fixed_retest(self):
+        self.finish_first()
+        action, = self.h.next(self.issue)["actions"]
+        self.assertEqual(action["key"], f"open:{self.issue}:4#2")
+
+    def test_unfixed_alone_retests_but_new_problem_reopens_all_pending(self):
+        self.finish_first("没修好")
+        action, = self.h.next(self.issue)["actions"]
+        self.assertEqual(action["key"], f"open:{self.issue}:4#2")
+        self.add_problem("P3")
+        action, = self.h.next(self.issue)["actions"]
+        self.assertEqual(action["unit"], "3.修-B2")
+        self.assertEqual(action["problems"], ["P2", "P3"])
+
+    def test_reopened_pid_after_merge_is_pending_again(self):
+        self.finish_first()
+        self.add_problem("P2")
+        action, = self.h.next(self.issue)["actions"]
+        self.assertEqual(action["unit"], "3.修-B2")
+        self.assertEqual(action["problems"], ["P2"])
+
+    def replay_triage(self, triage):
+        self.finish_first("没修好")
+
+        def set_triage(issue):
+            for comment in issue["comments"]:
+                record = parse_comment_record(comment)
+                if record and record["key"] == "problem:P2:1":
+                    record["triage"] = triage
+                    comment["body"] = render_record_comment(issue["title"], record, "P2")
+
+        self.h.mutate_issue(self.issue, set_triage)
+        action, = self.h.next(self.issue)["actions"]
+        return action
+
+    def test_dispute_precedes_retest(self):
+        self.assertEqual(self.replay_triage("有争议")["unit"], "裁决:problem:P2:1")
+
+    def test_redesign_then_retriage_requires_new_repair(self):
+        action = self.replay_triage("改设计")
+        self.assertEqual(action["local_ask_key"], "ask:改设计:problem:P2:1")
+        ask = self.h.execute_action(action)
+        self.h.record("confirm", self.issue, _confirm_md(choice="改为修"),
+                      refs=[ask["ask_key"]], cwd_role=ROLE_PARTNER)
+        repair, = self.h.next(self.issue)["actions"]
+        self.assertEqual(repair["unit"], "3.修-B2")
+        self.assertEqual(repair["problems"], ["P2"])
+
+    def test_redo_drops_previous_repairs(self):
+        self.finish_first()
+        plan = _plan_md(2, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False, redo=["4"])
+        self.h.record("plan", self.issue, plan, cwd_role=ROLE_PARTNER)
+        verify = self.h.drain_auto_open(self.issue)
+        problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s2", "body": "复现"}
+        self.h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]),
+                              workdir=verify["workdir"])
+        action, = self.h.next(self.issue)["actions"]
+        self.assertEqual(action["unit"], "3.修-B2")
+        self.assertEqual(action["problems"], ["P1"])
+
+    def test_failed_batch_needs_ruling_before_retest(self):
+        receipt = _receipt_fix_md({"P1": "没修好", "P2": "没修好"}, status="卡住", reason="失败")
+        self.h.submit_receipt(self.first["fq_key"], receipt, workdir=self.first["workdir"])
+        action, = self.h.next(self.issue)["actions"]
+        self.assertEqual(action["unit"], "裁决:receipt:3.修-B1#1")
