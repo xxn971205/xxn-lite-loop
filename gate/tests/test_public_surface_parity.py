@@ -144,6 +144,10 @@ class PublicSurfaceParity(unittest.TestCase):
         keys = {"forge", "host", "owner", "local_path", "required_ci", "allow_no_ci",
                 "allow_mainline_merge", "merge_method", "default_track", "tracks"}
         self.assertFalse(keys - entry.keys())
+        self.assertIs(entry["allow_offline"], False)
+        for path in (*GUIDES, REPO_ROOT / "docs/status-json-schema.md",
+                     PACKAGE / "methods/scheduler.md", PACKAGE / "methods/patrol.md"):
+            self.assert_anchors(path, "allow_offline", "offline_skipped_repos", "incomplete_repos")
         self.assertEqual({k for track in entry["tracks"].values() for k in track}, track_rules._FIELDS)
         tracks = track_rules.parse_repo_tracks(entry).tracks.values()
         self.assertTrue(any("*" in rule for track in tracks for rule in track.base))

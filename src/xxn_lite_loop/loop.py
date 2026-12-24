@@ -455,6 +455,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
             ".loop-config.json 核心规则速查：\n"
             "  - groups: 顶层工程组映射 {\"<组名>\": [\"<owner>/<repo>\"]}，配合 status/next/patrol/retro metrics 的 --group 与 --repo 互斥过滤\n"
             "  - repos_config.<owner>/<repo>.owner: 跨平台或跨主机仓库必填（B7），同平台同主机可省略并沿用顶层 owner\n"
+            "  - repos_config.<owner>/<repo>.allow_offline: 布尔值，默认 false。为 true 时离线仓列入 offline_skipped_repos，显式查询仍报错\n"
             "  - tracks / default_track: 每条轨道含 base（必填）、test（可选）、release（省略时同 base）及确定默认分支\n"
             "    default_base / default_test / default_release；分支规则支持精确名或单段 * / ? 通配符列表（禁 **、[] 与 loop/、loopwork/）"
         ),

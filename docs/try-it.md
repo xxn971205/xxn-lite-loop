@@ -230,12 +230,17 @@ loop init --dry-run --json
       "forge": "gitlab",
       "host": "gitlab.example.com",
       "owner": "lin-dev",
+      "allow_offline": true,
       "local_path": "/work/mobile",
       "tracks": {"stable": {"base": "main", "test": "integration", "default_test": "integration"}}
     }
   }
 }
 ```
+
+如果 `shop/mobile` 只能在内网访问，可像上例一样设置 `repos_config.<repo>.allow_offline`。只接受布尔值，默认 `false`。在线时该仓照常巡检、占用并发名额。
+
+断开内网后运行 `loop status --json`。此时仍能看到 `acme/api` 的需求，`offline_skipped_repos` 列出 `shop/mobile`，不影响其他仓开会话或空闲时巡检退场。若保留默认值，该仓会列入 `incomplete_repos`。运行 `loop status --group shop --json` 显式选中离线仓时仍会报错。全仓都断网且有任一仓未允许离线时，查询返回退出码 `3`。
 
 `groups` 的组名非空且忽略大小写唯一，每组至少列一个已登记仓库。单仓使用时只保留 `acme/api` 的登记和配置，删掉组内其他仓或直接省略 `groups`。运行 `loop config check --json` 校验，再用 `loop config show` 核对生效值。`required_ci` 按仓填写必需检查。只有分支无保护、无必需检查且确无检查结果时才能用 `allow_no_ci: true`。`merge_method` 可按仓锁定合并方式，命令行不能覆盖，GitLab 不支持 rebase。
 

@@ -61,6 +61,7 @@ def render_config_template(scope: str = "personal") -> str:
                     "local_path": "<本地仓库路径>",
                     "required_ci": [],
                     "allow_no_ci": False,
+                    "allow_offline": False,
                     "allow_mainline_merge": False,
                     "merge_method": "squash",
                     "default_track": "main",

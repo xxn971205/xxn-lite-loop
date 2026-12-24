@@ -137,6 +137,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_repo_dot_loop_boundary": 0.661,
     "test_repo_scope_and_patrol_isolation": 0.3,
     "test_two_tier_concurrency": 0.3,
+    "test_offline_repos": 0.198,
     "test_patrol_v3": 0.189,
     "test_drill_identity_scope": 0.167,
     "test_follow_media_v32": 0.159,

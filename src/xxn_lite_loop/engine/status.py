@@ -745,6 +745,7 @@ def loop_status(
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     include_ended: bool = False,
     incomplete_repos: Collection[str] | None = None,
+    offline_skipped_repos: Collection[str] | None = None,
     scope: RepoScope = RepoScope(),
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> Schema v1 JSON status output."""
@@ -813,6 +814,9 @@ def loop_status(
     idle = (total_actions == 0) and (not any_session_running) and (not any_patrol_wait)
     patrol_needed = any_session_running or any_non_ended_has_action or any_patrol_wait
 
+    coverage = {"incomplete_repos": sorted(incomplete_repos or ())}
+    if offline_skipped_repos:
+        coverage["offline_skipped_repos"] = sorted(offline_skipped_repos)
     return {
         "schema_version": STATUS_SCHEMA_VERSION,
         "owner": str(config["owner"]),
@@ -822,9 +826,9 @@ def loop_status(
             **({"repos": list(scope.repos)} if scope.repos and not scope.group else {}),
             **({"group": scope.group} if scope.group else {}),
         },
-        "incomplete_repos": sorted(incomplete_repos or ()),
+        **coverage,
         "summary": {
-            "incomplete_repos": sorted(incomplete_repos or ()),
+            **coverage,
             "total_issues": len(issue_items),
             "by_lifecycle": by_lifecycle,
             "blocked_issues": sum(1 for it in issue_items if it["blocked"]),
