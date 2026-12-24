@@ -66,6 +66,10 @@ class PortableProtocol(unittest.TestCase):
             for file in base.rglob("*"):
                 if file.is_file() and "__pycache__" not in file.parts:
                     name = file.relative_to(PACKAGE if base == PACKAGE else ROOT).as_posix()
+                    if file.parent == ROOT / "docs/images" and file.suffix == ".png":
+                        with file.open("rb") as image:
+                            self.assertEqual(image.read(8), b"\x89PNG\r\n\x1a\n", name)
+                        continue
                     self.assertFalse(private_terms(name, file.read_text(encoding="utf-8")), name)
         for name in ("SKILL.md", "README.md"):
             self.assertFalse(private_terms(name, (ROOT / name).read_text(encoding="utf-8")), name)
