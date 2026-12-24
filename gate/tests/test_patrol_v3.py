@@ -247,8 +247,11 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         grace = dict(issue="org/app#1", target="brief:3.1#1", transient_grace_active=True,
                      remaining_seconds=90, reason="剩余 90s")
         activity = dict(issue="org/app#2", target="brief:3.1#1", activity_unavailable=True, turns=3)
-        report = dict(interval_minutes=5, session_diagnostics=[grace, activity])
+        suspended = dict(issue="org/app#3", target="brief:3.1#1", paused_suspended=True)
+        report = dict(interval_minutes=5, session_diagnostics=[grace, activity, suspended])
         self.assertEqual(_prescreen(report, store, force=False, now=now), 0)
+        self.assertIn(dict(group="paused_suspended", issue="org/app#3", target="brief:3.1#1"),
+                      report["prescreen"]["keys"])
         grace.update(remaining_seconds=30, reason="剩余 30s")
         activity.update(turns=5)
         self.assertEqual(_prescreen(report, store, force=False, now=now + timedelta(minutes=1)), 10)

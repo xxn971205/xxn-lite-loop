@@ -35,6 +35,7 @@ from xxn_lite_loop.action_recheck import (  # noqa: E402
 )
 from xxn_lite_loop.commands_claim import cmd_claim  # noqa: E402
 from xxn_lite_loop.commands_merge import cmd_merge  # noqa: E402
+from xxn_lite_loop.commands_partner import cmd_record  # noqa: E402
 from xxn_lite_loop.commands_query import cmd_next, cmd_status, cmd_sync  # noqa: E402
 from xxn_lite_loop.engine import default_baseline_branch, default_work_branch, loop_next, loop_status  # noqa: E402
 from xxn_lite_loop.forge import ForgeNetworkError  # noqa: E402
@@ -450,6 +451,26 @@ class TestReadonlySkipMergedPrsContract(unittest.TestCase):
             )
         self.assertEqual(len([c for c in server.calls if str(c.get("endpoint", "")).endswith("/pulls/31")]), 1)
         self.assertTrue(drift_hyd["prs"]["3.1#1"].get("merge_order_unknown"))
+
+    def test_resume_after_external_pr_merge(self) -> None:
+        server = MockGitHubServer(active_login="alice")
+        forge = GitHubForge(owner="alice", runner=server, base_env={}, retry_sleep=lambda _: None)
+        head, landed, merged_at = "1" * 40, "a" * 40, "2026-12-06T10:13:05Z"
+        ref, base, _, branches = _seed_multistage_issue(
+            forge, self.wl, server=server, merged_units=[("3.1", 31, head, landed, merged_at)],
+            open_units=[("3.2", 32, "2" * 40)],
+        )
+        server.seed_pr("o/r", number=31, head=head, head_branch=branches["3.1#1"], base_branch=base,
+                       state="merged", body=f"Loop: {ref}", required_ci={"build": "success"})
+        server.prs["o/r"][31].update(merged_at=merged_at, merge_commit_sha=landed)
+        path = self.root / "run.json"
+        args = argparse.Namespace(kind="run", issue=ref, file=str(path), json=True, action=None,
+                                  body=None, key=None, stage=None, attempt=None, refs=None)
+        for state in ("off", "on"):
+            path.write_text(json.dumps({"state": state}), encoding="utf-8")
+            rc, out = self._capture_cmd(cmd_record, args, forge, cwd=self.home / "roles" / "搭档")
+            self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(out).get("resumable_briefs"), [f"{ref}:brief:3.2#1"])
 
     def test_te3_write_recheck_claim_merge_reconcile_sync_force_live_get_pr(self) -> None:
         """TE-3: `_recheck_action`, `cmd_claim`, `cmd_merge`, `cmd_reconcile`, and `cmd_sync` MUST keep

@@ -95,6 +95,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 4. **需求开工与暂停（搭档）**：`loop record run --issue <仓#号> --file <run.json> --json`（可选追加 `--body <说明>` 覆盖正文，但必填字段 `state` 须通过 `--file` 传入，仅支持 `on` / `off`）：
    - 开工纯 JSON：`{"state": "on", "body": "确认路线，开始推进"}`（或 YAML frontmatter `---` 块内写 `state: on`）；
    - 暂停纯 JSON：`{"state": "off", "body": "暂停推进"}`（或 YAML frontmatter `---` 块内写 `state: off`）。
+   - 暂停时，巡检对退出或缺失的在途会话只报 `paused_suspended`，已有停机原因仍生效。恢复开工若返回 `resumable_briefs`，按其中的全限定简报键优先唤醒原会话。
 5. **调度查动作、写简报与停会话（调度）**：`loop next --json` → `loop brief --action <动作key> --json`（交付/修复自动准备 `loop/*` 基线分支）；提问/自动确认/门铃/停跟用 `loop record <ask|confirm|bell|follow> --action <动作key> --json`；停会用 `loop stop --action <动作key> --json`。
 6. **单元认领（单元会话）**：交付/修复在基于远端 `loop/*` 基线创建的独立 Git linked worktree 内执行 `loop claim --brief <简报key> --json`（多仓附加仓加 `--join <根claim_id>`）；非代码单元轻量认领执行 `loop claim --brief <简报key> --mode light --json`；已停简报释放用 `loop claim --release --brief <简报key> --json`。
 7. **交付推送、受控开 PR、非作者独立实证与交回执（单元会话）**：

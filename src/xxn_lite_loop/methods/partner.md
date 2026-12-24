@@ -17,6 +17,7 @@
   受控合主干 `loop merge --mainline --issue <仓#号> --json`（多仓或精确复用加 `--repo`/`--pr`/`--merge-method`）。
 - **开工与暂停命令**：`loop record run --issue <仓#号> --file <文件> --json`（文件支持纯 JSON `{"state":"on"}` 开工 / `{"state":"off"}` 暂停，
   或 YAML frontmatter `state: on` / `state: off`；完整格式与 kind 清单见 `loop record --help`）。
+  恢复时按 `resumable_briefs` 中的全限定简报键优先唤醒挂起的原会话。无法唤醒时等巡检核实、调度换新。
 - 摩擦记入本机 `<loop_home>/state/retro-notes.md`。阶段 6 后清理已处理、已转单或不处理项，其余去重。
   跨单 `xxn-lite-loop-retro` 按 `preferences.yaml` 的 `models.retro` 新开独立复盘会话（独立顶层）。只读盘点并汇报后等用户逐项拍板，禁止搭档派子任务代跑或跳过确认。
 
