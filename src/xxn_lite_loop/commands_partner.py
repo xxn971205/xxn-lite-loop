@@ -444,7 +444,8 @@ def cmd_record(
         resumable_briefs = []
         if as_json and args.kind == "run" and meta.get("state") == "on":
             before = fold_issue_for_command(pre_issue_gate, owner, write_log=wl_store, forge=forge)
-            if before.run and before.run["state"] == "off":
+            if before.run and before.run["state"] == "off" and all_running_briefs(before):
+                _, before = hydrate_and_fold_issue(forge, pre_issue_gate, owner, write_log=wl_store)
                 resumable_briefs = [
                     f"{before.ref}:{att.brief['key']}"
                     for unit, att in all_running_briefs(before)
