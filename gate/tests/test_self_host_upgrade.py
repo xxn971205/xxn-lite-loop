@@ -38,7 +38,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "xxn-lite-loop"
-version = "4.0.0"
+version = "4.1.0"
 requires-python = ">=3.11"
 dependencies = []
 
@@ -87,7 +87,7 @@ def _init_fixture_repo(root: Path) -> tuple[Path, str, str]:
         "SKILL.md": b"# Skill v1\n",
         "README.md": b"# Readme v1\n",
         "CHANGELOG.md": b"# Changelog v1\n",
-        "src/xxn_lite_loop/__init__.py": b'__version__ = "4.0.0"\n',
+        "src/xxn_lite_loop/__init__.py": b'__version__ = "4.1.0"\n',
         "src/xxn_lite_loop/cli.py": b'def main() -> int:\n    return 0\n',
         "src/xxn_lite_loop/methods/common.md": b"# Common v1\n",
     }
@@ -328,7 +328,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
         hints_text = (REPO_ROOT / ".xxn-loop" / "hints.md").read_text(encoding="utf-8")
         script_text = SCRIPT_PATH.read_text(encoding="utf-8")
 
-        self.assertEqual(LOOP_VERSION, "4.0.0")
+        self.assertEqual(LOOP_VERSION, "4.1.0")
         self.assertIn("## 8.", agents_text)
         for token in (
             "gate/self_host_upgrade.py upgrade",
@@ -1037,12 +1037,12 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 observed_has_skill.append((src_dir / "SKILL.md").is_file())
                 if entry is None:
                     return subprocess.CompletedProcess(cmd, 1, "", "build failed")
-                wheel = Path(cmd[cmd.index("--out-dir") + 1]) / "xxn_lite_loop-4.0.0-py3-none-any.whl"
+                wheel = Path(cmd[cmd.index("--out-dir") + 1]) / "xxn_lite_loop-4.1.0-py3-none-any.whl"
                 with zipfile.ZipFile(wheel, "w") as archive:
                     archive.writestr("xxn_lite_loop/__init__.py", "")
                     archive.writestr("xxn_lite_loop/cli.py", cli)
-                    info = "xxn_lite_loop-4.0.0.dist-info"
-                    archive.writestr(f"{info}/METADATA", "Name: xxn-lite-loop\nVersion: 4.0.0\n")
+                    info = "xxn_lite_loop-4.1.0.dist-info"
+                    archive.writestr(f"{info}/METADATA", "Name: xxn-lite-loop\nVersion: 4.1.0\n")
                     if entry:
                         archive.writestr(f"{info}/entry_points.txt", f"[console_scripts]\nloop = {entry}\n")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -1051,7 +1051,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
                 shu.reinstall_from_commit(repo, sha2, which_fn=lambda _: "fixture-uv", runner=_capture_runner)
 
             reinstall()
-            self.assertEqual(installed, ["xxn_lite_loop-4.0.0-py3-none-any.whl"])
+            self.assertEqual(installed, ["xxn_lite_loop-4.1.0-py3-none-any.whl"])
             self.assertEqual(observed_archive_cli, [b'def main() -> int:\n    return 0  # v2\n'])
             self.assertEqual(observed_has_git, [False])
             self.assertEqual(observed_has_skill, [True])
