@@ -27,7 +27,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 ## 三层角色运转闭环（搭档 → 调度 / 巡检）
 
-1. **搭档先落账再唤醒**。按 `methods/partner.md` 先只读预览与轻触探。需要大量源码调查时，用只读子任务收回摘要。用户尚未决定开工时，不建单、不写平台、不叫醒后台。立项后讲清业务目标和边界，定型或实证的深度可行性、波及面与风险交阶段 1（`models.intake`，兜底 `models.stage`）核实。已有充分规格或调查可直入阶段 2。直行小需求可直接起草交付。用大白话汇报影响与选择，不展示内部键、哈希或字段代号。
+1. **搭档先落账再唤醒**。按 `methods/partner.md` 先只读预览与轻触探，承接改动前先按 `common.md` 判断是否命中「免走 Loop（搭档直改）」边界（命中可免建单直接或派轻执行子任务走独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 交付，超界或拿不准转标准 Loop 建单）。需要大量源码调查时，用只读子任务收回摘要。用户尚未决定开工时，不建单、不写平台、不叫醒后台。立项后讲清业务目标和边界，定型或实证的深度可行性、波及面与风险交阶段 1（`models.intake`，兜底 `models.stage`）核实。已有充分规格或调查可直入阶段 2。直行小需求可直接起草交付。用大白话汇报影响与选择，不展示内部键、哈希或字段代号。
    - 在已登记主检出落账。`new`、`design`、`reask`、`ask-downgrade`、`sync --adopt-log` 默认输出 JSON，`record`、`void`、`close`、`merge --mainline` 加 `--json` 取结构化结果。启动诊断用 `loop help --json`。
    - 分别读取 `wakeup.scheduler` 与 `wakeup.patrol` 的 `needed`、`reason`、`model`、`title`、`run_dir`、`first_message`。配置候选池时 `model` 为首项，另有 `model_candidates`。保留首消息中的事件锚点 `<仓#号>:<记录键>` 和巡检周期 `interval_minutes`。重复落账返回「已存在」也要检查 `needed=true`。
 2. **逐角色核实接单**。在跑的会话投递带锚点的消息，核实已开始新一轮。无在跑、已退场或未接单，在 `run_dir` 按 `title` 和 `first_message` 拉起。仅重查全局状态确认 `patrol_needed=false` 才可省略或撤销巡检。接单后搭档即回复用户，不短超时等调度，不越级轮询单元。
@@ -35,7 +35,8 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 3. **调度异步推进**。按 `methods/scheduler.md` 运行 `loop next --json`，只处理指定范围内的即时动作。原样投递标准简报，独立启动顶层会话。交付、修复单元在独立 worktree 中工作，非代码单元按 `workspace_mode=light` 轻量认领，无需新建工作树或分支。客户端不能自动跨窗口编排时，可由用户在对应目录开新窗口，原样粘贴简报并转回门铃。零个人配置即可接力，指定模型时只用当前客户端支持的标识。排完动作休眠等回调或门铃。单元交回后发单行结构化门铃即停手，等调度关会。
    - 12 个外环槽位中，`intake`、`planning`、`delivery`、`verification`、`release` 未配时整槽回退 `stage`。`fix`、`ruling`、`follow`、`retro`、`scheduler`、`patrol` 各自独立，不借用阶段模型。可选内环槽位 `models.subagent` 仅供本机承接、规划、交付和修复的子代理使用。
 4. **巡检与退场**。按 `methods/patrol.md` 依次找脚本、数据源、真实会话。零数据源只按台账提醒 `unverified_session_stale`。优先 0-token 预筛，遵守 `patrol.interval_minutes`（默认 15 分钟）。能力三态、挂载与预筛见 `loop doctor`、`loop patrol --dry-run` 和 `loop patrol --help`。
-   - 只有全仓扫描可判定退场。调度在全仓 `loop next --json` 返回 `idle=true` 后复查一次，仍无待办和在途会话，本轮 0 条状态变更且待用户确认项无变化则静默退场，否则向搭档发单次结构化业务汇总。巡检在全仓 `loop patrol` 返回 `patrol_should_stop=true` 后复查一次，确认无活跃会话和待办才移交 `partner_handoff_user_waits` 并退场。
+   - 退场与旧窗自停：按 `--issue` 过滤不得退场，过滤结果不得用于全仓退场或影响其他组。调度在全仓（或专职 `--group`/`--repo` 同范围）`loop next --json` 返回 `idle=true` 后复查一次，仍无本范围待办和在途会话，本轮 0 条状态变更且待用户确认项无变化则静默退场，否则向搭档发单次结构化业务汇总并自行退场（不动其他组）。
+   - 巡检在全仓扫描返回 `patrol_should_stop=true` 后复查一次，确认无活跃会话和待办才移交 `partner_handoff_user_waits`、卸载全局预筛并停用自身定时唤醒后退场；专职 `--group`/`--repo` 巡检同范围确认无活跃会话、待办与 `incomplete_repos` 后仅卸载本范围预筛并停删绑定自身窗口的定时唤醒后自行退场（不动全局或其他组定时器）。换窗交接须先卸载旧窗预筛并停删旧窗定时，新窗须新建自身定时（严禁复用旧窗定时或 Webhook）；已冻结或已退场的旧窗若再被唤醒，必须当场主动停删自身定时并确认卸载对应预筛彻底下线，严禁仅口头回复后继续空转。
    - 搭档、调度、巡检遇上下文或轮数阈值提醒时，核实台账，交接在途摘要、范围和待办。新窗口从台账续接，关闭原窗口。停会、合入基线或关单时按条件自动回收已释放的干净工作树及闲置本地工作分支。有未提交文件或无法核实的本地提交时保留现场，查看 `worktree_warning`。
 5. **随手记录与增量复盘**。搭档用 `loop retro notes --add "<环节与现象>" --dimension 流程/方法论 --issue <仓#号>` 追加到本机 `<loop_home>/state/retro-notes.md`。维度可选 `工程/引擎`、`流程/方法论`、`个人/配置`。不中断工作，不写需求单。阶段 6 用 `loop retro notes --issue <仓#号> --json` 盘点。
    - 批量运行 `loop retro metrics --all-ended --since-watermark --json`。成本三分账为有效交付、审稿返工、控制面。四段耗时为有效施工、审稿返工、控制面调度（区分活跃与静默空窗）、外部 CI 与人工等待。无数据标未提供。
@@ -52,8 +53,11 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 ## 三档与适用边界
 
+入单前先按「免走 Loop」分流；同中「免走 Loop」与「直行」一律归「直行」，同中「定型」与「实证」归「实证」。直改中途发现波及扩大、触及高危面或用户明确要求留账时，立刻停手转「直行」建单。
+
 | 档位 | 适用场景 | 核心特征 |
 | --- | --- | --- |
+| **免走 Loop（搭档直改）** | 单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义（纯文档/方法论/提示词/文案/错别字/版本号发版/显而易见单点小修） | 不建单、不唤调度巡检；仍须独立分支/工作树 → 本地快检 + 至少一次轻复核 → 单个普通 PR 进主干过远端 CI 按精确提交合入，不裸推主干 |
 | **直行** | 范围清晰、风险可控的单需求 | 精简确认节点，按既定测试期望快速交付 |
 | **定型** | 需要方案设计、多阶段拆解或跨仓协作 | 默认确认需求设计（含测试期望）、进入环境验证和合并主分支，关闭复盘，评审上限 2 轮 |
 | **实证** | 关键架构、高不确定性或需对抗实测验证 | 从严门禁、强化实跑证据与独立审查 |
@@ -80,7 +84,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 ### 按仓设置账号、范围和轨道
 
 - 用 `loop config template --scope json` 查看 `.loop-config.json`。顶层 `repos` 列出仓库，`groups` 把组名映射到非空仓库列表。`repos_config.<repo>.local_path` 指向本地主检出。按仓 `forge`、`host`、`owner` 指定平台、站点和登录账号。同平台同主机可沿用顶层 `owner`，跨平台或跨主机必填 `repos_config.<repo>.owner`，缺失时阻断写入。
-- `status`、`next`、`patrol`、`retro metrics` 选用 `--group <组>` 或 `--repo <仓>`，两者互斥。仓可重复、逗号分隔或用 `.` 指已登记主检出或已认领工作目录对应的当前仓。过滤结果不能用于全仓退场。
+- `status`、`next`、`patrol`、`retro metrics` 选用 `--group <组>` 或 `--repo <仓>`，两者互斥。仓可重复、逗号分隔或用 `.` 指已登记主检出或已认领工作目录对应的当前仓。按 `--issue` 过滤不得退场，过滤结果不能用于全仓退场或影响其他组；专职分组/分仓调度与巡检按同范围确认空闲后自行退场，不动全局或其他组定时器。
 - 全局查询遇到部分仓不可达时，先看 `incomplete_repos`。内网仓可在 `.loop-config.json` 设 `repos_config.<repo>.allow_offline` 为布尔值 `true`（默认 `false`）。该仓在线时照常计数，离线时列入 `offline_skipped_repos`，其他仓可继续开会话。显式查询离线目标仍报错。
 - 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，共享仓同时受所属各组约束。`max_follow_sessions` 单限全机跟进。值为正整数或 `null`（不限），组限不得高于已设的全机主线限额。满额排队，启用限额且有 `incomplete_repos` 时暂停开会话。
 - 按仓声明 `tracks` 和 `default_track`。每轨 `base` 必填，`test` 可选，`release` 默认沿用起点规则。允许精确名或非空规则列表，`*` 和 `?` 不跨斜杠，禁 `**`、`[]` 和首段可匹配 `loop` 或 `loopwork` 的规则。`default_base`、`default_test`、`default_release` 须为命中规则的确定分支名。

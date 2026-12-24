@@ -153,7 +153,7 @@ loop next --json
 - **内环子代理**。个人 `models.subagent` 仅在本机配置和承接、规划、交付、修复的 `--bundle` 中展示具体候选。未配时在独立上下文沿用当前会话默认模型，已有工程或个人路由时可沿用。
 
 - **双平台原生适配**：支持 GitHub（`gh`）与 GitLab（`glab`，含自建 GitLab 12.6+），零个人配置冷启动时自动从 `git remote get-url origin` 与当前登录账号解析上下文。详见 [docs/forge-adapters.md](docs/forge-adapters.md)。
-- **三档流程控制**：支持**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。
+- **入单前分流与三档流程控制**：极小改动（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义）命中**免走 Loop（搭档直改）**可免建单，仍须独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 按精确提交合入（同中「直行」、波及扩大或需留账则转「直行」建单）；其余需求走**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。
 - **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
 - 用 `loop help --method delivery --bundle` 查看随包方法论。提示词依次加载团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 和个人全局 `<loop_home>/hints.md`。把分仓文件加入主检出的 `.git/info/exclude`，避免提交个人提醒。
@@ -168,7 +168,7 @@ loop next --json
 | 要做的事 | 设置和结果 |
 | --- | --- |
 | 混管多个账号 | `repos_config.<repo>` 按仓填 `forge`、`host`、登录账号 `owner`、主检出 `local_path`。同平台同主机可沿用顶层账号，跨平台或跨主机必须填 `repos_config.<repo>.owner`。 |
-| 按项目看进度 | 顶层 `groups` 把组名映射到已登记仓库列表。`status`、`next`、`patrol`、`retro metrics` 任选 `--group` 或 `--repo`，例如 `loop status --group shop --json`。局部结果不能判定全仓空闲。 |
+| 按项目看进度 | 顶层 `groups` 把组名映射到已登记仓库列表。`status`、`next`、`patrol`、`retro metrics` 任选 `--group` 或 `--repo`，例如 `loop status --group shop --json`。按 `--issue` 过滤不得退场，局部结果不能判定全仓空闲或影响其他组；专职分组/分仓调度与巡检按同范围复查空闲后自行退场（巡检仅卸本范围预筛并停删自身定时器），冻结旧窗再被唤醒须当场停删下线。 |
 | 暂停后续跑 | 暂停期间，巡检保留挂起的在途简报。搭档用 `loop record run` 恢复开工时，按返回的 `resumable_briefs` 优先唤醒原会话。 |
 | 公网仓与内网仓一起用 | 全局查询保留可达仓结果。普通故障仓列入 `incomplete_repos`，启用并发限额时暂停开新会话。仅在内网可用的仓可设 `repos_config.<repo>.allow_offline` 为 `true`（默认 `false`）。离线时只列入 `offline_skipped_repos`，其他仓继续调度。显式查询离线目标仍报错。 |
 | 限制同时开工数 | 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，`max_follow_sessions` 单限全机跟进。默认 `null` 不限。共享仓同时占用所属各组名额。 |
