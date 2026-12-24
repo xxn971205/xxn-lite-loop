@@ -92,7 +92,7 @@ loop-install --upgrade
 #### 方式 A：仅有本地 `.whl` 文件（免源码目录，无需构建依赖，跨平台通用）
 
 ```bash
-uv tool install --force --reinstall ./xxn_lite_loop-4.1.0-py3-none-any.whl
+uv tool install --force --reinstall ./xxn_lite_loop-4.1.1-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -104,7 +104,7 @@ loop-install
 ##### macOS / Linux
 
 ```bash
-# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 --wheel ./xxn_lite_loop-4.1.0-py3-none-any.whl
+# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 --wheel ./xxn_lite_loop-4.1.1-py3-none-any.whl
 bash install.sh --dry-run
 bash install.sh
 ```
@@ -112,7 +112,7 @@ bash install.sh
 ##### Windows（PowerShell）
 
 ```powershell
-# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 -Wheel .\xxn_lite_loop-4.1.0-py3-none-any.whl
+# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 -Wheel .\xxn_lite_loop-4.1.1-py3-none-any.whl
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```

@@ -180,6 +180,7 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
 
         entries = update_check.load_bundled_changelog()
         versions = [e.version for e in entries]
+        self.assertIn("4.1.1", versions)
         self.assertIn("4.1.0", versions)
         self.assertIn("4.0.0", versions)
         self.assertIn("3.3.1", versions)
@@ -188,8 +189,12 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
         self.assertIn("3.2.0", versions)
         self.assertIn("3.1.0", versions)
         self.assertIn("3.0.0", versions)
-        self.assertEqual(versions[0], "4.1.0")
+        self.assertEqual(versions[0], "4.1.1")
         self.assertEqual(entries[0].source, "bundled_changelog")
+        ranged_411 = update_check.filter_releases_range(entries, from_version="4.1.0", to_version="4.1.1")
+        self.assertEqual([e.version for e in ranged_411], ["4.1.1"])
+        self.assertIn("hints.local.md", ranged_411[0].summary_md)
+        self.assertIn("redact.yaml", ranged_411[0].summary_md)
         ranged_410 = update_check.filter_releases_range(entries, from_version="4.0.0", to_version="4.1.0")
         self.assertEqual([e.version for e in ranged_410], ["4.1.0"])
         self.assertIn("--to-test", ranged_410[0].summary_md)
