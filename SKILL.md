@@ -32,7 +32,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
    - 分别读取 `wakeup.scheduler` 与 `wakeup.patrol` 的 `needed`、`reason`、`model`、`title`、`run_dir`、`first_message`。配置候选池时 `model` 为首项，另有 `model_candidates`。保留首消息中的事件锚点 `<仓#号>:<记录键>` 和巡检周期 `interval_minutes`。重复落账返回「已存在」也要检查 `needed=true`。
 2. **逐角色核实接单**。在跑的会话投递带锚点的消息，核实已开始新一轮。无在跑、已退场或未接单，在 `run_dir` 按 `title` 和 `first_message` 拉起。仅重查全局状态确认 `patrol_needed=false` 才可省略或撤销巡检。接单后搭档即回复用户，不短超时等调度，不越级轮询单元。
    - 唤醒和派工共用候选规则。无池按 `model`，空值沿用宿主默认。有池优先匹配用途说明 `use`，无明显匹配按顺位首选，遇不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型。全池不可用则停止启动，调度告知搭档，搭档告知用户。
-3. **调度异步推进**。按 `methods/scheduler.md` 运行 `loop next --json`，只处理指定范围内的即时动作。原样投递标准简报，独立启动顶层会话。交付、修复单元在独立 worktree 中工作，非代码单元按 `workspace_mode=light` 轻量认领，无需新建工作树或分支。排完动作休眠等回调或门铃。单元交回后发单行结构化门铃即停手，等调度关会。
+3. **调度异步推进**。按 `methods/scheduler.md` 运行 `loop next --json`，只处理指定范围内的即时动作。原样投递标准简报，独立启动顶层会话。交付、修复单元在独立 worktree 中工作，非代码单元按 `workspace_mode=light` 轻量认领，无需新建工作树或分支。客户端不能自动跨窗口编排时，可由用户在对应目录开新窗口，原样粘贴简报并转回门铃。零个人配置即可接力，指定模型时只用当前客户端支持的标识。排完动作休眠等回调或门铃。单元交回后发单行结构化门铃即停手，等调度关会。
    - 12 个外环槽位中，`intake`、`planning`、`delivery`、`verification`、`release` 未配时整槽回退 `stage`。`fix`、`ruling`、`follow`、`retro`、`scheduler`、`patrol` 各自独立，不借用阶段模型。可选内环槽位 `models.subagent` 仅供本机承接、规划、交付和修复的子代理使用。
 4. **巡检与退场**。按 `methods/patrol.md` 依次找脚本、数据源、真实会话。零数据源只按台账提醒 `unverified_session_stale`。优先 0-token 预筛，遵守 `patrol.interval_minutes`（默认 15 分钟）。能力三态、挂载与预筛见 `loop doctor`、`loop patrol --dry-run` 和 `loop patrol --help`。
    - 只有全仓扫描可判定退场。调度在全仓 `loop next --json` 返回 `idle=true` 后复查一次，仍无待办和在途会话，本轮 0 条状态变更且待用户确认项无变化则静默退场，否则向搭档发单次结构化业务汇总。巡检在全仓 `loop patrol` 返回 `patrol_should_stop=true` 后复查一次，确认无活跃会话和待办才移交 `partner_handoff_user_waits` 并退场。
@@ -137,6 +137,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 ```
 
 - **打包守门 Hook（`hooks/loop-guard.sh` / `hooks/loop-guard.ps1`）宿主中立 stdin JSON 协议**：运行 `loop guard --print-hook-paths` 获取脚本路径后，按协议通过 stdin 传入 JSON（详情见 `loop guard --help`）：
+  - 客户端不直接读配置时，启用 Hook 桥接插件并指定配置路径。核对 `matcher` 大小写，完整透传 `tool_input`。按退出码判断的 `PreToolUse` 优先用 `--protocol exit-code`，误用 `decision-json` 会把拒绝当作成功。通过客户端在已认领工作树内预演 `git push --dry-run --force . HEAD:refs/heads/loopwork/guard-check`，确认守门在执行前拒绝强推。
   - 顶层 `cwd` 表示会话目录。`tool_input` 或 `toolCall.args` 的命令目录接受 `Cwd`、`cwd`、`workdir`、`working_directory`。除小写 `cwd` 外也可写在顶层。相对路径按会话目录解析，别名冲突时拦截。
   - `exit-code` 协议（`--protocol exit-code`，退出码 `0` 放行且 stdout 洁净、`2` 拦截）：
 

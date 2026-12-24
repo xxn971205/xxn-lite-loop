@@ -79,6 +79,8 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 - 先查作用域。`status`、`next`、`patrol`、`retro metrics` 可按 `--repo` 或 `--group` 过滤，二者互斥。`--repo` 可重复、逗号分隔或写 `.`。对比 `loop status --group <组> --json` 和 `loop next --repo <仓> --json` 时先说清范围。启用限流且 `incomplete_repos` 非空时先排查查询失败的仓库。
 - `patrol_capability.mode` 的 `zero_token_ready`、`snapshot_only`、`standard_fallback` 分别表示可预筛、仅有快照、常规巡检。按 `observations` 的 `situation`、`observed_source`、`last_observed_at` 区分已核实在跑、快照未知、退出待巡检、新机待接管。快照未知不判失联。
 - 暂停时，`paused_suspended` 表示会话已挂起，等待巡检不代表失联。搭档恢复开工时，按 `resumable_briefs` 优先唤醒原会话。
+- 客户端不能自动跨窗口编排时，可零个人配置手动接力。请用户在指定工作树开新窗口，原样粘贴交付或修复简报，回执落账后把门铃转给调度。指定模型时只填当前客户端支持的标识。
+- 守门未触发时，检查客户端是否直接读配置，或已启用 Hook 桥接插件并指向该文件。核对 `matcher` 大小写和 `tool_input` 是否完整透传。按退出码判断的 `PreToolUse` 用 `--protocol exit-code`，误用 `decision-json` 可能静默放行。请用户在已认领工作树中通过客户端预演 `git push --dry-run --force . HEAD:refs/heads/loopwork/guard-check`，确认强推被守门拦截。
 - 分别解读 `wakeup.scheduler`、`wakeup.patrol` 的 `needed` 和 `reason`。请搭档核实是否接单，向导不启动会话。守门拦截时核对命令目录 `Cwd`、`cwd`、`workdir`、`working_directory` 是否冲突，顶层 `cwd` 是会话目录。
 - 联调由搭档或调度用 `loop merge --to-test --issue <仓#号>` 单向合入测试分支，禁止反向合回。GitHub 主干仅落后可按授权加 `--update-branch` 正向同步，复核 CI 后请搭档重确认新提交。GitLab 落后转修复。主干纯冲突直修按冲突提问选择「转入3.修解冲突」，保留双亲合回、复测再确认。以上操作会写入。
 - 复盘用 `loop help --topic retro --json`，用 `loop retro notes --json` 看便签。`工程/引擎`、`流程/方法论`、`个人/配置` 是便签维度。

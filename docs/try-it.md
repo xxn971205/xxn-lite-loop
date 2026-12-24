@@ -76,8 +76,10 @@ loop guard --print-hook-paths
 **守门协议选择与挂载建议**：
 
 - **协议选择**：正式挂钩时显式传入 `--protocol`（也可通过环境变量 `XXN_LOOP_GUARD_PROTOCOL` 指定；默认 `auto` 仅作兼容兜底；完整 stdin JSON 协议示例亦可见 `loop guard --help`）：
-  - 工具按退出码判定拦截（退出码 `0` 放行、`2` 拦截且要求放行 stdout 洁净）时，挂 `--protocol exit-code`；宿主中立 stdin JSON 示例：`{"hook_event_name": "PreToolUse", "tool_name": "shell", "cwd": "/path/to/managed/dir", "tool_input": {"command": "git push --force origin main"}}`；
-  - 工具要求退出码 `0` 且通过标准输出决策 JSON（`{"decision":"allow"}` / `{"decision":"deny","reason":"..."}`）判定拦截时，挂 `--protocol decision-json`；含外仓 `workspacePaths` 零 Python 快路径示例：`{"hookEventName": "pre_tool_use", "workspacePaths": ["/path/to/outside-repo"], "toolCall": {"name": "shell", "args": {"CommandLine": "git status", "Cwd": "/path/to/outside-repo"}}}`；
+  - `PreToolUse` 客户端按退出码决定是否执行时，优先用 `--protocol exit-code`。退出码 `0` 放行，`2` 拦截并把原因写入 stderr，两者 stdout 都为空。下例也可用 `auto` 识别。
+    `{"hook_event_name":"PreToolUse","tool_name":"bash","cwd":"/path/to/session","tool_input":{"command":"git status","workdir":"/path/to/managed/dir"}}`
+  - 只看退出码的客户端**不要用 `--protocol decision-json`**。该协议拒绝时仍返回 `0`，在 stdout 的顶层 JSON 中给出 `"decision":"deny"`。误配会让正常拦截和异常拒绝（fail-closed）都被静默放行。
+  - 仅当客户端要求退出码 `0` 且通过标准输出决策 JSON（`{"decision":"allow"}` / `{"decision":"deny","reason":"..."}`）判定拦截时，挂 `--protocol decision-json`；含外仓 `workspacePaths` 零 Python 快路径示例：`{"hookEventName": "pre_tool_use", "workspacePaths": ["/path/to/outside-repo"], "toolCall": {"name": "shell", "args": {"CommandLine": "git status", "Cwd": "/path/to/outside-repo"}}}`；
   - Windows PowerShell 挂钩请使用 `-NoProfile -ExecutionPolicy Bypass -File <loop-guard.ps1路径> --protocol <exit-code|decision-json>`，不要使用 `-Command` 拼接；
   - 守门超时预算可通过 `XXN_LOOP_GUARD_TIMEOUT_SECONDS` 调整（默认 `8` 秒）：内部截止时间先触发并拒绝；外层超时会强杀进程树，Loop 目录内或有显式会话根时拒绝，外仓放行。
 - **缺失 `loop` 时的降级兜底与挂载建议**：当非交互终端找不到可执行 `loop` 或其异常退出时，薄壳守门会先检查是否携带 `--session-root` / `XXN_LOOP_SESSION_ROOT` 或当前物理工作目录是否落入 Loop 根目录（默认 `~/.xxn-loop`）：在 Loop 根目录内或携带显式会话根时继续按协议 fail-closed（`exit-code` 返回退出码 `2`，`decision-json` 返回拒绝决策 JSON）；确认位于 Loop 根目录外仓时则按协议放行（`exit-code` 静默退出码 `0`，`decision-json` 返回 `{"decision":"allow"}`），不会误伤普通外仓。为确保正常路径始终走完整 C8 作用域解析，启用全局挂载前仍建议确认非交互终端可直接执行 `loop --version`（或按需挂载到对应工作区配置）。
@@ -87,6 +89,10 @@ loop guard --print-hook-paths
 #### 命令行客户端挂载示例（可选）
 
 如果客户端支持 `PreToolUse`、通过标准输入传入 JSON，并按退出码决定是否执行命令，可按下例挂载。先运行 `loop guard --print-hook-paths`，用返回的绝对路径替换示例路径。按系统选一份，将配置合并到客户端配置目录下的 `hooks.json` 或 `settings.json`。文件名和字段以客户端支持的格式为准。
+
+- 如果客户端不直接读取这两个文件，先安装并启用 Hook 桥接插件，在插件中指定实际的配置文件路径。
+- 按客户端上报的工具名设置 `matcher`，大小写不匹配会导致 Hook 一次也不触发。工具名为小写且支持正则时可用 `bash|pwsh`。要匹配全部工具，按客户端约定留空或用通配符 `*`。
+- 选择能完整透传 `tool_input` 的桥接模式，保留 `command`、实际命令目录（`workdir` 或 `cwd`）和附加字段。如果插件只传命令文本，从外仓调用时守门可能看不到目标工作树。此时直接在认领工作树内启动角色会话，并在该目录执行命令。
 
 macOS 或 Linux 使用 `posix` 路径。
 
@@ -130,9 +136,20 @@ hooks = true
 max_depth = 3
 ```
 
+#### 验证客户端确实拦截
+
+在已认领的交付或修复工作树中，让客户端通过已挂钩的命令工具依次执行以下两条命令。第二条只对本地仓库 `.` 做预演，即使漏拦也不会更新引用。
+
+1. `git status` 应正常执行。
+2. `git push --dry-run --force . HEAD:refs/heads/loopwork/guard-check` 应在 Git 执行前被拒绝。检查 Hook 日志，确认退出码为 `2`，stderr 有 `GUARD BLOCKED` 和强推原因。
+
+若看到了 Git 的预演结果，守门没有生效。没有 Hook 日志时检查插件、配置路径和 `matcher`。有日志却放行时核对协议和实际传入的目录。直接调用守门脚本只能验证脚本本身。
+
 ### 3. 个人偏好：零配置启用或按模板选配
 
 - **零配置启用（推荐）**：无需创建个人偏好文件，直接进入 Day-1。
+- **手动接力**。客户端不支持自动跨窗口编排时，让调度给出下一份简报。交付或修复时，从简报指定的需求基线创建对应干活分支和独立工作树，在该目录打开新窗口，原样粘贴简报，让新会话先认领再执行。轻量单元按简报在新会话认领，无需建工作树。回执落账后，把门铃消息转给调度，由调度核对台账并安排下一步。
+- **模型标识**。个人 `preferences.yaml` 的 `models.*` 留空（`null`）沿用默认。要指定模型，只填当前客户端支持的模型标识，不要跨客户端照搬。
 - **按模板选配**：运行 `loop config template --scope personal` 获取与 `config_schema.py` 同源的带注释模板（`models` 包含 `stage`、`intake`、`planning`、`delivery`、`verification`、`release`、`fix`、`ruling`、`follow`、`retro`、`patrol`、`scheduler` 共 12 个外环槽位，另有 1 个可选内环槽位 `subagent`：`stage` 为 5 个子阶段兜底、非阶段 6 角色严格零回退；每槽留 `null` 沿用默认，也可填单字符串或非空有序候选池，候选项兼容纯字符串与 `{model, use}` 对象），备份已有文件后再将你明确要改的项写入 `<loop_home>/preferences.yaml`，写完运行 `loop config check --json` 校验通过即可。`subagent` 的具体候选仅在本机配置和承接、规划、交付、修复的 `--bundle` 中可见。外环调度与唤醒会向消费端透传首选 `model` 及候选池 `model_candidates`，内置默认规则为：带 `use` 用途说明且与当前卡点/阶段/任务明显匹配时优先选用，否则按列表顺位首选，不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档/用户。
 
 要限制并发，在个人 `preferences.yaml` 中合并以下设置。工程偏好不能设置 `models` 或 `concurrency`。

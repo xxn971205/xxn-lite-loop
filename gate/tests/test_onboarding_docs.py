@@ -169,6 +169,17 @@ def extract_fenced_bash_cli_commands(md_text: str) -> list[str]:
 
 
 class TestOnboardingDocsContract(unittest.TestCase):
+    def test_client_hook_setup_and_manual_handoff(self) -> None:
+        guide = TRY_IT_PATH.read_text(encoding="utf-8")
+        hooks = guide.split("### 2. 环境体检与守门脚本", 1)[1].split("\n### ", 1)[0]
+        preferences = guide.split("### 3. 个人偏好", 1)[1].split("\n### ", 1)[0]
+        for term in ("启用 Hook 桥接插件", "配置文件路径", "git push --dry-run --force .",
+                     "GUARD BLOCKED", "不要用 `--protocol decision-json`", "静默放行",
+                     "`matcher`", "大小写", "`bash|pwsh`", "完整透传 `tool_input`", "`workdir`"):
+            self.assertIn(term, hooks)
+        for term in ("跨窗口编排", "工作树", "新窗口", "粘贴简报", "`models.*`", "当前客户端", "模型标识"):
+            self.assertIn(term, preferences)
+
     def test_command_client_guard_examples(self) -> None:
         guide = TRY_IT_PATH.read_text(encoding="utf-8")
         section = guide.split("### 2. 环境体检与守门脚本", 1)[1].split("\n### ", 1)[0]

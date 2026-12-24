@@ -396,16 +396,21 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
         for name in ("qa/ab", "stable/a/b", "ns/other"):
             self.assertFalse(_is_protected_branch(name, {"repos_config": {"team/api": entry}}, "team/api"))
 
-    def test_te2_target_tracks(self) -> None:
-        a, b, wt = self.root / "a", self.root / "b", self.root / "claimed"
-        _init_repo(a)
-        _init_repo(b, remote_url="git@example.org:team/web.git")
-        _git(a, "worktree", "add", "-b", "loopwork/claimed", str(wt))
+    def _claimed_worktree(self, repo: Path) -> Path:
+        wt = self.root / "claimed"
+        _git(repo, "worktree", "add", "-b", "loopwork/claimed", str(wt))
         marker = Path(_git(wt, "rev-parse", "--absolute-git-dir").stdout.strip()) / "xxn-loop.json"
         marker.write_text(json.dumps({
             "v": 1, "role": "阶段", "unit_id": "3.1", "attempt": 1, "repo": "team/api",
             "issue_ref": "team/api#1", "brief_key": "brief:3.1#1", "claim_id": "claim:3.1#1:1",
         }), encoding="utf-8")
+        return wt
+
+    def test_te2_target_tracks(self) -> None:
+        a, b = self.root / "a", self.root / "b"
+        _init_repo(a)
+        _init_repo(b, remote_url="git@example.org:team/web.git")
+        wt = self._claimed_worktree(a)
         cfg = self.loop_home / ".loop-config.json"
         cfg.write_text(json.dumps({"repos_config": {
             "team/api": {"tracks": {"a": {"base": "a/dev", "test": "qa/*"}}},
@@ -573,6 +578,37 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
             self.assertEqual((parsed.kind, parsed.args_cwd), ("non_command_tool", None))
             self.assertEqual(self._invoke(["guard", "--stdin-json", "--protocol", "exit-code"],
                                           cwd=self.outside_dir, stdin_text=raw), (0, "", ""))
+
+    def test_pretooluse_lowercase_tools_and_workdir(self) -> None:
+        _init_repo(self.outside_dir)
+        wt = self._claimed_worktree(self.outside_dir)
+        relative = os.path.relpath(wt, self.outside_dir)
+        force = "git push --dry-run --force . HEAD:refs/heads/loopwork/guard-check"
+        cases = (
+            ("bash", force, str(wt), "拦截 git 强推"),
+            ("pwsh", "gh pr merge 1", relative, "写平台"),
+            ("bash", force, ".", None),
+            ("pwsh", "git status", str(wt), None),
+        )
+        for protocol in ("exit-code", "auto"):
+            argv = ["guard", "--stdin-json", "--protocol", protocol]
+            for tool, command, workdir, reason in cases:
+                payload = json.dumps({
+                    "hook_event_name": "PreToolUse", "tool_name": tool, "cwd": str(self.outside_dir),
+                    "tool_input": {"command": command, "workdir": workdir, "timeout": 30, "description": "probe"},
+                })
+                with self.subTest(protocol=protocol, payload=payload):
+                    rc, out, err = self._invoke(argv, cwd=self.root, stdin_text=payload)
+                    self.assertEqual((rc, out), (2 if reason else 0, ""), err)
+                    if reason:
+                        self.assertIn(reason, err)
+            for args in ({"command": ""}, {"file_path": "README.md"}):
+                payload = json.dumps({
+                    "hook_event_name": "PreToolUse", "tool_name": "read", "cwd": str(wt), "tool_input": args,
+                })
+                with self.subTest(protocol=protocol, payload=payload):
+                    rc, out, err = self._invoke(argv, cwd=wt, stdin_text=payload)
+                    self.assertEqual((rc, out), (0, ""), err)
 
     def test_directory_aliases_compare_canonical_paths(self) -> None:
         def parse(**fields):
