@@ -312,6 +312,8 @@ loop retro metrics --all-ended --repo acme/api --json
 
 调度和巡检保持指定范围，按单、仓或组过滤的结果不能用于全仓退场。预筛只更新本机预筛状态，返回 10 就静默等待，0 唤醒同范围正式巡检，1 降级为常规巡检。仅查看时用 `loop patrol --dry-run --group shop --json`。
 
+暂停期间看到 `session_diagnostics` 中的 `paused_suspended`，保留原工作树。搭档用 `loop record run --issue <仓#号> --file run-on.json --json` 恢复开工，文件内容为 `{"state":"on"}`。若返回 `resumable_briefs`，按全限定简报键优先唤醒原会话。宽限期过后仍未恢复的会话由巡检核实失联，调度再换新。
+
 交回时可通过 `host_wakeup_cmd` 唤醒调度，环境变量 `XXN_LOOP_HOST_WAKEUP_CMD` 优先。唤醒告警不重交回执。可信快照确认范围内没有调度在跑或状态不明时，巡检首次补敲等 `grace_seconds`（默认 120 秒），否则和重复补敲一样等 `bell_reminder_minutes`（默认 15 分钟）。管理会话收到上下文或轮数提醒时，核对台账后交接范围和待办，新窗口续接。停会、合进基线或关单时自动尝试回收已释放的工作树和闲置本地工作分支。工作树不干净或提交无法核实时按告警检查现场。
 
 ### 5. 从测试分支到主干确认

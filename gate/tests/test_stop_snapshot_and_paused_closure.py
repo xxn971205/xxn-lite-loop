@@ -12,12 +12,9 @@ from gate.scenarios.r5_scenarios import _open_stage31
 from gate.scenarios.run_scenarios import (
     ROLE_PARTNER, ROLE_PATROL, Harness, _receipt_done_md, _receipt_stuck_md, _run_md,
 )
-from gate.tests.test_status_json import _run_rec
 from xxn_lite_loop import commands_session, forge_factory
 from xxn_lite_loop.host_sessions import FileHostSessionStore
-from xxn_lite_loop.schema import render_record_comment
 from xxn_lite_loop.store import FakeForge
-from xxn_lite_loop.write_log import JsonlWriteLogStore
 
 
 class SnapshotTests(SessionFixture, unittest.TestCase):
@@ -84,13 +81,17 @@ class SnapshotTests(SessionFixture, unittest.TestCase):
         self.assertTrue(marker.exists())
         self.assertEqual(self.calls, 1)
 
+    def record_run(self, ref, state):
+        path = self.root / "run.json"
+        path.write_text(json.dumps({"state": state}), encoding="utf-8")
+        rc, out, err = self._run_cli(["record", "run", "--issue", ref, "--file", str(path), "--json"],
+                                     cwd=self.home / "roles" / "搭档")
+        self.assertEqual(rc, 0, (out, err))
+        return json.loads(out)
+
     def paused(self):
         ref, brief = self._seed_stage31_issue()
-        forge = FakeForge(self.store_path)
-        log = JsonlWriteLogStore(path=self.home / "write-log.jsonl")
-        record = dict(v=1, at=datetime.now(timezone.utc).isoformat(), **_run_rec("off", 2))
-        comment = forge.add_comment(ref, render_record_comment("暂停", record, "run"), author=OWNER)
-        log.append(ref, comment, record)
+        self.assertNotIn("resumable_briefs", self.record_run(ref, "off"))
         return brief["fq_key"]
 
     def test_paused_exited_or_missing_cools_without_stop(self):
@@ -116,18 +117,17 @@ class SnapshotTests(SessionFixture, unittest.TestCase):
     def test_pause_invalidates_pending_loss_observation(self):
         fq = self.paused()
         self.snapshot({})
-        report = self.cli("patrol", "--issue", fq.split(":")[0], "--record-finding", "失联",
-                          "--target", "brief:3.1#1", "--evidence", '{"host_state":"missing"}')
-        self.assertFalse(report["recorded"])
-        self.assertEqual(report["status"], "已失效")
+        ref = fq.split(":")[0]
+        args = ("patrol", "--issue", ref, "--record-finding", "失联", "--target", "brief:3.1#1",
+                "--evidence", '{"host_state":"missing"}')
+        self.assertEqual(self.cli(*args)["status"], "已失效")
+        self.record_run(ref, "on")
+        self.assertFalse(self.cli(*args)["recorded"])
 
     def test_resume_grace_then_replace_dead_session(self):
         fq = self.paused()
-        path = self.root / "resume.json"
-        path.write_text('{"state":"on"}', encoding="utf-8")
-        rc, out, err = self._run_cli(["record", "run", "--issue", fq.split(":")[0], "--file", str(path),
-                                     "--json"], cwd=self.home / "roles" / "搭档")
-        self.assertEqual(rc, 0, (out, err))
+        result = self.record_run(fq.split(":")[0], "on")
+        self.assertEqual(result["resumable_briefs"], [fq])
         now = datetime.now(timezone.utc)
         self.snapshot({fq: {"state": "exited"}})
         self.assertEqual(self.cli("patrol")["findings"], [])

@@ -43,6 +43,7 @@ def _patrol_epilog() -> str:
         "中性会话快照 JSON 示例（updated_at 须带时区且在 max_age_seconds 有效期内；state 仅取 running 或 exited）：\n"
         '  {"v": 1, "trusted": true, "updated_at": "2026-12-01T10:15:00+08:00", "max_age_seconds": 300, '
         '"sessions": {"owner/repo#1:brief:3.1#1": {"state": "running", "last_activity_at": "2026-12-01T10:15:00+08:00"}}}\n\n'
+        "暂停时，在途会话退出或缺失只报 paused_suspended，不据此记失联。恢复后给原会话 grace_seconds 续跑。\n\n"
         + format_patrol_prescreen_contract_text()
     )
 
@@ -161,6 +162,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
             '     {"state": "on", "body": "确认路线，开始推进"}\n'
             "     loop record run --issue <仓#号> --file run-on.json --json\n"
             "     （或用 --body 覆盖说明：loop record run --issue <仓#号> --file run-on.json --body \"确认开工\" --json）\n"
+            "     暂停后重新开工时，若返回 resumable_briefs，按列表中的全限定简报键优先唤醒原会话。\n"
             "  2) 需求暂停（run，纯 JSON 文件 run-off.json 或 YAML frontmatter `---\\nstate: off\\n---`）：\n"
             '     {"state": "off", "body": "暂停推进"}\n'
             "     loop record run --issue <仓#号> --file run-off.json --json\n"

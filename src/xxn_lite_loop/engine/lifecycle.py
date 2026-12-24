@@ -548,6 +548,29 @@ def _has_active_stop_fail(folded: FoldedIssue) -> bool:
     return any(att.stop_fail_bell is not None and att.stopped is None for _, att in all_unstopped_briefs(folded))
 
 
+def _session_already_pending_stop(
+    folded: FoldedIssue,
+    unit_id: str,
+    att: UnitAttempt,
+) -> bool:
+    if unit_id == "跟进":
+        valid_patrols = _valid_patrols_for_attempt(unit_id, att)
+        has_patrol_stop = (
+            any(p.get("finding") in {"失联", "上下文过长"} for p in valid_patrols)
+            or sum(1 for p in valid_patrols if p.get("finding") in {"偏离", "轮数过多"}) >= 2
+        )
+        return bool(
+            folded.corrupted
+            or (folded.close is None and folded.issue.get("state") == "closed")
+            or folded.reconcile_patrols
+            or _unresolved_reconcile_bell(folded) is not None
+            or _follow_needs_stop_session(folded)
+            or getattr(att, "stop_fail_bell", None) is not None
+            or has_patrol_stop
+        )
+    return running_session_stop_reason(folded, unit_id, att) is not None
+
+
 def running_session_stop_reason(
     folded: FoldedIssue,
     unit_id: str,
