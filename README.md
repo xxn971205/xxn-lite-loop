@@ -14,7 +14,10 @@
    - 再运行 `loop-install --dry-run` 预览技能目录注册动作（若当前工具使用的技能目录不是默认 `~/.agents/skills`，加上 `--target <目录>`；需要同时安装随包辅助技能可加 `--with-helper-skills`）。把预览结果给我看，我同意后去掉 `--dry-run` 正式运行 `loop-install`。
    - 离线或受限网络兜底：如果只有本地 `.whl` 文件（完全离线时需先有兼容的 Python `>=3.11` 运行时），经我同意后运行 `uv tool install --force --reinstall <本地.whl路径>`，再用 `loop-install --dry-run` 预览并在我同意后运行 `loop-install`；如果已有完整本地源码目录，则在源码目录内运行离线脚本预览：macOS 或 Linux 用 `bash install.sh --dry-run`，Windows 用 `pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun`（完全离线且 `uv` 缓存无构建依赖 `hatchling` 时，同时加上 `--wheel <本地.whl路径>` 或 `-Wheel <本地.whl路径>`），我同意后去掉预览参数正式安装。
 3. 运行 `loop doctor --format text`，逐项解释未通过的检查和修复方法，修好后再运行一次直到通过。
-4. 运行 `loop guard --print-hook-paths`，按你所在工具的命令前拦截协议选择 `--protocol exit-code`（退出码 0 放行、2 拦截）或 `--protocol decision-json`（退出码 0 输出决策 JSON），把与当前系统匹配的守门脚本挂为“命令执行前拦截”（Windows PowerShell 请使用 `-File` 传参，不要用 `-Command` 拼接）；建议先确认非交互环境可直接运行 `loop --version`（找不到 `loop` 时，Loop 根目录内或显式会话根仍按协议 fail-closed 拒绝，Loop 根目录外仓按协议放行），或按需改挂工作区级配置。告诉我你改了哪个配置文件。如果你所在工具做不到，直接告诉我，不要假装做到了。
+4. 运行 `loop guard --print-hook-paths`，把与当前系统匹配的守门脚本挂为“命令执行前拦截”。Windows PowerShell 请使用 `-File` 传参，不要用 `-Command` 拼接。
+   - 先确认非交互环境可运行 `loop --version`，或按需改挂工作区级配置。找不到 `loop` 时，Loop 根目录内或显式会话根仍按协议 fail-closed 拒绝，Loop 根目录外仓按协议放行。
+   - 按退出码判断的 `PreToolUse` 用 `--protocol exit-code`（0 放行、2 拦截）。仅当客户端读取顶层决策 JSON 时才用 `--protocol decision-json`（拒绝也返回 0）。
+   - 客户端不直接读配置时，先启用 Hook 桥接插件并指定配置文件。核对 `matcher` 大小写和 `tool_input` 完整透传。告诉我你改了哪个配置文件，是否已通过客户端验证拦截。无法挂载或尚无认领工作树可验证时，请如实说明。
 5. 问我二选一：
    A. 直接零配置启用（推荐）：什么都不用配，跳到第 6 步。
    B. 现在配置个人偏好：运行 `loop config template --scope personal` 拿到模板；逐项问我 models 下 12 个外环槽位和 1 个可选内环槽位（stage、intake、planning、delivery、verification、release、fix、ruling、follow、retro、patrol、scheduler、subagent）想用什么（stage 为 5 个子阶段兜底，fix 到 scheduler 不回退，subagent 仅在本机供内环子代理使用；每槽支持单字符串或有序候选池，候选项可写字符串或带可选 use 用途说明的 `{model, use}`，外环动作与唤醒会透传对应的候选池并按内置规则选优降级），我没回答或说“默认”就保持 null，沿用你所在工具的默认；再问我 confirm（确认节点）和 gates（阶段卡点）要不要改。只修改我明确回答过的值，写到 `loop doctor` 输出里 Loop 根目录下的 preferences.yaml；写之前先备份已有文件。写完运行 `loop config check --json`，不通过就按报错修正，修不好就还原备份。
@@ -117,7 +120,7 @@ loop next --json
 
 首次非交互执行 `loop init --confirm` 时，省略 `--allow-mainline-merge` 默认关闭主干代合。重跑时省略该选项和 `--merge-method` 会保留原值。可选 `merge`、`squash` 或 `rebase`，具体取决于平台支持。
 
-安装或确认初始化会把守门脚本同步到 `<loop_home>/hooks/`。用 `loop guard --print-hook-paths` 获取推荐路径，副本与随包脚本一致时优先使用稳定路径。宿主是否挂载需单独核对。
+安装或确认初始化会把守门脚本同步到 `<loop_home>/hooks/`。用 `loop guard --print-hook-paths` 获取推荐路径，副本与随包脚本一致时优先使用稳定路径。在已认领工作树里按[上手指南](docs/try-it.md#验证客户端确实拦截)用本地强推预演验证客户端拦截。
 
 ## 核心特性
 
@@ -144,7 +147,7 @@ loop next --json
 | 限制同时开工数 | 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，`max_follow_sessions` 单限全机跟进。默认 `null` 不限。共享仓同时占用所属各组名额。 |
 | 选择交付分支 | 按仓配置 `tracks` 与 `default_track`。`base` 为起点，`test` 可选，`release` 默认沿用起点规则。精确名或规则列表支持单段 `*`、`?`，禁 `**`、`[]` 及保留的 `loop/`、`loopwork/`。`default_base`、`default_test`、`default_release` 填匹配的确定分支。路线用 `repo_tracks` 选择，未配轨道时从平台默认分支起步并发布。 |
 
-守门 Hook 接受命令目录 `Cwd`、`cwd`、`workdir`、`working_directory`，指向不同目录时拦截。顶层 `cwd` 表示会话目录。挂载示例见[上手指南](docs/try-it.md)。
+守门 Hook 接受命令目录 `Cwd`、`cwd`、`workdir`、`working_directory`，指向不同目录时拦截。顶层 `cwd` 表示会话目录。客户端无法自动跨窗口编排时，可零个人配置开新窗口粘贴简报接力。自选模型只填当前客户端支持的标识。挂载和接力步骤见[上手指南](docs/try-it.md)。
 
 ### 从联调到发布
 
