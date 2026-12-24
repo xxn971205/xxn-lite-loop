@@ -214,6 +214,8 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("免走 Loop（搭档直改）", text)
                 self.assertIn("同中「免走 Loop」与「直行」一律归「直行」", text)
                 self.assertIn("不裸推主干", text)
+                self.assertIn("转入标准 Loop 按三档判据建单", text)
+                self.assertNotIn("转「直行」", text)
                 self.assertIn("methods/partner.md", text)
                 self.assertIn("methods/scheduler.md", text)
                 self.assertIn("methods/patrol.md", text)

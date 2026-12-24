@@ -25,7 +25,7 @@ loop-install
 - **仅有本地 `.whl` 文件（免源码目录，无需构建依赖，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
 
 ```bash
-uv tool install --force --reinstall ./xxn_lite_loop-4.1.1-py3-none-any.whl
+uv tool install --force --reinstall ./xxn_lite_loop-4.1.2-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -33,13 +33,13 @@ loop-install
 - **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：进入已获取的源码目录后运行离线脚本。若处于完全离线且 `uv` 缓存不含构建依赖 `hatchling` 的环境，必须额外传入 `--wheel <本地.whl路径>`（Windows 为 `-Wheel <本地.whl路径>`），或提前预备包含 `hatchling` 的 `uv` 缓存：
 
 ```bash
-# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-4.1.1-py3-none-any.whl）
+# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-4.1.2-py3-none-any.whl）
 bash install.sh --dry-run
 bash install.sh
 ```
 
 ```powershell
-# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-4.1.1-py3-none-any.whl）
+# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-4.1.2-py3-none-any.whl）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -319,7 +319,7 @@ loop design-check --file <路径>
 loop pr create --brief <简报key> --title <标题> --json
 ```
 
-在已就绪仓库中提出改动时，先判断是否命中**免走 Loop（搭档直改）**边界（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义，如纯文档/方法论/提示词/文案/错别字/版本号发版/显而易见单点小修）；命中时可免建单、不唤调度巡检，但仍走独立分支/工作树 → 本地快检 + 至少一次轻复核 → 单个普通 PR 进主干过 CI 按精确提交合入（不裸推主干）。同中「免走 Loop」与「直行」一律归「直行」；直改中途波及扩大、触高危面或用户要求留账时立刻停手转「直行」建单。其余需求按复杂度选择三档之一：
+在已就绪仓库中提出改动时，先判断是否命中**免走 Loop（搭档直改）**边界（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义，如纯文档/方法论/提示词/文案/错别字/版本号发版/显而易见单点小修）；命中时可免建单、不唤调度巡检，但仍走独立分支/工作树 → 本地快检 + 至少一次轻复核 → 单个普通 PR 进主干过 CI 按精确提交合入（不裸推主干）。同中「免走 Loop」与「直行」一律归「直行」；直改中途范围扩大、触高危面或用户要求留账时立刻停手转入标准 Loop 按三档判据建单。其余需求按复杂度选择三档之一：
 
 - **直行**：范围清楚、风险可控的改动。
 - **定型**：适合多阶段设计或跨仓协作。默认在需求设计（含测试期望）、进入环境验证、合并主分支时确认，关闭复盘，评审上限 2 轮。
