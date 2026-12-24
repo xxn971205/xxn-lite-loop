@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
-from .action_recheck import _bound_owner_forge, _untrusted_void_cids_if_logged, collect_eval_inputs_with_faults
+from .action_recheck import RepoReadFaults, _bound_owner_forge, _untrusted_void_cids_if_logged, collect_eval_inputs_with_faults
 from .repo_scope import RepoScope, resolve_repo_scope
 from .config_layers import resolve_patrol_grace_seconds_map
 from .config_schema import _unique_config_repos, normalize_repo_groups, resolve_issue_owner
@@ -570,6 +570,7 @@ def _cmd_patrol_scan(
     now_dt = datetime.now(timezone.utc)
 
     owner_forge = _bound_owner_forge(forge)
+    faults = RepoReadFaults(config)
     explicit_issue = bool(args.issue)
     screened_by_ref: dict[str, dict[str, Any]] = {}
     if args.issue:
@@ -581,9 +582,11 @@ def _cmd_patrol_scan(
         scope = "single_issue"
     else:
         registered = _unique_config_repos(config)
-        screened_list = forge.list_loop_issues(
-            list(selection.repos) or registered, config["owner"], include_ended=True, include_comments=False
+        screened_list = faults.list_issues(
+            forge, config, list(selection.repos) or registered,
+            strict={r.casefold() for r in selection.repos}, include_ended=True, screen=True,
         )
+        faults.check_global()
         target_refs = []
         for iss in screened_list:
             ref_str = str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
@@ -613,10 +616,9 @@ def _cmd_patrol_scan(
     inflight_by_issue: dict[str, dict[str, Any]] = {}
     quota_issues: list[dict[str, Any]] = []
     quota_inflight: dict[str, dict[str, Any]] = {}
-    incomplete_repos: set[str] = set()
     if (selection.repos or args.issue) and has_any_session_limit(config):
-        quota_issues, quota_inflight, _, incomplete_repos = collect_eval_inputs_with_faults(
-            forge, config, issue_ref=args.issue, target_repos=selection.repos, quota_only=True,
+        quota_issues, quota_inflight, _, _ = collect_eval_inputs_with_faults(
+            forge, config, issue_ref=args.issue, target_repos=selection.repos, quota_only=True, faults=faults,
             write_log=wl_store,
         )
     takeover_pending_issues: list[dict[str, Any]] = []
@@ -764,6 +766,12 @@ def _cmd_patrol_scan(
             )
         return res
 
+    def _handle_read_failure(issue_ref: str, exc: ForgeError | ValidationError) -> None:
+        if explicit_issue or selection.repos or committed_entries or findings:
+            raise exc
+        faults.record(issue_ref.rsplit("#", 1)[0], exc)
+        faults.check_global()
+
     def _scan_single_issue(issue_ref: str) -> None:
         nonlocal latest_snapshot, latest_host_sessions, host_sessions_queried, refresh_attempted
         nonlocal has_running_cached_session, has_transient_grace_session
@@ -777,8 +785,12 @@ def _cmd_patrol_scan(
             latest_snapshot, latest_host_sessions = raw_snap, host_sessions
             host_sessions_queried = True
 
-        iss = forge.get_issue(issue_ref)
-        owner = resolve_issue_owner(config, iss, forge=owner_forge)
+        try:
+            iss = forge.get_issue(issue_ref)
+            owner = resolve_issue_owner(config, iss, forge=owner_forge)
+        except (ForgeError, ValidationError) as exc:
+            _handle_read_failure(issue_ref, exc)
+            return
         if not owner or not is_owned_loop_issue(iss, owner):
             return
         wl_entries = wl_store.load_all_entries()
@@ -870,25 +882,29 @@ def _cmd_patrol_scan(
         if not dry_run and rt_issue.get("takeover_fingerprint") is not None:
             rt_issue_updates.setdefault(issue_ref, {})["takeover_fingerprint"] = None
 
-        needs_pr_or_baseline = _issue_needs_pr_or_baseline_probe(iss, owner)
-        if needs_pr_or_baseline:
-            iss = hydrate_issue_prs(
-                forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
+        try:
+            needs_pr_or_baseline = _issue_needs_pr_or_baseline_probe(iss, owner)
+            if needs_pr_or_baseline:
+                iss = hydrate_issue_prs(
+                    forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
+                )
+            report, folded, exclude_cids = reconcile_issue_with_state(
+                iss,
+                owner,
+                write_log=wl_store,
+                forge=forge,
+                config=config,
+                host_sessions=host_sessions,
+                host_store=reconcile_hstore,
+                check_body=True,
+                check_host=(host_sessions is not None),
+                check_baseline=(None if needs_pr_or_baseline else False),
+                write_log_entries=wl_entries,
+                verified_dup_cids=dup_cids,
             )
-        report, folded, exclude_cids = reconcile_issue_with_state(
-            iss,
-            owner,
-            write_log=wl_store,
-            forge=forge,
-            config=config,
-            host_sessions=host_sessions,
-            host_store=reconcile_hstore,
-            check_body=True,
-            check_host=(host_sessions is not None),
-            check_baseline=(None if needs_pr_or_baseline else False),
-            write_log_entries=wl_entries,
-            verified_dup_cids=dup_cids,
-        )
+        except (ForgeError, ValidationError) as exc:
+            _handle_read_failure(issue_ref, exc)
+            return
         rt_issue = rt_all["issues"].get(canonicalize_issue_ref(folded.ref)) or {}
         if _is_genuinely_ended_issue(iss, folded, host_sessions):
             if not has_non_takeover_void_issue_log(issue_ref, wl_entries):
@@ -1356,7 +1372,7 @@ def _cmd_patrol_scan(
             scope=scope,
             selection=selection,
             issue_filter=args.issue,
-            incomplete_repos=incomplete_repos,
+            incomplete_repos=faults.incomplete,
             has_active_findings_or_suspects=has_active_work,
             inflight_by_issue=quota_inflight | inflight_by_issue,
         )
@@ -1385,8 +1401,10 @@ def _cmd_patrol_scan(
     }
     if selection.repos or args.issue:
         out_patrol["scope_key"] = selection.key(args.issue)
-    if incomplete_repos:
-        out_patrol["incomplete_repos"] = sorted(incomplete_repos)
+    if faults.incomplete:
+        out_patrol["incomplete_repos"] = sorted(faults.incomplete)
+    if faults.offline:
+        out_patrol["offline_skipped_repos"] = sorted(faults.offline)
     if dry_run:
         out_patrol["would_record"] = would_record
         raw_hs_arg = getattr(args, "host_sessions", None)

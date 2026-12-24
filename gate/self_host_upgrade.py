@@ -944,11 +944,12 @@ def check_status_window(
         return False, ("loop status --json 缺少合法 summary 或 issues",)
     reasons: list[str] = []
     for section in (payload, summary):
-        incomplete = section.get("incomplete_repos", [])
-        if not isinstance(incomplete, list) or not all(_valid_repo(r) for r in incomplete):
-            return False, ("loop status --json 中 incomplete_repos 字段类型非法",)
-        if SELF_REPO in {r.casefold() for r in incomplete}:
-            return False, (f"本仓未完成查询 incomplete_repos={incomplete}",)
+        for field in ("incomplete_repos", "offline_skipped_repos"):
+            repos = section.get(field, [])
+            if not isinstance(repos, list) or not all(_valid_repo(r) for r in repos):
+                return False, (f"loop status --json 中 {field} 字段类型非法",)
+            if SELF_REPO in {r.casefold() for r in repos}:
+                return False, (f"本仓未完成查询 {field}={repos}",)
 
     session_count = 0
     for item in issues:

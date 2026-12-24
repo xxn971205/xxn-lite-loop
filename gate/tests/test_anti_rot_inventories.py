@@ -1009,13 +1009,13 @@ class TestCliSubcommandInventory(unittest.TestCase):
             with self.subTest(subcmd=subcmd):
                 mocks: dict[str, mock.MagicMock] = {}
                 with contextlib.ExitStack() as stack:
-                    stack.enter_context(
-                        mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", return_value=dummy_runtime)
-                    )
                     for target in unique_targets:
                         m = mock.MagicMock(return_value=idx if target == expected_target else 999)
                         mocks[target] = m
                         stack.enter_context(mock.patch(target, m))
+                    stack.enter_context(
+                        mock.patch("xxn_lite_loop.forge_factory.build_cli_runtime", return_value=dummy_runtime)
+                    )
                     rc = loop.main(argv)
                 self.assertEqual(rc, idx, f"`loop {subcmd}` did not dispatch to {expected_target} (got rc={rc})")
                 self.assertEqual(

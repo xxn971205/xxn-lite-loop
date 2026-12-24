@@ -170,6 +170,7 @@ loop next --json
 | 混管多个账号 | `repos_config.<repo>` 按仓填 `forge`、`host`、登录账号 `owner`、主检出 `local_path`。同平台同主机可沿用顶层账号，跨平台或跨主机必须填 `repos_config.<repo>.owner`。 |
 | 按项目看进度 | 顶层 `groups` 把组名映射到已登记仓库列表。`status`、`next`、`patrol`、`retro metrics` 任选 `--group` 或 `--repo`，例如 `loop status --group shop --json`。局部结果不能判定全仓空闲。 |
 | 暂停后续跑 | 暂停期间，巡检保留挂起的在途简报。搭档用 `loop record run` 恢复开工时，按返回的 `resumable_briefs` 优先唤醒原会话。 |
+| 公网仓与内网仓一起用 | 全局查询保留可达仓结果。普通故障仓列入 `incomplete_repos`，启用并发限额时暂停开新会话。仅在内网可用的仓可设 `repos_config.<repo>.allow_offline` 为 `true`（默认 `false`）。离线时只列入 `offline_skipped_repos`，其他仓继续调度。显式查询离线目标仍报错。 |
 | 限制同时开工数 | 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，`max_follow_sessions` 单限全机跟进。默认 `null` 不限。共享仓同时占用所属各组名额。 |
 | 选择交付分支 | 按仓配置 `tracks` 与 `default_track`。`base` 为起点，`test` 可选，`release` 默认沿用起点规则。精确名或规则列表支持单段 `*`、`?`，禁 `**`、`[]` 及保留的 `loop/`、`loopwork/`。`default_base`、`default_test`、`default_release` 填匹配的确定分支。路线用 `repo_tracks` 选择，未配轨道时从平台默认分支起步并发布。 |
 

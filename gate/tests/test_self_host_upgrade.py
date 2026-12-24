@@ -477,6 +477,14 @@ class TestSelfHostUpgrade(unittest.TestCase):
         cases: list[tuple[str, int, str]] = [
             ("nonzero_exit", 1, ""),
             ("invalid_json", 0, "{not-json"),
+            ("offline_self", 0, json.dumps({**_idle_status_payload(), "offline_skipped_repos": [shu.SELF_REPO.upper()]})),
+            ("offline_type", 0, json.dumps({**_idle_status_payload(), "offline_skipped_repos": "other/repo"})),
+            ("offline_summary", 0, json.dumps({"issues": [], "summary": {
+                **_idle_status_payload()["summary"], "offline_skipped_repos": [shu.SELF_REPO],
+            }})),
+            ("offline_item", 0, json.dumps({"issues": [], "summary": {
+                **_idle_status_payload()["summary"], "offline_skipped_repos": [None],
+            }})),
             ("non_dict_json", 0, "[]"),
             (
                 "incomplete_repos",
@@ -672,6 +680,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
             status = {
                 "summary": {"total_issues": 2, "active_session_count": 1},
                 "incomplete_repos": ["other/repo"],
+                "offline_skipped_repos": ["private/repo"],
                 "issues": [
                     {"issue": "owner/repo#1", "lifecycle": "未开工/已停", "active_sessions": []},
                     {"issue": "owner/repo#2", "repos": ["owner/repo"], "lifecycle": "在跑", "active_sessions": [{}]},

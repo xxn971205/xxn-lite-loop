@@ -54,6 +54,7 @@ class RepoScopeTest(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.chdir(cwd or self.patrol), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             actual = loop.main(["--store", str(self.forge.path), "--config", str(cfg), *args])
+        self.stderr = err.getvalue()
         self.assertEqual(actual, rc, (out.getvalue(), err.getvalue()))
         self.forge.refresh()
         return json.loads(out.getvalue()) if out.getvalue() else None

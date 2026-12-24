@@ -138,6 +138,7 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 "local_path",
                 "required_ci",
                 "allow_no_ci",
+                "allow_offline",
                 "allow_mainline_merge",
                 "merge_method",
                 "default_track",

@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from .repo_dot_loop import _norm_path, discover_repo_dir, hints_sources, resolve_repo_dot_loop_file
 from .http_etag_cache import readonly_etag_cache_scope
-from .action_recheck import collect_eval_inputs_with_faults
+from .action_recheck import RepoReadFaults, collect_eval_inputs_with_faults
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
 from .config_schema import (
     MODEL_ROLE_GUIDANCE,
@@ -478,8 +478,9 @@ def _load_status_readonly_with_meta(
     wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=True)
     hstore = host_store if host_store is not None else forge
     with readonly_forge_guard(forge):
+        faults = RepoReadFaults(config)
         issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
-            forge, config, issue_ref=issue_ref, include_ended=include_ended, allow_ended_explicit=True,
+            forge, config, faults=faults, issue_ref=issue_ref, include_ended=include_ended, allow_ended_explicit=True,
             write_log=wl_store, write_log_entries=wl_entries, host_store=host_store, ignore_corrupt_log=True,
         )
         snapshot_updated_at: str | None = None
@@ -490,7 +491,7 @@ def _load_status_readonly_with_meta(
         status_payload = loop_status(
             issues, config, issue_filter=issue_ref, host_sessions=host_sessions,
             inflight_by_issue=inflight_by_issue, include_ended=include_ended,
-            incomplete_repos=incomplete_repos,
+            incomplete_repos=incomplete_repos, offline_skipped_repos=faults.offline,
         )
     raw_by_ref: dict[str, Mapping[str, Any]] = {}
     for raw_i in issues:
@@ -1194,6 +1195,8 @@ def run_help(
         )
     )
     return 0, {
+        **{k: status_payload[k] for k in ("incomplete_repos", "offline_skipped_repos")
+           if status_payload and status_payload.get(k)},
         "schema_version": HELP_SCHEMA_VERSION, "readonly": True, "status_available": status_available, "topic": topic,
         "onboarding_state": decision.onboarding_state if decision is not None else None,
         "work_state": work_state, "entry_mode": decision.entry_mode if decision is not None else None,

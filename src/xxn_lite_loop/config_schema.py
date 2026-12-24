@@ -579,7 +579,7 @@ def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
         owner = entry.get("owner")
         if owner is not None and (not isinstance(owner, str) or not owner.strip()):
             raise ValidationError(f"repos_config.{repo}.owner 必须是非空字符串")
-        for flag in ("allow_mainline_merge", "allow_no_ci"):
+        for flag in ("allow_mainline_merge", "allow_no_ci", "allow_offline"):
             resolve_repo_bool_flag(entry, flag, repo=repo)
 
 

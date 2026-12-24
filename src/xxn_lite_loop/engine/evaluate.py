@@ -1041,6 +1041,7 @@ def loop_next(
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     *,
     incomplete_repos: Collection[str] | None = None,
+    offline_skipped_repos: Collection[str] | None = None,
     scope: RepoScope = RepoScope(),
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> 5.2 JSON output (with R5-R10 concurrency limits)."""
@@ -1087,6 +1088,8 @@ def loop_next(
     patrol_needed = any_session_running or any_non_ended_has_action or any_patrol_wait
 
     return {
+        **({"incomplete_repos": sorted(incomplete_repos)} if incomplete_repos else {}),
+        **({"offline_skipped_repos": sorted(offline_skipped_repos)} if offline_skipped_repos else {}),
         "actions": actions,
         "waiting": waiting,
         "idle": idle,
