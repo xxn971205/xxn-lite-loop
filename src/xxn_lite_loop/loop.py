@@ -603,7 +603,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_hlp.add_argument(
         "--bundle",
         action="store_true",
-        help="配合 --method 一次打包输出生效的 common.md、<名称>.md 及若存在的仓库/个人 hints.md（纯 Markdown，缺文件静默跳过）。"
+        help="配合 --method 一次打包输出生效的 common.md、<名称>.md 及仓库 hints.md、本机分仓 hints.local.md 和个人 hints.md（纯 Markdown，缺文件静默跳过）。"
              "intake、planning、delivery、fix 还会在配置非空时附上本机 models.subagent。",
     )
     p_hlp.add_argument("--repo-dir", dest="repo_dir")
@@ -757,6 +757,13 @@ def main(argv: list[str] | None = None) -> int:
             return emit_guard_fail_closed(proto, f"loop guard 参数解析失败（exit={exc.code}）")
         raise
 
+    from .repo_dot_loop import repo_config_path
+
+    with repo_config_path(args.config if args._config_explicit else None):
+        return _dispatch(args, guard_tail)
+
+
+def _dispatch(args: argparse.Namespace, guard_tail: list[str] | None) -> int:
     try:
         offline_rc = _dispatch_offline_cmd(args)
         if offline_rc is not None:

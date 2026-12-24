@@ -287,7 +287,9 @@ loop help --json
 - `xxn-lite-loop-help` 全程只读、零写入，用来把 `loop help --json` 的结果翻译成业务大白话，并给出可直接复制发给搭档的话术。
 - `xxn-lite-loop-retro` 只读汇总已结束需求的指标和便签，给出跨需求复盘建议。用 `loop help --skill xxn-lite-loop-retro --json` 查看步骤和确认边界。
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
-- 用 `loop help --method delivery --bundle` 查看通用与交付方法论，随后是仓库和个人提示词。方法论固定读取随包文件。团队提醒写入 `.xxn-loop/hints.md`，个人提醒写入 `<loop_home>/hints.md`。
+- 用 `loop help --method delivery --bundle` 查看随包的通用与交付方法论。随后依次加载团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md`、个人全局 `<loop_home>/hints.md`。缺文件会跳过，提示正文不写进共享简报。
+- 只想在本机对这个仓库加提醒时，先在主检出的 `.git/info/exclude` 里单独加一行 `/.xxn-loop/hints.local.md`，再创建该文件。到独立工作树运行 `loop config check --json`，查看 `hints_summary.repo_local.path` 是否指向刚建的文件。
+- 工作树缺少的文件会逐个回退到主检出读取。即使 Git 忽略了整个 `.xxn-loop/`，工作树已有的 `hints.md` 仍可搭配主检出的 `preferences.yaml`。用 `loop config show --json` 查看 `sources.repo_yaml.path`。复盘脱敏对两边的 `redact.yaml` 取并集，任一侧文件损坏或链接悬空都会阻止出仓。
 - 用 `loop help --skills` 查看 27 项技能（25 项 MIT 改编技能和 2 项原生技能）。用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。
 
 ### 3. 日常速查与流程档位

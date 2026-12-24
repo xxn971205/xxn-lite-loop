@@ -223,7 +223,7 @@ def _build_role_signal(
         title = f"【Loop 调度】推进 {issue_ref}" if issue_ref else "【Loop 调度】全局推进"
         first_message = (
             f"你是 Loop 调度会话{focus}。开工先运行 `loop help --method scheduler --bundle` 加载生效方法论与提示词"
-            "（只读随包方法论，自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`；"
+            "（只读随包方法论，自动并入存在的仓库 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 与个人 `<loop_home>/hints.md`；"
             "单查可用 `loop help --method scheduler`），再运行全仓 `loop next --json` 排干全部即时可做动作；"
             "开新单元会话时按动作中的标题、仓库、简报与模型规则开顶层会话：无候选池时应用动作返回的 `model`（非空选用、空值沿用当前默认）；"
             "提供候选池 `model_candidates` 时，若有带用途说明（use）且与当前卡点/阶段/任务语义明显匹配的候选则优先选用，否则按列表顺位取首选（即 `model`）；"
@@ -237,7 +237,7 @@ def _build_role_signal(
         title = f"【Loop 巡检】巡检 {issue_ref}" if issue_ref else "【Loop 巡检】全局巡检"
         first_message = (
             f"你是 Loop 巡检会话{focus}。开工先运行 `loop help --method patrol --bundle` 加载生效方法论与提示词"
-            "（只读随包方法论，自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`；"
+            "（只读随包方法论，自动并入存在的仓库 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 与个人 `<loop_home>/hints.md`；"
             f"单查可用 `loop help --method patrol`），按每 {interval_minutes} 分钟周期"
             f"（patrol.interval_minutes={interval_minutes}）对全部已登记仓库做分层只读筛查与异常复核"
             "（优先 0-token 预筛，有脚本跑脚本、有数据源读数据源、有会话读会话生成标准快照，无数据源则直接跑 `loop patrol` 兜底）；"
