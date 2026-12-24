@@ -211,6 +211,9 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 self.assertIn("直行", text)
                 self.assertIn("定型", text)
                 self.assertIn("实证", text)
+                self.assertIn("免走 Loop（搭档直改）", text)
+                self.assertIn("同中「免走 Loop」与「直行」一律归「直行」", text)
+                self.assertIn("不裸推主干", text)
                 self.assertIn("methods/partner.md", text)
                 self.assertIn("methods/scheduler.md", text)
                 self.assertIn("methods/patrol.md", text)
@@ -244,6 +247,12 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                         "unverified_session_stale",
                         "partner_handoff_user_waits",
                         "patrol_should_stop=true",
+                        "专职分仓/分组巡检",
+                        "仅卸载属于本范围的预筛",
+                        "严禁触动全局或其他组的定时器",
+                        "严禁复用旧窗定时唤醒或 Webhook",
+                        "必须当场主动停用/删除自身定时唤醒并确认卸载对应预筛彻底下线",
+                        "严禁仅口头回复“已冻结不执行”后继续空转",
                     ):
                         self.assertIn(anchor, text, f"methods/patrol.md missing required clause: {anchor}")
                 elif fname == "scheduler.md":
@@ -257,12 +266,17 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                         "按池内剩余顺位降级",
                         "严禁越权调用池外模型",
                         "全池不可用则停止启动并告知搭档",
+                        "按 `--issue` 过滤不得退场",
+                        "过滤结果不得触发全仓退场或影响其他组",
+                        "专职 `--group <组>` / `--repo <仓>` 调度仅依据同范围状态判定并自行退场，不动其他组",
                     ):
                         self.assertIn(anchor, text, f"methods/scheduler.md missing required clause: {anchor}")
                 elif fname == "partner.md":
                     for anchor in (
                         "先只读预览",
                         "轻触探",
+                        "免走 Loop",
+                        "超界或拿不准立即转入标准 Loop 建单",
                         "models.intake",
                         "models.stage",
                         "model_candidates",

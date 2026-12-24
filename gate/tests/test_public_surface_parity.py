@@ -213,3 +213,58 @@ class PublicSurfaceParity(unittest.TestCase):
                      "当前最新单一规则", "补丁式历史叙事", "运行时", "丢失", "暗降", "隐藏",
                      "test_onboarding_docs.py", "test_public_surface_parity.py", "fast"):
             self.assertIn(term, policy)
+
+    def test_scoped_auto_retire_frozen_window_and_bypass_loop_parity(self):
+        from xxn_lite_loop.wakeup import build_wakeup_signals
+
+        patrol_md = (PACKAGE / "methods/patrol.md").read_text(encoding="utf-8")
+        scheduler_md = (PACKAGE / "methods/scheduler.md").read_text(encoding="utf-8")
+        common_md = (PACKAGE / "methods/common.md").read_text(encoding="utf-8")
+        partner_md = (PACKAGE / "methods/partner.md").read_text(encoding="utf-8")
+
+        for text, label in ((patrol_md, "patrol.md"),):
+            for anchor in (
+                "专职分仓/分组巡检",
+                "仅卸载属于本范围的预筛",
+                "严禁触动全局或其他组的定时器",
+                "严禁复用旧窗定时唤醒或 Webhook",
+                "必须当场主动停用/删除自身定时唤醒并确认卸载对应预筛彻底下线",
+            ):
+                self.assertIn(anchor, text, f"{label} missing {anchor}")
+
+        for anchor in (
+            "按 `--issue` 过滤不得退场",
+            "过滤结果不得触发全仓退场或影响其他组",
+            "专职 `--group <组>` / `--repo <仓>` 调度仅依据同范围状态判定并自行退场，不动其他组",
+        ):
+            self.assertIn(anchor, scheduler_md, f"scheduler.md missing {anchor}")
+
+        for doc, name in (
+            (common_md, "common.md"),
+            (SKILL_PATH.read_text(encoding="utf-8"), "SKILL.md"),
+        ):
+            for anchor in ("免走 Loop（搭档直改）", "同中「免走 Loop」与「直行」一律归「直行」", "不裸推主干"):
+                self.assertIn(anchor, doc, f"{name} missing {anchor}")
+        self.assertIn("免走 Loop", partner_md)
+        self.assertIn("超界或拿不准立即转入标准 Loop 建单", partner_md)
+
+        for path in (TRY_IT_PATH, HELP_SKILL_PATH, README_PATH):
+            text = path.read_text(encoding="utf-8")
+            self.assertIn("免走 Loop", text, str(path))
+            self.assertIn("专职", text, str(path))
+            self.assertIn("按 `--issue` 过滤不得退场", text, str(path))
+
+        signals = build_wakeup_signals()
+        sched_msg = signals["scheduler"]["first_message"]
+        patrol_msg = signals["patrol"]["first_message"]
+        for role, msg in (("scheduler", sched_msg), ("patrol", patrol_msg)):
+            self.assertEqual(check_no_host_call_table(msg), [], role)
+            self.assertEqual(check_no_host_or_model_binding(msg, label=f"wakeup.{role}"), [], role)
+        self.assertIn("专职 `--group`/`--repo`", sched_msg)
+        self.assertIn("不动其他组", sched_msg)
+        self.assertIn("按 `--issue` 过滤不得退场", sched_msg)
+        self.assertIn("patrol_should_stop=true", patrol_msg)
+        self.assertIn("专职 `--group`/`--repo` 巡检", patrol_msg)
+        self.assertIn("严禁复用旧窗定时或 Webhook", patrol_msg)
+        self.assertIn("当场主动停用/删除自身定时唤醒并确认卸载对应预筛彻底下线", patrol_msg)
+        self.assertIn("按 `--issue` 过滤不得退场", patrol_msg)
