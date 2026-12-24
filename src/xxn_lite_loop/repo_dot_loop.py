@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -11,6 +12,7 @@ from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from .claim_marker import _inspect_common_dir_config
+from .paths import canonicalize_posix_path
 
 
 _CONFIG_PATH: ContextVar[str | None] = ContextVar("repo_config_path", default=None)
@@ -26,10 +28,15 @@ def repo_config_path(explicit: str | None) -> Iterator[None]:
         _CONFIG_PATH.reset(token)
 
 
-def _norm_path(path: Path) -> Path:
+def _norm_path(path: Path, *, strict: bool = False) -> Path:
     try:
-        return path.resolve()
+        resolved = path.resolve(strict=strict)
+        if sys.platform == "darwin":
+            return Path(canonicalize_posix_path(str(resolved)))
+        return resolved
     except (OSError, RuntimeError):
+        if strict:
+            raise
         return path.absolute()
 
 
@@ -60,7 +67,8 @@ def _ancestors(start: Path, home: Path | None) -> Iterator[Path]:
 
 def find_git_checkout_root(repo_or_cwd: str | Path, *, loop_home: Path | None = None) -> Path | None:
     """Stop at the nearest Git marker, including a damaged pointer, or the Loop work boundary."""
-    for root in _ancestors(_norm_path(Path(repo_or_cwd)), loop_home):
+    home = _norm_path(loop_home) if loop_home else None
+    for root in _ancestors(_norm_path(Path(repo_or_cwd)), home):
         dot_git = root / ".git"
         if dot_git.exists() or dot_git.is_symlink():
             return root
@@ -94,13 +102,13 @@ def _pointer(path: Path, prefix: str = "") -> Path:
     target = path.parent / value
     if os.name != "nt" and "\\" in value and not target.exists():
         target = path.parent / value.replace("\\", "/")
-    return target.resolve(strict=True)
+    return _norm_path(target, strict=True)
 
 
 def _matches_common(root: Path, common: Path) -> bool:
     marker = root / ".git"
     if marker.is_dir():
-        return marker.resolve() == common
+        return _norm_path(marker, strict=True) == common
     return marker.is_file() and _pointer(marker, "gitdir:") == common
 
 
@@ -117,8 +125,11 @@ def _mapped_main(common: Path, home: Path | None) -> Path | None:
         return None
     data = json.loads(path.read_text(encoding="utf-8"))
     for _, root in discover_mapped_repo_dirs(data):
-        if _matches_common(root, common):
-            return root.resolve()
+        try:
+            if _matches_common(root, common):
+                return _norm_path(root, strict=True)
+        except (OSError, ValueError, RuntimeError):
+            continue
     return None
 
 
@@ -147,12 +158,13 @@ def resolve_main_checkout_dir(root: str | Path, *, loop_home: Path | None = None
     if bare:
         return None
     if worktree:
-        main = Path(worktree)
-    elif common.name == ".git":
+        main = _norm_path(Path(worktree), strict=True)
+    elif common.name.lower() == ".git":
         main = common.parent
     else:
         main = _mapped_main(common, loop_home)
-    if not main or not _matches_common(main, common) or _is_home(main, loop_home):
+    home = _norm_path(loop_home) if loop_home else None
+    if not main or not _matches_common(main, common) or _is_home(main, home):
         raise ValueError(f"无法确认工作树的主检出：{root}")
     return main
 

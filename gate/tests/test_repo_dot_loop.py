@@ -258,3 +258,33 @@ class RepoDotLoopTest(unittest.TestCase):
         self.assertIn("MainOnly", self.cli("help", "--method", "delivery", "--bundle"))
         (self.wt / ".git").unlink()
         self.assertNotIn("OutsideBoundary", self.cli("help", "--method", "delivery", "--bundle"))
+
+    def test_case_alias_of_linked_checkout(self):
+        self.checkout()
+        alias = self.wt.with_name("LINKED")
+        if not alias.exists():
+            self.skipTest("case-sensitive filesystem")
+        self.assertTrue(alias.samefile(self.wt))
+        (self.cfg / "hints.md").write_text("CaseHint", encoding="utf-8")
+        (self.cfg / "preferences.yaml").write_text("retro: false\n", encoding="utf-8")
+        (self.cfg / "redact.yaml").write_text("v: 1\nterms:\n  - CaseSecret\n", encoding="utf-8")
+        self.wt = alias
+        args = ["--repo-dir", str(alias)]
+        self.assertIn("CaseHint", self.cli("help", "--method", "delivery", "--bundle", *args))
+        self.assertTrue(json.loads(self.cli("config", "show", *args, "--json"))["has_repo_preferences"])
+        self.check_draft("CaseSecret", 2)
+        self.check_draft("public", 0)
+
+    def test_stale_sibling_does_not_hide_separate_main(self):
+        stale = self.root / "other"
+        stale.mkdir()
+        (stale / ".git").write_text("gitdir: ../moved\n", encoding="utf-8")
+        run_git(self.main, "init", "--separate-git-dir", str(self.root / "admin"))
+        self.checkout()
+        (self.cfg / "hints.md").write_text("HealthyMain", encoding="utf-8")
+        (self.cfg / "redact.yaml").write_text("v: 1\nterms:\n  - HealthySecret\n", encoding="utf-8")
+        self.assertIn("HealthyMain", self.cli("help", "--method", "delivery", "--bundle"))
+        self.check_draft("HealthySecret", 2)
+        self.check_draft("public", 0)
+        (self.main / ".git").write_text("gitdir: ../moved\n", encoding="utf-8")
+        self.assert_blocked()
