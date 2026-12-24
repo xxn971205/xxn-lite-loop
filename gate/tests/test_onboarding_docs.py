@@ -169,6 +169,40 @@ def extract_fenced_bash_cli_commands(md_text: str) -> list[str]:
 
 
 class TestOnboardingDocsContract(unittest.TestCase):
+    def test_visual_guide_images_and_navigation(self) -> None:
+        guides = [
+            ("01 角色分工与技能选择", "guide-01-overview.png"),
+            ("02 从安装到第一单上线", "guide-02-onboarding.png"),
+            ("03 配置菜单与对话示例", "guide-03-config.png"),
+            ("04 成长路线与常用指令", "guide-04-roadmap.png"),
+        ]
+        readme = README_PATH.read_text(encoding="utf-8")
+        try_it = TRY_IT_PATH.read_text(encoding="utf-8")
+        for _, name in guides:
+            path = REPO_ROOT / "docs/images" / name
+            with self.subTest(image=name), path.open("rb") as image:
+                self.assertEqual(image.read(16), b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
+
+        intro = readme.partition("## 让 Agent 帮你装")[0].partition("## 一图看懂（四图上手指南）")[2]
+        overview, *panels = intro.split("<details>")
+        title, name = guides[0]
+        self.assertIn(f"![{title}](docs/images/{name})", overview)
+        self.assertEqual(len(panels), 3)
+        for panel, (title, name) in zip(panels, guides[1:]):
+            body, close, _ = panel.partition("</details>")
+            self.assertTrue(close, title)
+            self.assertIn(f"<summary>{title}</summary>", body)
+            self.assertIn(f"![{title}](docs/images/{name})", body)
+
+        for text, section, prefix in (
+            (readme, readme.partition("## 文档导航")[2], "docs/images/"),
+            (try_it, try_it.partition("## Day-0")[0], "images/"),
+        ):
+            paths = re.findall(r"\]\(([^)\n]*guide-[^)\n]*\.png)\)", text)
+            self.assertEqual(set(paths), {prefix + name for _, name in guides})
+            links = re.findall(r"(?<!!)\[([^\]\n]+)\]\(([^)\n]*guide-[^)\n]*\.png)\)", section)
+            self.assertEqual(links, [(title, prefix + name) for title, name in guides])
+
     def test_client_hook_setup_and_manual_handoff(self) -> None:
         guide = TRY_IT_PATH.read_text(encoding="utf-8")
         hooks = guide.split("### 2. 环境体检与守门脚本", 1)[1].split("\n### ", 1)[0]
