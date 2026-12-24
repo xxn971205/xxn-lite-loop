@@ -2,6 +2,31 @@
 
 `xxn-lite-loop` 用 GitHub 或 GitLab 需求单协调多个会话。你和搭档确认目标、设计和发布范围，调度按台账安排开发、验证与交付。命令行只用 Python 标准库，通过 `uv` 在 macOS 和 Windows 安装运行，无需系统自带 `python3` 或 Node.js，零个人配置即可使用。
 
+## 一图看懂（四图上手指南）
+
+![01 角色分工与技能选择](docs/images/guide-01-overview.png)
+
+<details>
+<summary>02 从安装到第一单上线</summary>
+
+![02 从安装到第一单上线](docs/images/guide-02-onboarding.png)
+
+</details>
+
+<details>
+<summary>03 配置菜单与对话示例</summary>
+
+![03 配置菜单与对话示例](docs/images/guide-03-config.png)
+
+</details>
+
+<details>
+<summary>04 成长路线与常用指令</summary>
+
+![04 成长路线与常用指令](docs/images/guide-04-roadmap.png)
+
+</details>
+
 ## 让 Agent 帮你装（可直接复制）
 
 <!-- xxn-lite-loop:bootstrap-prompt:begin -->
@@ -166,6 +191,7 @@ loop next --json
 
 ## 文档导航
 
+- 四图上手指南 · [01 角色分工与技能选择](docs/images/guide-01-overview.png) · [02 从安装到第一单上线](docs/images/guide-02-onboarding.png) · [03 配置菜单与对话示例](docs/images/guide-03-config.png) · [04 成长路线与常用指令](docs/images/guide-04-roadmap.png)
 - 技能入口、启动协议与规则底线：[SKILL.md](SKILL.md)
 - 从零上手指南（Day-0 / Day-1 / Day-N）：[docs/try-it.md](docs/try-it.md)
 - 版本更新日志：[CHANGELOG.md](CHANGELOG.md)

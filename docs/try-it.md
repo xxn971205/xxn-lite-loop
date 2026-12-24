@@ -2,6 +2,8 @@
 
 本指南按实际使用阶段分为三部分：Day-0 本机安装与初始化、Day-1 仓库首次接入与多仓绑定、Day-N 日常推进与只读向导。全程支持零个人配置开箱使用。
 
+四图上手指南 · [01 角色分工与技能选择](images/guide-01-overview.png) · [02 从安装到第一单上线](images/guide-02-onboarding.png) · [03 配置菜单与对话示例](images/guide-03-config.png) · [04 成长路线与常用指令](images/guide-04-roadmap.png)
+
 ## Day-0：本机安装与初始化
 
 ### 1. 前置条件与安装
