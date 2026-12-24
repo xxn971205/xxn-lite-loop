@@ -1368,6 +1368,103 @@ class Counterexamples(unittest.TestCase):
         f.brief("4",2); f.receipt("4",2,result="有问题",stop=True)
         f.next(f.out([f.action("3.修-B2",extra={"problems":["P2"]})]))
 
+    def first_repair(self, *, additions=(), unresolved=None):
+        f=self.fixture(); f.plan(["4"],confirm={"合并进基线":"关"}); f.brief("4")
+        for pid in ("P1","P2"):
+            f.add("problem",f"problem:{pid}:1","4",1,pid=pid,triage="修",state="待修")
+        if unresolved:
+            f.add("problem","problem:P3:1","4",1,pid="P3",triage=unresolved,state="待处理")
+        f.receipt("4",result="有问题",stop=True)
+        f.brief("3.修-B1",problems=["P1","P2"])
+        for pid in additions:
+            f.add("problem",f"problem:{pid}:1",by="搭档",pid=pid,triage="修",state="待修")
+        f.receipt("3.修-B1",fixes={"P1":"修好","P2":"没修好"},stop=True)
+        f.confirm("合并进基线","3.修-B1",by="偏好",head="sha1"); f.merged("3.修-B1")
+        return f
+
+    def test_R4_inflight_additions_require_full_second_batch_then_retest(self):
+        f=self.first_repair(additions=("P3","P4"))
+        batch=["P2","P3","P4"]
+        partial=f.action("3.修-B2",extra={"problems":["P3","P4"]})
+        self.violation("I7",lambda:f.next(f.out([partial])))
+        f.next(f.out([f.action("3.修-B2",extra={"problems":batch})]))
+        f.brief("3.修-B2",problems=batch)
+        f.receipt("3.修-B2",fixes={"P2":"修好","P3":"修好","P4":"没修好"},stop=True)
+        f.confirm("合并进基线","3.修-B2",by="偏好",head="sha1"); f.merged("3.修-B2")
+        f.next(f.out([f.action("4",extra={"attempt":2,"key":f"open:{REF}:4#2"})]))
+        self.violation("D7",lambda:f.next(f.out([f.action("3.修-B3",extra={"problems":["P4"]})])))
+
+    def test_R4_unattempted_problems_block_retest_and_unknown_exit(self):
+        for case in ("在途新增","有争议","改设计","合并后重报"):
+            with self.subTest(case=case):
+                if case=="在途新增":
+                    f=self.first_repair(additions=("P3","P4"))
+                elif case=="合并后重报":
+                    f=self.first_repair()
+                    f.add("problem","problem:P1:2",by="搭档",pid="P1",triage="修",state="待修")
+                else:
+                    f=self.first_repair(unresolved=case)
+                self.violation("D6",lambda:f.next(f.out([f.action("4")])))
+                self.violation("D6",lambda:f.next(f.out([f.action("4","认不出")])))
+
+    def test_R4_unresolved_design_must_be_handled_before_retest(self):
+        for choice in ("不修","改为修"):
+            with self.subTest(choice=choice):
+                f=self.first_repair(unresolved="改设计")
+                ask=f.add("ask","ask:改设计:problem:P3:1","4",1,topic="改设计")
+                f.add("confirm","confirm:"+ask["key"],"4",1,refs=[ask["key"]],choice=choice)
+                if choice=="改为修":
+                    f.next(f.out([f.action("3.修-B2",extra={"problems":["P2","P3"]})]))
+                else:
+                    f.next(f.out([f.action("4")]))
+                    self.violation("D7",lambda:f.next(f.out([f.action("4","认不出")])))
+
+    def test_R4_invalid_second_batch_does_not_count_as_attempt(self):
+        for case in ("未合入","作废","迟交"):
+            with self.subTest(case=case):
+                f=self.first_repair(additions=("P3",))
+                unit="3.修-B2"
+                f.brief(unit,problems=["P2","P3"])
+                f.receipt(unit,fixes={"P2":"修好","P3":"没修好"},late=case=="迟交",stop=True)
+                if case=="作废":
+                    f.add("void",f"void:{f.i-1}",comment=f.i-1,reason="撤销回执")
+                if case!="未合入":
+                    f.confirm("合并进基线",unit,by="偏好",head="sha1"); f.merged(unit)
+                    self.violation("D6",lambda:f.next(f.out([f.action("4","认不出")])))
+                    self.violation("I2",lambda:f.next(f.out([f.action("4")])))
+                    continue
+                self.violation("D6",lambda:f.next(f.out([f.action("4")])))
+
+    def test_R4_redo_excludes_completed_repairs_for_reused_pid(self):
+        f=self.first_repair()
+        f.plan(["4"],2,redo=["4"],confirm={"合并进基线":"关"})
+        f.brief("4",2)
+        f.add("problem","problem:P3:1","4",2,pid="P3",triage="修",state="待修")
+        f.receipt("4",2,result="有问题",stop=True)
+        f.brief("3.修-B2",problems=["P3"])
+        f.add("problem","problem:P2:2",by="搭档",pid="P2",triage="修",state="待修")
+        f.receipt("3.修-B2",fixes={"P3":"修好"},stop=True)
+        f.confirm("合并进基线","3.修-B2",by="偏好",head="sha1"); f.merged("3.修-B2")
+        self.violation("D6",lambda:f.next(f.out([f.action("4")])))
+        f.next(f.out([f.action("3.修-B3",extra={"problems":["P2"]})]))
+
+    def test_R4_retest_or_next_batch_reserves_capacity_but_dispute_does_not(self):
+        for case in ("残余","新增","争议"):
+            with self.subTest(case=case):
+                f=self.first_repair(additions=("P3",) if case=="新增" else (),
+                                    unresolved="有争议" if case=="争议" else None)
+                f.add("run","run:on",state="on")
+                other=Fixture(self,number=2,home=f.home)
+                other.data["repos"][f.repo]["issues"]["1"]=f.issue
+                other.i=f.i
+                other.plan(["1"]); other.add("run","run:on",state="on")
+                config={"max_mainline_sessions":1}
+                if case=="争议":
+                    other.next(other.out([other.action("1")]),config=config)
+                else:
+                    wait=dict(other.wait("run:on","会话"),why="等名额")
+                    other.next(other.out(waiting=[wait]),config=config)
+
     def test_R4_missing_pr_can_go_directly_to_merge_failure(self):
         for unit in ("3.1","3.修-B1"):
             with self.subTest(unit=unit):
