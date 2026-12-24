@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .repo_dot_loop import resolve_repo_dot_loop_file
 from .file_locks import atomic_write_text
 
 from .design_validate import (
@@ -465,9 +466,11 @@ def load_design_template(
 ) -> dict[str, Any]:
     """5.8 / Decision #29: Resolve design template with priority repo > personal > built-in default."""
     candidates: list[tuple[str, Path]] = []
-    if repo_dir is not None:
-        candidates.append(("仓库", Path(repo_dir) / ".xxn-loop" / "templates" / "design.md"))
     resolved_home = _resolve_optional_loop_home(loop_home)
+    if repo_dir is not None:
+        template = resolve_repo_dot_loop_file(repo_dir, "templates/design.md", loop_home=resolved_home)
+        if template is not None:
+            candidates.append(("仓库", template))
     if resolved_home is not None:
         candidates.append(("个人", resolved_home / "templates" / "design.md"))
     candidates.append(("默认", TEMPLATES_REPO_DIR / "design.md"))

@@ -21,6 +21,10 @@ from .paths import (
     _is_windows_reserved_name,
     is_windows_style_path,
 )
+from .repo_dot_loop import (
+    _norm_path, _unique_config_repos, discover_mapped_repo_dirs, discover_repo_dir,
+    resolve_repo_dot_loop_file,
+)
 from .track_rules import parse_repo_tracks
 from .schema import (
     VALID_CONFIRM_NODES,
@@ -934,36 +938,6 @@ def validate_loop_home_layout(loop_home: str | Path) -> list[str]:
     return errors
 
 
-def _lookup_repo_dir_in_config(config: Mapping[str, Any], repo_name: str) -> Path | None:
-    repo_dirs = config.get("repo_dirs")
-    if isinstance(repo_dirs, Mapping):
-        mapped = repo_dirs.get(repo_name)
-        if isinstance(mapped, str) and mapped.strip():
-            return Path(mapped.strip())
-    repos_cfg = config.get("repos_config")
-    if isinstance(repos_cfg, Mapping):
-        rcfg = repos_cfg.get(repo_name)
-        if isinstance(rcfg, Mapping):
-            for key in ("local_path", "path", "dir"):
-                val = rcfg.get(key)
-                if isinstance(val, str) and val.strip():
-                    return Path(val.strip())
-    return None
-
-
-def _unique_config_repos(config: Mapping[str, Any] | None) -> list[str]:
-    if not isinstance(config, Mapping):
-        return []
-    listed = config.get("repos")
-    entries = config.get("repos_config")
-    names: dict[str, str] = {}
-    for source in (listed if isinstance(listed, list) else (), entries if isinstance(entries, Mapping) else ()):
-        for name in source:
-            if isinstance(name, str) and name.strip():
-                names.setdefault(name.strip().casefold(), name.strip())
-    return list(names.values())
-
-
 def _normalize_host_key(raw_host: str) -> str:
     text = raw_host.strip().lower()
     if "://" in text:
@@ -1025,42 +999,6 @@ def resolve_issue_owner(
     return resolve_repo_owner(config, repo, forge=forge, require_configured=require_configured)
 
 
-def _norm_path(path: Path) -> Path:
-    try:
-        return path.resolve()
-    except OSError:
-        return path
-
-
-def _loop_worktree_root(cwd: Path, loop_home: Path) -> Path | None:
-    if not cwd.is_relative_to(loop_home):
-        return None
-    rel = cwd.relative_to(loop_home).parts
-    if len(rel) >= 4 and rel[0].lower() == "work":
-        return loop_home.joinpath(*rel[:4])
-    return None
-
-
-def _discover_repo_dir_from_cwd(cwd: str | Path, loop_home: Path | None) -> Path | None:
-    cur = _norm_path(Path(cwd))
-    resolved_home = _norm_path(loop_home) if loop_home is not None else None
-    stop_root = None
-    if resolved_home is not None and cur.is_relative_to(resolved_home):
-        stop_root = _loop_worktree_root(cur, resolved_home)
-        if stop_root is None:
-            return None
-    while True:
-        xxn_dir = cur / ".xxn-loop"
-        if (xxn_dir / "preferences.yaml").is_file() or (xxn_dir / "hints.md").is_file():
-            return cur
-        if cur == stop_root or (cur / ".git").exists():
-            return None
-        parent = cur.parent
-        if parent == cur:
-            return None
-        cur = parent
-
-
 def _merge_repo_targets(
     cwd_repo: Path | None,
     mapped_repos: Sequence[tuple[str, Path]],
@@ -1081,32 +1019,6 @@ def _merge_repo_targets(
     return targets
 
 
-def discover_mapped_repo_dirs(config_data: Mapping[str, Any] | None) -> list[tuple[str, Path]]:
-    """Collect mapped `(repo_name, Path)` entries from `repo_dirs` and `repos_config.*.(local_path|path|dir)` in deterministic order."""
-    if not isinstance(config_data, Mapping):
-        return []
-    ordered_names = list(_unique_config_repos(config_data))
-    for section_key in ("repo_dirs", "repos_config"):
-        section = config_data.get(section_key)
-        if isinstance(section, Mapping):
-            for k in sorted(k for k in section.keys() if isinstance(k, str) and k.strip()):
-                name = k.strip()
-                if name not in ordered_names:
-                    ordered_names.append(name)
-    result: list[tuple[str, Path]] = []
-    seen_paths: set[Path] = set()
-    for name in ordered_names:
-        mapped = _lookup_repo_dir_in_config(config_data, name)
-        if mapped is None:
-            continue
-        norm_path = _norm_path(mapped)
-        if norm_path in seen_paths:
-            continue
-        seen_paths.add(norm_path)
-        result.append((name, mapped))
-    return result
-
-
 def validate_preferences_for_doctor(
     *,
     loop_home: str,
@@ -1124,11 +1036,11 @@ def validate_preferences_for_doctor(
         except (ValidationError, ValueError, OSError) as exc:
             errors.append(str(exc))
 
-    cwd_repo = _discover_repo_dir_from_cwd(cwd, local_home) if cwd is not None else None
+    cwd_repo = discover_repo_dir(cwd, local_home) if cwd is not None else None
     checked_repos: list[dict[str, Any]] = []
     for repo_name, repo_path in _merge_repo_targets(cwd_repo, discover_mapped_repo_dirs(config_data)):
-        repo_pref = repo_path / ".xxn-loop" / "preferences.yaml"
-        if not repo_pref.is_file():
+        repo_pref = resolve_repo_dot_loop_file(repo_path, "preferences.yaml", loop_home=local_home)
+        if repo_pref is None or not repo_pref.is_file():
             continue
         label = repo_name or "cwd"
         try:

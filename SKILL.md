@@ -157,7 +157,8 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 - 上半段或全篇标注的 Loop 硬协议不可覆盖。全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准。交付和修复不盯远端 PR CI、不私自合 PR。子代理不写 Git，内部升级不代替独立裁决。按模板保留结构标题，工作树不留未提交的临时清单。
 - 工程规范以仓根 `AGENTS.md` 和 `.xxn-loop/preferences.yaml` 为准。已安装本地完整工程方法论或辅助技能时，下半段默认内环实践自动让位，无需重复执行。未配置时直接按默认步骤执行，用 `loop help --skill <技能名>` 查随包技能。个人 `<loop_home>/skills/<名称>/SKILL.md` 仍可覆盖同名辅助技能。
-- 开工先运行 `loop help --method <名称> --bundle` 加载随包 `common.md`、`<名称>.md` 和已有的仓库与个人 `hints.md`。提示词仅作提醒，冲突时让位。共享简报不内联正文。单查用 `loop help --method <名称>`。方法论只读随包文件，团队和个人提醒分别写入 `.xxn-loop/hints.md` 与 `<loop_home>/hints.md`。
+- 开工先运行 `loop help --method <名称> --bundle` 加载随包 `common.md` 和 `<名称>.md`。单查用 `loop help --method <名称>`。随后按团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md`、个人全局 `<loop_home>/hints.md` 的顺序加载已有提示。提示词仅作提醒，冲突时让位。共享简报不内联正文。把本机分仓文件加入主检出的 `.git/info/exclude`，避免提交。
+- 独立工作树逐文件优先读取本地 `.xxn-loop/`，缺少的提示词、`preferences.yaml` 和模板自动回退到主检出，Git 忽略的文件也生效。复盘脱敏对两边的 `redact.yaml` 取并集，任一侧异常都阻止出仓。
 - 跨单复盘须按 `preferences.yaml` 的 `models.retro` 新开独立顶层复盘会话，禁止搭档在当前窗口派子任务代跑。第一步只读盘点，汇报后停步等待用户逐项确认。
 - 内置 13 份默认方法论。调度、巡检、跟进全篇为硬协议，其余 10 份分为硬协议与默认内环实践。
   - 通用与顶层角色：`common.md`（通用）、`partner.md`（搭档）、`scheduler.md`（调度）、`patrol.md`（巡检）。

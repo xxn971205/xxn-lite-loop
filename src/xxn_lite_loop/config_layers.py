@@ -11,6 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .repo_dot_loop import (
+    _lookup_repo_dir_in_config, _loop_worktree_root, _norm_path, _unique_config_repos,
+    discover_mapped_repo_dirs, discover_repo_dir, hints_sources, resolve_repo_dot_loop_file,
+)
 from .config_schema import (
     DEFAULT_CONFIRM,
     DEFAULT_GATES,
@@ -24,14 +28,8 @@ from .config_schema import (
     FollowPreferences,
     ModelCandidate,
     PatrolPreferences,
-    _discover_repo_dir_from_cwd,
-    _lookup_repo_dir_in_config,
-    _loop_worktree_root,
     _merge_repo_targets,
-    _norm_path,
-    _unique_config_repos,
     copy_tier_plan_presets,
-    discover_mapped_repo_dirs,
     load_preferences_file,
     reject_legacy_json_preferences,
     validate_repos_config_flags,
@@ -246,16 +244,10 @@ def _load_hints_safely(
     entries: list[dict[str, str]] = []
     errors: list[str] = []
     seen: set[Path] = set()
-    candidates: list[tuple[str, Path]] = []
-    if repo_dir is not None:
-        candidates.append(("仓库", repo_dir / ".xxn-loop" / "hints.md"))
-    if loop_home is not None:
-        candidates.append(("个人", loop_home / "hints.md"))
-    for source, path in candidates:
-        try:
-            resolved = path.resolve()
-        except OSError:
-            resolved = path
+    for _, source, _, path in hints_sources(repo_dir, loop_home):
+        if path is None:
+            continue
+        resolved = _norm_path(path)
         if resolved in seen:
             continue
         try:
@@ -309,11 +301,11 @@ def resolve_repo_dir_for_issue(
         worktree = _loop_worktree_root(_norm_path(Path(cwd)), _norm_path(home_path))
         if worktree is not None:
             if main_repo is None or decode_repo_path(worktree.name) == main_repo:
-                return _discover_repo_dir_from_cwd(cwd, home_path) or mapped
+                return discover_repo_dir(cwd, home_path) or mapped
             return mapped
     if mapped is not None or len(unique_repos) > 1:
         return mapped
-    return _discover_repo_dir_from_cwd(cwd, home_path)
+    return discover_repo_dir(cwd, home_path)
 
 
 def resolve_layered_config(
@@ -384,8 +376,8 @@ def resolve_layered_config(
     repo_patch: dict[str, Any] = {}
     repo_declared: dict[str, Any] = {}
     has_repo = False
-    if resolved_repo_dir is not None:
-        repo_path = resolved_repo_dir / ".xxn-loop" / "preferences.yaml"
+    repo_path = resolve_repo_dot_loop_file(resolved_repo_dir, "preferences.yaml", loop_home=home_path)
+    if repo_path is not None:
         has_repo = repo_path.is_file()
         sources["repo_yaml"] = {"path": str(repo_path), "exists": has_repo, "applied": has_repo}
         if has_repo:
@@ -841,11 +833,14 @@ def _format_methods_and_hints_lines(payload: Mapping[str, Any]) -> list[str]:
         lines.extend(f"  - {w}" for w in drift_warnings)
     hints_summary = payload.get("hints_summary")
     if isinstance(hints_summary, Mapping):
-        repo_h = hints_summary.get("repo") if isinstance(hints_summary.get("repo"), Mapping) else {}
-        pers_h = hints_summary.get("personal") if isinstance(hints_summary.get("personal"), Mapping) else {}
-        repo_state = "命中" if repo_h.get("active") else ("空文件/不可读" if repo_h.get("exists") else "未命中")
-        pers_state = "命中" if pers_h.get("active") else ("空文件/不可读" if pers_h.get("exists") else "未命中")
-        lines.append(f"提示词来源：仓库(.xxn-loop/hints.md)={repo_state} | 个人(<loop_home>/hints.md)={pers_state}")
+        states = []
+        for key in ("repo", "repo_local", "personal"):
+            entry = hints_summary.get(key)
+            if not entry:
+                continue
+            state = "命中" if entry["active"] else ("空文件/不可读" if entry["exists"] else "未命中")
+            states.append(f"{entry['source']}({entry['logical_path']})={state}")
+        lines.append("提示词来源：" + " | ".join(states))
         if hints_summary.get("boundary"):
             lines.append(f"提示词边界：{hints_summary['boundary']}")
     return lines
@@ -941,7 +936,7 @@ def cmd_config(args: argparse.Namespace) -> int:
                 resolved_repo = Path(explicit_repo_arg.strip())
                 check_targets: list[tuple[str | None, Path | None]] = [(None, resolved_repo)]
             else:
-                cwd_repo = _discover_repo_dir_from_cwd(cwd, home_path)
+                cwd_repo = discover_repo_dir(cwd, home_path)
                 mapped_repos = discover_mapped_repo_dirs(active_json_data)
                 merged = _merge_repo_targets(cwd_repo, mapped_repos)
                 check_targets = [(rn, rp) for rn, rp in merged] if merged else [(None, None)]
@@ -1015,7 +1010,7 @@ def cmd_config(args: argparse.Namespace) -> int:
     if isinstance(explicit_repo_arg, str) and explicit_repo_arg.strip():
         resolved_repo = Path(explicit_repo_arg.strip())
     else:
-        cwd_repo = _discover_repo_dir_from_cwd(cwd, home_path)
+        cwd_repo = discover_repo_dir(cwd, home_path)
         mapped_repos = discover_mapped_repo_dirs(active_json_data)
         resolved_repo = cwd_repo if cwd_repo is not None else (mapped_repos[0][1] if len(mapped_repos) == 1 else None)
     layered = resolve_layered_config(

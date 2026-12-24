@@ -93,7 +93,7 @@ def render_config_template(scope: str = "personal") -> str:
     title = (
         "# ~/.xxn-loop/preferences.yaml 个人偏好配置模板（零个人配置即可直接运行，按需启用）"
         if scope == "personal"
-        else "# <repo>/.xxn-loop/preferences.yaml 工程偏好配置模板（同字段优先级高于个人偏好）"
+        else "# <repo>/.xxn-loop/preferences.yaml 工程偏好配置模板（同字段优先级高于个人偏好，独立工作树缺此文件时回退到主检出）"
     )
     lines: list[str] = [
         title,

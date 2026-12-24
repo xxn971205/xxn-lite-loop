@@ -9,7 +9,7 @@ description: 独立复盘一批已结束需求，先只读汇报，等待用户�
 
 ## 第一步 只读盘点
 
-开工先运行 `loop help --method retro --bundle` 加载生效的 `common.md`、`retro.md` 和已有的 `hints.md`。先确定范围，再写报告。
+开工先运行 `loop help --method retro --bundle` 加载生效的 `common.md`、`retro.md` 和已有的团队、本机分仓与个人提示词。先确定范围，再写报告。
 
 - 运行 `loop retro metrics --all-ended --since-watermark --json`。按组加 `--group <组名>`，按仓加 `--repo <仓>`，两者互斥。指定起点用 `loop retro metrics --all-ended --since-issue <仓#号> --json`，只取该仓高于指定号码的已结束需求。指定单据用 `loop retro metrics --issue <仓#号> --json`，可重复 `--issue`。
 - 逐仓列出水位区间、实际单号和建议水位。说明 `pending_issues` 中哪些低号仍在途、哪些已结单并补入本轮。没有新结单时如实报告。
@@ -25,7 +25,7 @@ description: 独立复盘一批已结束需求，先只读汇报，等待用户�
 
 汇报前，将结构化复盘草案写到系统临时目录，运行 `loop retro validate --file <临时草案.json|.md> --json` 自检。修正并通过校验后再汇报，清理临时文件。
 
-拟出仓草案须运行 `loop retro redact --check --file <草案.md> --issue <仓#号> --repo-dir <本地仓路径> --json`。重复传入全部来源需求与本地仓路径。命中时先修订再复查，零命中后仍须用户逐字过目。
+拟出仓草案须运行 `loop retro redact --check --file <草案.md> --issue <仓#号> --repo-dir <本地仓路径> --json`。重复传入全部来源需求与本地仓路径。传入独立工作树时，脱敏检查对工作树和主检出的 `.xxn-loop/redact.yaml` 取并集。任一侧损坏或链接悬空都会阻止出仓。命中时先修订再复查，零命中后仍须用户逐字过目。
 
 **到此停步，等待用户逐项确认。** 盘点回合零工作区和配置修改、零笔记或水位写入、零建单，不把建议当授权。
 
