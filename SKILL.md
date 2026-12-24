@@ -1,7 +1,7 @@
 ---
 name: xxn-lite-loop
   # 安装器通过下行识别技能版本，发布时与包版本同步。
-  # xxn-lite-loop (v4.1.1)
+  # xxn-lite-loop (v4.1.2)
 description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单、结构化评论记录、角色隔离会话与独立审稿推进到交付。支持单仓与多仓，以及直行、定型、实证三档，零个人配置即可运行。
 ---
 
