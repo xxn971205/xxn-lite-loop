@@ -323,12 +323,24 @@ def _evaluate_mainline(
             return actions, waiting
 
         r4_order = folded.record_order(att.receipt["key"])
-        fix_done_after = any(
-            unit.done_order and unit.done_order > r4_order
-            for uid, unit in derived.units.items() if is_fix_batch_unit(uid)
-        )
+        attempted_at: dict[str, tuple[int, int]] = {}
+        for uid, unit in derived.units.items():
+            if not is_fix_batch_unit(uid) or not unit.done_order or unit.done_order <= r4_order:
+                continue
+            fix = unit.latest_attempt
+            if not fix or not fix.brief or folded.record_order(fix.brief["key"]) <= r4_order:
+                continue
+            covered = set(fix.brief["problems"])
+            covered.update((fix.receipt or {}).get("fixes") or {})
+            for pid in covered:
+                attempted_at[pid] = max(attempted_at.get(pid, r4_order), unit.done_order)
 
-        if not fix_done_after:
+        if any(
+            p.triage != "修"
+            or p.pid not in attempted_at
+            or (att.receipt["result"] == "有问题" and p.last_marked_todo_order > attempted_at[p.pid])
+            for p in derived.problems.pending
+        ):
             a_d6, w_d6, handled = _dispatch_pending_problems_d6(
                 folded, derived, config, spawned_ruling_units, ask_unit="4", ask_attempt=att.attempt
             )
@@ -337,7 +349,7 @@ def _evaluate_mainline(
 
         triage_changed_after = derived.problems.latest_triage_change_order > r4_order
 
-        if fix_done_after or triage_changed_after:
+        if attempted_at or triage_changed_after:
             next_att = derived.unit("4").max_attempt + 1
             retest_refs = [att.receipt["key"], *(p.latest_record["key"] for p in derived.problems.ordered)]
             for uid, unit in derived.units.items():
