@@ -25,6 +25,7 @@ from .design_validate import build_design_cli_summary
 from .engine import (
     ENTRY_ASK_RE,
     FoldedIssue,
+    all_running_briefs,
     check_d1_completion_conditions,
     is_mainline_confirm_valid,
     latest_valid_mainline_ask,
@@ -38,6 +39,7 @@ from .forge import (
     parse_fq_key,
 )
 from .engine.actions import mainline_routes
+from .engine.lifecycle import _session_already_pending_stop
 from .engine.derived import DerivedIssueState, derive_issue_state
 from .pr_hydration import record_pre_close_mainline_observations, resolve_expected_base_branch
 from .remote_path_guard import assert_no_remote_local_path_leaks, normalize_design_origin
@@ -439,6 +441,17 @@ def cmd_record(
             if not body:
                 body = f"新建需求 {issue_ref}"
 
+        resumable_briefs = []
+        if as_json and args.kind == "run" and meta.get("state") == "on":
+            before = fold_issue_for_command(pre_issue_gate, owner, write_log=wl_store, forge=forge)
+            if before.run and before.run["state"] == "off" and all_running_briefs(before):
+                _, before = hydrate_and_fold_issue(forge, pre_issue_gate, owner, write_log=wl_store)
+                resumable_briefs = [
+                    f"{before.ref}:{att.brief['key']}"
+                    for unit, att in all_running_briefs(before)
+                    if att.brief and not _session_already_pending_stop(before, unit, att)
+                ]
+
         if caller_role == "搭档" and args.kind == "plan":
             from .config_layers import maybe_apply_plan_preferences
             pre_plan_folded = fold_issue_for_command(
@@ -696,6 +709,8 @@ def cmd_record(
                 "key": res["key"],
                 "status": res["status"],
             }
+            if resumable_briefs and not res.get("dedup"):
+                out_rec["resumable_briefs"] = resumable_briefs
             if args.kind == "plan" and res["record"].get("repo_tracks"):
                 out_rec["repo_tracks"] = res["record"]["repo_tracks"]
             if res.get("sync_warning"):

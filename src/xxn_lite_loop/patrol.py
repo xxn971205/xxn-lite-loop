@@ -19,18 +19,15 @@ from .telemetry_metrics import sanitize_session_telemetry
 from .engine import (
     BRIEF_KEY_RE,
     FoldedIssue,
-    _follow_needs_stop_session,
     _unit_has_delivery,
-    _unresolved_reconcile_bell,
-    _valid_patrols_for_attempt,
     all_running_briefs,
     all_unstopped_briefs,
     fold_issue,
     has_any_session_limit,
     is_merge_unit,
     issue_lifecycle,
-    running_session_stop_reason,
 )
+from .engine.lifecycle import _session_already_pending_stop
 from .file_locks import atomic_write_json, file_lock
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot, UnavailableHostSessionStore
 from .http_etag_cache import readonly_etag_cache_scope
@@ -123,31 +120,6 @@ def _normalize_step2_evidence(raw_ev: Any, obs_id: str, observed_at_raw: Any) ->
     return ev_dict, ev_sig
 
 
-def _session_already_pending_stop(
-    folded: FoldedIssue,
-    unit_id: str,
-    att: Any,
-) -> bool:
-    """Return True iff this unstopped session ALREADY had a stop trigger before this patrol pass
-    (e.g. D2=A reconcile-mismatch or follow 停 whose `loop stop` writeback transiently failed)."""
-    if unit_id == "跟进":
-        valid_patrols = _valid_patrols_for_attempt(unit_id, att)
-        has_patrol_stop = (
-            any(p.get("finding") in {"失联", "上下文过长"} for p in valid_patrols)
-            or sum(1 for p in valid_patrols if p.get("finding") in {"偏离", "轮数过多"}) >= 2
-        )
-        return bool(
-            folded.corrupted
-            or (folded.close is None and folded.issue.get("state") == "closed")
-            or folded.reconcile_patrols
-            or _unresolved_reconcile_bell(folded) is not None
-            or _follow_needs_stop_session(folded)
-            or getattr(att, "stop_fail_bell", None) is not None
-            or has_patrol_stop
-        )
-    return running_session_stop_reason(folded, unit_id, att) is not None
-
-
 def _is_genuinely_ended_issue(
     issue: Mapping[str, Any],
     folded: FoldedIssue,
@@ -223,6 +195,21 @@ def _snapshot_precedes_session(folded: FoldedIssue, brief: Mapping[str, Any], up
     started = _parse_iso_dt(brief.get("at"))
     toggled = _parse_iso_dt(folded.run.get("at")) if folded.run else started
     return updated is None or started is None or toggled is None or updated < max(started, toggled)
+
+
+def _in_resume_grace(folded: FoldedIssue, bkey: str, now: datetime, grace_sec: int) -> bool:
+    if not grace_sec:
+        return False
+    resumed = None
+    for record in reversed(folded.records):
+        if record["key"] == bkey:
+            break
+        if record["kind"] != "run":
+            continue
+        if record["state"] == "off":
+            return resumed is not None and _elapsed_seconds_since(resumed, now_dt=now) < grace_sec
+        resumed = record.get("at")
+    return False
 
 
 def _needs_host_refresh(folded: FoldedIssue, sessions: Mapping[str, Any], updated_at: str | None) -> bool:
@@ -312,6 +299,15 @@ def _run_step2_record_finding(
 
         if _session_already_pending_stop(folded, unit_id, att):
             return {"status": "已失效", "recorded": False, "reason": f"目标会话 {target} 已处于待结束状态，观察已失效"}
+
+        if finding == "失联":
+            if issue_lifecycle(folded) == "未开工/已停":
+                return {"status": "已失效", "recorded": False, "reason": f"需求已暂停，暂缓判定 {target} 失联"}
+            grace = resolve_patrol_grace_seconds_map(
+                config, [issue_ref], ignore_grace=bool(getattr(args, "ignore_grace", False))
+            )[issue_ref]
+            if _in_resume_grace(folded, target, datetime.now(timezone.utc), grace):
+                return {"status": "已失效", "recorded": False, "reason": f"{target} 尚在恢复开工宽限期内"}
 
         if finding in {"偏离", "轮数过多"}:
             drift_patrols = [p for p in same_target_patrols if p.get("finding") in {"偏离", "轮数过多"}]
@@ -444,6 +440,9 @@ def _prescreen_keys(report: Mapping[str, Any]) -> list[dict[str, Any]]:
     for item in report.get("session_diagnostics", []):
         if item.get("paused_snapshot_stale"):
             add("paused_snapshot_stale", issue=item["issue"], target=item["target"])
+            continue
+        if item.get("paused_suspended"):
+            add("paused_suspended", issue=item["issue"], target=item["target"])
             continue
         if item.get("transient_grace_active"):
             item = {k: v for k, v in item.items() if k not in {"remaining_seconds", "reason"}}
@@ -1095,14 +1094,22 @@ def _cmd_patrol_scan(
                         "updated_at": snap_updated_at, "reason": "快照未覆盖简报及最近开停工记录，暂缓失联判定",
                     })
                     continue
+                if sess is None or sess.get("state") != "running":
+                    if paused:
+                        session_diagnostics.append({
+                            "issue": folded.ref, "target": bkey, "paused_suspended": True,
+                            "reason": "需求已暂停，会话挂起，恢复开工后优先唤醒原会话",
+                        })
+                        continue
+                    if _in_resume_grace(folded, bkey, now_dt, grace_sec):
+                        continue
                 if sess is None:
                     elapsed = _elapsed_seconds_since(att.brief.get("at"), now_dt=now_dt)
-                    if not stale and (paused or elapsed >= grace_sec) and "失联" not in existing_findings:
-                        reason = "需求已停" if paused else f"已超宽限期 {grace_sec}s"
+                    if not stale and elapsed >= grace_sec and "失联" not in existing_findings:
                         _emit_session_finding(
                             unit_id, att.attempt, "失联", bkey,
                             {"host_state": "missing", "exit_reason": "not_registered_on_host"},
-                            f"查宿主状态未找到简报 {fq_brief} 对应运行中会话（{reason}），判定失联",
+                            f"查宿主状态未找到简报 {fq_brief} 对应运行中会话（已超宽限期 {grace_sec}s），判定失联",
                         )
                 elif sess.get("state") != "running":
                     raw_tgrace = sess.get("transient_grace_seconds")
@@ -1116,7 +1123,7 @@ def _cmd_patrol_scan(
                         else 0.0
                     )
                     in_transient_grace = False
-                    if not paused and tgrace_val > 0.0:
+                    if tgrace_val > 0.0:
                         changed_field: str | None = None
                         changed_ts: Any = None
                         for cand_field in ("state_changed_at", "exited_at", "last_activity_at"):

@@ -8,15 +8,13 @@ from gate.checker.indep_checker import check_after_next, check_after_write
 from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
 from gate.tests.test_d4_ade_reconcile_and_stop_release import OWNER, SessionFixture
 from gate.scenarios.r4_scenarios import _open_stage4
+from gate.scenarios.r5_scenarios import _open_stage31
 from gate.scenarios.run_scenarios import (
     ROLE_PARTNER, ROLE_PATROL, Harness, _receipt_done_md, _receipt_stuck_md, _run_md,
 )
-from gate.tests.test_status_json import _run_rec
 from xxn_lite_loop import commands_session, forge_factory
 from xxn_lite_loop.host_sessions import FileHostSessionStore
-from xxn_lite_loop.schema import render_record_comment
 from xxn_lite_loop.store import FakeForge
-from xxn_lite_loop.write_log import JsonlWriteLogStore
 
 
 class SnapshotTests(SessionFixture, unittest.TestCase):
@@ -83,29 +81,103 @@ class SnapshotTests(SessionFixture, unittest.TestCase):
         self.assertTrue(marker.exists())
         self.assertEqual(self.calls, 1)
 
+    def record_run(self, ref, state):
+        path = self.root / "run.json"
+        path.write_text(json.dumps({"state": state}), encoding="utf-8")
+        rc, out, err = self._run_cli(["record", "run", "--issue", ref, "--file", str(path), "--json"],
+                                     cwd=self.home / "roles" / "搭档")
+        self.assertEqual(rc, 0, (out, err))
+        return json.loads(out)
+
     def paused(self):
         ref, brief = self._seed_stage31_issue()
-        forge = FakeForge(self.store_path)
-        log = JsonlWriteLogStore(path=self.home / "write-log.jsonl")
-        record = dict(v=1, at=datetime.now(timezone.utc).isoformat(), **_run_rec("off", 2))
-        comment = forge.add_comment(ref, render_record_comment("暂停", record, "run"), author=OWNER)
-        log.append(ref, comment, record)
+        self.assertNotIn("resumable_briefs", self.record_run(ref, "off"))
         return brief["fq_key"]
 
-    def test_grace_waived_for_just_exited(self):
+    def test_paused_exited_or_missing_cools_without_stop(self):
         fq = self.paused()
         now = datetime.now(timezone.utc).isoformat()
         self.snapshot({fq: {"state": "exited", "transient_grace_seconds": 120, "state_changed_at": now}})
-        for flags, bucket in ((["--dry-run"], "would_record"), ([], "findings")):
-            report = self.cli("patrol", *flags)
-            self.assertEqual({f["target"] for f in report[bucket] if f["finding"] == "失联"}, {"brief:3.1#1"}, report)
+        first = self.cli("patrol", "--dry-run", "--prescreen")
+        self.assertEqual(first["would_record"], [])
+        self.assertEqual(first["prescreen"]["cooldown_seconds"], 3600)
+        self.assertTrue(first["session_diagnostics"][0]["paused_suspended"])
+        self.snapshot({})
+        live = self.cli("patrol", "--ignore-grace")
+        self.assertEqual(live["findings"], [])
+        self.assertEqual(live["session_diagnostics"], first["session_diagnostics"])
+        self.assertFalse(live["patrol_should_stop"])
+        self.assertFalse(self.cli("patrol", "--dry-run", "--prescreen", rc=10)["would_record"])
         self.assertEqual(self.calls, 0)
+        pending = self.cli("next", "--json")
+        self.assertEqual(pending["actions"], [])
+        self.assertTrue(pending["patrol_needed"])
+        self.assertIn(("巡检", fq), [(w["on"], w["ref"]) for w in pending["waiting"]])
+
+    def test_pause_invalidates_pending_loss_observation(self):
+        fq = self.paused()
+        self.snapshot({})
+        ref = fq.split(":")[0]
+        args = ("patrol", "--issue", ref, "--record-finding", "失联", "--target", "brief:3.1#1",
+                "--evidence", '{"host_state":"missing"}')
+        self.assertEqual(self.cli(*args)["status"], "已失效")
+        self.record_run(ref, "on")
+        self.assertFalse(self.cli(*args)["recorded"])
+
+    def test_resume_grace_then_replace_dead_session(self):
+        fq = self.paused()
+        result = self.record_run(fq.split(":")[0], "on")
+        self.assertEqual(result["resumable_briefs"], [fq])
+        now = datetime.now(timezone.utc)
+        self.snapshot({fq: {"state": "exited"}})
+        self.assertEqual(self.cli("patrol")["findings"], [])
+        with patch("xxn_lite_loop.patrol.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now + timedelta(seconds=125)
+            self.snapshot({fq: {"state": "exited", "transient_grace_seconds": 180,
+                                "state_changed_at": now.isoformat()}})
+            self.assertFalse(self.cli("patrol", "--dry-run")["would_record"])
+            self.snapshot({fq: {"state": "exited"}})
+            loss, = self.cli("patrol")["findings"]
+        self.assertEqual((loss["finding"], loss["target"]), ("失联", "brief:3.1#1"))
         action, = self.cli("next", "--json")["actions"]
         self.assertEqual(action["key"], "stop:org/app#1:3.1#1")
-        self.snapshot({})
         self.assertTrue(self.cli("stop", "--action", action["key"])["stopped"])
-        self.assertEqual(self.cli("next", "--json")["actions"], [])
-        self.assertTrue(self.cli("patrol")["patrol_should_stop"])
+        reopen, = self.cli("next", "--json")["actions"]
+        self.assertEqual(self.cli("brief", "--action", reopen["key"])["key"], "brief:3.1#2")
+
+    def test_resume_skips_pending_stop_and_delivered_briefs(self):
+        h = Harness(self.root / "scenario", "pending-stop")
+        for delivered in (False, True):
+            ref, brief = _open_stage31(h, f"待结束-{delivered}")
+            fq = brief["fq_key"]
+            if delivered:
+                h.submit_receipt(fq, _receipt_done_md(), workdir=brief["workdir"], auto_stop=False)
+            else:
+                h.crash_host_session(fq)
+                self.assertEqual(h.patrol(ref)["findings"][0]["finding"], "失联")
+            h.record("run", ref, _run_md("off"), cwd_role=ROLE_PARTNER)
+            self.assertEqual(h.next(ref)["actions"][0]["type"], "结束会话")
+            self.assertNotIn("resumable_briefs", self.resume(h, ref))
+            self.assertTrue(h.stop_delivered(fq)["stopped"])
+
+    def resume(self, h, ref):
+        path = h.write_md("resume", _run_md("on"))
+        return json.loads(h.cli("record", "run", "--issue", ref, "--file", str(path),
+                                "--json", cwd_role=ROLE_PARTNER).stdout)
+
+    def test_resume_original_brief_receipt_and_merge(self):
+        h = Harness(self.root / "scenario", "resume")
+        ref, brief = _open_stage31(h, "恢复交付", confirm={"合并进基线": "关"})
+        fq = brief["fq_key"]
+        h.record("run", ref, _run_md("off"), cwd_role=ROLE_PARTNER)
+        h.crash_host_session(fq)
+        self.assertFalse(h.patrol(ref)["findings"])
+        result = self.resume(h, ref)
+        self.assertEqual(result["resumable_briefs"], [f"{ref}:brief:3.1#1"])
+        h.set_host_session(fq, state="running")
+        self.assertFalse(h.patrol(ref)["findings"])
+        h.submit_receipt(fq, _receipt_done_md(), workdir=brief["workdir"])
+        h.drain_merge_auto_confirm(ref, "3.1", ensure_pr=False)
 
     def test_prescreen_wakes_once_without_refresh(self):
         fq = self.paused()
@@ -116,7 +188,7 @@ class SnapshotTests(SessionFixture, unittest.TestCase):
             self.assertIn("paused_snapshot_stale", {item["group"] for item in report["prescreen"]["keys"]})
             self.assertFalse(report["would_record"])
         self.assertEqual(self.calls, 0)
-        self.assertEqual(self.cli("patrol")["findings"][0]["finding"], "失联")
+        self.assertTrue(self.cli("patrol")["session_diagnostics"][0]["paused_suspended"])
         self.assertEqual(self.calls, 1)
 
     def test_stale_untrusted_or_running_refreshed_once(self):
@@ -167,7 +239,12 @@ class SnapshotTests(SessionFixture, unittest.TestCase):
         h.forge.delete_session(ruling["fq_key"])
         for flags, bucket in ((["--dry-run"], "would_record"), ([], "findings")):
             report = json.loads(h.cli("patrol", *flags, cwd_role=ROLE_PATROL).stdout)
-            self.assertEqual([f["target"] for f in report[bucket] if f["finding"] == "失联"], [ruling["key"]])
+            self.assertFalse(report[bucket])
+            self.assertEqual(report["session_diagnostics"][0]["target"], ruling["key"])
+        self.assertEqual(h.next(ref)["actions"], [])
+        h.record("run", ref, _run_md("on"), cwd_role=ROLE_PARTNER)
+        self.assertEqual(h.patrol(ref, ignore_grace=True)["findings"][0]["finding"], "失联")
+        h.record("run", ref, _run_md("off"), cwd_role=ROLE_PARTNER)
         self.assertTrue(h.stop_delivered(ruling["fq_key"])["stopped"])
         self.assertEqual(h.next(ref)["actions"], [])
         self.assertTrue(json.loads(h.cli("patrol", cwd_role=ROLE_PATROL).stdout)["patrol_should_stop"])
