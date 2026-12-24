@@ -766,7 +766,7 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertEqual(fast_macos.count("      - name: Run fast gate\n"), 1)
         self.assertIn("      - name: Run fast gate\n        run: uv run --locked python gate/run.py fast", fast_macos)
         self.assertIn(
-            '      - name: Build 4.0.0 wheel\n        run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"',
+            '      - name: Build 4.1.0 wheel\n        run: uv build --wheel --out-dir "${{ runner.temp }}/dist-wheel"',
             fast_macos,
         )
         self.assertIn("      - name: Stage cleanroom bundle outside source tree (POSIX)\n", fast_macos)
@@ -782,7 +782,7 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         )
         macos_step_order = [
             fast_macos.index("      - name: Run fast gate\n"),
-            fast_macos.index("      - name: Build 4.0.0 wheel\n"),
+            fast_macos.index("      - name: Build 4.1.0 wheel\n"),
             fast_macos.index("      - name: Stage cleanroom bundle outside source tree (POSIX)\n"),
             fast_macos.index("      - name: Cold-install and verify outside source tree without system python3 (POSIX)\n"),
             fast_macos.index("      - name: Run non-core scenarios gate\n"),
