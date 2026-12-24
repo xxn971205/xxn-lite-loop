@@ -81,6 +81,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 - 用 `loop config template --scope json` 查看 `.loop-config.json`。顶层 `repos` 列出仓库，`groups` 把组名映射到非空仓库列表。`repos_config.<repo>.local_path` 指向本地主检出。按仓 `forge`、`host`、`owner` 指定平台、站点和登录账号。同平台同主机可沿用顶层 `owner`，跨平台或跨主机必填 `repos_config.<repo>.owner`，缺失时阻断写入。
 - `status`、`next`、`patrol`、`retro metrics` 选用 `--group <组>` 或 `--repo <仓>`，两者互斥。仓可重复、逗号分隔或用 `.` 指已登记主检出或已认领工作目录对应的当前仓。过滤结果不能用于全仓退场。
+- 全局查询遇到部分仓不可达时，先看 `incomplete_repos`。内网仓可在 `.loop-config.json` 设 `repos_config.<repo>.allow_offline` 为布尔值 `true`（默认 `false`）。该仓在线时照常计数，离线时列入 `offline_skipped_repos`，其他仓可继续开会话。显式查询离线目标仍报错。
 - 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，共享仓同时受所属各组约束。`max_follow_sessions` 单限全机跟进。值为正整数或 `null`（不限），组限不得高于已设的全机主线限额。满额排队，启用限额且有 `incomplete_repos` 时暂停开会话。
 - 按仓声明 `tracks` 和 `default_track`。每轨 `base` 必填，`test` 可选，`release` 默认沿用起点规则。允许精确名或非空规则列表，`*` 和 `?` 不跨斜杠，禁 `**`、`[]` 和首段可匹配 `loop` 或 `loopwork` 的规则。`default_base`、`default_test`、`default_release` 须为命中规则的确定分支名。
 - 路线 `repo_tracks` 按仓绑定 `track`、`base_branch`、`test_branch`、`release_branch`。单轨自动选取，多轨无默认时显式选。单个精确起点可推断。未指定测试目标且无默认则跳过联调，发布目标依次取默认发布分支、起点。未配轨道的仓省略绑定，从平台默认分支起步并发布。

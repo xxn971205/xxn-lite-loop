@@ -23,7 +23,9 @@ loop status --json --include-ended
 
 启用任一并发上限后，系统先扫描全部登记仓库，算完在跑会话和本轮候选的名额，再按 `--issue`、`--repo` 或 `--group` 筛选结果。若 `incomplete_repos` 非空，所有开会话动作暂停，`waiting[].on` 为 `搭档`，`why` 列出查询失败的仓库。巡检只对选中范围对账，`patrol --dry-run --prescreen` 为全局、各组和各仓库组合分别记录唤醒时间。
 
-不传 `--json` 时，`loop status` 保持原有旧版列表输出格式不变。
+全局查询按仓读取。部分仓不可达时，命令返回 `0` 并保留健康仓结果。`loop status` 不带 `--json` 时仍输出列表，未查全或跳过的仓写入标准错误。`next --json`、`help --json` 和 `patrol --dry-run` 在相应列表非空时输出同名顶层字段。
+
+`repos_config.<repo>.allow_offline` 仅接受布尔值，默认 `false`。设为 `true` 时，该仓在线照常计数，离线只列入 `offline_skipped_repos`，不冻结其他仓开会话，也不阻止空闲时全局巡检退场。数据校验失败仍计入 `incomplete_repos`。显式目标断网，或所有仓断网且至少一个仓未允许离线时，查询返回退出码 `3`。
 
 ## 一致性、只读与零个人配置保证
 
@@ -55,7 +57,8 @@ loop status --json --include-ended
 | `schema_version` | `1`（const） | Schema 主版本号，破坏性变更递增 |
 | `owner` | `string` | 当前查询负责人账号 |
 | `filter` | `object` | 含 `issue` 和 `include_ended`。指定仓库时附 `repos`，指定工程组时附 `group` |
-| `incomplete_repos` | `string[]` | 核算名额时未能查全的仓库 |
+| `incomplete_repos` | `string[]` | 未能查全、会阻止全局巡检退场的仓库 |
+| `offline_skipped_repos` | `string[]` | 允许离线并跳过的仓库，空时省略 |
 | `summary` | `object` | 跨需求聚合摘要 |
 | `issues` | `IssueStatus[]` | 命中的需求状态数组 |
 
@@ -64,6 +67,7 @@ loop status --json --include-ended
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `incomplete_repos` | `string[]` | 与顶层同名字段一致 |
+| `offline_skipped_repos` | `string[]` | 与顶层同名字段一致，空时省略 |
 | `total_issues` | `integer >= 0` | `issues` 数组长度 |
 | `by_lifecycle` | `object` | 6 个生命周期键的计数映射（键固定齐全） |
 | `blocked_issues` | `integer >= 0` | `blocked == true` 的需求数 |

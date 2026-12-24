@@ -41,6 +41,7 @@ __all__ = [
     "_recheck_action",
     "_resolve_action_or_issue_ref",
     "_resolve_fq_record",
+    "RepoReadFaults",
     "collect_eval_inputs",
     "collect_eval_inputs_with_faults",
     "fold_issue_for_command",
@@ -237,6 +238,69 @@ def _hydrate_issue_pair(
     return hydrated_i, dup_i, untrusted_i
 
 
+_IssuePair = tuple[dict[str, Any], str, set[int], set[int]]
+
+
+class RepoReadFaults:
+    """Accumulate only read failures, in registration order after parallel reads."""
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        self._names = {r.casefold(): r for r in _unique_config_repos(config)}
+        self._optional = {
+            r.strip().casefold() for r, entry in config.get("repos_config", {}).items()
+            if entry.get("allow_offline") is True
+        }
+        self._complete: set[str] = set()
+        self.incomplete: set[str] = set()
+        self.offline: set[str] = set()
+        self._first_error: ForgeError | ValidationError | None = None
+
+    def record(self, repo: str, error: ForgeError | ValidationError) -> None:
+        key = repo.strip().casefold()
+        name = self._names.get(key, repo)
+        self._complete.discard(name)
+        if isinstance(error, ForgeError) and key in self._optional and name not in self.incomplete:
+            self.offline.add(name)
+        else:
+            self.offline.discard(name)
+            self.incomplete.add(name)
+            if self._first_error is None:
+                self._first_error = error
+
+    def check_global(self) -> None:
+        if self._first_error is not None and not self._complete:
+            raise self._first_error
+
+    def list_issues(
+        self, forge: Any, config: dict[str, Any], repos: list[str], *,
+        strict: set[str], include_ended: bool, screen: bool = False,
+    ) -> list[dict[str, Any]]:
+        def read(repo: str) -> list[dict[str, Any]] | ForgeError | None:
+            selected = repo.casefold() in strict
+            try:
+                owner = resolve_repo_owner(config, repo, forge=_bound_owner_forge(forge))
+                if not owner:
+                    return None
+                ended = include_ended and (not strict or selected)
+                if screen:
+                    return list(forge.list_loop_issues([repo], owner, include_ended=ended, include_comments=False))
+                return list(forge.list_loop_issues([repo], owner, include_ended=ended))
+            except ForgeError as exc:
+                if selected:
+                    raise
+                return exc
+
+        results = run_readonly_bounded(repos, read, enabled=not getattr(forge, "self_hydrated_prs", False))
+        issues = []
+        for repo, result in zip(repos, results):
+            if isinstance(result, ForgeError):
+                self.record(repo, result)
+            elif result is not None:
+                self._complete.add(repo)
+                issues.extend(result)
+        return issues
+
+
 def collect_eval_inputs_with_faults(
     forge: Any,
     config: dict[str, Any],
@@ -252,6 +316,7 @@ def collect_eval_inputs_with_faults(
     readonly_skip_merged_prs: bool = False,
     target_repos: tuple[str, ...] = (),
     quota_only: bool = False,
+    faults: RepoReadFaults | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], dict[str, Any] | None, set[str]]:
     """Read-only collection of hydrated issues, trusted in-flight info, H6 host sessions, and faulted repos."""
     hstore = host_store if host_store is not None else forge
@@ -265,12 +330,12 @@ def collect_eval_inputs_with_faults(
     has_session_limit = has_any_session_limit(config)
     concurrent = not getattr(forge, "self_hydrated_prs", False)
 
-    issue_pairs: list[tuple[dict[str, Any], str, set[int], set[int]]] = []
-    incomplete_repos: set[str] = set()
+    issue_pairs: list[_IssuePair] = []
+    faults = faults or RepoReadFaults(config)
 
     def _hydrate_one(
         raw_iss: dict[str, Any], *, explicit: bool = False,
-    ) -> tuple[dict[str, Any], str, set[int], set[int]] | None:
+    ) -> _IssuePair | None:
         owner = resolve_issue_owner(config, raw_iss, forge=owner_forge)
         if not owner:
             return None
@@ -299,70 +364,54 @@ def collect_eval_inputs_with_faults(
 
     if issue_ref and not has_session_limit:
         _append_target_issue()
-    elif has_session_limit and (issue_ref or target_repos):
+    else:
         canon_target = canonicalize_issue_ref(issue_ref) if issue_ref else None
-        repos = _unique_config_repos(config)
-        targets = {r.strip().casefold() for r in target_repos}
+        targets = {r.casefold() for r in target_repos}
+        repos = _unique_config_repos(config) if has_session_limit or not targets else list(target_repos)
         if quota_only and not issue_ref:
-            repos = [r for r in repos if r.strip().casefold() not in targets]
-
-        def _list_repo(repo_slug: str) -> tuple[bool, Any]:
-            selected = not issue_ref and repo_slug.strip().casefold() in targets
-            try:
-                owner = resolve_repo_owner(config, repo_slug, forge=owner_forge)
-                if not owner:
-                    return True, []
-                ended = include_ended and selected
-                return True, list(forge.list_loop_issues([repo_slug], owner, include_ended=ended))
-            except ForgeError:
-                if selected:
-                    raise
-                return False, str(repo_slug)
-
-        repo_outcomes = run_readonly_bounded(repos, _list_repo, enabled=concurrent)
-        listed_items: list[tuple[str, dict[str, Any], bool]] = []
+            repos = [r for r in repos if r.casefold() not in targets]
+        strict = targets.copy()
+        if canon_target:
+            strict.add(canon_target.rsplit("#", 1)[0].casefold())
+        raw_issues = faults.list_issues(
+            forge, config, repos, strict=strict, include_ended=include_ended and not issue_ref,
+        )
+        listed_items = []
         target_seen = False
-        for repo, (ok, payload) in zip(repos, repo_outcomes):
-            if not ok:
-                incomplete_repos.add(str(payload))
-                continue
-            for raw_i in payload:
-                raw_ref = _issue_ref_of(raw_i)
-                is_target = (canonicalize_issue_ref(raw_ref) == canon_target if issue_ref else repo.strip().casefold() in targets)
-                if is_target:
-                    if quota_only:
-                        continue
-                    target_seen = True
-                listed_items.append((str(repo), raw_i, is_target))
+        for raw in raw_issues:
+            is_target = (
+                canonicalize_issue_ref(_issue_ref_of(raw)) == canon_target
+                if issue_ref else raw["repo"].casefold() in targets
+            )
+            if is_target:
+                if quota_only:
+                    continue
+                target_seen = True
+            listed_items.append((raw, is_target))
 
-        def _hydrate_listed_item(task: tuple[str, dict[str, Any], bool]) -> tuple[str, Any]:
-            repo_slug, raw_i, is_target = task
+        def _hydrate_listed_item(
+            task: tuple[dict[str, Any], bool],
+        ) -> _IssuePair | ForgeError | ValidationError | None:
+            raw, is_target = task
             if is_target:
                 if issue_ref and prefetched_issue is not None:
-                    raw_i = prefetched_issue[0]
-                return "ok", _hydrate_one(raw_i, explicit=bool(issue_ref))
+                    raw = prefetched_issue[0]
+                return _hydrate_one(raw, explicit=bool(issue_ref))
             try:
-                return "ok", _hydrate_one(raw_i)
-            except (ForgeError, ValidationError):
-                return "fault", str(raw_i.get("repo") or repo_slug)
+                return _hydrate_one(raw)
+            except (ForgeError, ValidationError) as exc:
+                return exc
 
-        for kind, value in run_readonly_bounded(listed_items, _hydrate_listed_item, enabled=concurrent):
-            if kind == "fault":
-                incomplete_repos.add(str(value))
-            elif value is not None:
-                issue_pairs.append(value)
+        results = run_readonly_bounded(listed_items, _hydrate_listed_item, enabled=concurrent)
+        for (raw, _), result in zip(listed_items, results):
+            if isinstance(result, (ForgeError, ValidationError)):
+                faults.record(raw["repo"], result)
+            elif result is not None:
+                issue_pairs.append(result)
         if issue_ref and not target_seen and not quota_only:
             _append_target_issue()
-    else:
-        raw_issues = list(
-            forge.list_loop_issues(
-                list(target_repos) or _unique_config_repos(config),
-                config["owner"],
-                include_ended=include_ended,
-            )
-        )
-        pairs = run_readonly_bounded(raw_issues, _hydrate_one, enabled=concurrent)
-        issue_pairs.extend(pair for pair in pairs if pair is not None)
+        if not issue_ref and not targets:
+            faults.check_global()
 
     issues = [i for i, _, _, _ in issue_pairs]
     inflight_by_issue: dict[str, dict[str, Any]] = {}
@@ -378,7 +427,7 @@ def collect_eval_inputs_with_faults(
         }
 
     host_sessions = None if quota_only else query_host_sessions_for_eval(hstore)
-    return issues, inflight_by_issue, host_sessions, incomplete_repos
+    return issues, inflight_by_issue, host_sessions, faults.incomplete
 
 
 def collect_eval_inputs(

@@ -22,6 +22,7 @@
       "type": "string"
     },
     "incomplete_repos": {"$ref": "#/$defs/RepoList"},
+    "offline_skipped_repos": {"$ref": "#/$defs/RepoList"},
     "filter": {
       "type": "object",
       "additionalProperties": false,
@@ -403,6 +404,7 @@
       ],
       "properties": {
         "incomplete_repos": {"$ref": "#/$defs/RepoList"},
+        "offline_skipped_repos": {"$ref": "#/$defs/RepoList"},
         "total_issues": {
           "$ref": "#/$defs/NonNegativeInt"
         },

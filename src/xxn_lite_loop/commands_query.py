@@ -5,13 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
+from functools import partial
 from typing import Any
 
 from .config_schema import _unique_config_repos, resolve_issue_owner
 from .repo_scope import resolve_repo_scope
-from .action_recheck import _bound_owner_forge, collect_eval_inputs_with_faults, query_trusted_host_snapshot
+from .action_recheck import RepoReadFaults, _bound_owner_forge, collect_eval_inputs_with_faults, query_trusted_host_snapshot
 from .commit_errors import format_takeover_recovery_guidance
-from .engine import current_stage_obj, fold_issue, issue_lifecycle, loop_next, loop_status
+from .engine import FoldedIssue, current_stage_obj, fold_issue, issue_lifecycle, loop_next, loop_status
 from .forge import (
     ForgeError,
     ForgeNetworkError,
@@ -662,6 +664,7 @@ def cmd_status(
     host_store: Any | None = None,
 ) -> int:
     scope = resolve_repo_scope(args, config)
+    faults = RepoReadFaults(config)
     as_json = bool(getattr(args, "json", False))
     include_ended = bool(getattr(args, "include_ended", False))
     wl_store = _resolve_write_log(write_log, forge=forge)
@@ -683,6 +686,7 @@ def cmd_status(
                 include_ended=include_ended,
                 allow_ended_explicit=True,
                 target_repos=scope.repos,
+                faults=faults,
                 write_log=wl_store,
                 write_log_entries=wl_entries,
                 host_store=eff_host_store,
@@ -698,6 +702,7 @@ def cmd_status(
                 inflight_by_issue=inflight_by_issue,
                 include_ended=include_ended,
                 incomplete_repos=incomplete_repos,
+                offline_skipped_repos=faults.offline,
                 scope=scope,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -709,25 +714,31 @@ def cmd_status(
             visible = is_owned_loop_issue(iss, owner) if include_ended else issue_visible_to_owner(iss, owner)
             issues = [iss] if owner and visible else []
         else:
-            issues = forge.list_loop_issues(list(scope.repos) or _unique_config_repos(config), config["owner"], include_ended=include_ended)
-        folded_pairs = run_readonly_bounded(
-            issues,
-            lambda iss: (
-                iss,
-                hydrate_and_fold_issue(
-                    forge,
-                    iss,
-                    resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge)),
-                    write_log=wl_store,
-                    write_log_entries=wl_entries,
-                    ignore_corrupt_log=True,
-                    readonly_skip_merged_prs=True,
-                )[1],
-            ),
-            enabled=not getattr(forge, "self_hydrated_prs", False),
+            issues = faults.list_issues(
+                forge, config, list(scope.repos) or _unique_config_repos(config),
+                strict={r.casefold() for r in scope.repos}, include_ended=include_ended,
+            )
+
+        fold_status = partial(
+            hydrate_and_fold_issue, forge, write_log=wl_store, write_log_entries=wl_entries,
+            ignore_corrupt_log=True, readonly_skip_merged_prs=True,
         )
+
+        def read_issue(iss: dict[str, Any]) -> FoldedIssue | ForgeError | ValidationError:
+            try:
+                owner = resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge))
+                return fold_status(iss, owner)[1]
+            except (ForgeError, ValidationError) as exc:
+                if args.issue or scope.repos:
+                    raise
+                return exc
+
+        results = run_readonly_bounded(issues, read_issue, enabled=not getattr(forge, "self_hydrated_prs", False))
         out = []
-        for iss, folded in folded_pairs:
+        for iss, folded in zip(issues, results):
+            if isinstance(folded, (ForgeError, ValidationError)):
+                faults.record(iss["repo"], folded)
+                continue
             if folded.intake is None:
                 continue
             st = current_stage_obj(folded)
@@ -753,6 +764,10 @@ def cmd_status(
                     "duration_breakdown": telemetry["duration_breakdown"],
                 }
             )
+        faults.check_global()
+        for field, repos in (("incomplete_repos", faults.incomplete), ("offline_skipped_repos", faults.offline)):
+            if repos:
+                print(f"WARNING: 以下仓库未查全（{field}）：{'、'.join(sorted(repos))}", file=sys.stderr)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0
 
@@ -766,6 +781,7 @@ def cmd_next(
     host_store: Any | None = None,
 ) -> int:
     scope = resolve_repo_scope(args, config)
+    faults = RepoReadFaults(config)
     with readonly_etag_cache_scope():
         issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
             forge,
@@ -774,6 +790,7 @@ def cmd_next(
             include_ended=False,
             allow_ended_explicit=False,
             target_repos=scope.repos,
+            faults=faults,
             write_log=write_log,
             host_store=host_store,
             ignore_corrupt_log=False,
@@ -787,6 +804,7 @@ def cmd_next(
         host_sessions=host_sessions,
         inflight_by_issue=inflight_by_issue,
         incomplete_repos=incomplete_repos,
+        offline_skipped_repos=faults.offline,
     )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
