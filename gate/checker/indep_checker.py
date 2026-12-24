@@ -14,6 +14,7 @@ from collections import Counter
 from datetime import datetime
 from functools import cached_property
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 from urllib.parse import urlsplit
 
 if sys.platform == "darwin":
@@ -2012,6 +2013,10 @@ def _pending(problems):
             if status!="关闭" and ((triage=="修" and status=="待修") or triage in {"有争议","改设计"})}
 
 def _problem_snapshot(state,until=None):
+    problems,changed,_=_replay_problems(state,until)
+    return problems,changed
+
+def _replay_problems(state,until=None,finished=()):
     """Fold problem changes and completed repair batches in platform order."""
     comment_until=until[0] if isinstance(until,tuple) else until
     events=[]
@@ -2034,23 +2039,31 @@ def _problem_snapshot(state,until=None):
         if s.role!="修复" or s.unit in seen_fix_units: continue
         seen_fix_units.add(s.unit)
         latest=_latest_unit_session(state,s.unit,comment_until)
-        if not latest or not latest.end or latest.end.get("kind")!="receipt": continue
+        if not latest or (latest not in finished and not latest.delivery): continue
         if _fix_batch_obsoleted_by_redo4(state,latest,comment_until): continue
         done_ord=_unit_done_order(state,s.unit,until)
         if done_ord is not None and done_ord>(cutoff,0):
-            events.append((done_ord,"fix",latest.end))
-    problems={}; changed=[]
+            if latest in finished:
+                covered=_problem_ids(latest.brief.get("problems"))
+                fixes=(latest.delivery or {}).get("fixes")
+                if isinstance(fixes,dict): covered.update(fixes)
+                events.append((done_ord,"attempt",covered))
+            if latest.end and latest.end.get("kind")=="receipt":
+                events.append((done_ord,"fix",latest.end))
+    problems={}; changed=[]; attempted=set()
     for when,kind,r in sorted(events,key=lambda x:x[0]):
         stamp=when[0]+(0.5 if when[1] else 0)
         if kind=="problem":
             pid=r.get("pid")
             if pid:
+                attempted.discard(pid)
                 problems[pid]=(r.get("triage"),r.get("state")); changed.append(stamp)
         elif kind=="triage" and isinstance(r.get("triage"),dict):
             for pid,choice in r["triage"].items():
                 if pid in problems and choice in {"修","不修","改设计"}:
                     prev_state=problems[pid][1]
                     new_state="待修" if choice=="修" else "关闭" if choice=="不修" else prev_state
+                    if problems[pid]!=(choice,new_state): attempted.discard(pid)
                     problems[pid]=(choice,new_state)
                     changed.append(stamp)
         elif kind=="answer":
@@ -2069,12 +2082,34 @@ def _problem_snapshot(state,until=None):
                     typ,pid=_trigger(state,str(ask.get("stage") or ""))
                 if typ=="problem" and pid in problems:
                     choice="修" if r.get("choice")=="改为修" else r.get("choice")
-                    problems[pid]=(choice,"待修" if choice=="修" else "关闭"); changed.append(stamp)
+                    new_state="待修" if choice=="修" else "关闭"
+                    if problems[pid]!=(choice,new_state): attempted.discard(pid)
+                    problems[pid]=(choice,new_state); changed.append(stamp)
+        elif kind=="attempt":
+            attempted.update(r)
         elif kind=="fix" and isinstance(r.get("fixes"),dict):
             for pid,outcome in r["fixes"].items():
                 if pid in problems and outcome=="修好" and problems[pid]==("修","待修"):
                     problems[pid]=("修","已修"); changed.append(stamp)
-    return problems,changed
+    return problems,changed,attempted
+
+class _Retest(NamedTuple):
+    receipt: dict
+    finished: list
+    pending: set
+    changed: bool
+
+def _retest_state(state):
+    cutoff=state.cutoff("4")
+    last=next((s.delivery for s in reversed(state.sessions)
+               if s.unit=="4" and s.brief["_id"]>cutoff and _session_delivery_receipt(s)),None)
+    if not last or last.get("result")!="有问题": return None
+    finished=_finished_repairs_since(state,last)
+    problems,changes,attempted=_replay_problems(state,finished=finished)
+    pending={pid for pid,(triage,status) in problems.items()
+             if (triage in {"有争议","改设计"} and status!="关闭")
+             or (triage=="修" and status not in {"已修","已复测","关闭"} and pid not in attempted)}
+    return _Retest(last,finished,pending,any(change>last["_id"] for change in changes))
 
 def _repairable(state,until=None):
     comment_until=until[0] if isinstance(until,tuple) else until
@@ -3185,9 +3220,9 @@ def _check_i2(states,out,step,*,require_mainline_evidence=False):
             expected=_repairable(state)
             if expected and _problem_ids(action.get("problems"))!=expected:
                 _fail("I7",step,f"{ref} 修复批次必须打包全部待修问题 {sorted(expected)}")
-            receipts=[r for r in state.records_of("receipt") if _unit_attempt(r)[0]=="4" and r["_id"]>state.cutoff("4")]
-            if receipts and receipts[-1].get("result")=="有问题" and _finished_repairs_since(state,receipts[-1]):
-                _fail("D7",step,f"{ref} 修复批次已做完，应先复测再开下一批")
+            retest=_retest_state(state)
+            if retest and retest.finished and not (retest.pending & expected):
+                _fail("D7",step,f"{ref} 没有未尝试的可修问题，不能直接开下一批")
         if action.get("type")!="开会话" or _unit_role(unit)!="阶段": continue
         if unit not in stages: _fail("I2",step,f"{ref} 的 {unit} 不在有效路线中")
         if unit=="5" and _pending(_problem_snapshot(state)[0]):
@@ -3218,21 +3253,17 @@ def _check_i2(states,out,step,*,require_mainline_evidence=False):
             done,why=_unit_done(state,previous)
             if not done: _fail("I2",step,f"{ref} 要开 {unit}，但前置单元 {previous} {why}")
         if unit=="4":
-            receipts=[r for r in state.records_of("receipt") if _unit_attempt(r)[0]=="4" and r["_id"]>state.cutoff("4")]
-            if receipts and receipts[-1].get("result")=="有问题":
-                last=receipts[-1]
+            retest=_retest_state(state)
+            if retest:
+                last=retest.receipt
                 for s in state.sessions:
                     if s.role!="修复" or not s.end or s.end["_id"]<=last["_id"]: continue
                     key=f"{s.unit}#{s.attempt}"
                     if key in state.issue.get("merged_prs",{}):
                         done,why=_unit_done(state,s.unit)
                         if not done: _fail("I2",step,f"{ref} 复测前修复批次 {key} {why}")
-                problems,changes=_problem_snapshot(state)
-                pending=[pid for pid,(triage,status) in problems.items()
-                         if status not in {"已修","已复测","关闭"} and triage in {"修","有争议","改设计"}]
-                finished=_finished_repairs_since(state,last)
-                if pending and not finished: _fail("D6",step,f"{ref} 尚有未处理问题，不能复测: {pending}")
-                if not finished and not any(change>last["_id"] for change in changes):
+                if retest.pending: _fail("D6",step,f"{ref} 尚有未处理问题，不能复测: {sorted(retest.pending)}")
+                if not retest.finished and not retest.changed:
                     _fail("D7",step,f"{ref} 上次有问题后没有修复或分诊变化，不能空转复测")
         if first_delivery:
             designs=state.records_of("design")
@@ -3295,15 +3326,12 @@ def _check_known_exits(states,out,step):
             unit,attempt=_target_attempt(state,target)
             if typ=="unit" and unit.startswith("3.修-") and not any(s.unit==unit and s.attempt>attempt for s in state.sessions):
                 _fail("B8",step,f"{state.ref} 修复批次已有返工裁决，应进入换新")
-        receipts=[r for r in state.records_of("receipt") if _unit_attempt(r)[0]=="4" and r["_id"]>state.cutoff("4")]
-        if receipts and receipts[-1].get("result")=="有问题" and not state.records_of("close"):
-            if _finished_repairs_since(state,receipts[-1]):
+        retest=_retest_state(state)
+        if retest and not state.records_of("close"):
+            if retest.pending:
+                _fail("D6",step,f"{state.ref} 已知未处理问题，应走分诊或批量修: {sorted(retest.pending)}")
+            if retest.finished:
                 _fail("D7",step,f"{state.ref} 修复批次已做完，应先复测")
-            problems,_=_problem_snapshot(state)
-            pending=[pid for pid,(triage,status) in problems.items()
-                     if status not in {"已修","已复测","关闭"} and triage in {"修","有争议","改设计"}]
-            if pending:
-                _fail("D6",step,f"{state.ref} 已知未处理问题，应走分诊或批量修: {pending}")
         plan=state.effective_plan()
         if plan and not state.records_of("close"):
             stages=[str(x.get("id")) for x in plan.get("stages",[]) if isinstance(x,dict)]
@@ -3728,9 +3756,10 @@ def _other_ready_candidate(state,pool):
                 problems=list(latest_fix.brief.get("problems"))
         else:
             repairable=_repairable(state)
-            pending,_=_problem_snapshot(state)
+            retest=_retest_state(state)
+            pending=retest.pending if retest else _pending(_problem_snapshot(state)[0])
             verification=[s for s in state.sessions if s.unit in {"4","5"} and s.stop and s.delivery]
-            if repairable and verification and all(pid in repairable for pid in _pending(pending)):
+            if pending and verification and pending<=repairable:
                 numbers=[int(m.group(1)) for s in state.sessions if (m:=re.fullmatch(r"3\.修-B(\d+)",s.unit))]
                 unit=f"3.修-B{max(numbers,default=0)+1}"; problems=sorted(repairable)
                 trigger=next((r for r in reversed(state.records_of("problem")) if r.get("pid") in repairable),None)
