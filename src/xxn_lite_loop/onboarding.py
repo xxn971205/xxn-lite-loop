@@ -173,9 +173,9 @@ def derive_entry(m: MachineFacts, r: RepoFacts, work: WorkState, *, explicit_tar
     return EntryDecision(ob, work, mode, tuple(pending))
 
 
-def read_verify_hint(hints_path: Path) -> str | None:
+def read_verify_hint(hints_path: Path | None) -> str | None:
     """Extract the managed verify command from `<repo>/.xxn-loop/hints.md`, or return None."""
-    if not hints_path.is_file():
+    if hints_path is None or not hints_path.is_file():
         return None
     try:
         text = hints_path.read_text(encoding="utf-8")

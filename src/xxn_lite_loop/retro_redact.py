@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from .repo_dot_loop import resolve_repo_dot_loop_files
 from .engine import FoldedIssue
 from .paths import active_loop_home, canonicalize_posix_path
 from .remote_path_guard import find_local_machine_path_leaks, sanitize_local_machine_paths
@@ -302,12 +303,11 @@ def load_redact_yaml_union(
         rp = Path(rdir)
         if not rp.is_dir():
             raise ValidationError(f"来源仓目录不存在或不是目录，无法校验 .xxn-loop/redact.yaml：{rdir}")
-        cfg_dir = rp / ".xxn-loop"
-        if cfg_dir.is_symlink() and not cfg_dir.exists():
-            raise ValidationError(f"来源仓 .xxn-loop 为悬空符号链接，fail-closed 阻断：{cfg_dir}")
-        if cfg_dir.exists() and not cfg_dir.is_dir():
-            raise ValidationError(f"来源仓 .xxn-loop 不是目录，fail-closed 阻断：{cfg_dir}")
-        candidates.append((cfg_dir / "redact.yaml", False))
+        try:
+            paths = resolve_repo_dot_loop_files(rp, "redact.yaml", loop_home=home_dir)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ValidationError(f"无法校验来源仓 {rp} 的脱敏配置，fail-closed 阻断：{exc}") from exc
+        candidates.extend((path, False) for path in paths)
     for ep in extra_paths:
         candidates.append((Path(ep), True))
 
@@ -330,14 +330,18 @@ def load_redact_yaml_union(
         sources.extend(cfg.sources)
 
     for path, required in candidates:
-        if path.parent.is_symlink() and not path.parent.exists():
-            raise ValidationError(f"redact.yaml 父目录为悬空符号链接，fail-closed 阻断：{path.parent}")
-        if path.is_symlink() and not path.exists():
-            raise ValidationError(f"redact.yaml 为悬空符号链接，fail-closed 阻断：{path}")
-        if not path.exists():
+        try:
+            if not path.parent.is_dir() and (path.parent.is_symlink() or path.parent.exists()):
+                raise ValidationError(f"redact.yaml 父目录无效或为悬空符号链接，fail-closed 阻断：{path.parent}")
+            path.lstat()
+        except FileNotFoundError:
             if required:
                 raise ValidationError(f"指定的 redact.yaml 不存在：{path}")
             continue
+        except OSError as exc:
+            raise ValidationError(f"无法检查 redact.yaml，fail-closed 阻断：{path}：{exc}") from exc
+        if path.is_symlink() and not path.exists():
+            raise ValidationError(f"redact.yaml 为悬空符号链接，fail-closed 阻断：{path}")
         real_key = os.path.realpath(str(path))
         if real_key in seen_real:
             continue

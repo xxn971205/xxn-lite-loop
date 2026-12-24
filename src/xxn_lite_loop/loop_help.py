@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from .repo_dot_loop import _norm_path, discover_repo_dir, hints_sources, resolve_repo_dot_loop_file
 from .http_etag_cache import readonly_etag_cache_scope
 from .action_recheck import collect_eval_inputs_with_faults
 from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
@@ -23,8 +24,6 @@ from .config_schema import (
     STAGE_SUBSTAGE_MODEL_KEYS,
     LegacyJsonPreferenceError,
     ModelSlotValue,
-    _discover_repo_dir_from_cwd,
-    _norm_path,
     reject_legacy_json_preferences,
     serialize_model_slot_value,
 )
@@ -212,7 +211,8 @@ def _probe_git_toplevel(cwd: Path, *, runner: SubprocessRunner | None = None) ->
 
 def _build_repo_facts(
     probe: OriginProbeResult | None, probe_cwd: Path, *,
-    registered_repos: list[str], trusted_repos_cfg: Mapping[str, Mapping[str, Any]], runner: SubprocessRunner | None,
+    registered_repos: list[str], trusted_repos_cfg: Mapping[str, Mapping[str, Any]],
+    runner: SubprocessRunner | None, loop_home: Path | None = None,
 ) -> RepoFacts:
     if probe is None or probe.status != "ok" or probe.remote is None or not probe.remote.repo:
         return RepoFacts.not_applicable()
@@ -220,11 +220,12 @@ def _build_repo_facts(
     reg = classify_repo_registration(
         probe.remote.repo, repo_dir=repo_root, registered_repos=registered_repos, repos_config=trusted_repos_cfg,
     )
-    hints_path = repo_root / ".xxn-loop" / "hints.md"
+    hints_path = resolve_repo_dot_loop_file(repo_root, "hints.md", loop_home=loop_home)
+    pref_path = resolve_repo_dot_loop_file(repo_root, "preferences.yaml", loop_home=loop_home)
     return RepoFacts(
         registration=reg, in_git_repo=True, slug=probe.remote.repo, forge=probe.remote.forge,
         host=probe.remote.host, repo_dir=str(repo_root),
-        team_hints=hints_path.is_file() or (repo_root / ".xxn-loop" / "preferences.yaml").is_file(),
+        team_hints=any(p and p.is_file() for p in (hints_path, pref_path)),
         known_verify_cmd=read_verify_hint(hints_path), has_ci=bool(detect_ci_files(repo_root)),
     )
 
@@ -1106,7 +1107,7 @@ def run_help(
             registered_repo_count=len(registered_repos), retired_skill_overrides=retired_overrides,
         )
         repo_facts = RepoFacts.not_applicable() if explicit_target else _build_repo_facts(
-            probe_result, probe_cwd, registered_repos=registered_repos,
+            probe_result, probe_cwd, loop_home=local_home, registered_repos=registered_repos,
             trusted_repos_cfg=_repo_config_map(trusted_cfg), runner=runner,
         )
         decision = derive_entry(machine_facts, repo_facts, work_state, explicit_target=explicit_target)
@@ -1246,24 +1247,15 @@ def read_method_bundle_markdown(
         else None
     )
 
-    resolved_repo_dir: Path | None = None
     if repo_dir is not None and str(repo_dir).strip():
         rd = Path(str(repo_dir).strip())
         cand_repo = rd if rd.is_absolute() else (eff_cwd / rd)
     else:
-        cand_repo = _discover_repo_dir_from_cwd(eff_cwd, local_home)
-    if cand_repo is not None:
-        if local_home is None or _norm_path(cand_repo / ".xxn-loop") != _norm_path(local_home):
-            resolved_repo_dir = cand_repo
-
+        cand_repo = discover_repo_dir(eff_cwd, local_home)
     seen_hint_paths: set[Path] = set()
-    hint_candidates: list[tuple[str, str, Path]] = []
-    if resolved_repo_dir is not None:
-        hint_candidates.append(("仓库", ".xxn-loop/hints.md", resolved_repo_dir / ".xxn-loop" / "hints.md"))
-    if local_home is not None:
-        hint_candidates.append(("个人", "<loop_home>/hints.md", local_home / "hints.md"))
-
-    for source_label, logical_path, hint_path in hint_candidates:
+    for _, source_label, logical_path, hint_path in hints_sources(cand_repo, local_home):
+        if hint_path is None:
+            continue
         norm_hint = _norm_path(hint_path)
         if norm_hint in seen_hint_paths:
             continue

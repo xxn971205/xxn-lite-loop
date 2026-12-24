@@ -11,10 +11,9 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
+from .repo_dot_loop import discover_repo_dir
 from .config_layers import GENERIC_RULE_ISOLATION_GUIDANCE, _format_methods_and_hints_lines
 from .config_schema import (
-    _discover_repo_dir_from_cwd,
-    _norm_path,
     reject_legacy_json_preferences,
     normalize_repo_groups,
     _unique_config_repos,
@@ -235,10 +234,7 @@ def run_doctor(
 
     methods = load_methods_for_unit("阶段", "1", loop_home=resolved_home)
     methods_overrides = inspect_methods_overrides(loop_home=resolved_home, env=env_map)
-    discovered_repo = _discover_repo_dir_from_cwd(eff_cwd, local_home)
-    if discovered_repo is not None and local_home is not None:
-        if _norm_path(discovered_repo / ".xxn-loop") == _norm_path(local_home):
-            discovered_repo = None
+    discovered_repo = discover_repo_dir(eff_cwd, local_home)
     hints_summary = summarize_hints_sources(repo_dir=discovered_repo, loop_home=resolved_home, env=env_map)
     methods_ok = bool(methods["common_text"])
     env_ok = env_ok and methods_ok

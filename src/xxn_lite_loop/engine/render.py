@@ -204,7 +204,7 @@ def _render_methods_block(session: str, unit_id: str) -> str:
         "开工必读方法论与提示词（只读随包方法论，正文不内联进共享简报）："
         f"先运行 `loop help --method {stage_name} --bundle` 一次加载 `common.md`、`{stage_fname}` 及本机存在的 `hints.md`（单查某份可用 `loop help --method common` 或 `loop help --method {stage_name}`）。",
         "提示词边界（`hints.md`）：仅作提醒，冲突时让位于 Loop 规范与工程规范；"
-        "上述 `--bundle` 会自动并入存在的仓库 `.xxn-loop/hints.md` 与个人 `<loop_home>/hints.md`（缺文件静默跳过，正文不内联进共享简报）。",
+        "上述 `--bundle` 会自动并入存在的仓库 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 与个人 `<loop_home>/hints.md`（缺文件静默跳过，正文不内联进共享简报）。",
     ]
     return "\n".join(lines)
 

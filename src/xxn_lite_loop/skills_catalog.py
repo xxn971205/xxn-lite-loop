@@ -11,7 +11,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
 
-from .config_schema import _norm_path, validate_asset_rel_paths
+from .repo_dot_loop import hints_sources
+from .config_schema import validate_asset_rel_paths
 from .design_validate import ValidationError, check_no_host_call_table
 from .paths import _is_valid_fs_segment, active_loop_home, is_windows_style_path
 
@@ -277,36 +278,21 @@ def summarize_hints_sources(
 ) -> dict[str, Any]:
     """Read-only summary of repo `.xxn-loop/hints.md` and personal `<loop_home>/hints.md` hits and priority boundary."""
     home_path = _resolve_local_home_dir(loop_home=loop_home, env=env)
-    personal_hints_path = (home_path / "hints.md") if home_path is not None else None
-    repo_hints_path: Path | None = None
-    if repo_dir is not None and str(repo_dir).strip():
-        cand = Path(str(repo_dir).strip()) / ".xxn-loop" / "hints.md"
-        if personal_hints_path is None or _norm_path(cand) != _norm_path(personal_hints_path):
-            repo_hints_path = cand
-
-    repo_exists, repo_active = _probe_hints_file(repo_hints_path)
-    personal_exists, personal_active = _probe_hints_file(personal_hints_path)
-    active_sources: list[str] = []
-    if repo_active:
-        active_sources.append("仓库")
-    if personal_active:
-        active_sources.append("个人")
-
+    repo = Path(str(repo_dir).strip()) if repo_dir and str(repo_dir).strip() else None
+    summary = {}
+    active_sources = []
+    for key, label, logical, path in hints_sources(repo, home_path):
+        exists, active = _probe_hints_file(path)
+        if key == "repo_local" and not exists:
+            continue
+        summary[key] = {
+            "source": label, "logical_path": logical, "path": str(path) if path else None,
+            "exists": exists, "active": active,
+        }
+        if active:
+            active_sources.append(label)
     return {
-        "repo": {
-            "source": "仓库",
-            "logical_path": ".xxn-loop/hints.md",
-            "path": str(repo_hints_path) if repo_hints_path is not None else None,
-            "exists": repo_exists,
-            "active": repo_active,
-        },
-        "personal": {
-            "source": "个人",
-            "logical_path": "<loop_home>/hints.md",
-            "path": str(personal_hints_path) if personal_hints_path is not None else None,
-            "exists": personal_exists,
-            "active": personal_active,
-        },
+        **summary,
         "active_sources": active_sources,
         "boundary": (
             "提示词（hints.md）仅作提醒，可能会漏；与 Loop 规范或工程规范冲突时一律让位。"
