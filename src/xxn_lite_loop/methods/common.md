@@ -13,11 +13,12 @@
   仅高危（安全/权限/守门/数据一致性/状态迁移/并发）、争议边界或项目要求时按需追加独立评审；第 2 轮仅复核缺陷修复与回归，阻塞归零方可交回。
 - **真跑实证**：逐条跑真命令真用例留真实输出；同一 `HEAD` 已有全量本地基础门禁真实通过输出且代码未变时，非作者聚焦改动域探针与真入口黑盒验证，不重复重型测试，另报基线抖动与新增缺陷。
 - `loop desktop capabilities --schema desktop.v1 --json` 查示例和后果，不替代角色、认领或授权。旧版保留状态与草稿。
-- `loop desktop repos --schema desktop.v1 --json` 逐仓查覆盖，缺口不按零计。历史加 `--include-ended`。
+- `loop desktop repos --schema desktop.v1 --json` 查覆盖，缺口不计零。历史加 `--include-ended`。
 - `loop desktop observe --schema desktop.v1 --json` 分看台账未停、宿主在跑、排队和候选。空闲仍查待答。
-- `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json` 换主仓和单号，核对摘要与有效记录。提问或目标变更须重核，草稿未发送。
-- `loop desktop config-read --schema desktop.v1 --json` 本机查来源，个人原文与用途不外发。
-- 仅在选定主检出用 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 预览，不登记。
+- `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json` 按主仓单号核摘要与记录。提问或目标变更重核，草稿未发。
+- `loop desktop config-read --schema desktop.v1 --json` 查来源，原文与用途不外发。
+- `loop desktop config-preview --schema desktop.v1 --json` 读标准输入，试算各仓与新路线，未知单列。
+- `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 仅预览选定主检出，不登记。
 - 按仓读取 `repo_tracks`：`base_branch` 切基线，按需合 `test_branch`，上线合 `release_branch`；未配轨道从默认分支起步发布。
   解决合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边意图与存量不回归；共享测试分支仅经 `loop merge --to-test` 单向合入，严禁反向合入 `loop/<单号>` 或 `loopwork/*`，遇冲突留痕通知复测。
 - 顶层角色分别遵循 `methods/partner.md`（搭档）、`methods/scheduler.md`（调度）与 `methods/patrol.md`（巡检），经 `loop help --method <名称>` 只读获取。
@@ -33,6 +34,6 @@
 
 ## 默认内环实践（零配置开箱基线）
 
-- **追根因、做减法**：先复现第一出错点，优先删冗余复杂度；连败两次先质疑共同前提。宿主已装辅助 skill 直调，未装用 `loop help --skill <技能名>` 定位随包件；沟通可选 `bro`、`ketchup`，不确定下一步用 `xxn-lite-loop-help`。
+- 先复现首个错误，删冗余。连败两次先核共同前提。优先用本地技能。沟通可选 `bro`、`ketchup`，不确定下一步用 `xxn-lite-loop-help`。
 - 用 `technical-writing` 组织文档说明，再用 `unslop` 去空话留证据限制。
   命令行自发现以各子命令 `--help` 与 `loop template <design|brief|receipt|ruling|bell|plan|confirm|retro|follow>` 为准；`--host-sessions` 须置于子命令前。

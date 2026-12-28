@@ -31,7 +31,7 @@ class DesktopConfig(unittest.TestCase):
     def read(self):
         data = self.env.cli("desktop", "config-read", *FLAGS)
         self.assertNotIn("PRIVATE-COMMAND", json.dumps(data))
-        self.assertEqual(len(data["repos"]), 3)
+        self.assertEqual(len(data["repos"]), len(self.env.config["repos"]))
         return data, data["repos"][0]
 
     def test_declarations_and_route(self):
@@ -214,3 +214,91 @@ models:
         self.assertFalse(row["config"]["ok"])
         self.assertNotIn("text", row["config"]["file"])
         self.assertNotIn("text", row["hints"][0])
+
+    def preview(self, *edits, rc=0, **options):
+        request = json.dumps({"edits": list(edits), **options})
+        with patch("sys.stdin", io.StringIO(request)):
+            return self.env.cli("desktop", "config-preview", *FLAGS, rc=rc)
+
+    def test_preview_pin_personal_and_unknown(self):
+        repos = [scope.REPO, scope.OTHER, scope.THIRD, "team/four", "team/unknown"]
+        self.env.config["repos"] = repos
+        for n, repo in enumerate(repos[1:4]):
+            root = init_main_checkout(self.env.root / f"repo{n}", "repo", f"https://github.com/{repo}.git")
+            self.env.config["repos_config"][repo] = {"local_path": str(root)}
+        self.project.write_text("review_limit: 3\n", encoding="utf-8")
+        original = self.project.read_bytes()
+        personal = dict(layer="personal", key="review_limit", op="set", value=4)
+        pin = dict(layer="repo", repo=scope.OTHER, key="review_limit", op="set", value=2)
+        for edits, expected in [([pin, personal], [3, 2, 4, 4]), ([personal], [3, 4, 4, 4]), ([pin], [3, 2, 2, 2])]:
+            result = self.preview(*edits)
+            rows = [r["config"] for r in result["repos"]]
+            self.assertEqual([r["effective"]["review_limit"] for r in rows[:4]], expected)
+            impact = [r["impact"]["review_limit"] for r in rows[:4]]
+            self.assertEqual([v["before"] for v in impact], [3, 2, 2, 2])
+            self.assertEqual(impact[0]["reason"], "固定")
+            self.assertEqual(impact[1]["source_changed"], pin in edits)
+            self.assertEqual(sum(v["changed"] for v in impact), expected.count(4))
+            self.assertFalse(rows[4]["ok"])
+            self.assertIsNone(rows[4]["effective"])
+            self.assertNotIn("PRIVATE-COMMAND", json.dumps(result))
+        self.assertEqual(self.project.read_bytes(), original)
+        self.assertEqual(self.read()[0]["personal"]["effective"]["review_limit"], 2)
+        self.assertFalse((self.env.root / "repo0/.xxn-loop").exists())
+
+    def test_preview_tiers_null_remove_and_plan(self):
+        self.me.write_text("review_limit: 5\nfollow:\n  readonly_probe_hints: [a, b]\n", encoding="utf-8")
+        self.project.write_text("follow:\n  readonly_probe_hints: [c]\n", encoding="utf-8")
+        confirm = dict(layer="personal", key="confirm.需求设计", op="set", value="开")
+        limit = dict(layer="repo", repo=scope.REPO, key="review_limit", op="set", value=None)
+        hints = dict(layer="repo", repo=scope.REPO, key="follow.readonly_probe_hints")
+        result = self.preview(confirm, limit, dict(hints, op="set", value=[]))
+        row = result["repos"][0]["config"]
+        self.assertEqual(row["effective"]["follow"]["readonly_probe_hints"], [])
+        self.assertIsNone(row["declarations"]["review_limit"])
+        self.assertEqual([row["routes"][t]["review_limit"] for t in ("直行", "定型", "实证")], [None, 2, None])
+        self.assertEqual(self.read()[1]["config"]["routes"]["直行"]["confirm"]["需求设计"], "关")
+        self.assertTrue(all(r["confirm"]["需求设计"] == "开" for r in row["routes"].values()))
+        result = self.preview(confirm, limit, dict(hints, op="remove"), plan={"confirm": {"需求设计": "关"}, "review_limit": 6})
+        row = result["repos"][0]["config"]
+        self.assertEqual(row["effective"]["follow"]["readonly_probe_hints"], ["a", "b"])
+        self.assertTrue(all(r["confirm"]["需求设计"] == "关" and r["review_limit"] == 6 for r in row["routes"].values()))
+        self.assertEqual(row["changed_routes"], [])
+        self.assertEqual(self.preview(confirm)["repos"][0]["config"]["changed_routes"], ["直行"])
+        self.assertIsNone(self.preview(limit, plan={"review_limit": None})["personal"]["routes"]["定型"]["review_limit"])
+
+    def test_preview_models(self):
+        roles = "intake planning delivery verification release fix ruling follow retro scheduler patrol subagent".split()
+        self.me.write_text("models:\n" + "".join(f"  {role}: old\n" for role in roles), encoding="utf-8")
+        pool = [{"model": "second@high", "use": "分析"}, {"model": "first"}]
+        edits = [dict(layer="personal", key="models." + k, op="remove") for k in roles]
+        models = self.preview(*edits, dict(layer="personal", key="models.stage", op="set", value=pool))["personal"]["models"]
+        for role in roles:
+            self.assertEqual(models[role]["candidates"], pool if role in roles[:5] else [])
+        self.assertEqual(models["subagent"]["methods"], ["intake", "planning", "delivery", "fix"])
+        self.assertEqual(self.read()[0]["personal"]["models"]["fix"]["candidates"], [{"model": "old"}])
+
+    def test_preview_rejections_and_joint_validation(self):
+        self.me.write_text("concurrency:\n  max_mainline_sessions: 3\n", encoding="utf-8")
+        group = dict(layer="personal", key="concurrency.max_group_mainline_sessions", op="set", value=4)
+        main = dict(group, key="concurrency.max_mainline_sessions", value=5)
+        self.preview(group, main)
+        interval = dict(layer="personal", key="patrol.interval_minutes", op="set", value=20)
+        result = self.preview(interval, dict(interval, layer="repo", repo=scope.REPO, value=25))
+        self.assertEqual(result["personal"]["effective"]["patrol"]["interval_minutes"], 20)
+        self.assertEqual(result["repos"][0]["config"]["effective"]["patrol"]["interval_minutes"], 25)
+        local = dict(layer="repo", repo=scope.REPO, op="remove")
+        for bad in [group, dict(local, key="models.delivery"), dict(local, key=main["key"]),
+                    dict(local, key="confirm.合并主分支", op="set", value="关"),
+                    dict(local, key="patrol.interval_minutes", op="set", value=4),
+                    dict(local, key="review_limit", op="set"), dict(local, key="review_limit", value=None),
+                    dict(local, key="unknown"), dict(local, key="retro", repo="unknown/repo")]:
+            with self.subTest(edit=bad):
+                self.preview(bad, rc=1)
+                self.assertIn(bad["key"], self.env.stderr)
+        self.preview(main, main, rc=1)
+        self.preview(main, plan={"confirm": {"合并主分支": "关"}}, rc=1)
+        repo = "xxn971205/xxn-lite-loop"
+        self.env.config["repos"].append(repo)
+        self.preview(dict(local, repo=repo, key="retro"), rc=1)
+        self.assertIn("自举", self.env.stderr)

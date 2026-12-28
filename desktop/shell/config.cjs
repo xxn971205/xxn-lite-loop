@@ -39,20 +39,27 @@ function attachConfiguration(data, settings) {
   })
 }
 
-function originals(data, reply) {
+function sameSnapshot(data, reply) {
   const same = (a, b) => a.path === b.path && a.revision === b.revision && a.state === b.state
   if (reply.schema !== 'desktop.v1' || reply.engine_version !== data.version ||
       !same(data.registry, reply.registry) || !same(data.personalConfig.file, reply.personal.file) ||
-      data.repos.length !== reply.repos.length || reply.hints.layer !== 'personal') return null
+      data.repos.length !== reply.repos.length) return false
+  return data.repos.every((repo, i) => {
+    const row = reply.repos[i]
+    return row.id === repo.id && row.forge === repo.forge && row.host === repo.host &&
+      same(repo.config.file, row.config.file)
+  })
+}
+
+function originals(data, reply) {
+  if (!sameSnapshot(data, reply) || reply.hints.layer !== 'personal') return null
   const repos = []
-  for (const [index, repo] of data.repos.entries()) {
-    const row = reply.repos[index]
+  for (const row of reply.repos) {
     const [team, local] = row.hints
-    if (row.id !== repo.id || row.forge !== repo.forge || row.host !== repo.host ||
-        !same(repo.config.file, row.config.file) || team.layer !== 'team' || local.layer !== 'local') return null
+    if (team.layer !== 'team' || local.layer !== 'local') return null
     repos.push({ project: row.config.file, team, local })
   }
   return { library: { personal: reply.personal.file, hints: reply.hints }, repos }
 }
 
-module.exports = { attachConfiguration, originals }
+module.exports = { attachConfiguration, originals, sameSnapshot }

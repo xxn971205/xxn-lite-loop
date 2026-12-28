@@ -5,7 +5,7 @@ const { delimiter, dirname, isAbsolute, join } = require('node:path')
 const { promisify } = require('node:util')
 const { validate } = require('./contract.cjs')
 
-const { attachConfiguration, originals } = require('./config.cjs')
+const { attachConfiguration, originals, sameSnapshot } = require('./config.cjs')
 const run = promisify(execFile)
 const windows = process.platform === 'win32'
 const filename = windows ? 'loop.exe' : 'loop'
@@ -113,6 +113,21 @@ async function readConfig(file, data, signal) {
   return originals(data, JSON.parse(stdout))
 }
 
+async function previewConfig(file, data, edits, signal) {
+  const task = run(file, ['desktop', 'config-preview', ...flags],
+    { ...options(file, signal), timeout: 60000, maxBuffer: 32 * 1024 * 1024 })
+  task.child.stdin.on('error', () => {})
+  task.child.stdin.end(JSON.stringify({ edits }))
+  try {
+    const reply = JSON.parse((await task).stdout)
+    if (!sameSnapshot(data, reply)) return { error: '配置已变化，请刷新后重新试算。' }
+    return { models: reply.personal.models, repos: reply.repos.map(row => row.config) }
+  } catch (err) {
+    if (err.code === 1 && err.stderr?.startsWith('ERROR: ')) return { error: err.stderr.slice(7).trim() }
+    throw err
+  }
+}
+
 function candidates() {
   const dirs = (process.env.PATH || '').split(delimiter).filter(isAbsolute)
   dirs.push(join(homedir(), '.local', 'bin'))
@@ -153,7 +168,7 @@ async function readStatus(selected, history = false, signal) {
       const probe = await run(file, ['--version'], opts)
       const version = /^xxn-lite-loop (\d+\.\d+\.\d+[\w.+-]*)$/.exec(probe.stdout.trim())?.[1]
       if (!version) continue
-      let catalog = null, supported = null, canPreview = false, canRead = false, canConfig = false
+      let catalog = null, supported = null, canPreview = false, canRead = false, canConfig = false, canTrial = false
       try {
         const { directory } = await import('../workbench/directory.js')
         const reply = await run(file, ['desktop', 'capabilities', ...flags], opts)
@@ -163,6 +178,7 @@ async function readStatus(selected, history = false, signal) {
           v.verb === verb && v.available === true && v.effect === effect)
         supported = ['observe', 'repos'].find(v => has(v, 'read'))
         canConfig = has('config-read', 'read')
+        canTrial = canConfig && has('config-preview', 'preview')
         canRead = supported && has('issue-read', 'read')
         canPreview = has('init-preview', 'preview')
       } catch {
@@ -179,7 +195,7 @@ async function readStatus(selected, history = false, signal) {
         validate(status, history)
         if (supported === 'observe' && !raw.observation) throw Error('Missing observation')
         const data = toWorkbench(status, version, supported ? raw : null, history)
-        return { state: 'ready', data: { ...data, directory: catalog, canPreview }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: canRead && file }
+        return { state: 'ready', data: { ...data, directory: catalog, canPreview, canTrial }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: canRead && file }
       } catch (error) {
         if (signal?.aborted) return null
         if (canConfig && error.stderr?.includes('models.partner'))
@@ -223,4 +239,4 @@ async function readIssue(file, data, row, signal) {
   return { state: 'ready', design, request_text, timeline, source: reply.source, host: repo.host }
 }
 
-module.exports = { readConfig, readIssue, readStatus, toWorkbench, filename, preview }
+module.exports = { readConfig, readIssue, readStatus, toWorkbench, filename, preview, previewConfig }

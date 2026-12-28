@@ -90,6 +90,8 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 用 `loop desktop config-read --schema desktop.v1 --json` 在本机查看来源和原文。个人与工程声明见 `personal.declarations` 与 `repos[].config.declarations`。工程固定同值见 `same_value`。若 `ok=false`，先核对 `file.error`。三层提示按团队、本机分仓、个人顺序追加，缺少一层不由其他层代替。
 
+将 `{"edits":[{"layer":"personal","key":"review_limit","op":"set","value":4}]}` 从标准输入传给 `loop desktop config-preview --schema desktop.v1 --json`。工程层用 `layer=repo` 并带 `repo`。显式空值与空列表用 `set`，恢复继承用不含 `value` 的 `remove`。核对筛选外工程的 `impact`、待核实项和三档 `routes`。试算不落盘。
+
 ### 查不到需求、停在等待或合并受阻
 
 - 全局查询只返回查到的需求。若内网仓设置了 `repos_config.<repo>.allow_offline`（布尔值，默认 `false`），值为 `true` 时离线只列入 `offline_skipped_repos`，不冻结其他仓。要核实该仓，请接通网络后显式指定 `--repo` 查询，仍离线会报错。

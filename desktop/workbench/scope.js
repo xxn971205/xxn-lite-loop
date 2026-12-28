@@ -55,13 +55,13 @@ export const effectiveModels = (model) => model?.candidates || []
 export function stageOverrides(models, edits = {}) {
   return baseStages.filter((k) => {
     const e = edits[draftKey(null, '个人', 'models.' + k)]
-    return e ? e.remove : models[k]?.source !== '个人'
+    return e ? e.remove || e.value === null : models[k]?.source !== '个人'
   })
 }
 export function modelAfter(p, k, edits) {
   const pending = edits[draftKey(null, '个人', 'models.' + k)],
     info = p.config.models[k]
-  if (pending && !pending.remove)
+  if (pending && !pending.remove && pending.value !== null)
     return { source: '个人', candidates: modelList(pending.value), count: modelList(pending.value).length }
   if (!pending && info?.source === '个人') return info
   if (baseStages.includes(k)) {
