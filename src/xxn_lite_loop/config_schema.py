@@ -50,6 +50,7 @@ __all__ = [
     "LegacyJsonPreferenceError",
     "MODEL_CANDIDATE_KEYS",
     "MODEL_ROLE_GUIDANCE",
+    "SUBAGENT_METHODS",
     "MODEL_ROLE_KEYS",
     "ModelCandidate",
     "ModelSlotValue",
@@ -99,6 +100,8 @@ STAGE_SUBSTAGE_MODEL_KEYS: tuple[str, ...] = (
 def _role_guidance(duty: str, trigger: str, pairing_hint: str) -> dict[str, str]:
     return {"duty": duty, "trigger": trigger, "pairing_hint": pairing_hint}
 
+
+SUBAGENT_METHODS = ("intake", "planning", "delivery", "fix")
 
 MODEL_ROLE_GUIDANCE: Mapping[str, dict[str, str]] = MappingProxyType({
     "stage": _role_guidance("阶段 1 至 5 的通用模型", "子阶段未配时用 stage，仍未配则用宿主默认", "选通用模型，按用途排列候选"),
@@ -829,7 +832,10 @@ def parse_preferences_yaml(
     source_label: str = "preferences.yaml",
 ) -> dict[str, Any]:
     """Parse and validate standalone `preferences.yaml` text (rejecting duplicate YAML keys)."""
-    parsed = parse_yaml_document(text, reject_duplicate_keys=True)
+    try:
+        parsed = parse_yaml_document(text, reject_duplicate_keys=True)
+    except ValidationError as exc:
+        raise ValidationError(f"{source_label}: {exc}") from exc
     return validate_preferences_mapping(parsed, scope=scope, source_label=source_label)
 
 

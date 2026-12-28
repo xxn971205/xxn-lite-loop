@@ -68,7 +68,7 @@ export function FocusPanel({ a, p, kit, f, tier = '', route = false }) {
   const shown = routeValue(p, f.key, tier)
   const own = fileEntry(p, f, '个人', source(p, f), get(p, f))
   const fixed = source(p, f) === '工程'
-  const differing = a.view.repos.filter((r) => r.config.ok && source(r, f) === '工程')
+  const differing = a.data.repos.filter((r) => r.config.ok && source(r, f) === '工程')
   const locked = f.lock,
     isSingle = !p.isBase
   const canProject = isSingle && !f.only
@@ -213,7 +213,7 @@ export function FocusPanel({ a, p, kit, f, tier = '', route = false }) {
           ))}
         </div>
       )}
-      {isSingle && fixed && own?.note === '工程同值' && <small>工程已固定同值，不跟随个人偏好变化。</small>}
+      {isSingle && fixed && (p.config.same_value?.includes(f.key) || own?.note === '工程同值') && <small>工程已固定同值，不跟随个人偏好变化。</small>}
       <div class="between detail-source wrap">
         <CopyText showKey text={f.key} label={'复制字段名 ' + f.key} />
         {own || fixed ? (

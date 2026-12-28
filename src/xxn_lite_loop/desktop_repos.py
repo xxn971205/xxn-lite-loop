@@ -9,15 +9,16 @@ from pathlib import Path
 from . import __version__, init_wizard
 from .action_recheck import RepoReadFaults
 from .commands_query import status_payload
-from .config_schema import (
-    MODEL_ROLE_KEYS, STAGE_SUBSTAGE_MODEL_KEYS, _normalize_host_key, normalize_repo_groups, resolve_runtime_model_slot,
-)
+from .config_schema import _normalize_host_key, normalize_repo_groups
+from .desktop_config import configuration, role_candidates
 from .desktop_issue import decision_context, issue_read
 from .desktop_protocol import SCHEMA
 from .doctor import run_doctor
 from .engine.evaluate import SessionUsage
 from .forge import ForgeAuthError, readonly_forge_guard
-from .forge_factory import bind_repo_owners, build_cli_runtime, infer_config_forge, resolve_repo_targets
+from .forge_factory import (
+    bind_repo_owners, build_cli_runtime, infer_config_forge, load_cli_registry, origin_target_defaults, resolve_repo_targets,
+)
 from .host_sessions import FileHostSessionStore, resolve_host_sessions_path
 from .http_etag_cache import readonly_etag_cache_scope
 from .paths import active_loop_home
@@ -91,21 +92,6 @@ def _unique_fields(pairs):
     return result
 
 
-def _role_candidates(models):
-    roles = {}
-    for key in MODEL_ROLE_KEYS:
-        primary, candidates = resolve_runtime_model_slot(models.get(key))
-        source = "个人"
-        if not primary and key in STAGE_SUBSTAGE_MODEL_KEYS:
-            primary, candidates = resolve_runtime_model_slot(models.get("stage"))
-            source = "沿用 stage"
-        if not primary:
-            source = "当前会话" if key == "subagent" else "宿主默认"
-        pool = candidates or ([{"model": primary}] if primary else [])
-        roles[key] = {"source": source, "count": len(pool), "candidates": pool}
-    return roles
-
-
 def _bucket_key(bucket: QuotaBucket) -> str:
     return ("g:" if bucket.kind == "group" else "r:") + bucket.label
 
@@ -131,22 +117,26 @@ def _observation(usage: SessionUsage, config, store, snap):
                  "fresh_for_stop": fresh, "unassigned": unassigned if snap.trusted else None},
         "main": len(usage.main), "follow": len(usage.follow), "occupied": occupied,
         "group_used": {_bucket_key(b): n for b, n in usage.group_used.items()},
-        "limits": prefs["concurrency"], "models": _role_candidates(prefs["models"]),
+        "limits": prefs["concurrency"], "models": role_candidates(prefs["models"]),
         "personal_path": config["config_sources"]["personal_yaml"]["path"],
         "patrol_interval_minutes": prefs["patrol"]["interval_minutes"],
     }
 
 
-def _registry(args, explicit):
+def _registry(args):
     home = Path(active_loop_home()).resolve()
-    source = Path(args.config).resolve() if explicit else home / ".loop-config.json"
+    source = None
     paths = {}
     collisions = set()
     loaded = {}
 
     def load_without_checkout_paths(path):
-        loaded[Path(path)] = Path(path).read_bytes()
-        config = json.loads(loaded[Path(path)].decode("utf-8"), object_pairs_hook=_unique_fields)
+        nonlocal source
+        source = Path(path).resolve()
+        paths.clear()
+        collisions.clear()
+        loaded[source] = source.read_bytes()
+        config = json.loads(loaded[source].decode("utf-8"), object_pairs_hook=_unique_fields)
         if not isinstance(config, dict) or not isinstance(config.get("repos_config", {}), dict):
             raise ValueError("工程登记必须是 JSON 对象")
         entries = config.get("repos_config", {})
@@ -172,20 +162,30 @@ def _registry(args, explicit):
                 paths[name.casefold()] = Path(path.strip())
         return config
 
-    runtime = build_cli_runtime(args, config_loader=load_without_checkout_paths)
+    reading = args.verb == "config-read"
+    if reading:
+        runtime = load_cli_registry(args, config_loader=load_without_checkout_paths, offline_default="github")
+    else:
+        runtime = build_cli_runtime(args, config_loader=load_without_checkout_paths, discover_repo_from_cwd=False)
     config = runtime.config
     if config.get("_repos_source") == "inferred_cwd":
         raise ValueError("当前目录的仓库尚未登记，请先预览接入")
+    if source is None:
+        raise ValueError("未找到工程登记，请先预览接入")
     if runtime.mode == "fake":
         defaults = config.get("forge")
         kind = defaults if defaults in ("github", "gitlab") else infer_config_forge(config) or "github"
         targets = bind_repo_owners(resolve_repo_targets(config, default_forge=kind), config.get("owner"))
+    elif reading:
+        host, scheme = origin_target_defaults(config, runtime.mode, runtime.origin)
+        targets = resolve_repo_targets(config, default_forge=runtime.mode, default_host=host, default_scheme=scheme)
     else:
         targets = runtime.forge.repo_targets
     groups = normalize_repo_groups(config)
     ready = None
-    if args.verb != "issue-read" and source == home / ".loop-config.json":
+    if args.verb in {"repos", "observe"} and source == home / ".loop-config.json":
         ready = run_doctor(config_path=source, machine_only=True)[0] == 0
+    roots = {}
     rows = []
     for repo, target in targets.items():
         path = paths.get(repo.casefold())
@@ -194,6 +194,15 @@ def _registry(args, explicit):
             binding = "slug_collision"
         elif args.verb != "issue-read" or repo.casefold() == args.issue.rsplit("#", 1)[0].casefold():
             binding = _binding(path, target)
+        if binding == "bound":
+            roots[repo] = path
+        elif binding == "mismatch" and args.verb in {"config-read", "observe"}:
+            try:
+                main = resolve_main_checkout_dir(path, loop_home=home)
+                if main and _binding(main, target) == "bound":
+                    roots[repo] = path
+            except (ValueError, OSError, RuntimeError):
+                pass
         bound = None if binding == "unknown" else binding == "bound"
         setup = None
         if bound is False:
@@ -206,6 +215,13 @@ def _registry(args, explicit):
             "registration": {k: target.repo_config.get(k) for k in (
                 "allow_offline", "allow_no_ci", "allow_mainline_merge", "default_track")},
         })
+    if reading or args.verb == "observe":
+        settings = configuration(home, source, hashlib.sha256(loaded[source]).hexdigest(), targets, roots,
+                                 originals=reading)
+        if reading:
+            if any(path.read_bytes() != before for path, before in loaded.items()):
+                raise ValueError("读取期间工程登记发生变化，请刷新")
+            return settings
     identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
                 config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]
     stamp = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
@@ -243,9 +259,10 @@ def _registry(args, explicit):
     for row in rows:
         row["coverage"] = ("slug_collision" if row["binding"] == "slug_collision"
                            else faults.coverage(row["id"]))
-    return {"identity": stamp,
-            "repos": rows, "groups": groups, "status": status,
-            **({"decisions": decisions, "observation": _observation(usage, config, host, snap)} if usage is not None else {})}
+    result = {"identity": stamp, "repos": rows, "groups": groups, "status": status}
+    if usage is not None:
+        result.update(decisions=decisions, configuration=settings, observation=_observation(usage, config, host, snap))
+    return result
 
 
 def _preview(args, explicit):
@@ -265,6 +282,6 @@ def _preview(args, explicit):
 def cmd_workspace(args):
     explicit = args._config_explicit or bool(os.getenv("LOOP_CONFIG", "").strip())
     with readonly_etag_cache_scope(persist_writes=False):
-        payload = _preview(args, explicit) if args.verb == "init-preview" else _registry(args, explicit)
+        payload = _preview(args, explicit) if args.verb == "init-preview" else _registry(args)
     print(json.dumps({"schema": SCHEMA, "engine_version": __version__, **payload}, ensure_ascii=False))
     return 0

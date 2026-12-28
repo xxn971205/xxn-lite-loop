@@ -88,6 +88,8 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 将示例替换为登记主仓和单号，运行 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json`。用 `--version 1` 核对设计版本，用 `--include-ended` 包含已结束单。正文与设计摘要不符时先刷新。按 `asks` 和 `timeline` 复核问题与依据，窗口草稿不会发送。
 
+用 `loop desktop config-read --schema desktop.v1 --json` 在本机查看来源和原文。个人与工程声明见 `personal.declarations` 与 `repos[].config.declarations`。工程固定同值见 `same_value`。若 `ok=false`，先核对 `file.error`。三层提示按团队、本机分仓、个人顺序追加，缺少一层不由其他层代替。
+
 ### 查不到需求、停在等待或合并受阻
 
 - 全局查询只返回查到的需求。若内网仓设置了 `repos_config.<repo>.allow_offline`（布尔值，默认 `false`），值为 `true` 时离线只列入 `offline_skipped_repos`，不冻结其他仓。要核实该仓，请接通网络后显式指定 `--repo` 查询，仍离线会报错。

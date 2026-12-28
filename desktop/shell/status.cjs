@@ -5,6 +5,7 @@ const { delimiter, dirname, isAbsolute, join } = require('node:path')
 const { promisify } = require('node:util')
 const { validate } = require('./contract.cjs')
 
+const { attachConfiguration, originals } = require('./config.cjs')
 const run = promisify(execFile)
 const windows = process.platform === 'win32'
 const filename = windows ? 'loop.exe' : 'loop'
@@ -95,7 +96,7 @@ function toWorkbench(status, version, registry, history = false) {
   if (registry?.observation) validateObservation(registry.observation, unique)
   const canonical = list => list.map(id => byId.get(id.toLowerCase()).id)
   const inState = (...states) => repos.filter(p => states.includes(p.coverage)).map(p => p.id)
-  return {
+  const data = {
     observation: registry?.observation, personalPath: registry?.observation?.personal_path,
     version, identity: registry?.identity, capturedAt: new Date().toISOString(), groups, warnings: [], repos,
     uncoveredRepos: inState('missing_owner'),
@@ -103,6 +104,13 @@ function toWorkbench(status, version, registry, history = false) {
       incomplete_repos: registry ? inState('incomplete', 'slug_collision', 'denied') : canonical(missing),
       offline_skipped_repos: registry ? inState('offline') : canonical(offline) },
   }
+  return registry?.configuration ? attachConfiguration(data, registry.configuration) : data
+}
+
+async function readConfig(file, data, signal) {
+  const { stdout } = await run(file, ['desktop', 'config-read', ...flags],
+    { ...options(file, signal), timeout: 60000, maxBuffer: 32 * 1024 * 1024 })
+  return originals(data, JSON.parse(stdout))
 }
 
 function candidates() {
@@ -145,7 +153,7 @@ async function readStatus(selected, history = false, signal) {
       const probe = await run(file, ['--version'], opts)
       const version = /^xxn-lite-loop (\d+\.\d+\.\d+[\w.+-]*)$/.exec(probe.stdout.trim())?.[1]
       if (!version) continue
-      let catalog = null, supported = null, canPreview = false, canRead = false
+      let catalog = null, supported = null, canPreview = false, canRead = false, canConfig = false
       try {
         const { directory } = await import('../workbench/directory.js')
         const reply = await run(file, ['desktop', 'capabilities', ...flags], opts)
@@ -154,6 +162,7 @@ async function readStatus(selected, history = false, signal) {
         const has = (verb, effect) => !!catalog && raw.protocol.some(v =>
           v.verb === verb && v.available === true && v.effect === effect)
         supported = ['observe', 'repos'].find(v => has(v, 'read'))
+        canConfig = has('config-read', 'read')
         canRead = supported && has('issue-read', 'read')
         canPreview = has('init-preview', 'preview')
       } catch {
@@ -170,10 +179,14 @@ async function readStatus(selected, history = false, signal) {
         validate(status, history)
         if (supported === 'observe' && !raw.observation) throw Error('Missing observation')
         const data = toWorkbench(status, version, supported ? raw : null, history)
-        return { state: 'ready', data: { ...data, directory: catalog, canPreview }, previewFile: canPreview && file, issueFile: canRead && file }
+        return { state: 'ready', data: { ...data, directory: catalog, canPreview }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: canRead && file }
       } catch (error) {
         if (signal?.aborted) return null
-        if (error.stderr?.includes('slug_collision')) reason = '登记存在同名仓库冲突，请核对站点和工程标识'
+        if (canConfig && error.stderr?.includes('models.partner'))
+          reason = '个人偏好中的 models.partner 已废弃，请移除该项后重新检测'
+        else if (canConfig && error.stderr?.includes('preferences.yaml'))
+          reason = '偏好文件无法读取或校验失败，请用 loop config check --json 核对后重新检测'
+        else if (error.stderr?.includes('slug_collision')) reason = '登记存在同名仓库冲突，请核对站点和工程标识'
         return { state: 'unavailable', reason, paths, previewFile: canPreview && file }
       }
     } catch {
@@ -210,4 +223,4 @@ async function readIssue(file, data, row, signal) {
   return { state: 'ready', design, request_text, timeline, source: reply.source, host: repo.host }
 }
 
-module.exports = { readIssue, readStatus, toWorkbench, filename, preview }
+module.exports = { readConfig, readIssue, readStatus, toWorkbench, filename, preview }

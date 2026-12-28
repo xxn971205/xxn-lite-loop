@@ -1,15 +1,27 @@
 import { h, useEffect, useState, useRef } from './ui.jsx'
 import { readingSession, withDocuments } from './issues.js'
 
-export function useDocuments(snapshot) {
+export function useDocuments(snapshot, needFiles) {
   const current = useRef()
   const [, redraw] = useState(0)
   if (current.current?.snapshot !== snapshot) {
     const reader = snapshot.readerId && readingSession(window.loop, snapshot.readerId, () => redraw(n => n + 1))
     current.current = { snapshot, reader }
   }
-  const reader = current.current.reader
-  return { data: withDocuments(snapshot, reader), reader }
+  const session = current.current
+  useEffect(() => {
+    if (!needFiles || !snapshot.configId || session.requested) return
+    session.requested = true
+    window.loop.config(snapshot.configId).catch(() => null).then(files => {
+      if (current.current !== session) return
+      session.data = files ? {
+        ...snapshot, library: files.library,
+        repos: snapshot.repos.map((p, index) => ({ ...p, library: files.repos[index] })),
+      } : { ...snapshot, configError: '原文读取失败或配置已变化，请刷新后重试。' }
+      redraw(n => n + 1)
+    })
+  }, [session, needFiles])
+  return { data: withDocuments(session.data || snapshot, session.reader), reader: session.reader }
 }
 
 export function useDocument(a, i) {

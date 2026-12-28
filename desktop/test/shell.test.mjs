@@ -200,3 +200,25 @@ test('a cancelled body search cannot publish late text or cancel a concurrent re
   await Promise.all([newer.done, search.done])
   assert.deepEqual(results, [[ref, { request_text: '新正文' }]])
 })
+
+test('originals are bound to the scanned registry, checkout and preference revisions', async () => {
+  const { originals } = await import('../shell/config.cjs')
+  const registry = { path: 'registry', revision: 'A' }
+  const file = { path: 'prefs', revision: 'B', state: '有内容' }
+  const config = { file: { path: 'project', revision: null, state: '未配置' } }
+  const repo = { id: 'team/a', forge: 'github', host: 'github.com', config }
+  const data = { version: '4.1.2', registry, personalConfig: { file }, repos: [repo] }
+  const reply = {
+    schema: 'desktop.v1', engine_version: data.version, registry, personal: { file },
+    hints: { layer: 'personal', text: 'private' },
+    repos: [{ ...repo, hints: [{ layer: 'team' }, { layer: 'local' }] }],
+  }
+  assert.equal(originals(data, reply).library.hints.text, 'private')
+  for (const patch of [
+    { registry: { ...registry, revision: 'C' } },
+    { personal: { file: { ...file, path: 'other' } } },
+    { personal: { file: { ...file, revision: 'D' } } },
+    { repos: [{ ...reply.repos[0], host: 'other-site' }] },
+    { repos: [{ ...reply.repos[0], config: { file: { ...config.file, revision: 'new' } } }] },
+  ]) assert.equal(originals(data, { ...reply, ...patch }), null)
+})
