@@ -68,6 +68,37 @@ app.once('browser-window-created', (_, win) => {
         await contains('待确认 · 1 项登记')
         await check('document.querySelector(".preview-modal").innerText.includes("sample/project-0")')
         console.log('TE-26: one local registration confirmed, policy and track removal read back OK')
+        await contains('已由本机引擎试算')
+        const saved = readFileSync(file)
+        const changed = JSON.parse(saved)
+        changed.repos = changed.repos.filter(id => id !== 'sample/project-0')
+        delete changed.repos_config['sample/project-0']
+        writeFileSync(file, JSON.stringify(changed))
+        await js(`{
+          window.errors = []
+          window.addEventListener('error', e => window.errors.push(e.message))
+          window.prompts = []
+          void (window.confirm = message => window.prompts.push(message) > 1)
+        }`)
+        await click('.preview-modal .primary:not(:disabled)', '确认保存本机登记')
+        await contains('配置已变化')
+        await click('.preview-modal .primary:not(:disabled)', '刷新并重新试算')
+        await check('window.prompts[0]?.includes("工程身份已改变")')
+        await check('document.querySelector(".preview-modal .primary:not(:disabled)")?.innerText.includes("刷新并重新试算")')
+        await contains('配置已变化')
+        await click('.preview-modal button', '保留草稿')
+        await contains('1 项调整')
+        await click('.dirty-bar button', '预览变更')
+        await contains('请选择已登记的工程')
+        await click('.preview-modal .primary:not(:disabled)', '刷新并重新试算')
+        await check('window.prompts.length === 2 && !document.querySelector(".dirty-bar")')
+        await click('.navrow[aria-label=配置中心]')
+        await check('document.querySelector(".projects-nav")?.innerText.includes("project-1")')
+        assert.equal(await js('document.querySelector(".projects-nav").innerText.includes("project-0")'), false)
+        assert.deepEqual(await js('window.errors'), [])
+        assert.deepEqual(JSON.parse(readFileSync(file)), changed)
+        writeFileSync(file, saved)
+        console.log('TE-24: removed target rejected, cancel keeps drafts, accepted identity change resets the view OK')
         app.exit()
         return
       }

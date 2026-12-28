@@ -72,8 +72,7 @@ export function useSave(a, trial, close, selected) {
     <footer class="dialog-foot">
       <Button disabled={outcome.pending} onClick={dismiss}>{retry ? '保留草稿' : '完成'}</Button>
       {retry && <Button cl="primary" disabled={outcome.pending || a.busy} onClick={async () => {
-        await a.refreshConfig()
-        show(null)
+        if (await a.refreshConfig()) show(null)
       }}>刷新并重新试算</Button>}
     </footer>
   </Dialog> }
