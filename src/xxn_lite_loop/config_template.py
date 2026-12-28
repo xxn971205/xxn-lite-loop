@@ -50,6 +50,7 @@ def render_config_template(scope: str = "personal") -> str:
             "host": "github.com",
             "owner": "<你的 GitHub 或 GitLab 账号>",
             "repos": ["<owner>/<repo>"],
+            "outbound_redact": "public",
             "groups": {
                 "<group>": ["<owner>/<repo>"],
             },
@@ -59,6 +60,7 @@ def render_config_template(scope: str = "personal") -> str:
                     "host": "github.com",
                     "owner": "<该仓库所在平台的登录账号>",
                     "local_path": "<本地仓库路径>",
+                    "outbound_redact": "public",
                     "required_ci": [],
                     "allow_no_ci": False,
                     "allow_offline": False,

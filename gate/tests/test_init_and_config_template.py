@@ -136,6 +136,7 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 "host",
                 "owner",
                 "local_path",
+                "outbound_redact",
                 "required_ci",
                 "allow_no_ci",
                 "allow_offline",

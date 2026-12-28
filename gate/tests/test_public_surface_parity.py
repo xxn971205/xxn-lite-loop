@@ -139,8 +139,10 @@ class PublicSurfaceParity(unittest.TestCase):
     def test_te7_template_and_multirepo_example(self):
         template = json.loads(render_config_template("json"))
         validate_repos_config_flags(template)
+        self.assertEqual(template.get("outbound_redact"), "public")
         self.assertTrue(template["groups"])
         entry = template["repos_config"]["<owner>/<repo>"]
+        self.assertEqual(entry.get("outbound_redact"), "public")
         keys = {"forge", "host", "owner", "local_path", "required_ci", "allow_no_ci",
                 "allow_mainline_merge", "merge_method", "default_track", "tracks"}
         self.assertFalse(keys - entry.keys())
@@ -162,16 +164,35 @@ class PublicSurfaceParity(unittest.TestCase):
         self.assertTrue(any(len(r["tracks"]) > 1 for r in repos))
         self.assertTrue(any(r.get("forge", config["forge"]) != config["forge"] and
                             r["owner"] != config["owner"] for r in repos))
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cfg = root / ".loop-config.json"
-            cfg.write_text(example, encoding="utf-8")
-            result = unit_cli_runner().run(
-                ["--config", str(cfg), "config", "check", "--json"], cwd=root,
-                env={**os.environ, "XXN_LOOP_HOME": str(root / "home")},
-            )
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertTrue(json.loads(result.stdout)["ok"])
+        dictionaries = [block for block in re.findall(r"```yaml\n(.*?)\n```", guide, re.S) if "public_only:" in block]
+        self.assertEqual(len(dictionaries), 1, "上手指南须提供一份含 public_only 的词典示例")
+        for sample, policies in (
+            (template, {"<owner>/<repo>": "public"}),
+            (config, {"acme/api": "public", "shop/mobile": "internal"}),
+        ):
+            with self.subTest(repos=policies), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "home"
+                home.mkdir()
+                (home / "redact.yaml").write_text(dictionaries[0], encoding="utf-8")
+                cfg = root / ".loop-config.json"
+                cfg.write_text(json.dumps(sample), encoding="utf-8")
+                result = unit_cli_runner().run(
+                    ["--config", str(cfg), "config", "check", "--json"], cwd=root,
+                    env={**os.environ, "XXN_LOOP_HOME": str(home)},
+                )
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                report = json.loads(result.stdout)
+                self.assertTrue(report["ok"])
+                self.assertEqual(report["outbound_redact"]["default"], "public")
+                self.assertEqual(report["outbound_redact"]["repos"], policies)
+
+    def test_outbound_redact_guidance(self):
+        for path in (*GUIDES, RETRO_SKILL_PATH, PACKAGE / "methods/common.md", PACKAGE / "methods/retro.md"):
+            with self.subTest(doc=path):
+                self.assert_anchors(path, "redact.yaml", "outbound_redact", "public_only", "loop config check --json")
+        for path in GUIDES:
+            self.assert_anchors(path, "internal", "repo_only", "loop doctor --json")
 
     def test_te7_install_and_onboarding(self):
         for path in (README_PATH, TRY_IT_PATH):

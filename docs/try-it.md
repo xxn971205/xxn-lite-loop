@@ -208,6 +208,7 @@ loop init --dry-run --json
   "forge": "github",
   "host": "github.com",
   "owner": "lin",
+  "outbound_redact": "public",
   "repos": ["acme/api", "shop/mobile"],
   "groups": {"shop": ["acme/api", "shop/mobile"], "services": ["acme/api"]},
   "repos_config": {
@@ -230,6 +231,7 @@ loop init --dry-run --json
       "forge": "gitlab",
       "host": "gitlab.example.com",
       "owner": "lin-dev",
+      "outbound_redact": "internal",
       "allow_offline": true,
       "local_path": "/work/mobile",
       "tracks": {"stable": {"base": "main", "test": "integration", "default_test": "integration"}}
@@ -267,6 +269,34 @@ repo_tracks:
 - `default_base`、`default_test`、`default_release` 必须是符合对应规则的确定分支。单个精确 `base` 可以推断起点，否则没有默认值就要填 `base_branch`。远端起点须存在，基线切出或交付、修复简报发出后不得改起点。
 - `test` 只规定允许哪些分支。`test_branch` 省略取 `default_test`，无默认或显式 `null` 就跳过联调。`release_branch` 省略取 `default_release`，再回退到起点，结果仍须符合发布规则。测试分支不能与起点或发布分支同名。
 
+### 6. 配置外发敏感词
+
+要让内部项目代号只在对外发布时被拦截，把它写进个人 `<loop_home>/redact.yaml` 的 `public_only`。通用隐私词放在顶层。仓库专用规则可单独写在 `<repo>/.xxn-loop/redact.yaml`，格式相同。不要把真实敏感词提交到公开仓库。
+
+```yaml
+v: 1
+terms: [PRIVATE_ALIAS]
+public_only:
+  terms: [PROJECT_ORCHID]
+  domains: [intra.example.com]
+```
+
+两层都接受词条 `terms`、人员 `people`、域名 `domains`、正则 `regex` 列表和替换映射 `replacements`。日常写入命中映射的原键也会被拦截，需自行改写。未配置词典时不拦敏感词，仍检查本机路径。
+
+`.loop-config.json` 按目标仓选策略。`repos_config.<repo>.outbound_redact` 优先于顶层 `outbound_redact`，不根据平台可见性自动切换。要让仓库沿用顶层设置，省略该仓的 `outbound_redact`。
+
+| 策略 | 日常写入检查哪些规则 | 只配上面的个人词典时 |
+| --- | --- | --- |
+| `public`（默认） | 个人、目标仓和已知且本地已检出的参与仓，含顶层与 `public_only` | `acme/api` 拦截两个词及内网域名和子域名 |
+| `internal` | 个人与目标仓的顶层 | `shop/mobile` 拦截 `PRIVATE_ALIAS`，允许 `PROJECT_ORCHID` |
+| `repo_only` | 仅目标仓顶层 | 个人词典不参与匹配，通用隐私词也需写在仓库词典里 |
+
+独立工作树与主检出的仓库词典取并集。复盘出仓始终检查个人和来源仓的两层规则。日常写入允许的内部代号，复盘时仍需脱敏。
+
+1. 运行 `loop config check --json`，看 `outbound_redact.default` 和 `outbound_redact.repos`。若策略不符，用 `loop doctor --json` 查看 `checks` 中的 `outbound_redact` 和 `drift_warnings`。优先用全局 `--config`，其次是 `LOOP_CONFIG`。真实平台默认先找 `<loop_home>/.loop-config.json`，缺失再找当前目录同名文件。显式 `--forge fake` 默认只找当前目录。
+2. 若 `config_errors` 报词典错误，先修复对应文件。即使某层不参与匹配，也要通过校验。空文件、缺少整数 `v: 1`、重复键、未知字段（含 `allowlist` 和 `exclude`）、悬空链接、非法或能匹配空串的正则都会阻止写入。
+3. 若日常输入提示“外发敏感词拦截”，Stage A 返回 `rc=1`，远端零写入，本地写日志未追加。按目标仓、字段和行号定位，再按词典来源和规则序号查原词。例如 `public_only.terms#1` 表示该列表第一项。报错只给匹配长度，不回显原词或原正则。改写后重试，回执先跑 `loop template receipt --validate --brief <简报key> --file <回执.md>`。
+
 ## Day-N：日常推进、`loop help` 与 `xxn-lite-loop-help`
 
 ### 1. 用 `loop help` 看当前状态与 `下一步：`
@@ -294,7 +324,7 @@ loop help --json
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
 - 用 `loop help --method delivery --bundle` 查看随包的通用与交付方法论。随后依次加载团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md`、个人全局 `<loop_home>/hints.md`。缺文件会跳过，提示正文不写进共享简报。
 - 只想在本机对这个仓库加提醒时，先在主检出的 `.git/info/exclude` 里单独加一行 `/.xxn-loop/hints.local.md`，再创建该文件。到独立工作树运行 `loop config check --json`，查看 `hints_summary.repo_local.path` 是否指向刚建的文件。
-- 工作树缺少的文件会逐个回退到主检出读取。即使 Git 忽略了整个 `.xxn-loop/`，工作树已有的 `hints.md` 仍可搭配主检出的 `preferences.yaml`。用 `loop config show --json` 查看 `sources.repo_yaml.path`。复盘脱敏对两边的 `redact.yaml` 取并集，任一侧文件损坏或链接悬空都会阻止出仓。
+- 工作树缺少的文件会逐个回退到主检出读取。即使 Git 忽略了整个 `.xxn-loop/`，工作树已有的 `hints.md` 仍可搭配主检出的 `preferences.yaml`。用 `loop config show --json` 查看 `sources.repo_yaml.path`。日常外发和复盘脱敏都对两边的 `redact.yaml` 取并集，任一侧文件损坏或链接悬空都会阻止外发。
 - 用 `loop help --skills` 查看 27 项技能（25 项 MIT 改编技能和 2 项原生技能）。用 `loop help --skill xxn-lite-loop-help --json` 查看当前生效文件的绝对路径（`<loop_home>/skills/` 存在同名个人覆盖时优先）。
 
 ### 3. 日常速查与流程档位
