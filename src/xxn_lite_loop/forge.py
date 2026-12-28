@@ -622,6 +622,7 @@ class HostSessionSnapshot:
     error: str = ""
     updated_at: str | None = None
     management_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
+    expired: bool = False
 
 
 @runtime_checkable

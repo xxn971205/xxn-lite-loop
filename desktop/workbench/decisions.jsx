@@ -427,8 +427,8 @@ function Meter({ used, limit }) {
 function CapacityRows({ a, p, kit, fields, choose, selected }) {
   const stats = capacity(a.data)
   const [opened, expand] = usePageValue(a, 'config-caps-open', false)
-  const countByGroup = stats.rows.filter((row) => row.jobs.length)
-  const peak = Math.max(0, ...stats.rows.map((r) => r.jobs.length))
+  const countByGroup = stats.rows.filter((row) => row.used)
+  const peak = Math.max(0, ...stats.rows.map((r) => r.used))
   const values = [
     [stats.main, stats.mainLimit, '主线'],
     [peak, stats.groupLimit, '组内最高'],
@@ -465,7 +465,7 @@ function CapacityRows({ a, p, kit, fields, choose, selected }) {
             {index === 1 && peak > 0 && (
               <span class="peak-groups">
                 {countByGroup
-                  .filter((row) => row.jobs.length === peak)
+                  .filter((row) => row.used === peak)
                   .map((row) => short(row.label))
                   .join('、')}
               </span>
@@ -486,9 +486,9 @@ function CapacityRows({ a, p, kit, fields, choose, selected }) {
               <div class="between">
                 <span>{short(row.label)}</span>
                 <b>
-                  {row.partial && row.jobs.length === 0
+                  {row.partial && row.used === 0
                     ? '未查全'
-                    : row.jobs.length +
+                    : row.used +
                       ' / ' +
                       limitText(stats.groupLimit) +
                       (row.partial ? ' · 未查全' : '')}

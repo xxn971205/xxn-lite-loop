@@ -14,6 +14,7 @@
 - **真跑实证**：逐条跑真命令真用例留真实输出；同一 `HEAD` 已有全量本地基础门禁真实通过输出且代码未变时，非作者聚焦改动域探针与真入口黑盒验证，不重复重型测试，另报基线抖动与新增缺陷。
 - 核对桌面工具时用 `loop desktop capabilities --schema desktop.v1 --json` 只读查看示例与实际后果。缺少协议时保留状态查询和窗口草稿。目录不替代角色、认领或单次授权。
 - 工程覆盖看 `loop desktop repos --schema desktop.v1 --json` 的逐仓结果，缺口不按零计算。按需加 `--include-ended`。
+- 运行与名额看 `loop desktop observe --schema desktop.v1 --json`。台账未停、宿主在跑、排队和候选分别核对。调度空闲时仍需检查待答事项。
   仅对用户选定的主检出执行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json`，预览不登记。
 - 按仓读取 `repo_tracks`：`base_branch` 切基线，按需合 `test_branch`，上线合 `release_branch`；未配轨道从默认分支起步发布。
   解决合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边意图与存量不回归；共享测试分支仅经 `loop merge --to-test` 单向合入，严禁反向合入 `loop/<单号>` 或 `loopwork/*`，遇冲突留痕通知复测。

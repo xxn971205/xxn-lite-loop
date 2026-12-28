@@ -1433,7 +1433,8 @@ export function Preview({ a, close }) {
     if (!Object.keys(result).length) close()
   }
   const [mode, select] = useState('impact')
-  const repoFor = (d) => a.data.repos.find((r) => r.id === d.id) || personalContext(a.data)
+  const repoFor = (d) => d.kind === 'model' ? settingsContext(a, models)
+    : a.data.repos.find((r) => r.id === d.id) || personalContext(a.data)
   const problems = (d) =>
     !d.remove &&
     validate(

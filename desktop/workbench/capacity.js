@@ -3,6 +3,7 @@ import { isFollow, later } from '../prototype/model.js'
 // Registry-wide limits are personal settings. An absent or disagreeing
 // observation is different from the API's explicit null (unlimited).
 export function machineLimit(data, key) {
+  if (data.observation) return data.observation.limits[key]
   const observed = new Set(
     data.repos.filter((p) => p.config?.ok).map((p) => p.config.effective?.concurrency?.[key])
   )
@@ -35,6 +36,18 @@ export function capacity(data) {
     return associated.get(id.toLowerCase())
   }
   for (const p of repos) ensureSolo(p.id)
+  if (data.observation) {
+    const { main, follow, occupied } = data.observation
+    const issues = new Map(status.issues.map(i => [i.issue, i]))
+    for (const s of occupied) {
+      for (const key of s.buckets) {
+        const id = key.slice(2)
+        const row = buckets.get(key) || add(key, id, [id])
+        row.jobs.push({ i: issues.get(s.issue), s })
+      }
+    }
+    return summary(main, follow)
+  }
   const seen = new Set()
   let main = 0,
     follow = 0
@@ -56,15 +69,16 @@ export function capacity(data) {
       for (const row of counted) row.jobs.push({ i, s })
     }
   }
-  // This is the recorded, unstopped set only. The scheduler additionally
-  // sees host-only sessions and eligible new work. Never infer free seats.
-  return {
-    main,
-    follow,
-    partial: gaps.size > 0,
-    rows: [...buckets.values()],
-    mainLimit: machineLimit(data, 'max_mainline_sessions'),
-    groupLimit: machineLimit(data, 'max_group_mainline_sessions'),
-    followLimit: machineLimit(data, 'max_follow_sessions'),
+  return summary(main, follow)
+
+  function summary(main, follow) {
+    const rows = [...buckets.values()]
+    for (const row of rows) row.used = data.observation ? data.observation.group_used[row.key] ?? 0 : row.jobs.length
+    return {
+      main, follow, partial: gaps.size > 0, rows,
+      mainLimit: machineLimit(data, 'max_mainline_sessions'),
+      groupLimit: machineLimit(data, 'max_group_mainline_sessions'),
+      followLimit: machineLimit(data, 'max_follow_sessions'),
+    }
   }
 }

@@ -73,7 +73,7 @@ class DesktopDirectory(unittest.TestCase):
         verbs = {v["verb"]: v for v in data["protocol"]}
         self.assertEqual(set(verbs), set(READ + ["config-apply"]))
         self.assertEqual(set(children(children(loop.build_parser())["desktop"])), set(verbs))
-        self.assertEqual([k for k, v in verbs.items() if v["available"]], ["capabilities", "repos", "init-preview"])
+        self.assertEqual([k for k, v in verbs.items() if v["available"]], ["capabilities", "repos", "observe", "init-preview"])
         self.assertEqual(verbs["capabilities"]["help"], "loop desktop capabilities --help")
         self.assertEqual(verbs["config-apply"]["role"], "搭档")
         for key, spec in verbs.items():
@@ -89,7 +89,7 @@ class DesktopDirectory(unittest.TestCase):
                                      verb in READ or (verb == "config-apply" and role == "搭档"))
                     self.assertEqual(guard._evaluate_loop_cli(args + ["--help"], 0, role)[0], verb != "future")
         with contextlib.redirect_stderr(io.StringIO()):
-            for verb in set(verbs) - {"capabilities", "repos", "init-preview"}:
+            for verb in set(verbs) - {"capabilities", "repos", "observe", "init-preview"}:
                 self.assertEqual(loop.main(["desktop", verb, *ARGS[2:]]), 1)
             with self.assertRaises(SystemExit):
                 loop.main(["desktop", "capabilities", "--schema", "desktop.v2", "--json"])

@@ -1,0 +1,129 @@
+import json
+import unittest
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
+
+from gate.tests import test_repo_scope_and_patrol_isolation as scope
+from gate.tests.test_desktop_repos import FLAGS
+from gate.tests.test_status_json import (
+    FakeForge, REPO, _brief_rec, _design_rec, _plan_rec, _run_rec, assert_status_matches_next,
+    assert_valid_status_v1,
+)
+from gate.tests.test_two_tier_concurrency import CONFIRM
+from xxn_lite_loop.host_sessions import FileHostSessionStore
+from xxn_lite_loop.http_etag_cache import CachedHttpEntry, current_etag_cache_scope
+
+
+class DesktopObserve(unittest.TestCase):
+    def setUp(self):
+        self.env = scope.RepoScopeTest()
+        self.addCleanup(self.env.doCleanups)
+        self.env.setUp()
+        self.env.config["groups"] = {"A": [REPO], "B": [scope.OTHER]}
+        self.prefs = self.env.home / "preferences.yaml"
+        self.host = self.env.home / "host-sessions.json"
+
+    def ready(self, repo, *extra, repos=None):
+        return self.env.seed(repo, _design_rec(1), _plan_rec(), _run_rec(), CONFIRM, *extra, repos=repos)
+
+    def observe(self, *args):
+        data = self.env.cli("desktop", "observe", *FLAGS, *args)
+        assert_valid_status_v1(data["status"])
+        return data["status"], data["observation"]
+
+    def test_same_round_occupancy_follow_and_queue(self):
+        self.prefs.write_text("""concurrency:
+  max_mainline_sessions: 2
+  max_group_mainline_sessions: 1
+  max_follow_sessions: 1
+models:
+  stage: fallback
+  delivery:
+    - model: first
+      use: 开发
+    - model: second
+""", encoding="utf-8")
+        toggle = {"kind": "follow", "key": "follow:开始:1", "by": "搭档", "action": "开始", "group": "chat"}
+        ref = self.ready(REPO, _brief_rec("3.1"), toggle, _brief_rec("跟进", session="跟进", refs=["follow:开始:1"]),
+                         repos=[REPO, scope.OTHER])
+        for unit in ("3.1", "跟进"):
+            self.env.forge.set_session(f"{ref}:brief:{unit}#1", state="running")
+        waiting = self.ready(scope.OTHER, toggle)
+        candidate = self.ready(scope.THIRD)
+        status, obs = self.observe()
+        assert_status_matches_next(status, self.env.cli("next", "--json"))
+        self.assertEqual(obs["main"], 1)
+        self.assertEqual(obs["follow"], 1)
+        self.assertEqual(obs["group_used"], {"g:A": 1, "g:B": 1})
+        self.assertEqual(obs["limits"]["max_mainline_sessions"], 2)
+        self.assertEqual([(s["issue"], s["unit"], s["buckets"]) for s in obs["occupied"]],
+                         [(ref, "3.1", ["g:A", "g:B"]), (ref, "跟进", [])])
+        items = {i["issue"]: i for i in status["issues"]}
+        self.assertEqual([a["type"] for a in items[candidate]["pending_actions"]], ["开会话"])
+        self.assertEqual({w["unit"]: w["why"] for w in items[waiting]["waiting"]},
+                         {"跟进": "等名额", "3.1": "等名额（工程组 B 并发已达上限 1/1）"})
+        self.assertEqual([c["model"] for c in obs["models"]["delivery"]["candidates"]], ["first", "second"])
+        self.assertEqual(obs["models"]["follow"]["source"], "宿主默认")
+        self.assertEqual(obs["models"]["planning"]["source"], "沿用 stage")
+        self.prefs.write_text("models:\n  stage: changed\n", encoding="utf-8")
+        updated, now = self.observe("--include-ended")
+        self.assertEqual(now["models"]["delivery"]["candidates"], [{"model": "changed"}])
+        self.assertEqual(updated["issues"][0]["plan"], items[ref]["plan"])
+        self.assertTrue(updated["filter"]["include_ended"])
+
+    def test_host_only_and_unattributed_are_distinct_even_without_limits(self):
+        ref = self.ready(REPO)
+        for issue in (ref, "unknown/repo#44"):
+            self.env.forge.set_session(f"{issue}:brief:3.1#1", state="running")
+        status, obs = self.observe()
+        self.assertEqual(status["issues"][0]["active_sessions"], [])
+        self.assertEqual(obs["main"], 1)
+        self.assertTrue(obs["occupied"][0]["host_only"])
+        self.assertEqual(obs["host"]["unassigned"], 1)
+        self.assertNotIn("unknown/repo", json.dumps(obs))
+        self.prefs.write_text("concurrency:\n  max_mainline_sessions: 1\n", encoding="utf-8")
+        other = self.ready(scope.THIRD)
+        status, obs = self.observe()
+        assert_status_matches_next(status, self.env.cli("next", "--json"))
+        self.assertEqual(next(i for i in status["issues"] if i["issue"] == other)["waiting"][0]["why"], "等名额")
+
+    def test_snapshot_age_and_read_only(self):
+        ref = self.ready(REPO, _brief_rec("3.1"))
+        cooldown = self.env.home / "state/patrol-prescreen-state.json"
+        cooldown.parent.mkdir(exist_ok=True)
+        cooldown.write_bytes(b"{}")
+        before = cooldown.stat().st_mtime_ns
+        original = FakeForge.list_loop_issues
+        def read(forge, repos, *args, **kwargs):
+            cache = current_etag_cache_scope()
+            cache.put("a" * 64, CachedHttpEntry("tag", b"[]", {}))
+            return original(forge, repos, *args, **kwargs)
+        for age, trusted, state, fresh in [(5, True, "running", True), (45, True, "running", False),
+                                           (301, True, "unknown", False), (-65, True, "unknown", False),
+                                           (5, False, "unknown", False)]:
+            with self.subTest(age=age, trusted=trusted):
+                self.host.write_text(json.dumps({
+                    "v": 1, "updated_at": (datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat(),
+                    "trusted": trusted, "sessions": {f"{ref}:brief:3.1#1": {"state": "running"}},
+                }), encoding="utf-8")
+                with patch.object(FakeForge, "list_loop_issues", read), \
+                        patch.object(FileHostSessionStore, "try_refresh_external_snapshot", side_effect=AssertionError):
+                    status, obs = self.observe()
+                self.assertEqual(status["issues"][0]["active_sessions"][0]["host_state"], state)
+                self.assertEqual(obs["host"]["trusted"], state == "running")
+                self.assertEqual(obs["host"]["expired"], age == 301)
+                self.assertEqual(obs["host"]["fresh_for_stop"], fresh)
+                self.assertEqual(obs["main"], 1)
+        self.assertFalse((self.env.home / "cache/http-etag").exists())
+        self.assertEqual((cooldown.read_bytes(), cooldown.stat().st_mtime_ns), (b"{}", before))
+        self.assertEqual(list(cooldown.parent.glob("*prescreen*")), [cooldown])
+
+    def test_idle_does_not_clear_user_wait(self):
+        ask = {"kind": "ask", "key": "ask:入口:3.1:p0:r1", "by": "调度", "stage": "3.1",
+               "attempt": 1, "topic": "确认开工", "refs": ["plan:v1"]}
+        self.env.seed(REPO, _design_rec(1), _plan_rec(confirm={"确认开工": "开"}), _run_rec(), ask)
+        status, obs = self.observe()
+        self.assertTrue(status["summary"]["idle"])
+        self.assertFalse(status["summary"]["patrol_needed"])
+        self.assertEqual(status["summary"]["waiting_user_issues"], 1)
+        self.assertEqual(obs["occupied"], [])

@@ -655,7 +655,7 @@ def cmd_sync(
     return 0
 
 
-def status_payload(args, forge, config, scope, faults, wl_store, eff_host_store):
+def status_payload(args, forge, config, scope, faults, wl_store, eff_host_store, *, usage=None):
     """Build status.v1 inside the caller's read-only forge and cache scope."""
     include_ended = getattr(args, "include_ended", False)
     issue = getattr(args, "issue", None)
@@ -686,6 +686,7 @@ def status_payload(args, forge, config, scope, faults, wl_store, eff_host_store)
         incomplete_repos=incomplete_repos,
         offline_skipped_repos=faults.offline,
         scope=scope,
+        usage=usage,
     )
 
 

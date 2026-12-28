@@ -164,6 +164,7 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
     a.values.drawerTab = tab
   }, [a.values, tab])
   const p = a.data.repos.find((r) => r.id === i.repo)
+  const hostOnly = a.data.observation?.occupied.filter(s => s.issue === i.issue && s.host_only) || []
   const panes = [
     ['summary', '进展'],
     ['design', i.design ? '需求设计' : '需求原文'],
@@ -328,6 +329,11 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
               <h3>当前会话</h3>
               {!!i.active_sessions?.length && <span class="f13 sub">实际调用模型未采集</span>}
             </div>
+            {hostOnly.map(s => (
+              <Row key={s.unit + '#' + s.attempt} name={s.unit + ' · 第 ' + s.attempt + ' 次'} sub="台账无对应未停记录">
+                <Pill tone="amber">仅宿主占用</Pill>
+              </Row>
+            ))}
             {i.active_sessions?.length ? (
               i.active_sessions.map((s, k) => {
                 const [label, tone] = sessionText(s, i.run === 'off')
@@ -341,7 +347,7 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
                     </Row>
                     <Row name="Loop 记录">
                       {{
-                        running: '运行中',
+                        running: a.data.observation ? '未停' : '运行中',
                         delivered_unstopped: '已交回待停',
                         inflight_delivered: '回执在途',
                       }[s.git_state] || '未知'}
@@ -358,7 +364,7 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
                 )
               })
             ) : (
-              <Empty title="当前没有会话" />
+              !hostOnly.length && <Empty title="当前没有会话" />
             )}
             <h3>群跟进</h3>
             <div class="rows box">

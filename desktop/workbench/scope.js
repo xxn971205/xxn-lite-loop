@@ -18,14 +18,18 @@ export function personalContext(data) {
     tracks: {},
     config: clean
       ? { ...clean, repoPath: null }
-      : { ok: false, effective: {}, sources: {}, models: {}, files: {}, overrides: {} },
+      : { ok: false, effective: {}, sources: {}, models: data.observation?.models || {}, files: {}, overrides: {} },
   }
 }
 export const singleRepo = (a) =>
   a.scope?.startsWith('r:') ? a.view.repos.find((p) => p.id === a.scope.slice(2)) : null
 export function settingsContext(a, tab) {
   const one = singleRepo(a)
-  if (tab === '角色模型') return personalContext(a.data)
+  if (tab === '角色模型') {
+    const personal = personalContext(a.data)
+    if (a.data.observation) personal.config.ok = true
+    return personal
+  }
   return one || personalContext(a.data)
 }
 export function modelParts(id) {

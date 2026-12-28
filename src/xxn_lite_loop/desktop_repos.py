@@ -9,15 +9,19 @@ from pathlib import Path
 from . import __version__, init_wizard
 from .action_recheck import RepoReadFaults
 from .commands_query import status_payload
-from .config_schema import _normalize_host_key, normalize_repo_groups
+from .config_schema import (
+    MODEL_ROLE_KEYS, STAGE_SUBSTAGE_MODEL_KEYS, _normalize_host_key, normalize_repo_groups, resolve_runtime_model_slot,
+)
 from .desktop_protocol import SCHEMA
 from .doctor import run_doctor
+from .engine.evaluate import SessionUsage
 from .forge import ForgeAuthError, readonly_forge_guard
 from .forge_factory import bind_repo_owners, build_cli_runtime, infer_config_forge, resolve_repo_targets
+from .host_sessions import FileHostSessionStore, resolve_host_sessions_path
 from .http_etag_cache import readonly_etag_cache_scope
 from .paths import active_loop_home
 from .repo_dot_loop import _lookup_repo_dir_in_config, resolve_main_checkout_dir
-from .repo_scope import RepoScope
+from .repo_scope import QuotaBucket, RepoScope
 
 
 class WorkspaceFaults(RepoReadFaults):
@@ -86,6 +90,52 @@ def _unique_fields(pairs):
     return result
 
 
+def _role_candidates(models):
+    roles = {}
+    for key in MODEL_ROLE_KEYS:
+        primary, candidates = resolve_runtime_model_slot(models.get(key))
+        source = "个人"
+        if not primary and key in STAGE_SUBSTAGE_MODEL_KEYS:
+            primary, candidates = resolve_runtime_model_slot(models.get("stage"))
+            source = "沿用 stage"
+        if not primary:
+            source = "当前会话" if key == "subagent" else "宿主默认"
+        pool = candidates or ([{"model": primary}] if primary else [])
+        roles[key] = {"source": source, "count": len(pool), "candidates": pool}
+    return roles
+
+
+def _bucket_key(bucket: QuotaBucket) -> str:
+    return ("g:" if bucket.kind == "group" else "r:") + bucket.label
+
+
+def _observation(usage: SessionUsage, config, store, snap):
+    fresh = False
+    if isinstance(store, FileHostSessionStore):
+        fresh, _, _ = store.is_snapshot_fresh_for_stop(snap)
+    occupied = []
+    assigned = set()
+    for key in sorted(usage.main | usage.follow):
+        ref, unit, attempt = key
+        assigned.add(f"{ref}:brief:{unit}#{attempt}")
+        buckets = usage.buckets[ref] if key in usage.main else ()
+        occupied.append({
+            "issue": ref, "unit": unit, "attempt": attempt, "host_only": key in usage.host_only,
+            "buckets": [_bucket_key(b) for b in buckets],
+        })
+    unassigned = sum(k not in assigned and v.get("state") == "running" for k, v in snap.sessions.items())
+    prefs = config["preferences"]
+    return {
+        "host": {"trusted": snap.trusted, "expired": snap.expired, "updated_at": snap.updated_at if snap.trusted else None,
+                 "fresh_for_stop": fresh, "unassigned": unassigned if snap.trusted else None},
+        "main": len(usage.main), "follow": len(usage.follow), "occupied": occupied,
+        "group_used": {_bucket_key(b): n for b, n in usage.group_used.items()},
+        "limits": prefs["concurrency"], "models": _role_candidates(prefs["models"]),
+        "personal_path": config["config_sources"]["personal_yaml"]["path"],
+        "patrol_interval_minutes": prefs["patrol"]["interval_minutes"],
+    }
+
+
 def _registry(args, explicit):
     home = Path(active_loop_home()).resolve()
     source = Path(args.config).resolve() if explicit else home / ".loop-config.json"
@@ -152,8 +202,21 @@ def _registry(args, explicit):
                 "allow_offline", "allow_no_ci", "allow_mainline_merge", "default_track")},
         })
     faults = WorkspaceFaults(config, [r["id"] for r in rows if r["binding"] == "slug_collision"])
+    usage = SessionUsage() if args.verb == "observe" else None
+    host = runtime.host_store
+    if usage is not None and runtime.mode == "fake":
+        path, source_kind = resolve_host_sessions_path(cli_path=args.host_sessions, config=config)
+        if path is not None and (source_kind != "default" or path.is_file()):
+            host = FileHostSessionStore(path)
+    if usage is not None:
+        from .patrol import _FrozenHostSessionStore
+
+        snap = host.query_sessions()
+        reader = _FrozenHostSessionStore(snap)
+    else:
+        reader = host
     with readonly_forge_guard(runtime.forge):
-        status = status_payload(args, runtime.forge, config, RepoScope(), faults, runtime.write_log, runtime.host_store)
+        status = status_payload(args, runtime.forge, config, RepoScope(), faults, runtime.write_log, reader, usage=usage)
     if any(path.read_bytes() != before for path, before in loaded.items()):
         raise ValueError("查询期间工程登记发生变化，请刷新")
     for row in rows:
@@ -162,7 +225,8 @@ def _registry(args, explicit):
     identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
                 config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]
     return {"identity": hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
-            "repos": rows, "groups": groups, "status": status}
+            "repos": rows, "groups": groups, "status": status,
+            **({"observation": _observation(usage, config, host, snap)} if usage is not None else {})}
 
 
 def _preview(args, explicit):

@@ -26,7 +26,7 @@ def launch(root):
     shim.write_text("""#!/bin/sh
 [ -z "$ELECTRON_RUN_AS_NODE" ] || exit 6
 printf '%s\\n' "$*" >> "$HOME/seen"
-if [ "$2" = repos ]; then
+if [ "$2" = observe ]; then
   "$CLI" "$@" > "$HOME/result" || exit 7
   /bin/cat "$HOME/result"
 else
@@ -47,7 +47,7 @@ fi
             time.sleep(0.025)
         time.sleep(0.5)
         assert (root / "seen").read_text().splitlines() == [
-            "--version", "desktop capabilities --schema desktop.v1 --json", "desktop repos --schema desktop.v1 --json",
+            "--version", "desktop capabilities --schema desktop.v1 --json", "desktop observe --schema desktop.v1 --json",
         ]
         assert len(json.loads(result.read_text(encoding="utf-8"))["status"]["issues"]) == 16
         assert app_pids(bundle)

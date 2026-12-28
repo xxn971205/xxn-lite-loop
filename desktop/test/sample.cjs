@@ -37,8 +37,8 @@ app.once('browser-window-created', (_, win) => {
         await delay(15)
         if (calls.length > count && !await run("document.body.innerText.includes('正在读取')")) break
       }
-      assert.deepEqual(calls.map(c => c.verb), ['--version', 'desktop capabilities', 'desktop repos',
-        '--version', 'desktop capabilities', 'desktop repos'])
+      assert.deepEqual(calls.map(c => c.verb), ['--version', 'desktop capabilities', 'desktop observe',
+        '--version', 'desktop capabilities', 'desktop observe'])
       assert.ok(calls.every(c => c.code === 0))
       const size = ['app.js', 'app.css'].reduce((n, f) => n + statSync(resolve('build/app', f)).size, 0)
       console.log(JSON.stringify({ start, pages, rss, processes: metrics.length, size, calls }))
