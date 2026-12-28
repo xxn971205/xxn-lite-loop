@@ -41,6 +41,7 @@ from .forge import (
 from .forge_remote import parse_git_remote_url
 from .paths import is_merge_unit, unit_to_session_role
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
+from .redact_vocab import outbound_guard
 from .remote_path_guard import assert_no_remote_local_path_leaks
 from .schema import render_record_comment, validate_record
 from .session_context import classify_path_context, resolve_management_caller_ctx, resolve_session_context
@@ -913,7 +914,8 @@ def cmd_claim(
             validate_record(rec, body_text)
             rendered = render_record_comment(issue.get("title", ""), rec, body_text)
             assert_no_remote_local_path_leaks(
-                {"claim_comment": rendered},
+                {"claim_body": body_text, "claim_comment": rendered},
+                guard=outbound_guard(config, issue_ref, participants=participating_repos),
                 context=f"认领简报 {issue_ref}:{local_brief}",
             )
 

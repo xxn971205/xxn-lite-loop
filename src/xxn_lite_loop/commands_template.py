@@ -41,6 +41,7 @@ from .messages import (
     validate_retro_input,
     validate_ruling_markdown,
 )
+from .redact_vocab import OutboundGuard, offline_guard
 from .remote_path_guard import assert_rendered_records_no_local_path_leaks
 from .schema import parse_markdown_frontmatter
 from .session_context import format_worktree_refusal, resolve_session_context
@@ -82,6 +83,8 @@ def cmd_design_check(args: argparse.Namespace) -> int:
     expected_repos = _split_csv(getattr(args, "repos", None)) or None
     tier = getattr(args, "tier", "定型")
     report = validate_design_doc(content, expected_repos=expected_repos, tier=tier)
+    repos = expected_repos or report.repos
+    offline_guard(repos[0] if repos else "", participants=repos).check({"design_body": content})
     full_h, d_h, t_h = compute_design_hashes(content)
     prompt = build_missing_design_prompt(report)
 
@@ -283,7 +286,7 @@ def _receipt_context(args: argparse.Namespace) -> tuple[dict[str, Any] | None, A
     return unavailable
 
 
-def _validate_receipt_file(text: str, args: argparse.Namespace, meta: dict[str, Any]) -> list[str]:
+def _validate_receipt_file(text: str, args: argparse.Namespace, meta: dict[str, Any], guard: OutboundGuard) -> list[str]:
     brief, folded, source = _receipt_context(args)
     meta["note"] = (
         f"{source}。检查 blocking_items 和轮次限域。review_limit、沿用原分支返工和迟到判定以在线 loop receipt 为准"
@@ -312,7 +315,7 @@ def _validate_receipt_file(text: str, args: argparse.Namespace, meta: dict[str, 
                 companion_out=args.companion_out, cwd=os.getcwd(),
             )
             if prep.oversized_split:
-                assert_rendered_records_no_local_path_leaks([], design_content=prep.content, context="回执")
+                assert_rendered_records_no_local_path_leaks([], design_content=prep.content, context="回执", guard=guard)
                 if args.companion_out:
                     path = Path(args.companion_out)
                     if path.is_dir():
@@ -321,7 +324,7 @@ def _validate_receipt_file(text: str, args: argparse.Namespace, meta: dict[str, 
                         raise ValidationError(f"伴随文档输出路径的父路径不是目录：{path}")
         prior = folded.unit_attempts.get(unit, {}).get(attempt) if folded else None
         validate_offline_receipt(
-            parsed, brief_rec=brief,
+            parsed, brief_rec=brief, guard=guard,
             pending_problems=[{"pid": pid, "triage": p.triage, "state": p.state}
                               for pid, p in folded.problems.items()] if folded else None,
             latest_review=prior.reviews[-1] if prior and prior.reviews else None,
@@ -345,8 +348,16 @@ def cmd_template(args: argparse.Namespace) -> int:
             file_path = Path(file_arg)
             text = file_path.read_text(encoding="utf-8")
             meta["file"] = str(file_path)
+            brief = getattr(args, "brief", None) or ""
+            repo = brief.partition("#")[0] if ":brief:" in brief else ""
+            guard = offline_guard(repo, repo_dir=repo_dir)
+            if name not in {"receipt", "ruling", "design", "follow"}:
+                guard.check({name: text})
             if name == "design":
                 report = validate_design_doc(text, allow_template_placeholders=True, tier="定型")
+                if report.repos:
+                    guard = offline_guard(report.repos[0], participants=report.repos, repo_dir=repo_dir)
+                guard.check({"design_body": text})
                 errors.extend(report.errors)
                 errors.extend(check_no_host_call_table(text))
             elif name == "follow":
@@ -360,7 +371,7 @@ def cmd_template(args: argparse.Namespace) -> int:
                     )
                 )
             elif name == "receipt":
-                errors.extend(_validate_receipt_file(text, args, meta))
+                errors.extend(_validate_receipt_file(text, args, meta, guard))
             elif name == "ruling":
                 ruling_unit = getattr(args, "unit", None)
                 if not ruling_unit and getattr(args, "brief", None):
@@ -375,7 +386,7 @@ def cmd_template(args: argparse.Namespace) -> int:
                     errors.extend(
                         validate_ruling_markdown(
                             text,
-                            ruling_unit_id=ruling_unit or "裁决:demo",
+                            ruling_unit_id=ruling_unit or "裁决:demo", guard=guard,
                         )
                     )
             elif name == "bell":

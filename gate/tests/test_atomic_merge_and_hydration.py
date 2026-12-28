@@ -569,6 +569,21 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
         self.assertEqual(out_d["reason"], "PR 状态被改")
         self.assertEqual(list((home_d / "merge-pending").glob("*.json")), [])
 
+    def test_merge_sanitizes_dynamic_conflict_detail(self):
+        from xxn_lite_loop.forge import ForgeConflictError
+
+        ref, _, _, key = _seed_merge_ready_issue(self.forge, self.home)
+        (self.home / "redact.yaml").write_text("v: 1\nterms: [REMOTE_SECRET]", encoding="utf-8")
+        live = FakeForge(self.store_path)
+        with mock.patch.object(live, "merge_pr", side_effect=ForgeConflictError("REMOTE_SECRET /tmp/detail")):
+            rc, out, _ = self._run_merge(key, forge=live)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["reason"], "冲突")
+        comments = str(live.get_issue(ref)["comments"])
+        self.assertIn("[已脱敏]", comments)
+        for token in ("REMOTE_SECRET", "/tmp/detail"):
+            self.assertNotIn(token, comments + str(out))
+
     def test_cmd_merge_invokes_forge_merge_pr_with_strict_loop_base_and_no_queue(self) -> None:
         issue_ref, expected_base, _, action_key = _seed_merge_ready_issue(self.forge, self.home)
         captured: list[dict[str, Any]] = []
@@ -1485,6 +1500,7 @@ class TestPhase3SameSecondWitnessAndCiWait(unittest.TestCase):
         from xxn_lite_loop.write_log import comment_semantic_hash
 
         for mode, pr_kw, now_ts in (
+            ("blocked_conflict", {"conflict": True}, None),
             ("ci_running", {"required_ci": {"fast": "pending"}}, datetime(2026, 1, 1, 0, 10, 0, tzinfo=timezone.utc)),
             ("grace_wait", {"required_ci": {"fast": None}}, datetime(2026, 1, 1, 0, 6, 0, tzinfo=timezone.utc)),
         ):
@@ -1518,10 +1534,17 @@ class TestPhase3SameSecondWitnessAndCiWait(unittest.TestCase):
                 self.assertTrue(rec_rep.pending_duplicates)
                 wl_before_d = wl_path.read_text(encoding="utf-8")
                 comments_before_d = len(fd.get_issue(refd)["comments"])
-                with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=now_ts):
-                    rcd, outd, _ = self._run_merge(actd)
-                self.assertEqual(rcd, 3, outd)
-                self.assertEqual(outd["status"], "等待CI")
+                if mode == "blocked_conflict":
+                    from xxn_lite_loop.schema import ValidationError
+
+                    (hd / "redact.yaml").write_text("v: 1\nterms: ['o/r#31']", encoding="utf-8")
+                    with self.assertRaisesRegex(ValidationError, "外发敏感词"):
+                        self._run_merge(actd)
+                else:
+                    with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=now_ts):
+                        rcd, outd, _ = self._run_merge(actd)
+                    self.assertEqual(rcd, 3, outd)
+                    self.assertEqual(outd["status"], "等待CI")
                 fd.reload()
                 self.assertEqual(len(fd.get_issue(refd)["comments"]), comments_before_d)
                 self.assertEqual(wl_path.read_text(encoding="utf-8"), wl_before_d)

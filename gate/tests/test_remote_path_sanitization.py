@@ -532,7 +532,7 @@ class TestSourceEliminations(unittest.TestCase):
             forge, wl, cfg, roles, env = _make_loop_env(root)
             with _EnvGuard(env):
                 created = create_demand_issue_with_intake(
-                    forge, cfg, repo="team/app", title="巡检脱敏测试", raw_markdown="需求正文", cwd=str(roles["搭档"]), write_log=wl
+                    forge, cfg, repo="team/app", title="巡检脱敏测试", raw_markdown="---\nrepos: [team/app, team/lib]\n---\n需求正文", cwd=str(roles["搭档"]), write_log=wl
                 )
                 ref = created["issue"]
                 record_entry(
@@ -579,6 +579,19 @@ class TestSourceEliminations(unittest.TestCase):
                     dry_run=False,
                     json=True,
                 )
+                spy = _WriteSpyForge(forge)
+                participant = root / "lib"
+                (participant / ".xxn-loop").mkdir(parents=True)
+                (participant / ".xxn-loop/redact.yaml").write_text("v: 1\nterms: [PART_SECRET]", encoding="utf-8")
+                cfg["repo_dirs"] = {"team/lib": str(participant)}
+                for preview in (True, False):
+                    args = argparse.Namespace(**{**vars(args_pr), "dry_run": preview, "evidence": '{"note":"PART_SECRET"}'})
+                    with self.subTest(preview=preview), _chdir(roles["巡检"]), self.assertRaisesRegex(ValidationError, "外发敏感词"):
+                        cmd_patrol(args, spy, cfg, write_log=wl)
+                    self.assertEqual(spy.write_calls, [])
+                with _chdir(roles["巡检"]), _blocked_by_dictionary(self, env, spy):
+                    cmd_patrol(argparse.Namespace(**{**vars(args_pr), "evidence": "SENSITIVE_TOKEN"}), spy, cfg, write_log=wl)
+                (Path(env["XXN_LOOP_HOME"]) / "redact.yaml").write_text("v: 1\nterms: [SENSITIVE_TOKEN]", encoding="utf-8")
                 buf = io.StringIO()
                 with _chdir(roles["巡检"]), redirect_stdout(buf):
                     rc = cmd_patrol(args_pr, forge, cfg, write_log=wl)
@@ -597,7 +610,7 @@ class TestSourceEliminations(unittest.TestCase):
                     cfg,
                     ref,
                     "close-step:mark_ended",
-                    [{"category": "worktree_warning", "target": "brief:1#1", "reason": "标记残留（路径：/var/folders/ab/cd/T/wt/.git/xxn-loop.json）"}],
+                    [{"category": "worktree_warning", "target": "brief:1#1", "reason": "SENSITIVE_TOKEN 标记残留（路径：/var/folders/ab/cd/T/wt/.git/xxn-loop.json）"}],
                     str(roles["调度"]),
                     write_log=wl,
                 )
@@ -608,6 +621,7 @@ class TestSourceEliminations(unittest.TestCase):
                     if isinstance(parse_comment_record(c), dict) and parse_comment_record(c).get("kind") == "bell"
                 ]
                 self.assertEqual(len(bell_comments), 1)
+                self.assertNotIn("SENSITIVE_TOKEN", bell_comments[0]["body"])
                 self.assertEqual(find_local_machine_path_leaks(bell_comments[0]["body"]), [])
 
                 # 3) cmd_patrol auto-reconcile sanitizes local paths in reconcile_issues
@@ -625,7 +639,7 @@ class TestSourceEliminations(unittest.TestCase):
                             "category": "worktree_warning",
                             "target": "brief:1#1",
                             "path": "/Users/alice/wt/.git/xxn-loop.json",
-                            "reason": "worktree 标记异常（路径：/Users/alice/wt/.git/xxn-loop.json）",
+                            "reason": "SENSITIVE_TOKEN worktree 标记异常（路径：/Users/alice/wt/.git/xxn-loop.json）",
                         }
                     ],
                     pending_duplicates=[],
@@ -646,6 +660,7 @@ class TestSourceEliminations(unittest.TestCase):
                     and parse_comment_record(c).get("finding") == "对账不符"
                 ]
                 self.assertEqual(len(rec_patrols), 1)
+                self.assertNotIn("SENSITIVE_TOKEN", rec_patrols[0]["body"])
                 self.assertEqual(find_local_machine_path_leaks(rec_patrols[0]["body"]), [])
                 self.assertIn("<redacted-local-path>", rec_patrols[0]["body"])
 
@@ -885,6 +900,24 @@ class TestLegacyBriefWorkdirBoundary(unittest.TestCase):
                 self.assertEqual(spy3.write_calls, [])
 
 
+@contextmanager
+def _blocked_by_dictionary(case, env, spy, word="SENSITIVE_TOKEN"):
+    home = Path(env["XXN_LOOP_HOME"])
+    dictionary = home / "redact.yaml"
+    dictionary.write_text(f"v: 1\nterms: [{word}]", encoding="utf-8")
+    log = home / "write-log.jsonl"
+    before = log.read_bytes() if log.exists() else None
+    spy.write_calls.clear()
+    try:
+        with case.assertRaisesRegex(ValidationError, "外发敏感词") as error:
+            yield
+        case.assertNotIn(word, str(error.exception))
+        case.assertEqual(spy.write_calls, [])
+        case.assertEqual(before, log.read_bytes() if log.exists() else None)
+    finally:
+        dictionary.unlink()
+
+
 class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
     """Counterexample proofs: every one of the 7 outbound entrypoints performs 0 remote writes on leak."""
 
@@ -1037,6 +1070,10 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     self.assertIn("本机绝对/临时路径泄漏", str(ctx_err.exception))
                     self.assertEqual(spy.write_calls, [])
 
+                for args.title, args.body in (("SENSITIVE_TOKEN", "干净正文"), ("标题", "SENSITIVE_TOKEN")):
+                    with _chdir(wd), _blocked_by_dictionary(self, env, spy):
+                        cmd_pr_create(args, spy, cfg, write_log=wl)
+
     def test_entrypoint_4_record_entry_and_dry_run_zero_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1105,6 +1142,10 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     repos=None,
                     json=True,
                 )
+                legacy = loop_home / "work/team+app-1/3.1#1/team+app"
+                args_legacy = argparse.Namespace(**{**vars(args_brief_clean), "workdir": str(legacy)})
+                with _chdir(roles["调度"]), _blocked_by_dictionary(self, env, spy, "loop-home"):
+                    cmd_brief(args_legacy, spy, cfg, write_log=wl)
                 out_clean = io.StringIO()
                 with _chdir(roles["调度"]), redirect_stdout(out_clean):
                     rc_clean = cmd_brief(args_brief_clean, spy, cfg, write_log=wl)
@@ -1133,6 +1174,10 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     cmd_brief(args_brief_leak, spy, cfg, write_log=wl)
                 self.assertIn("本机绝对/临时路径泄漏", str(ctx_err.exception))
                 self.assertEqual(spy.write_calls, [])
+
+                args_brief_leak.title = "SENSITIVE_TOKEN"
+                with _chdir(roles["调度"]), _blocked_by_dictionary(self, env, spy):
+                    cmd_brief(args_brief_leak, spy, cfg, write_log=wl)
 
     def test_entrypoint_5_receipt_zero_writes_on_body_or_design_leak(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -1240,6 +1285,12 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                 self.assertIn("本机绝对/临时路径泄漏", str(ctx_err2.exception))
                 self.assertEqual(spy.write_calls, [])
 
+                receipt_leak.write_text(receipt_clean.read_text(encoding="utf-8") + "\nSENSITIVE_TOKEN", encoding="utf-8")
+                design_leak.write_text(VALID_DESIGN_MD + "\nSENSITIVE_TOKEN", encoding="utf-8")
+                for args in (args_a, args_b):
+                    with _chdir(wd), _blocked_by_dictionary(self, env, spy):
+                        cmd_receipt(args, spy, cfg, write_log=wl)
+
     def test_entrypoint_6_claim_zero_writes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1293,6 +1344,9 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                 self.assertIn("本机绝对/临时路径泄漏", str(ctx_err.exception))
                 self.assertEqual(spy.write_calls, [])
 
+                with _chdir(light_dir), _blocked_by_dictionary(self, env, spy, "认领简报"):
+                    cmd_claim(args_claim, spy, cfg, write_log=wl)
+
     def test_entrypoint_7_design_zero_writes_and_zero_companion_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -1321,6 +1375,10 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     cmd_design(args_a, spy, cfg, write_log=wl)
                 self.assertIn("本机绝对/临时路径泄漏", str(ctx_err.exception))
                 self.assertEqual(spy.write_calls, [])
+
+                bad_design.write_text(VALID_DESIGN_MD + "\nSENSITIVE_TOKEN", encoding="utf-8")
+                with _chdir(roles["搭档"]), _blocked_by_dictionary(self, env, spy):
+                    cmd_design(args_a, spy, cfg, write_log=wl)
 
                 # Case B: Clean body, explicit leaking --origin -> 0 update_issue, 0 add_comment
                 clean_design = root / "clean-design.md"

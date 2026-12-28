@@ -86,7 +86,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="loop",
         description="xxn-lite-loop CLI",
-        epilog="首次使用或不知道下一步：运行 loop help（只读向导）",
+        epilog="首次使用或不知道下一步：运行 loop help（只读向导）。外发敏感词拦截见 loop config --help。",
         allow_abbrev=False,
     )
     p.set_defaults(_store_explicit=False, _config_explicit=False)
@@ -441,7 +441,15 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_rc.add_argument("--issue")
     p_rc.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
 
-    p_doc = _add_sub(sub, "doctor")
+    outbound_help = (
+        "外发敏感词在写入前检查。个人 <loop_home>/redact.yaml 与仓库 .xxn-loop/redact.yaml 使用 v: 1。\n"
+        ".loop-config.json 的 repos_config.<repo>.outbound_redact 优先于顶层 outbound_redact。\n"
+        "  public（默认）检查个人、目标仓及已知本地参与仓的顶层和 public_only 规则。\n"
+        "  internal 只检查个人与目标仓的顶层规则。repo_only 只检查目标仓顶层规则。\n"
+        "日常输入命中时远端零写入，按字段和行号脱敏后重试。词典损坏时先修复。\n"
+        "用 loop config check --json 和 loop doctor --json 核对策略、词典错误与配置漂移。"
+    )
+    p_doc = _add_sub(sub, "doctor", formatter_class=argparse.RawDescriptionHelpFormatter, epilog=outbound_help)
     p_doc.add_argument("--format", dest="format", choices=["json", "text"], default="json")
     p_doc.add_argument("--json", dest="json_flag", action="store_true")
 
@@ -460,7 +468,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
             "  - repos_config.<owner>/<repo>.owner: 跨平台或跨主机仓库必填（B7），同平台同主机可省略并沿用顶层 owner\n"
             "  - repos_config.<owner>/<repo>.allow_offline: 布尔值，默认 false。为 true 时离线仓列入 offline_skipped_repos，显式查询仍报错\n"
             "  - tracks / default_track: 每条轨道含 base（必填）、test（可选）、release（省略时同 base）及确定默认分支\n"
-            "    default_base / default_test / default_release；分支规则支持精确名或单段 * / ? 通配符列表（禁 **、[] 与 loop/、loopwork/）"
+            "    default_base / default_test / default_release；分支规则支持精确名或单段 * / ? 通配符列表（禁 **、[] 与 loop/、loopwork/）\n\n"
+            + outbound_help
         ),
     )
     p_cfg.add_argument("action", choices=["show", "check", "plan-defaults", "template"], help="配置子动作（show | check | plan-defaults | template）")
@@ -634,7 +643,10 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_rval.add_argument("--file", required=True)
     p_rval.add_argument("--json", action="store_true")
 
-    p_rred = _add_sub(ret_sub, "redact")
+    p_rred = _add_sub(ret_sub, "redact", description=(
+        "复盘出仓合并个人和来源仓 redact.yaml 的顶层与 public_only 规则，不受日常 outbound_redact 限制。"
+        "用 loop config check --json 排查词典错误。"
+    ))
     p_rred.add_argument("--file", required=True)
     p_rred.add_argument("--issue", action="append", default=[])
     p_rred.add_argument("--redact-config", dest="redact_config", action="append", default=[])
@@ -644,7 +656,10 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_rred.add_argument("--claim")
     p_rred.add_argument("--json", action="store_true")
 
-    p_rapp = _add_sub(ret_sub, "apply")
+    p_rapp = _add_sub(ret_sub, "apply", description=(
+        "落地前预检同批批准的个人 redact.yaml 更新。工程项按目标仓 outbound_redact 检查，"
+        "Loop 项做含 public_only 的完整出仓复检。"
+    ))
     p_rapp.add_argument("--plan", required=True)
     p_rapp.add_argument("--approval", default=None)
     p_rapp.add_argument("--issue", action="append", default=[])
@@ -768,7 +783,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from .repo_dot_loop import repo_config_path
 
-    with repo_config_path(args.config if args._config_explicit else None):
+    with repo_config_path(args.config if args._config_explicit else None, fake=args.forge == "fake"):
         return _dispatch(args, guard_tail)
 
 

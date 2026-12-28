@@ -39,12 +39,15 @@ description: 独立复盘一批已结束需求，先只读汇报，等待用户�
 
 拟出仓草案须运行 `loop retro redact --check --file <草案.md> --issue <仓#号> --repo-dir <本地仓路径> --json`。重复传入全部来源需求与本地仓路径。传入独立工作树时，脱敏检查对工作树和主检出的 `.xxn-loop/redact.yaml` 取并集。任一侧损坏或链接悬空都会阻止出仓。命中时先修订再复查，零命中后仍须用户逐字过目。
 
+复盘出仓合并个人 `<loop_home>/redact.yaml` 与全部来源仓词典的顶层和 `public_only` 规则。即使日常 `outbound_redact` 为 `internal` 或 `repo_only` 也要检查两层。用 `loop config check --json` 查词典错误，`loop doctor --json` 查配置漂移。报告不引用原词、正则或未脱敏片段。
+
 **到此停步，等待用户逐项确认。** 盘点回合零工作区和配置修改、零笔记或水位写入、零建单，不把建议当授权。
 
 ## 第二步 按批准项执行
 
 用户逐项批准后，由搭档或终端按权限执行。阶段复盘只交回执，不自行落地。
 
+- 同批批准的个人词典更新在写入前就参与检查。工程项按目标仓策略命中返回 `rc=1`，Loop 项出仓复检命中返回 `rc=2`。脱敏后重新预览。
 - 落地计划先用 `loop retro apply --plan <计划> --dry-run --json` 核对审批模板，再用 `loop retro apply --plan <计划> --approval <审批单.json> --json` 执行获批项。
 - 闭环笔记先用 `loop retro notes --resolve-id <编号>` 预览。转单用 `--track-id <编号>=<引用>`，不处理用 `--wontfix-id <编号>`。核对后按原选择加 `--apply`，不混用 `--issue`。
 - 仅在用户批准推进水位后，按仓用 `loop retro notes --set-watermark <仓#号>` 写入已盘点上限，逐个附上 `--pending-issue <仓#号>` 保留在途低号。与便签操作分开执行。回读增量结果，说明已执行和保留项。

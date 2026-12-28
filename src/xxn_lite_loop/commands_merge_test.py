@@ -14,6 +14,7 @@ from .forge import Forge, ForgeError
 from .forge_test_merge import PushUnverified, TestMergeConflict
 from .paths import is_fix_batch_unit
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
+from .redact_vocab import outbound_guard
 from .reconcile import reconcile_issue
 from .record_validate import resolve_plan_tracks
 from .schema import ValidationError
@@ -114,6 +115,7 @@ def cmd_merge_to_test(args: argparse.Namespace, forge: Forge, config: dict[str, 
         anchors = collect_issue_anchors(issue, folded, fallback_dir=_resolve_fallback_dir(log, forge=forge))
         targets = []
         for repo, branch, required in _targets(folded, config, args.repo):
+            outbound_guard(config, repo).check({"source_branch": base, "target_branch": branch})
             source = forge.get_branch_head(repo, base)
             if not source and required:
                 raise ValidationError(f"{repo} 缺少远端需求基线 {base}")

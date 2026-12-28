@@ -11,6 +11,7 @@ from typing import Any
 from .body_hash import issue_body_sha256
 from .design_convert import expected_repos_for_issue, prepare_design_submission
 from .engine import (
+    resolve_issue_participating_repos,
     compute_branch_lineage,
     default_work_branch,
     evaluate_reviews_against_limit,
@@ -21,6 +22,7 @@ from .engine import (
 from .messages import preflight_receipt_input, receipt_bundle_now, validate_review_timestamps
 from .pr_hydration import resolve_expected_base_branch, resolve_target_repo
 from .pr_ownership import verify_pr_ownership
+from .redact_vocab import outbound_guard
 from .remote_path_guard import assert_rendered_records_no_local_path_leaks
 from .schema import (
     ValidationError,
@@ -283,8 +285,10 @@ def _build_planned_bundle(
 
     planned_keys = [rec["key"] for rec, _ in comments]
     title_for_render = render_title if render_title is not None else str(issue.get("title") or "")
+    guard = outbound_guard(config, issue_ref, participants=resolve_issue_participating_repos(base_folded))
     assert_rendered_records_no_local_path_leaks(
         comments, render_title=title_for_render, design_content=None if is_late else design_content,
+        guard=guard if validate_live else None,
         context=f"提交回执 {issue_ref}",
     )
     planned_sem_hashes: dict[str, str] = {}

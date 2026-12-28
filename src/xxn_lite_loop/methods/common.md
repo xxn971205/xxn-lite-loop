@@ -23,6 +23,9 @@
   解决合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边意图与存量不回归；共享测试分支仅经 `loop merge --to-test` 单向合入，严禁反向合入 `loop/<单号>` 或 `loopwork/*`，遇冲突留痕通知复测。
 - 顶层角色分别遵循 `methods/partner.md`（搭档）、`methods/scheduler.md`（调度）与 `methods/patrol.md`（巡检），经 `loop help --method <名称>` 只读获取。
 
+- 日常外发按目标仓 `outbound_redact` 检查 `redact.yaml`。默认 `"public"` 查个人、目标仓和已知本地参与仓顶层及 `public_only`，`"internal"` 只查个人与目标仓顶层，`"repo_only"` 只查目标仓顶层。
+  输入命中时 Stage A 远端零写入。按字段、行号和规则序号脱敏后重试，不转述原词。用 `loop config check --json` 查词典和策略，`loop doctor --json` 查漂移。
+
 ### 入单前分流与三档判据（同中「免走 Loop」与「直行」一律归「直行」；同中定型与实证归实证）
 
 | 档位 | 命中判据 |

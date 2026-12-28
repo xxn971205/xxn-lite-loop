@@ -93,6 +93,8 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 - 用 `loop config template --scope json` 查看 `.loop-config.json`。顶层 `repos` 列出仓库，`groups` 把组名映射到非空仓库列表。`repos_config.<repo>.local_path` 指向本地主检出。按仓 `forge`、`host`、`owner` 指定平台、站点和登录账号。同平台同主机可沿用顶层 `owner`，跨平台或跨主机必填 `repos_config.<repo>.owner`，缺失时阻断写入。
 - `status`、`next`、`patrol`、`retro metrics` 选用 `--group <组>` 或 `--repo <仓>`，两者互斥。仓可重复、逗号分隔或用 `.` 指已登记主检出或已认领工作目录对应的当前仓。按 `--issue` 过滤不得退场，过滤结果不能用于全仓退场或影响其他组；专职分组/分仓调度与巡检按同范围确认空闲后自行退场，不动全局或其他组定时器。
+- 外发前按目标仓检查敏感词。`.loop-config.json` 的 `repos_config.<repo>.outbound_redact` 优先于顶层 `outbound_redact`。默认 `public` 合并个人 `<loop_home>/redact.yaml`、目标仓和已知本地参与仓 `.xxn-loop/redact.yaml` 的顶层与 `public_only` 规则。`internal` 只查个人和目标仓顶层，`repo_only` 只查目标仓顶层。复盘出仓仍查两层。
+- 词典可选，存在时须有 `v: 1`。日常输入命中时 Stage A 返回 `rc=1`，远端零写入。按字段、行号和规则序号脱敏后重试，不转述原词。用 `loop config check --json` 核对生效策略和词典错误，用 `loop doctor --json` 查配置漂移。
 - 全局查询遇到部分仓不可达时，先看 `incomplete_repos`。内网仓可在 `.loop-config.json` 设 `repos_config.<repo>.allow_offline` 为布尔值 `true`（默认 `false`）。该仓在线时照常计数，离线时列入 `offline_skipped_repos`，其他仓可继续开会话。显式查询离线目标仍报错。
 - 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，共享仓同时受所属各组约束。`max_follow_sessions` 单限全机跟进。值为正整数或 `null`（不限），组限不得高于已设的全机主线限额。满额排队，启用限额且有 `incomplete_repos` 时暂停开会话。
 - 按仓声明 `tracks` 和 `default_track`。每轨 `base` 必填，`test` 可选，`release` 默认沿用起点规则。允许精确名或非空规则列表，`*` 和 `?` 不跨斜杠，禁 `**`、`[]` 和首段可匹配 `loop` 或 `loopwork` 的规则。`default_base`、`default_test`、`default_release` 须为命中规则的确定分支名。
@@ -171,7 +173,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 - 上半段或全篇标注的 Loop 硬协议不可覆盖。全局个人规则若与 Loop 规范或工程规范冲突，一律以 Loop 规范和工程规范为准。交付和修复不盯远端 PR CI、不私自合 PR。子代理不写 Git，内部升级不代替独立裁决。按模板保留结构标题，工作树不留未提交的临时清单。
 - 工程规范以仓根 `AGENTS.md` 和 `.xxn-loop/preferences.yaml` 为准。已安装本地完整工程方法论或辅助技能时，下半段默认内环实践自动让位，无需重复执行。未配置时直接按默认步骤执行，用 `loop help --skill <技能名>` 查随包技能。个人 `<loop_home>/skills/<名称>/SKILL.md` 仍可覆盖同名辅助技能。
 - 开工先运行 `loop help --method <名称> --bundle` 加载随包 `common.md` 和 `<名称>.md`。单查用 `loop help --method <名称>`。随后按团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md`、个人全局 `<loop_home>/hints.md` 的顺序加载已有提示。提示词仅作提醒，冲突时让位。共享简报不内联正文。把本机分仓文件加入主检出的 `.git/info/exclude`，避免提交。
-- 独立工作树逐文件优先读取本地 `.xxn-loop/`，缺少的提示词、`preferences.yaml` 和模板自动回退到主检出，Git 忽略的文件也生效。复盘脱敏对两边的 `redact.yaml` 取并集，任一侧异常都阻止出仓。
+- 独立工作树逐文件优先读取本地 `.xxn-loop/`，缺少的提示词、`preferences.yaml` 和模板自动回退到主检出，Git 忽略的文件也生效。日常外发和复盘脱敏都对两边的 `redact.yaml` 取并集，任一侧异常都阻止外发。
 - 跨单复盘须按 `preferences.yaml` 的 `models.retro` 新开独立顶层复盘会话，禁止搭档在当前窗口派子任务代跑。第一步只读盘点，汇报后停步等待用户逐项确认。
 - 内置 13 份默认方法论。调度、巡检、跟进全篇为硬协议，其余 10 份分为硬协议与默认内环实践。
   - 通用与顶层角色：`common.md`（通用）、`partner.md`（搭档）、`scheduler.md`（调度）、`patrol.md`（巡检）。

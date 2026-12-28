@@ -111,6 +111,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_self_discovery_public_entry": 0.606,
     "test_onboarding_docs": 0.582,
     "test_remote_path_sanitization": 0.575,
+    "test_outbound_redact": 0.20,
     "test_write_log_cache_and_r1_regressions": 0.521,
     "test_mainline_merge": 5.576,
     "test_config_layers": 0.488,
