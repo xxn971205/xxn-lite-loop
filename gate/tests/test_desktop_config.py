@@ -129,10 +129,14 @@ class DesktopConfig(unittest.TestCase):
 
     def test_null_roles_and_failed_yaml(self):
         self.me.write_text("models:\n  stage: oak\n  delivery: null\n", encoding="utf-8")
-        self.project.write_text("review_limit: [\n", encoding="utf-8")
-        data, row = self.read()
-        self.assertEqual(row["config"]["file"]["state"], "校验失败")
-        self.assertEqual(row["config"]["file"]["text"], "review_limit: [\n")
+        for original in ("review_limit: [\n", "review_limit: [\r\n"):
+            self.project.write_bytes(original.encode("utf-8"))
+            data, row = self.read()
+            self.assertEqual(row["config"]["file"]["state"], "校验失败")
+            self.assertEqual(row["config"]["file"]["text"], original)
+            self.check_null_roles(data)
+
+    def check_null_roles(self, data):
         self.assertIsNone(data["personal"]["declarations"]["models.delivery"])
         roles = data["personal"]["models"]
         for key in ("intake", "planning", "delivery", "verification", "release"):
