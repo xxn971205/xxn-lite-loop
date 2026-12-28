@@ -59,7 +59,7 @@ function toWorkbench(status, version, registry, history = false) {
     const issue = p.id + '#' + i.number
     if (!Number.isSafeInteger(i.number) || i.number <= 0 || i.issue.toLowerCase() !== issue.toLowerCase() ||
         typeof i.title !== 'string' || !text(i.lifecycle) || (!history && i.lifecycle === '已结束') ||
-        ['missing_owner', 'slug_collision', 'denied', 'offline'].includes(p.coverage)) throw Error('Invalid issue')
+        ['missing_owner', 'slug_collision', 'offline'].includes(p.coverage)) throw Error('Invalid issue')
     unique.set(issue, { ...i, repo: p.id, issue })
   }
   const canonical = list => list.map(id => byId.get(id.toLowerCase()).id)

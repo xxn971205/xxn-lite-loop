@@ -32,9 +32,12 @@ class WorkspaceFaults(RepoReadFaults):
         return super().list_issues(forge, config, [r for r in repos if r not in self.incomplete], **kwargs)
 
     def record(self, repo, error):
-        super().record(repo, error)
+        name = self._names.get(repo.strip().casefold(), repo)
         if isinstance(error, ForgeAuthError):
-            self.denied.add(repo.casefold())
+            self.denied.add(name)
+        if name in self.denied or name in self._complete:
+            self.incomplete.add(name)
+        super().record(repo, error)
 
     def check_global(self):
         pass
@@ -42,7 +45,7 @@ class WorkspaceFaults(RepoReadFaults):
     def coverage(self, repo):
         if repo in self.missing_owner:
             return "missing_owner"
-        if repo.casefold() in self.denied:
+        if repo in self.denied:
             return "denied"
         if repo in self.offline:
             return "offline"

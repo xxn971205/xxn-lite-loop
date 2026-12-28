@@ -138,3 +138,24 @@ test('the CLI contract rejects invalid nested fields and wrong primary keys', as
   assert.equal(toWorkbench(raw, '4.1.2').status.issues.length, 1)
   assert.throws(() => toWorkbench({ ...raw, issues: [{ ...i, repo: 'different/repo' }] }, '4.1.2'))
 })
+
+test('partial PR reads keep both healthy and partially covered issues visible', async () => {
+  const { execFileSync } = await import('node:child_process')
+  const { validate } = await import('../shell/contract.cjs')
+  const { toWorkbench } = await import('../shell/status.cjs')
+  const fixtures = JSON.parse(execFileSync('uv', ['run', '--locked', '--offline', 'python', 'desktop/test/partial.py'],
+    { cwd: '..', env: { ...process.env, PYTHONUTF8: '1' } }))
+  for (const [index, { reply, visible, partial }] of fixtures.entries()) {
+    validate(reply.status, false)
+    const data = toWorkbench(reply.status, reply.engine_version, reply)
+    assert.equal(data.repos.find(p => p.id === partial).coverage, ['denied', 'incomplete'][index])
+    for (const status of [reply.status, reply.status.summary, data.status]) {
+      assert.deepEqual(status.incomplete_repos, [partial])
+      assert.ok(!status.offline_skipped_repos?.length)
+    }
+    assert.deepEqual(data.status.issues.map(i => i.issue).sort(), visible.sort())
+    const view = scoped(data, 'r:' + partial)
+    assert.deepEqual(view.missing, [partial])
+    assert.equal(portfolio(view)[0].total, 1)
+  }
+})

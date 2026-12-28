@@ -106,3 +106,21 @@ class DesktopRepos(unittest.TestCase):
         self.assertEqual(result["wrote_files"], [])
         self.assertEqual(json.loads((self.env.home / ".loop-config.json").read_text()), self.env.config)
         self.assertFalse((main / ".xxn-loop").exists())
+
+    def test_optional_repo_without_permission_is_not_offline(self):
+        self.entries[scope.OTHER] = {"allow_offline": True}
+        healthy = self.env.seed(REPO)
+        original = FakeForge.list_loop_issues
+
+        def list_issues(forge, repos, *args, **kwargs):
+            if repos == [scope.OTHER]:
+                raise ForgeAuthError("denied")
+            return original(forge, repos, *args, **kwargs)
+
+        with patch.object(FakeForge, "list_loop_issues", list_issues):
+            result = self.read()
+        self.assertEqual(result["repos"][1]["coverage"], "denied")
+        self.assertEqual([i["issue"] for i in result["status"]["issues"]], [healthy])
+        for status in [result["status"], result["status"]["summary"]]:
+            self.assertEqual(status["incomplete_repos"], [scope.OTHER])
+            self.assertFalse(status.get("offline_skipped_repos"))
