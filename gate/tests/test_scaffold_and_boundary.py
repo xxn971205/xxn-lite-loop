@@ -730,7 +730,7 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertEqual(macos_jobs, ["fast-gate-macos"])
         self.assertEqual(ci_text.count("runs-on: macos-latest"), 1)
 
-        # changes job: single source of truth for tier/engine/packaging + trusted base verify-policy
+        # changes job: path classification and trusted base verify-policy
         changes_block = jobs["changes"]
         self.assertIn("fetch-depth: 0", changes_block)
         self.assertIn("python3 gate/run.py --lane boundary --base-sha HEAD^1 --head-sha HEAD", changes_block)
@@ -749,11 +749,20 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertIn('git show "${BASE_SHA}:gate/health_gate.py"', changes_block)
         self.assertIn("verify-policy", changes_block)
 
-        detect_script = self._extract_step_run(changes_block, "Detect tier, engine, and packaging changes")
+        detect_script = self._extract_step_run(changes_block, "Detect tier and changed paths")
         self.assertNotIn("${{", detect_script, "detect bash script must read inputs via env, not template interpolation")
         self.assertIn("set -euo pipefail", detect_script)
         verify_script = self._extract_step_run(changes_block, "Verify health-check policy (trusted base)")
         self.assertNotIn("${{", verify_script, "verify-policy bash script must read inputs via env, not template interpolation")
+
+        self.assertIn("desktop: ${{ steps.detect.outputs.desktop }}", changes_block)
+        for platform in ("macos", "windows", "ubuntu"):
+            job = jobs["fast-gate-" + platform]
+            self.assertIn("desktop: ${{ steps.desktop.outputs.verified }}", job)
+            self.assertIn("id: desktop\n        if: needs.changes.outputs.desktop == 'true'\n"
+                          "        uses: ./desktop/ci", job)
+            self.assertIn("DESKTOP_" + platform.upper() + ": ${{ needs.fast-gate-" + platform
+                          + ".outputs.desktop }}", jobs["ci-result"])
 
         # Fast Gate jobs: preserved health_gate.py names + top-level Run fast gate step;
         # macOS runs Fast Gate -> POSIX Wheel Cleanroom -> noncore-scenarios (engine=true) in one job
@@ -887,8 +896,8 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
 
     def test_te9_packaging_covers_installer_dependencies_and_asset_locators(self):
         jobs = self._extract_job_blocks((REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-        script = self._extract_step_run(jobs["changes"], "Detect tier, engine, and packaging changes")
-        _, packaging = re.findall(r"grep -Eq '([^']+)'", script)
+        script = self._extract_step_run(jobs["changes"], "Detect tier and changed paths")
+        _, packaging, _ = re.findall(r"grep -Eq '([^']+)'", script)
         package = REPO_ROOT / "src/xxn_lite_loop"
         required = {"installer.py", "__init__.py"}
         for path in package.rglob("*.py"):
@@ -904,17 +913,52 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         missing = sorted(name for name in required if not re.search(packaging, "src/xxn_lite_loop/" + name))
         self.assertEqual(missing, [])
 
+    def test_desktop_required_step_outcomes(self) -> None:
+        action = (REPO_ROOT / "desktop/ci/action.yml").read_text(encoding="utf-8")
+        required = ("isolation", "node", "pnpm", "install", "build", "test", "native")
+        self.assertIn("id: native\n      if: runner.os == 'Windows'", action)
+        self.assertIn("python test/windows.py", action)
+        self.assertIn("value: ${{ steps.verify.outputs.result }}", action)
+        self.assertIn("id: verify\n      if: always()", action)
+        self.assertIn("pnpm install --frozen-lockfile", action)
+        for step in required:
+            self.assertIn(f"id: {step}\n", action)
+            self.assertIn(step.upper() + ": ${{ steps." + step + ".outcome }}", action)
+        if os.name == "nt":
+            return
+        script = textwrap.dedent(action.split("      run: |\n")[-1])
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "verified"
+            env = {s.upper(): "success" for s in required}
+            env["GITHUB_OUTPUT"] = str(output)
+            env.update(RUNNER_OS="Linux", NATIVE="skipped")
+            subprocess.run(["bash", "-c", script], env=env, check=True)
+            self.assertEqual(output.read_text().strip(), "result=success")
+            output.unlink()
+            env.update(RUNNER_OS="Windows", NATIVE="success")
+            subprocess.run(["bash", "-c", script], env=env, check=True)
+            self.assertEqual(output.read_text().strip(), "result=success")
+            output.unlink()
+            for step in required:
+                for value in ("skipped", "failure", "cancelled", ""):
+                    with self.subTest(step=step, value=value):
+                        proc = subprocess.run(["bash", "-c", script], env={**env, step.upper(): value},
+                                              capture_output=True, text=True)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(step, proc.stderr.lower())
+                        self.assertFalse(output.exists())
+
     def test_ci_detect_path_classification_and_truth_table_behavior(self) -> None:
         ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         jobs = self._extract_job_blocks(ci_text)
-        detect_script = self._extract_step_run(jobs["changes"], "Detect tier, engine, and packaging changes")
+        detect_script = self._extract_step_run(jobs["changes"], "Detect tier and changed paths")
         result_script = self._extract_step_run(
             jobs["ci-result"], "Verify fail-closed tier truth table across all upstream jobs"
         )
 
         # Extract the exact regex patterns from ci.yml so this test verifies the workflow's real rules on all OSes
         grep_patterns = re.findall(r"grep -Eq '([^']+)'", detect_script)
-        self.assertEqual(len(grep_patterns), 2, "expected exactly 2 grep -Eq classifiers (engine and packaging)")
+        self.assertEqual(len(grep_patterns), 3)
         engine_re = re.compile(grep_patterns[0])
         packaging_re = re.compile(grep_patterns[1])
 
@@ -941,6 +985,16 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
         self.assertEqual(_classify(["src/xxn_lite_loop/installer.py"]), (True, True))
         self.assertEqual(_classify(["src/xxn_lite_loop/skills/xxn-lite-loop-help/SKILL.md"]), (True, True))
         self.assertEqual(_classify([".github/workflows/ci.yml"]), (True, True))
+
+        desktop_re = re.compile(grep_patterns[2])
+        for path in ("desktop/pnpm-lock.yaml", "desktop/runtime.js", "desktop/ci/action.yml",
+                     "src/xxn_lite_loop/schemas/status.v1.schema.json", "src/xxn_lite_loop/cli.py",
+                     "src/xxn_lite_loop/role_table.py", "src/xxn_lite_loop/engine.py",
+                     "src/xxn_lite_loop/desktop/protocol.py", "pyproject.toml", ".github/workflows/ci.yml",
+                     "gate/probes/desktop_isolation.py", "gate/tests/test_scaffold_and_boundary.py"):
+            self.assertRegex(path, desktop_re)
+        for path in ("docs/try-it.md", "src/xxn_lite_loop/methods/common.md", "gate/run.py"):
+            self.assertNotRegex(path, desktop_re)
 
         if os.name == "nt":
             return
@@ -1008,26 +1062,26 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
 
             self.assertEqual(
                 _run_detect("pull_request", "loop/xxn971205+xxn-lite-loop-202-main"),
-                {"tier": "loop", "engine": "true", "packaging": "false"},
+                {"tier": "loop", "engine": "true", "packaging": "false", "desktop": "true"},
             )
             self.assertEqual(
                 _run_detect("pull_request", "main"),
-                {"tier": "full", "engine": "true", "packaging": "false"},
+                {"tier": "full", "engine": "true", "packaging": "false", "desktop": "true"},
             )
             # Fail-closed on empty base_ref or workflow_dispatch
             self.assertEqual(
                 _run_detect("pull_request", ""),
-                {"tier": "full", "engine": "true", "packaging": "false"},
+                {"tier": "full", "engine": "true", "packaging": "false", "desktop": "true"},
             )
             self.assertEqual(
                 _run_detect("workflow_dispatch", ""),
-                {"tier": "full", "engine": "true", "packaging": "true"},
+                {"tier": "full", "engine": "true", "packaging": "true", "desktop": "true"},
             )
             # Shell metacharacters in base_ref must not execute
             marker_file = Path(tmp) / "pwned"
             self.assertEqual(
                 _run_detect("pull_request", f"loop/$(touch {marker_file})"),
-                {"tier": "loop", "engine": "true", "packaging": "false"},
+                {"tier": "loop", "engine": "true", "packaging": "false", "desktop": "true"},
             )
             self.assertFalse(marker_file.exists())
 
@@ -1037,16 +1091,28 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             subprocess.run(["git", "commit", "-m", "gitignore"], cwd=repo, env=git_env, check=True, capture_output=True)
             self.assertEqual(
                 _run_detect("pull_request", "loop/202-main"),
-                {"tier": "loop", "engine": "false", "packaging": "true"},
+                {"tier": "loop", "engine": "false", "packaging": "true", "desktop": "false"},
             )
 
-        # Execute the real ci-result bash script across all 8 valid green states and fail-closed negative states
+            for name, expected in (("desktop/build.mjs", "true"), ("docs/note.md", "false")):
+                path = repo / name
+                path.parent.mkdir(exist_ok=True)
+                path.write_text("test", encoding="utf-8")
+                subprocess.run(["git", "add", name], cwd=repo, env=git_env, check=True, capture_output=True)
+                subprocess.run(["git", "commit", "-m", name], cwd=repo, env=git_env, check=True, capture_output=True)
+                self.assertEqual(_run_detect("pull_request", "loop/373-main"),
+                                 {"tier": "loop", "engine": "false", "packaging": "false", "desktop": expected})
+
         def _run_ci_result(overrides: dict[str, str]) -> subprocess.CompletedProcess[str]:
             env = {
                 "PATH": os.environ.get("PATH", ""),
                 "GITHUB_EVENT_NAME": "pull_request",
                 "GITHUB_BASE_REF": "main",
                 "CHANGES_RESULT": "success",
+                "DESKTOP": "false",
+                "DESKTOP_MACOS": "",
+                "DESKTOP_WINDOWS": "",
+                "DESKTOP_UBUNTU": "",
                 "TIER": "full",
                 "ENGINE": "true",
                 "PACKAGING": "true",
@@ -1110,6 +1176,24 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, f"loop green failed ({engine},{packaging}): {proc.stderr}")
 
+        for tier, posix in (("full", "DESKTOP_MACOS"), ("loop", "DESKTOP_UBUNTU")):
+            green = {"DESKTOP": "true", "DESKTOP_WINDOWS": "success", posix: "success"}
+            if tier == "loop":
+                green.update(TIER="loop", GITHUB_BASE_REF="loop/373", FAST_MACOS="skipped",
+                             FAST_UBUNTU="success", WHEEL_UBUNTU="success", WHEEL_WINDOWS="skipped",
+                             EXHAUSTIVE="skipped")
+            proc = _run_ci_result(green)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            desktop_only = {**green, "ENGINE": "false", "PACKAGING": "false", "SCENARIOS_OTHER": "skipped",
+                            "EXHAUSTIVE": "skipped", "WHEEL_UBUNTU": "skipped"}
+            proc = _run_ci_result(desktop_only)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            for platform in ("DESKTOP_WINDOWS", posix):
+                for outcome in ("", "skipped", "failure", "cancelled"):
+                    proc = _run_ci_result({**green, platform: outcome})
+                    self.assertNotEqual(proc.returncode, 0, (platform, outcome))
+                    self.assertIn("desktop", proc.stderr)
+
         # Negative fail-closed cases: must all exit non-zero
         negative_cases = [
             {"CHANGES_RESULT": "failure"},
@@ -1118,6 +1202,9 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             {"TIER": "loop", "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_BASE_REF": ""},
             {"TIER": "loop", "GITHUB_BASE_REF": ""},
             {"ENGINE": ""},
+            {"DESKTOP": ""},
+            {"DESKTOP": "invalid"},
+            {"DESKTOP_WINDOWS": "success"},
             {"PACKAGING": "invalid"},
             {"FAST_MACOS": "skipped"},
             {"FAST_MACOS": "failure"},

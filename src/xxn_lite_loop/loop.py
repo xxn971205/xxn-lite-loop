@@ -121,7 +121,10 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
         default=None,
         help="Host-neutral H9 session termination command (overrides XXN_LOOP_HOST_TERMINATE_CMD)",
     )
+    from .desktop_protocol import register_commands
+
     sub = p.add_subparsers(dest="cmd", required=True)
+    register_commands(sub)
 
     def _add_sub(parent_sub: Any, name: str, **kwargs: Any) -> argparse.ArgumentParser:
         kwargs.setdefault("allow_abbrev", False)
@@ -697,6 +700,11 @@ def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
         from .guard import cmd_guard
 
         return cmd_guard(args)
+    if args.cmd == "desktop" and args.verb == "capabilities":
+        from .desktop_catalog import cmd_desktop
+        from .installer import build_parser as installer_parser
+
+        return cmd_desktop(args, _main_parser(*_path_defaults()), installer_parser())
     if args.cmd == "doctor":
         from .doctor import cmd_doctor
 
@@ -804,6 +812,10 @@ def _dispatch(args: argparse.Namespace, guard_tail: list[str] | None) -> int:
     from .write_ops import CommitStageError, load_config
 
     try:
+        if args.cmd == "desktop":
+            from .desktop_repos import cmd_workspace
+
+            return cmd_workspace(args)
         if args.cmd == "retro":
             from .commands_retro import cmd_retro
 

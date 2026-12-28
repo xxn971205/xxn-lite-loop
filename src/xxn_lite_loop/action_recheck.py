@@ -250,6 +250,7 @@ class RepoReadFaults:
             r.strip().casefold() for r, entry in config.get("repos_config", {}).items()
             if entry.get("allow_offline") is True
         }
+        self.missing_owner: set[str] = set()
         self._complete: set[str] = set()
         self.incomplete: set[str] = set()
         self.offline: set[str] = set()
@@ -295,7 +296,9 @@ class RepoReadFaults:
         for repo, result in zip(repos, results):
             if isinstance(result, ForgeError):
                 self.record(repo, result)
-            elif result is not None:
+            elif result is None:
+                self.missing_owner.add(repo)
+            else:
                 self._complete.add(repo)
                 issues.extend(result)
         return issues

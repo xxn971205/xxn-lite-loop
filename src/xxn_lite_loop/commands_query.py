@@ -670,6 +670,41 @@ def cmd_sync(
     return 0
 
 
+def status_payload(args, forge, config, scope, faults, wl_store, eff_host_store, *, usage=None, on_issue=None):
+    """Build status.v1 inside the caller's read-only forge and cache scope."""
+    include_ended = getattr(args, "include_ended", False)
+    issue = getattr(args, "issue", None)
+    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=False)
+    host_snapshot = query_trusted_host_snapshot(eff_host_store)
+    issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
+        forge,
+        config,
+        issue_ref=issue,
+        include_ended=include_ended,
+        allow_ended_explicit=True,
+        target_repos=scope.repos,
+        faults=faults,
+        write_log=wl_store,
+        write_log_entries=wl_entries,
+        host_store=eff_host_store,
+        ignore_corrupt_log=True,
+        readonly_skip_merged_prs=True,
+    )
+    return loop_status(
+        issues,
+        config,
+        issue_filter=issue,
+        host_sessions=host_sessions,
+        host_snapshot=host_snapshot,
+        inflight_by_issue=inflight_by_issue,
+        include_ended=include_ended,
+        incomplete_repos=incomplete_repos,
+        offline_skipped_repos=faults.offline,
+        scope=scope,
+        usage=usage, on_issue=on_issue,
+    )
+
+
 def cmd_status(
     args: argparse.Namespace,
     forge: Any,
@@ -683,46 +718,20 @@ def cmd_status(
     as_json = bool(getattr(args, "json", False))
     include_ended = bool(getattr(args, "include_ended", False))
     wl_store = _resolve_write_log(write_log, forge=forge)
-    wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=(not as_json))
     explicit_hs = getattr(args, "host_sessions", None)
     eff_host_store = (
         FileHostSessionStore(explicit_hs.strip())
         if isinstance(explicit_hs, str) and explicit_hs.strip()
         else (host_store if host_store is not None else forge)
     )
-    host_snapshot = query_trusted_host_snapshot(eff_host_store)
-
     with readonly_forge_guard(forge), readonly_etag_cache_scope():
         if as_json:
-            issues, inflight_by_issue, host_sessions, incomplete_repos = collect_eval_inputs_with_faults(
-                forge,
-                config,
-                issue_ref=args.issue,
-                include_ended=include_ended,
-                allow_ended_explicit=True,
-                target_repos=scope.repos,
-                faults=faults,
-                write_log=wl_store,
-                write_log_entries=wl_entries,
-                host_store=eff_host_store,
-                ignore_corrupt_log=True,
-                readonly_skip_merged_prs=True,
-            )
-            result = loop_status(
-                issues,
-                config,
-                issue_filter=args.issue,
-                host_sessions=host_sessions,
-                host_snapshot=host_snapshot,
-                inflight_by_issue=inflight_by_issue,
-                include_ended=include_ended,
-                incomplete_repos=incomplete_repos,
-                offline_skipped_repos=faults.offline,
-                scope=scope,
-            )
+            result = status_payload(args, forge, config, scope, faults, wl_store, eff_host_store)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
 
+        wl_entries = load_write_log_entries(write_log=wl_store, forge=forge, ignore_corrupt_log=True)
+        host_snapshot = query_trusted_host_snapshot(eff_host_store)
         if args.issue:
             iss = forge.get_issue(args.issue)
             owner = resolve_issue_owner(config, iss, forge=_bound_owner_forge(forge))

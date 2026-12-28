@@ -343,6 +343,7 @@ class FileHostSessionStore:
             return HostSessionSnapshot(
                 trusted=False,
                 sessions={},
+                expired=True,
                 error=f"H6 宿主会话快照已过期（age={age:.1f}s > max_age_seconds={max_age_f:.1f}s）",
             )
         if age < -MAX_FUTURE_SKEW_SECONDS:
@@ -496,6 +497,7 @@ class FileHostSessionStore:
         snap = self._cached_snapshot
         return HostSessionSnapshot(
             trusted=snap.trusted,
+            expired=snap.expired,
             sessions={k: clone_session_entry(v) for k, v in snap.sessions.items()},
             error=snap.error,
             updated_at=snap.updated_at,

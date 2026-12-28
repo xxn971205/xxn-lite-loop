@@ -81,6 +81,24 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 > 请按编码和验收用不同厂商、巡检和调度优先节省用量的思路，给我一份个人偏好草案。标明哪些阶段沿用默认模型，等我确认后再保存。
 
+### 桌面工具显示能力受限
+
+运行 `loop desktop capabilities --schema desktop.v1 --json`。按 `protocol[].available` 判断本机支持什么。旧版没有这个命令时，用 `loop status --json` 看进度，保留本窗口草稿。未知字段不写入。查用法时看 `example_effect`，实际操作前核对 `operation_effects`、`authorization` 和 `directory`。目录不授予权限。
+
+用 `loop desktop repos --schema desktop.v1 --json` 核对工程。缺账号时为该站点单独设置 `owner`。遇到同名冲突先检查登记站点与主检出远端。需要历史时加 `--include-ended`。在选定主检出运行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json`，按 `needs_answers` 补充答案并核对 `doctor_ok`。预览不写入。
+
+用 `loop desktop observe --schema desktop.v1 --json` 核对运行与巡检。按需加 `--include-ended`。在 `observation.occupied` 看实际计额，在 `status.issues` 对照待开候选与排队原因。宿主快照过期时运行状态未知。只读查询不启动巡检，也不刷新宿主。
+
+将示例替换为登记主仓和单号，运行 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json`。用 `--version 1` 核对设计版本，用 `--include-ended` 包含已结束单。正文与设计摘要不符时先刷新。按 `asks` 和 `timeline` 复核问题与依据，窗口草稿不会发送。
+
+用 `loop desktop retro-inventory --schema desktop.v1 --json` 核对新增、补结、首次及未查到的保留项。运行 `loop desktop retro-reports --schema desktop.v1 --json` 查索引，加 `--include-content` 仅在本机查看摩擦和报告。按返回的完整摘要运行 `loop desktop retro-report --plan-sha256 <摘要> --schema desktop.v1 --json` 查一份报告。浏览不写便签或水位。
+
+用 `loop desktop config-read --schema desktop.v1 --json` 在本机查看来源和原文。个人与工程声明见 `personal.declarations` 与 `repos[].config.declarations`。工程固定同值见 `same_value`。若 `ok=false`，先核对 `file.error`。三层提示按团队、本机分仓、个人顺序追加，缺少一层不由其他层代替。
+
+将 `{"edits":[{"layer":"personal","key":"review_limit","op":"set","value":4}]}` 从标准输入传给 `loop desktop config-preview --schema desktop.v1 --json`。工程层用 `layer=repo` 并带 `repo`。显式空值与空列表用 `set`，恢复继承用不含 `value` 的 `remove`。核对筛选外工程的 `impact`、待核实项和三档 `routes`。试算不落盘。
+
+搭档或独立桌面确认后将原 `edits` 与 `preview_id` 从标准输入传给 `loop desktop config-apply --schema desktop.v1 --json`。个人默认和工程偏好可以一起确认。本机登记须单独传 `layer=registration` 和同一个 `repo`，只改 `allow_offline`、`allow_no_ci`、`allow_mainline_merge` 或 `default_track`。保存不改变单次授权，不执行合并。文件变化后刷新再确认，部分写入或中断先查 `config-read` 的 `recovery.targets` 和实际来源，仅重算未完成项。
+
 ### 查不到需求、停在等待或合并受阻
 
 - 全局查询只返回查到的需求。若内网仓设置了 `repos_config.<repo>.allow_offline`（布尔值，默认 `false`），值为 `true` 时离线只列入 `offline_skipped_repos`，不冻结其他仓。要核实该仓，请接通网络后显式指定 `--repo` 查询，仍离线会报错。

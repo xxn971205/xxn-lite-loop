@@ -644,6 +644,19 @@ class TestCmdGuardCliAndStaticContracts(unittest.TestCase):
             self.assertEqual(rc_b, 2)
             self.assertIn("ERROR:", err_b)
 
+    def test_desktop_protocol_in_managed_directories(self) -> None:
+        for verb, expected in (("capabilities", 0), ("config-preview", 0), ("config-apply", 2), ("unknown", 2)):
+            command = f"loop desktop {verb} --schema desktop.v1 --json"
+            rc, _, err = self._invoke(["guard", "--", command], cwd=self.stage_dir)
+            self.assertEqual(rc, expected, err)
+        args = ["desktop", "config-apply", "--schema", "desktop.v1", "--json"]
+        rc, out, _ = self._invoke(args, cwd=self.stage_dir, stdin_text="{}")
+        self.assertEqual(rc, 2)
+        self.assertIn("禁止保存", json.loads(out)["error"])
+        rc, _, err = self._invoke(args, cwd=self.partner_dir, stdin_text="{}")
+        self.assertEqual(rc, 1)
+        self.assertIn("preview_id", err)
+
     def test_legacy_stage_dir_guard_refusal_verbatim_unchanged(self) -> None:
         expected_hint = "工作会话全周期只允许调用一次 loop receipt --brief <全限定key> --file <文件>"
         for subcmd, cmd in (

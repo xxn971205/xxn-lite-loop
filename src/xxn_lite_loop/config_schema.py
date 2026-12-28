@@ -51,6 +51,7 @@ __all__ = [
     "LegacyJsonPreferenceError",
     "MODEL_CANDIDATE_KEYS",
     "MODEL_ROLE_GUIDANCE",
+    "SUBAGENT_METHODS",
     "MODEL_ROLE_KEYS",
     "ModelCandidate",
     "ModelSlotValue",
@@ -100,6 +101,8 @@ STAGE_SUBSTAGE_MODEL_KEYS: tuple[str, ...] = (
 def _role_guidance(duty: str, trigger: str, pairing_hint: str) -> dict[str, str]:
     return {"duty": duty, "trigger": trigger, "pairing_hint": pairing_hint}
 
+
+SUBAGENT_METHODS = ("intake", "planning", "delivery", "fix")
 
 MODEL_ROLE_GUIDANCE: Mapping[str, dict[str, str]] = MappingProxyType({
     "stage": _role_guidance("阶段 1 至 5 的通用模型", "子阶段未配时用 stage，仍未配则用宿主默认", "选通用模型，按用途排列候选"),
@@ -563,6 +566,9 @@ def normalize_repo_groups(config: Mapping[str, Any]) -> dict[str, list[str]]:
     return result
 
 
+REPO_BOOL_FLAGS = ("allow_mainline_merge", "allow_no_ci", "allow_offline")
+
+
 def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
     normalize_repo_groups(config)
     validate_outbound_policy(config)
@@ -582,7 +588,7 @@ def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
         owner = entry.get("owner")
         if owner is not None and (not isinstance(owner, str) or not owner.strip()):
             raise ValidationError(f"repos_config.{repo}.owner 必须是非空字符串")
-        for flag in ("allow_mainline_merge", "allow_no_ci", "allow_offline"):
+        for flag in REPO_BOOL_FLAGS:
             resolve_repo_bool_flag(entry, flag, repo=repo)
 
 
@@ -719,6 +725,15 @@ def _validate_models_map(raw: Any, *, source_label: str) -> dict[str, ModelSlotV
     return out
 
 
+PATROL_RANGES = {
+    "grace_seconds": (0, None),
+    "ci_pending_grace_seconds": (0, 3600),
+    "interval_minutes": (5, 120),
+    "context_pct": (1, 100),
+    "unit_context_pct": (1, 100),
+}
+
+
 def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int | None]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 patrol")
     unknown = set(mapping.keys()) - PATROL_FIELDS
@@ -727,18 +742,11 @@ def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int | None
     out: dict[str, int | None] = {}
     for k, v in mapping.items():
         fpath = f"{source_label}:patrol.{k}"
-        if k == "grace_seconds":
-            out[k] = _require_int(v, fpath, min_value=0)
-        elif k == "ci_pending_grace_seconds":
-            out[k] = _require_int(v, fpath, min_value=0, max_value=3600)
-        elif k == "interval_minutes":
-            out[k] = _require_int(v, fpath, min_value=5, max_value=120)
-        elif k == "unit_context_pct" and v is None:
+        if k == "unit_context_pct" and v is None:
             out[k] = None
-        elif k in {"context_pct", "unit_context_pct"}:
-            out[k] = _require_int(v, fpath, min_value=1, max_value=100)
         else:
-            out[k] = _require_int(v, fpath, min_value=1)
+            lower, upper = PATROL_RANGES.get(k, (1, None))
+            out[k] = _require_int(v, fpath, min_value=lower, max_value=upper)
     return out
 
 
@@ -827,7 +835,10 @@ def parse_preferences_yaml(
     source_label: str = "preferences.yaml",
 ) -> dict[str, Any]:
     """Parse and validate standalone `preferences.yaml` text (rejecting duplicate YAML keys)."""
-    parsed = parse_yaml_document(text, reject_duplicate_keys=True)
+    try:
+        parsed = parse_yaml_document(text, reject_duplicate_keys=True)
+    except ValidationError as exc:
+        raise ValidationError(f"{source_label}: {exc}") from exc
     return validate_preferences_mapping(parsed, scope=scope, source_label=source_label)
 
 

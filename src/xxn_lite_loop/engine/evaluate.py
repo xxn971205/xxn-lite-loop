@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Collection
+from dataclasses import dataclass, field
 import hashlib
 from typing import Any
 
@@ -829,11 +830,44 @@ def _resolve_valid_record_key(folded: FoldedIssue, derived: DerivedIssueState, a
 _OpenCandidate = tuple[int, str, str, int, str, dict[str, Any]]
 
 
+SessionKey = tuple[str, str, int]
+
+
+@dataclass
+class SessionUsage:
+    """Occupied seats before admitting any candidates in this evaluation."""
+
+    main: set[SessionKey] = field(default_factory=set)
+    follow: set[SessionKey] = field(default_factory=set)
+    host_only: set[SessionKey] = field(default_factory=set)
+    buckets: dict[str, tuple[QuotaBucket, ...]] = field(default_factory=dict)
+    group_used: Counter[QuotaBucket] = field(default_factory=Counter)
+
+
+def _collect_usage(
+    usage: SessionUsage, folded_map: dict[str, FoldedIssue], snapshots: dict[str, DerivedIssueState],
+    host_sessions: dict[str, Any] | None, config: dict[str, Any], *, need_buckets: bool,
+) -> None:
+    for ref, folded in folded_map.items():
+        derived = snapshots[ref]
+        if need_buckets:
+            usage.buckets[ref] = resolve_quota_buckets(resolve_issue_participating_repos(folded), config)
+        if derived.lifecycle == "已结束" or folded.intake is None:
+            continue
+        ledger = {(ref, unit, att.attempt) for unit, att in derived.unstopped_briefs}
+        running = {(ref, unit, n) for _, unit, n in _host_running_briefs_for_issue(folded, host_sessions)}
+        usage.host_only.update(running - ledger)
+        for key in ledger | running:
+            pool = usage.main if is_mainline_unit(key[1]) else usage.follow
+            pool.add(key)
+    if need_buckets:
+        for ref, _, _ in usage.main:
+            usage.group_used.update(usage.buckets[ref])
+
+
 def _queue_mainline_candidates(
     candidates: list[_OpenCandidate],
-    used: set[tuple[str, str, int]],
-    folded_map: dict[str, FoldedIssue],
-    config: dict[str, Any],
+    usage: SessionUsage,
     limits: ConcurrencyPreferences,
 ) -> dict[str, tuple[str, str]]:
     """Map queued action keys to their trigger and reason. Only admitted actions consume seats."""
@@ -843,18 +877,12 @@ def _queue_mainline_candidates(
         return {}
 
     queued_info: dict[str, tuple[str, str]] = {}
-    issue_buckets: dict[str, tuple[QuotaBucket, ...]] = {}
-    bucket_used: Counter[QuotaBucket] = Counter()
-    if max_group is not None:
-        for ref, folded in folded_map.items():
-            issue_buckets[ref] = resolve_quota_buckets(resolve_issue_participating_repos(folded), config)
-        for ref, _, _ in used:
-            bucket_used.update(issue_buckets[ref])
+    bucket_used = usage.group_used.copy()
 
-    global_used = len(used)
+    global_used = len(usage.main)
     candidates.sort(key=lambda item: item[:4])
     for _, ref, _, _, trig_key, act in candidates:
-        buckets = issue_buckets.get(ref, ())
+        buckets = usage.buckets.get(ref, ())
         if max_group is not None:
             saturated = [b.display_name for b in buckets if bucket_used[b] >= max_group]
             if saturated:
@@ -880,6 +908,7 @@ def evaluate_all_issues(
     inflight_by_issue: dict[str, dict[str, Any]] | None = None,
     incomplete_repos: Collection[str] | None = None,
     snapshots: dict[str, DerivedIssueState] | None = None,
+    usage: SessionUsage | None = None,
 ) -> tuple[
     list[str],
     dict[str, FoldedIssue],
@@ -936,7 +965,12 @@ def evaluate_all_issues(
         eval_waiting[ref] = iss_waiting
 
     norm_incomplete = sorted({str(r).strip() for r in (incomplete_repos or ()) if str(r).strip()})
-    if any(limits.to_dict().values()):
+    limited = any(limits.to_dict().values())
+    if usage is not None or (limited and not norm_incomplete):
+        collect_groups = usage is not None or limits.max_group_mainline_sessions is not None
+        usage = usage or SessionUsage()
+        _collect_usage(usage, folded_map, snapshots, host_sessions, config, need_buckets=collect_groups)
+    if limited:
         if norm_incomplete:
             for ref in ordered_refs:
                 folded = folded_map[ref]
@@ -966,26 +1000,7 @@ def evaluate_all_issues(
                         kept_actions.append(act)
                 eval_actions[ref] = kept_actions
         else:
-            used_mainline_keys: set[tuple[str, str, int]] = set()
-            used_follow_keys: set[tuple[str, str, int]] = set()
-            for ref in ordered_refs:
-                if lc_map[ref] == "已结束":
-                    continue
-                folded = folded_map[ref]
-                if folded.intake is None:
-                    continue
-                for u_id, att in snapshots[ref].unstopped_briefs:
-                    if is_mainline_unit(u_id):
-                        used_mainline_keys.add((ref, u_id, att.attempt))
-                    else:
-                        used_follow_keys.add((ref, u_id, att.attempt))
-                if host_sessions is not None:
-                    for _, h_u, h_a in _host_running_briefs_for_issue(folded, host_sessions):
-                        if is_mainline_unit(h_u):
-                            used_mainline_keys.add((ref, h_u, h_a))
-                        else:
-                            used_follow_keys.add((ref, h_u, h_a))
-
+            assert usage is not None
             mainline_candidates: list[_OpenCandidate] = []
             follow_candidates: list[_OpenCandidate] = []
             for ref in ordered_refs:
@@ -1000,11 +1015,9 @@ def evaluate_all_issues(
                     else:
                         follow_candidates.append(item)
 
-            queued_info = _queue_mainline_candidates(
-                mainline_candidates, used_mainline_keys, folded_map, config, limits
-            )
+            queued_info = _queue_mainline_candidates(mainline_candidates, usage, limits)
             if max_follow is not None:
-                rem_fol = max(0, max_follow - len(used_follow_keys))
+                rem_fol = max(0, max_follow - len(usage.follow))
                 follow_candidates.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
                 for _, ref, _, _, trig_key, act in follow_candidates[rem_fol:]:
                     queued_info[act["key"]] = (trig_key, "等名额")

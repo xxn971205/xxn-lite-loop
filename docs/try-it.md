@@ -355,6 +355,118 @@ loop pr create --brief <简报key> --title <标题> --json
 - **定型**：适合多阶段设计或跨仓协作。默认在需求设计（含测试期望）、进入环境验证、合并主分支时确认，关闭复盘，评审上限 2 轮。
 - **实证**：关键架构改动或高不确定性任务，强调实跑验证证据与独立审查。
 
+#### 桌面工具与帮助
+
+运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
+
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read`、`config-preview`、`config-apply`、`init-preview`、`retro-inventory`、`retro-reports` 和 `retro-report`。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
+- 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
+- 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。
+
+#### 查看工程与历史
+
+运行 `loop desktop repos --schema desktop.v1 --json`。在工作台选择工程组或单仓，点击圆环、待办和工程分布核对同一批需求。参与工程只影响名额，需求按主仓与编号计一次。待办包含在未结束需求中。未开工只含已规划和待规划。
+
+在**运行与巡检**查看同一轮结果。命令行运行 `loop desktop observe --schema desktop.v1 --json`，需要历史时加 `--include-ended`。查询不执行巡检、不刷新宿主、不写 HTTP 缓存和预筛冷却文件。
+
+- **会话**按台账未停记录列出。点需求看本次宿主状态，点角色看当前配置候选。宿主快照默认超过 300 秒或超前超过 60 秒时，运行状态未知。30 秒停会核验窗口仅供核对，实际停会仍由引擎判断。
+- **调度与排队**看 `observation.main`、`follow`、`group_used` 和 `occupied`。同一需求、单元和尝试在全机只占一次，主线在每个参与组各占一次，跟进走独立池。仅宿主在跑且能关联需求的会话计入占用。无法归属的观测只列数量。看 `status.issues[].pending_actions` 中的开会话候选和 `waiting` 中的排队原因，两者都尚未占用。
+- **巡检与对账**看 `status.summary.patrol_needed` 和 `idle`。调度空闲时仍可能有待答事项。点击待我处理核对。
+
+- `repos` 包含登记列表和单仓配置中出现的全部工程。`binding` 核对主检出和远端。`setup` 为初始化状态。指定自定义登记文件或无法核实目录时，就绪状态可能未知。
+- `coverage` 为 `complete` 才能确认查全。`offline` 表示允许离线而跳过，`denied` 表示授权不足，`incomplete` 表示未查全。`missing_owner` 需单独配置该站点的负责人，`slug_collision` 需核对同名工程的站点和登记。命令成功也可能有缺口。
+- `status` 是同轮的 `status.v1`。默认只读未结束需求。点击**读取历史**或加 `--include-ended` 再查已结束需求。刷新后，**上次以来**只比较同一窗口、身份与历史模式下两轮均查全的工程。未再查到的需求仍需核实。
+
+在**工程管理**点击**接入工程**，选择本地主检出。也可进入该目录运行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json`。检查 `binding`、`needs_answers`、`doctor_ok` 与 `diagnostics`。预览可能查询站点账号和流水线，`wrote_files` 为空。确认接入仍需运行 `loop init`。
+
+#### 读需求正文和待办
+
+1. 按 ⌘ K 或 Ctrl + K，输入主仓和编号，例如 `team/app #12 设计`。输入至少两个字可按需检索当前范围的正文。点击**取消检索**停止。无权读取和未查全的需求不计入已检索数。
+2. 在**需求池**选择**连读设计**，或打开详情中的**需求设计**或**需求原文**。切换**原文**可核对原句。按 Esc 逐层返回。
+3. 在**待我处理**核对提问、选项与目标提交。先处理主干冲突。刷新后提问或目标变化时旧草稿失效。新需求需指定主仓。草稿只在本窗口保留，不会建单、答复或合并。
+
+命令行运行 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json`，将示例换成登记主仓和单号。已结束需求加 `--include-ended`。加 `--identity` 和上次 `observe` 的身份摘要可限定读取来源。加 `--version 1` 可核对指定设计版本，省略时读当前版。
+
+- 先看 `state`。`ready` 表示已读到记录。`changed` 需刷新来源，`denied` 表示无权读取或不在范围，`missing` 表示未找到，`unavailable` 表示暂不可用。
+- 无设计记录时 `design` 为空，初始正文见 `request_text`。只有正文、设计与测试三个摘要都匹配时才返回 `design.text`。版本不可用、正文缺失或不符分别标为 `unavailable`、`missing`、`different`。无法还原已被覆盖的原文。
+- `timeline` 列出有效评论及验收依据。`asks` 是待答提问，`targets` 是当前合并目标，`conflict_repo` 标识冲突仓库。轻量查询 `observe` 在 `decisions` 中按主仓和单号附提问与目标信息，不返回整篇设计。
+
+#### 核对复盘与改进凭据
+
+1. 在**复盘中心**点**读取历史**。按工程核对新增、低号补结、首次和仍在途的保留项。也可运行 `loop desktop retro-inventory --schema desktop.v1 --json`。在 `inventory` 中，`newly_ended`、`late_closed`、`first_inventory` 分别列出三类候选编号。`null` 表示未知。覆盖不全或上次保留的编号本轮未查到时，`suggested_watermark` 为空。未查到的编号见 `unobserved_pending`。单项复盘回执见 `reviews`，在**交付记录**打开证据核对原文。
+2. 打开**摩擦记录**或全局搜索，核对关联需求与原记录。未绑定记录和整份便签原文仅在**全部工程**查看。记录摩擦、拟转单与起草改进只保留在本窗口。浏览不写入便签或水位。
+3. 运行 `loop desktop retro-reports --schema desktop.v1 --json` 获取本机报告索引。加 `--include-content` 读取便签、报告原文与改进凭据。只读一份时，复制索引的完整 `plan_sha256`，运行 `loop desktop retro-report --plan-sha256 <摘要> --schema desktop.v1 --json`。两条命令都可加 `--identity` 和上次查询的身份摘要。身份变化时刷新，版本不匹配时不返回原文。不要外发这些内容。
+
+工作台只读当前 `<loop_home>/state/` 下本人留存的普通文件，不接受自选路径。报告名匹配 `retro*report*.json` 或 `retro*report*.md`，内容须为可校验的 `retro:v1`，至少一条来源关联已登记工程。跨仓报告保留全部来源。用以下文件核对**改进跟踪**，它们都需匹配 `plan_id`、引擎计算的 `plan_sha256` 和条目 ID。
+
+- `retro-approval*.json` 为审批单。只看 `items[].approved=true` 的条目。
+- `retro-result*.json` 为本人留存的 `loop retro apply --plan <计划> --approval <审批单> --json` 成功输出。预演不计。按 `results[].id` 核对实际去向、执行方式和结果。已转单或已成包时，效果仍待验证。
+- `retro-evidence*.json` 每份记录一个条目。保留真实交付或独立验收记录，例如 `{"v":1,"plan_id":"round","plan_sha256":"<完整摘要>","item_id":"R2","outcome":"verified","independent":true,"reviewer":"<验收人>","evidence":"<实际复测结果与出处>"}`。仅交付时用 `outcome="delivered"`，无需验收人和独立验收标记。工作台只展示留存凭据，不替你执行验证。没有凭据时保持待核实。
+
+#### 查看配置来源
+
+1. 打开**配置中心**，在**工程差异**切换“生效值不同”和“仅来源不同”。例如个人和工程都写了 2 轮，工程就固定为 2 轮。日后调整个人默认时，该仓不跟随。
+2. 在**偏好与原文**切换个人和工程。个人项的例外统计覆盖全部登记仓。选工程看层级对照或直接查原文。待核查的工程不计入差异。
+3. 在**角色模型**核对候选顺序、用途和来源。从运行中的会话跳转时，显示当前候选。实际使用的模型需要会话证据。
+4. 在**提示词 Hints**选择工程。合并阅读按团队、本机分仓、个人的顺序追加。工作树中缺少某份文件时，单独回到主检出查找同名文件。缺失、空文件和不可读分别显示。
+
+运行 `loop desktop config-read --schema desktop.v1 --json` 可离线对照。输出含个人偏好和提示原文，仅在本机查阅。
+
+- `personal` 和 `repos[].config` 分别列出个人和工程偏好。`declarations` 只含本层声明，包括显式 `null` 和 `[]`。`sources` 标记来源，`effective` 给出生效值，`same_value` 列出固定同值的工程项。`notices` 提示兼容旧键。校验失败时 `ok=false`，看 `file.error` 和可读原文。未核实绑定的工程不读取工程文件。
+- `personal.models` 给出 13 个角色的实际候选来源，`subagent.methods` 标明生效的方法包。`routes` 是当前偏好下的分档默认值。已记录路线见 `observe` 的 `status.issues[].plan`。
+- `repos[].registration` 只解释 4 个登记项和轨道规则。`registry.revision` 和各文件的 `revision` 是原始字节的 SHA-256 摘要。`repos[].hints` 依次列出团队、本机分仓提示，顶层 `hints` 是个人提示。原文查阅或搜索时若登记、偏好已变，先刷新再读。
+
+#### 试算偏好草稿
+
+在**配置中心**选中字段和调整范围。个人默认在所有工程间共用，工程设置只针对选中的仓。点**固定当前值**可以保留同值，阻止以后跟随上层变化。在**预览变更**逐层继续调整或移除草稿。移除草稿会撤销这次调整。编辑器里的**移除该层设置**则会试算删键后的继承结果。关闭窗口会丢弃草稿。
+
+也可运行 `loop desktop config-preview --schema desktop.v1 --json`，从标准输入传入一个 JSON 对象。下例把个人审稿上限设为 4，并将工程固定为 2。把 `team/app` 换成已登记的工程。
+
+```json
+{
+  "edits": [
+    {"layer":"personal","key":"review_limit","op":"set","value":4},
+    {"layer":"repo","repo":"team/app","key":"review_limit","op":"set","value":2}
+  ]
+}
+```
+
+- 用 `set` 明确给出 `value`。工程的 `review_limit` 设为 `null` 会遮盖个人整数，定型路线按预设取 2。把 `follow.readonly_probe_hints` 设为 `[]` 会清空提示。要恢复继承，用 `"op":"remove"` 并去掉 `value`。
+- 可调字段与层见能力目录的 `fields`。同层同仓同字段只传一次。模型和并发只允许个人层。合并主分支始终需要确认。登记项不参与偏好试算。
+- `repos[].config.impact` 按字段给出原值、试算值、前后来源和保持原因。只换来源时 `changed=false` 且 `source_changed=true`。筛选外工程一起计算，`ok=false` 的工程单列待核实。
+- `routes` 给出直行、定型、实证三档新路线。需要模拟单据显式设置时，在 `edits` 同级加 `"plan":{"confirm":{"需求设计":"开"}}`。可传 `confirm`、`gates`、`review_limit`、`prod_verify`、`retro`，优先于工程、个人与档位预设。试算不改配置、既有路线或运行中的会话。输出只在本机查阅。
+
+#### 保存与恢复偏好
+
+在**预览变更**核对个人默认、工程、文件版本和筛选外影响。点击**确认并保存**只写本次的偏好。登记草稿继续保留。个人设置写本机的 `preferences.yaml`，工程设置写已绑定的主检出内的 `.xxn-loop/preferences.yaml`。不会自动提交 Git。缺少保存能力的引擎仍可试算。
+
+搭档、已登记主检出或独立终端可用 `loop desktop config-apply --schema desktop.v1 --json`。将上例原样保留 `edits`，在同级添加 `"preview_id":"本次试算返回的摘要"`，整个对象从标准输入传入。带 `plan` 的试算不能保存。锁定项、自举工程的工程偏好、工作树、符号链接和无法无损编辑的流式映射或锚点均不可写。
+
+- 返回 0 时核对 `targets` 中的 `verified` 和 `actual` 中的生效值及来源。出现 `WARNING` 时按提示核对，不要重放。
+- 返回 1 时检查输入、文件或目标变化，刷新后再次确认。返回 2 表示工作会话无权保存。
+- 返回 3 时核对写入条件再试。返回 4 或保存中断时，先刷新**配置中心**或用 `loop desktop config-read --schema desktop.v1 --json` 查看 `recovery.targets`。对照声明和当前值。未写入的工程也可能已经继承了新的个人值。不要覆盖后来修改的文件。
+- 多文件逐个替换。窗口只清除已核实目标的草稿，重新试算未完成项后再确认。重启后按文件摘要核实结果，未保存的输入需要重填。要撤销已保存内容，按当前版本重新预览反向调整。
+
+#### 单独保存本机登记
+
+在**配置中心**选择一个工程，打开**工程与轨道**。修改后进入**预览变更**。有多组草稿时，在**本次保存范围**选择登记仓。核对站点、账号、主检出、文件版本和生效值，再点**确认保存本机登记**。其他仓与偏好草稿仍保留。
+
+命令行沿用上面的 `config-preview` 和 `config-apply`。一次只传同一仓的 `registration`，不带 `plan`。例如，先向试算命令传入以下 JSON。
+
+```json
+{"edits":[{"layer":"registration","repo":"team/app","key":"default_track","op":"remove"}]}
+```
+
+核对 `registration_repo` 和该仓的 `registration.impact`，再提交相同的 `edits` 与返回的 `preview_id`。只有主检出绑定已核实的仓可写。只改本机 Loop 主目录下的 `.loop-config.json` 中对应的 `repos_config` 登记。保存后按上面的步骤核实结果。
+
+- `default_track` 只能设为该仓已声明的轨道。移除后，无轨沿用平台默认，单轨自动选择，多轨须在新路线中指定。
+- `allow_offline` 开启时，全局查询可跳过离线仓。显式查询该仓仍会报错。
+- `allow_no_ci` 仅在分支无保护、无必需检查且确实没有检查结果时允许按无检查处理。
+- `allow_mainline_merge` 控制是否允许代合。保存不提交、不推送、不合并，也不生成、撤销或改写单次授权。关闭再开启后，实际代合仍要核实有效授权、目标快照和检查结果。目标已变须重新确认。
+
+三个开关用 `set` 和布尔值 `true` 或 `false`。用 `remove` 时省略 `value`，恢复关闭。
+
 ### 4. 按组查看进度和巡检
 
 `status`、`next`、`patrol`、`retro metrics` 都能指定 `--group` 或 `--repo`，两者互斥。`--repo` 可重复、用逗号分隔，或在已登记主检出或已认领工作目录写 `.` 指当前仓。

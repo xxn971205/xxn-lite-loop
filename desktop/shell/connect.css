@@ -1,0 +1,34 @@
+.connect {
+  height: 100%;
+  overflow: auto;
+  padding: clamp(16px, 8vh, 96px) 16px;
+}
+.connect .box {
+  max-width: 620px;
+  margin: auto;
+  padding: 24px;
+  overflow-wrap: anywhere;
+}
+.connect details {
+  color: var(--sub);
+  font-size: 13px;
+}
+.connect summary {
+  cursor: pointer;
+}
+.body-search {
+  padding: 6px 16px;
+  color: var(--sub);
+  overflow-wrap: anywhere;
+  max-height: 92px;
+  overflow: auto;
+}
+.evidence-log p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.evidence-log summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}

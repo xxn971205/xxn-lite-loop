@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Any
 
 from ..forge import HostSessionSnapshot, format_fq_key
@@ -10,7 +10,7 @@ from ..repo_scope import RepoScope
 from ..paths import FIX_BATCH_RE, is_fix_batch_unit
 from ..telemetry_metrics import compute_issue_telemetry
 from .actions import _unit_task_and_done_when
-from .evaluate import evaluate_all_issues
+from .evaluate import SessionUsage, evaluate_all_issues
 from .fold import resolve_issue_participating_repos
 from .policies import (
     _host_contradictions_for_issue,
@@ -747,6 +747,8 @@ def loop_status(
     incomplete_repos: Collection[str] | None = None,
     offline_skipped_repos: Collection[str] | None = None,
     scope: RepoScope = RepoScope(),
+    usage: SessionUsage | None = None,
+    on_issue: Callable[[FoldedIssue], None] | None = None,
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> Schema v1 JSON status output."""
     eff_sessions = (
@@ -762,6 +764,7 @@ def loop_status(
         inflight_by_issue=inflight_by_issue,
         incomplete_repos=incomplete_repos,
         snapshots=snapshots,
+        usage=usage,
     )
 
     target_refs = [
@@ -795,6 +798,8 @@ def loop_status(
             derived=derived,
         )
         issue_items.append(item)
+        if on_issue is not None:
+            on_issue(folded)
         if lc in by_lifecycle:
             by_lifecycle[lc] += 1
         total_actions += len(iss_actions)

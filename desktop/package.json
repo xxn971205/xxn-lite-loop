@@ -1,0 +1,22 @@
+{
+  "name": "lite-loop-desktop",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.6"
+  },
+  "packageManager": "pnpm@10.28.2",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/baseline.test.mjs test/shell.test.mjs test/directory.test.mjs"
+  },
+  "devDependencies": {
+    "esbuild": "0.25.12"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild"
+    ]
+  }
+}

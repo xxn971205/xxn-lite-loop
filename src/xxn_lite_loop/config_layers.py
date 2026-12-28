@@ -18,8 +18,6 @@ from .repo_dot_loop import (
     discover_mapped_repo_dirs, discover_repo_dir, hints_sources, resolve_repo_dot_loop_file,
 )
 from .config_schema import (
-    DEFAULT_CONFIRM,
-    DEFAULT_GATES,
     DEPRECATED_CONFIRM_NODES,
     MODEL_ROLE_GUIDANCE,
     MODEL_ROLE_KEYS,
@@ -55,6 +53,7 @@ __all__ = [
     "format_config_show_text",
     "hydrate_runtime_config",
     "maybe_apply_plan_preferences",
+    "merge_preference_patches",
     "resolve_ci_pending_grace_seconds_for_issue",
     "resolve_layered_config",
     "resolve_patrol_grace_seconds_for_issue",
@@ -310,6 +309,29 @@ def resolve_repo_dir_for_issue(
     return discover_repo_dir(cwd, home_path)
 
 
+def merge_preference_patches(*patches: Mapping[str, Any]) -> EffectivePreferences:
+    """Merge already validated declarations, including explicit nulls and empty lists."""
+    state = EffectivePreferences().to_dict()
+    for patch in patches:
+        _apply_patch(state, patch)
+    return EffectivePreferences(
+        confirm=dict(state["confirm"]),
+        gates=dict(state["gates"]),
+        retro=bool(state["retro"]),
+        prod_verify=bool(state["prod_verify"]),
+        review_limit=state["review_limit"],
+        concurrency=ConcurrencyPreferences(**state["concurrency"]),
+        models={k: state["models"].get(k) for k in MODEL_ROLE_KEYS},
+        patrol=PatrolPreferences(**state["patrol"]),
+        follow=FollowPreferences(
+            poll_interval_minutes=state["follow"]["poll_interval_minutes"],
+            work_hours=state["follow"]["work_hours"],
+            workdays_only=state["follow"]["workdays_only"],
+            readonly_probe_hints=tuple(state["follow"]["readonly_probe_hints"]),
+        ),
+    )
+
+
 def resolve_layered_config(
     *,
     loop_home: str | Path | None = None,
@@ -326,23 +348,6 @@ def resolve_layered_config(
     resolved_home = str(loop_home) if loop_home is not None else active_loop_home(env=env)
     home_path = _local_home_path(resolved_home)
     resolved_repo_dir = Path(repo_dir) if repo_dir is not None else None
-
-    state: dict[str, Any] = {
-        "confirm": dict(DEFAULT_CONFIRM),
-        "gates": dict(DEFAULT_GATES),
-        "retro": True,
-        "prod_verify": False,
-        "review_limit": None,
-        "concurrency": ConcurrencyPreferences().to_dict(),
-        "models": {k: None for k in MODEL_ROLE_KEYS},
-        "patrol": PatrolPreferences().to_dict(),
-        "follow": {
-            "poll_interval_minutes": 15,
-            "work_hours": "09:00-20:00",
-            "workdays_only": True,
-            "readonly_probe_hints": (),
-        },
-    }
 
     has_explicit_grace = False
     has_explicit_ci_grace = False
@@ -367,7 +372,6 @@ def resolve_layered_config(
             for n in p_notices:
                 _append_unique(deprecation_notices, n)
             personal_declared = _flatten_patch(personal_patch)
-            _apply_patch(state, personal_patch)
             if "patrol" in personal_patch:
                 if "grace_seconds" in personal_patch["patrol"]:
                     has_explicit_grace = True
@@ -388,30 +392,13 @@ def resolve_layered_config(
             for n in r_notices:
                 _append_unique(deprecation_notices, n)
             repo_declared = _flatten_patch(repo_patch)
-            _apply_patch(state, repo_patch)
             if "patrol" in repo_patch:
                 if "grace_seconds" in repo_patch["patrol"]:
                     has_explicit_grace = True
                 if "ci_pending_grace_seconds" in repo_patch["patrol"]:
                     has_explicit_ci_grace = True
 
-    effective = EffectivePreferences(
-        confirm=dict(state["confirm"]),
-        gates=dict(state["gates"]),
-        retro=bool(state["retro"]),
-        prod_verify=bool(state["prod_verify"]),
-        review_limit=state["review_limit"],
-        concurrency=ConcurrencyPreferences(**state["concurrency"]),
-        models={k: state["models"].get(k) for k in MODEL_ROLE_KEYS},
-        patrol=PatrolPreferences(**state["patrol"]),
-        follow=FollowPreferences(
-            poll_interval_minutes=state["follow"]["poll_interval_minutes"],
-            work_hours=state["follow"]["work_hours"],
-            workdays_only=state["follow"]["workdays_only"],
-            readonly_probe_hints=tuple(state["follow"]["readonly_probe_hints"]),
-        ),
-    )
-
+    effective = merge_preference_patches(personal_patch, repo_patch)
     conflicts: list[ConfigConflict] = []
     for dotted_key in sorted(set(personal_declared) & set(repo_declared)):
         p_val = personal_declared[dotted_key]

@@ -70,6 +70,14 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | --- | --- |
 | 体检本机环境与平台 CLI | `loop doctor --format text` |
 | 首次初始化或引导接入新仓库 | `loop init`（先预览可用 `loop init --dry-run`，按 `needs_answers` 补齐答案并确认后写配置） |
+| 核对桌面工具、字段和权限 | `loop desktop capabilities --schema desktop.v1 --json` 只读列出示例和实际后果，不执行示例。缺少协议时仍可用 `loop status --json` |
+| 核对工程与历史 | `loop desktop repos --schema desktop.v1 --json` 按主仓汇总，按需加 `--include-ended`。仅在选定主检出后用 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 预览，不写入 |
+| 核对运行与名额 | `loop desktop observe --schema desktop.v1 --json` 同轮查看台账未停、宿主状态、占用与排队。过期观测按未知处理，角色候选只表示当前配置 |
+| 读取正文与提问 | `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json` 用登记主仓和单号查当前正文。加 `--version 1` 核对指定版本。仅 `matched` 可作设计依据，窗口草稿不算答复 |
+| 查复盘依据 | `loop desktop retro-inventory --schema desktop.v1 --json` 查逐仓缺口。用同协议的 `retro-reports` 查索引，`retro-report --plan-sha256 <摘要>` 查指定版本。草稿不作已转单或已验证依据 |
+| 核对偏好与提示词 | `loop desktop config-read --schema desktop.v1 --json` 在本机读取逐项来源、角色候选和三层提示原文。共享材料只写核对结论 |
+| 试算偏好草稿 | `loop desktop config-preview --schema desktop.v1 --json` 从标准输入读取 JSON。按层传 `edits`，用 `set` 设值或 `remove` 恢复继承。核对全部工程和三档新路线，不落盘 |
+| 保存偏好或本机登记 | 搭档或独立桌面核对影响后，用 `loop desktop config-apply --schema desktop.v1 --json` 从标准输入传原 `edits` 和 `preview_id`。冲突刷新重算，中断先回读，只恢复未完成项。本机登记用 `layer=registration` 和 `repo` 单仓单独确认，不改变单次授权 |
 | 查看或校验分层配置 | `loop config show` / `loop config check` / `loop config template` / `loop config plan-defaults` |
 | 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `xxn-lite-loop-help`） |
 | 查看版本、检查更新或查看发布内容 | `loop --version` / `loop-install --check` / `loop-install --changelog` |

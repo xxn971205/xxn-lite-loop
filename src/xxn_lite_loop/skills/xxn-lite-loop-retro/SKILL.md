@@ -11,6 +11,18 @@ description: 独立复盘一批已结束需求，先只读汇报，等待用户�
 
 开工先运行 `loop help --method retro --bundle` 加载生效的 `common.md`、`retro.md` 和已有的团队、本机分仓与个人提示词。先确定范围，再写报告。
 
+桌面复盘能力可用 `loop desktop capabilities --schema desktop.v1 --json` 核对。查阅工具说明不推进水位。复盘协议不可用时，按下列命令盘点。
+
+用 `loop desktop repos --include-ended --schema desktop.v1 --json` 核对已结束需求及各仓覆盖。未查全不能判定无历史。接入缺项仅在用户选定的主检出运行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 预览。
+
+用 `loop desktop observe --schema desktop.v1 --json` 核对当前占用和巡检信号。历史需求可加 `--include-ended`。当前角色配置不能证明历史会话实际调用了哪个模型。
+
+回看已结束单时用 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json --include-ended`，在 `timeline` 查验收证据。可加 `--version 1` 核对设计版本，不用未匹配的正文推断历史设计。
+
+运行 `loop desktop retro-inventory --schema desktop.v1 --json` 对照候选和 `unobserved_pending`。缺口不可当零。运行 `loop desktop retro-reports --schema desktop.v1 --json` 查本机索引，再用 `loop desktop retro-report --plan-sha256 <摘要> --schema desktop.v1 --json` 核对建议。只认同一计划、摘要和条目的凭据。审批、转单、成包和交付均不证明验证通过。
+
+用 `loop desktop config-read --schema desktop.v1 --json` 只核对当前偏好和登记策略。登记开关不能证明当时有合并授权。历史路线以当时的需求记录为准，不能从当前候选反推实际调用。个人偏好与提示原文留在本机。`loop desktop config-preview --schema desktop.v1 --json` 从标准输入读取草稿，只能试算后续影响，不能当作历史执行证据。复盘会话禁止执行 `loop desktop config-apply --schema desktop.v1 --json`。需保存的偏好与单仓登记交搭档分开试算和确认。
+
 - 运行 `loop retro metrics --all-ended --since-watermark --json`。按组加 `--group <组名>`，按仓加 `--repo <仓>`，两者互斥。指定起点用 `loop retro metrics --all-ended --since-issue <仓#号> --json`，只取该仓高于指定号码的已结束需求。指定单据用 `loop retro metrics --issue <仓#号> --json`，可重复 `--issue`。
 - 逐仓列出水位区间、实际单号和建议水位。说明 `pending_issues` 中哪些低号仍在途、哪些已结单并补入本轮。没有新结单时如实报告。
 - `loop retro notes --json` 只读盘点，可重复 `--dimension` 过滤。随手便签三维度为 `工程/引擎`、`流程/方法论`、`个人/配置`。日常由搭档或终端用 `loop retro notes --add "<环节与现象>" --dimension 工程/引擎 --issue <仓#号>` 追加，每条最多一个维度和一个需求。盘点时不追加。
