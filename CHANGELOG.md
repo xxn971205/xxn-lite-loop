@@ -2,6 +2,26 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/) 规范记录 `xxn-lite-loop` 各正式版本的主要变化，版本号遵循语义化版本（SemVer）。
 
+## [4.2.0] - 2026-12-29
+
+### 新增
+- 同仓交付 macOS 与 Windows 桌面工作台 2.0（`#373`，PR `#390`，提交 `09c81b22`）：
+  - 在同仓独立 `desktop/` 目录落地桌面工作台（Electron 外壳 + Preact 工作台界面），复现 2.0 原型布局、令牌与交互，覆盖工程与历史、运行与巡检、需求正文与待办、复盘中心、配置中心与桌面工具目录；Python `wheel` 与 `sdist` 显式排除 `/desktop`，引擎核心继续保持零第三方运行依赖。
+  - 新增 `loop desktop` 版本化协议子命令集（`--schema desktop.v1 --json`）：`capabilities`（离线能力与权限目录）、`repos` / `init-preview`（工程登记、主检出绑定与缺项预检）、`observe`（同轮会话/宿主观测与并发排队）、`issue-read`（正文、设计版本与提问证据）、`retro-inventory` / `retro-reports` / `retro-report`（本机复盘盘点与报告读取）、`config-read` / `config-preview` / `config-apply`（配置来源查看、草稿影响试算与受控保存回读，含单仓登记确认与非搭档会话守门拦截）。
+  - 接入同仓防漂移双向目录校验与跨平台桌面 CI 检查，在 `Fast Gate` 中独立核对隔离构建、前端构建单测及 Windows 原生 NSIS 打包与无头走查。
+- 远端外发统一敏感词脱敏硬拦截（`#379`，PR `#388`，提交 `94923aa6`）：
+  - 新增日常写入前外发脱敏硬拦截：支持 `<loop_home>/redact.yaml` 个人词典与 `.xxn-loop/redact.yaml` 仓库词典（含 `public_only` 规则段），无词典时仍默认拦截本机绝对路径；标题、正文或标签命中规则时在 Stage A 阻断并确保远端零写入。
+  - 在 `.loop-config.json` 顶层与 `repos_config.<repo>` 新增 `outbound_redact` 策略（默认 `public`，可选 `internal`、`repo_only`），同步接入 `loop config check --json` 生效策略校验与 `loop doctor --json` 漂移检测，并收口仓内敏感标识。
+
+### 变更
+- 重排并美化对外 `README.md` 门面与文档导航结构，补充四档分流对照、角色闭环图、桌面工作台与外发敏感词拦截速查，折叠离线安装与进阶选项。
+- 同步版本号、锁定文件、随包文档、Skill 与三端洁净舱 CI 断言至 `4.2.0`。
+
+### 升级说明
+- 升级至 `4.2.0` 后，建议运行 `loop-install` 同步随包技能目录（可运行 `loop-install --check` 确认无版本漂移）。
+- 公开仓与内部仓混管时，可在 `.loop-config.json` 按仓配置 `outbound_redact`（`public` / `internal` / `repo_only`），并在 `<loop_home>/redact.yaml` 或 `.xxn-loop/redact.yaml` 中维护敏感词规则后运行 `loop config check --json` 核验。
+- 桌面工作台在同仓 `desktop/` 交付可按 [desktop/README.md](desktop/README.md) 自行构建的 macOS arm64（临时签名）与 Windows x64（未签名 NSIS）本地试装包（首次打开可能触发系统安全提示，正式签名分发待后续配置凭据）；本仓自举升级前可用 `uv run --locked python gate/self_host_upgrade.py status` 核验本地 CLI 与主干文件是否对齐，并在自然空窗期通过 `uv run --locked python gate/self_host_upgrade.py upgrade` 核验无活跃需求、未停会话与未释放认领后重装。
+
 ## [4.1.2] - 2026-12-24
 
 ### 新增
