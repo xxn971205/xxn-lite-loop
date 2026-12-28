@@ -178,6 +178,11 @@ class MultiRepoForge:
         name = self._canonical.get(repo.strip().casefold(), repo)
         return self._repo_adapters.get(name, self._default_adapter)
 
+    @property
+    def repo_targets(self) -> Mapping[str, RepoTargetConfig]:
+        """Coordinates bound to the actual adapters, including unresolved owners."""
+        return dict(self._repo_targets)
+
     def repo_owner_for(self, repo: str, *, require_configured: bool = False) -> str | None:
         name = self._canonical.get(repo.strip().casefold())
         target = self._repo_targets.get(name) if name else None

@@ -65,7 +65,7 @@ const timeOf = (t) =>
         hour12: false,
       }).format(new Date(t))
     : ''
-export function Shell({ replay, liveData, refresh }) {
+export function Shell({ replay, liveData, refresh, busy, message: scanMessage }) {
   const { entry = 'home', optionsAtStart = {}, initialIssue, openingDialog } = replay || {}
   const [scene, setScene] = useState(replay?.initialScene)
   const demo = __REPLAY__
@@ -389,7 +389,7 @@ export function Shell({ replay, liveData, refresh }) {
   const absent = new Set([...view.offline, ...view.missing, ...view.uncovered]).size
   const unreachable = absent > 0 && absent === view.repos.length && !view.issues.length
   const severe = !!(view.missing.length + view.uncovered.length)
-  const incomplete = !!absent && !['tools', 'settings', 'repos'].includes(page)
+  const incomplete = !!absent && !['tools', 'settings'].includes(page)
   const coverageDetails = [
     [view.offline, '离线跳过'],
     [view.missing, '未查全'],
@@ -556,9 +556,9 @@ export function Shell({ replay, liveData, refresh }) {
               </button>
             ) : (
               <button class="snapshot" aria-label="刷新本机状态" title="刷新本机状态"
-                onClick={() => refresh(dirty)}>
+                onClick={() => refresh(dirty, data.status.filter.include_ended)}>
                 <I n="repeat" size={15} />
-                <span>本机 Loop {data.version}</span>
+                <span>{busy ? '正在读取…' : '本机 Loop ' + data.version}</span>
                 <time>{timeOf(data.capturedAt)}</time>
               </button>
             )}
@@ -595,9 +595,14 @@ export function Shell({ replay, liveData, refresh }) {
           {!__REPLAY__ && (
             <div class="coverage-line mb" role="status">
               <I n="info" size={15} />
-              {!data.directory ? '未能核对本机能力，工具仅供查阅。' :
+              {!data.directory ? (scanMessage ? '' : '未能核对本机能力，工具仅供查阅。') :
                 data.directory.missing.length ? '部分工具或字段未核实。' : ''}
-              工程仅列出状态涉及的仓库。配置来源和保存不可用，草稿仅在本窗口保留。
+              {!data.identity && '旧版仅列出状态涉及的仓库。'}
+              {scanMessage || (data.status.filter.include_ended ? '含已结束需求' : '仅含未结束需求')}
+              <button class="link" onClick={() => refresh(dirty, !data.status.filter.include_ended)}>
+                {data.status.filter.include_ended ? '仅看未结束' : '读取历史'}
+              </button>
+              <button class="link" onClick={() => modal('data')}>查看读取范围</button>
             </div>
           )}
           {incomplete && (

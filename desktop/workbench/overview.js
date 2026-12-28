@@ -16,9 +16,9 @@ export const readiness = {
 export function registryRows(view) {
   return view.repos.map((p) => {
     const sources = p.config?.sources || {}
-    const access = coverage(view, p.id)
+    const access = { denied: '授权不足', slug_collision: '同名跨站冲突' }[p.coverage] || coverage(view, p.id)
     const setup = readiness[p.setup] || '待核实'
-    const bound = p.bound === true ? '已绑定' : p.bound === false ? '未绑定' : '待核实'
+    const bound = ['mismatch', 'slug_collision'].includes(p.binding) ? '绑定不符' : p.bound === true ? '已绑定' : p.bound === false ? '未绑定' : '待核实'
     const ready = p.setup === 'ready'
     const issueCount = view.live.filter((i) => i.repo === p.id).length
     const overrides = Object.values(sources).filter((item) => item === '工程').length

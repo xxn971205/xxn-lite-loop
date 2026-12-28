@@ -1,0 +1,184 @@
+"""Single-scan desktop workspace and explicit, read-only onboarding preview."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+from . import __version__, init_wizard
+from .action_recheck import RepoReadFaults
+from .commands_query import status_payload
+from .config_schema import _normalize_host_key, normalize_repo_groups
+from .desktop_protocol import SCHEMA
+from .doctor import run_doctor
+from .forge import ForgeAuthError, readonly_forge_guard
+from .forge_factory import bind_repo_owners, build_cli_runtime, infer_config_forge, resolve_repo_targets
+from .http_etag_cache import readonly_etag_cache_scope
+from .paths import active_loop_home
+from .repo_dot_loop import _lookup_repo_dir_in_config, resolve_main_checkout_dir
+from .repo_scope import RepoScope
+
+
+class WorkspaceFaults(RepoReadFaults):
+    """Even a completely unreachable registry can still explain each gap."""
+
+    def __init__(self, config, collisions):
+        super().__init__(config)
+        self.incomplete.update(collisions)
+        self.denied = set()
+
+    def list_issues(self, forge, config, repos, **kwargs):
+        return super().list_issues(forge, config, [r for r in repos if r not in self.incomplete], **kwargs)
+
+    def record(self, repo, error):
+        super().record(repo, error)
+        if isinstance(error, ForgeAuthError):
+            self.denied.add(repo.casefold())
+
+    def check_global(self):
+        pass
+
+    def coverage(self, repo):
+        if repo in self.missing_owner:
+            return "missing_owner"
+        if repo.casefold() in self.denied:
+            return "denied"
+        if repo in self.offline:
+            return "offline"
+        return "incomplete" if repo in self.incomplete else "complete"
+
+
+def _binding(path, target):
+    if not path:
+        return "unbound"
+    if not path.is_absolute() or not path.is_dir():
+        return "unknown"
+    try:
+        if resolve_main_checkout_dir(path) is not None:
+            return "mismatch"
+        top = init_wizard._run_git(path, ["rev-parse", "--show-toplevel"])
+        if not top or Path(top).resolve() != path.resolve():
+            return "mismatch"
+        url = init_wizard._run_git(path, ["remote", "get-url", "origin"])
+        remote = init_wizard.parse_git_remote_url(url) if url else None
+        if not remote or not remote["repo"]:
+            return "unknown"
+        if remote["repo"].casefold() != target.repo.casefold():
+            return "mismatch"
+        if (remote["forge"] not in (None, target.forge)
+                or _normalize_host_key(remote["host"]) != _normalize_host_key(target.host)):
+            return "slug_collision"
+        return "bound"
+    except (ValueError, OSError, RuntimeError):
+        return "unknown"
+
+
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("工程登记存在重复键，无法核实同名跨站工程（slug_collision）")
+        result[key] = value
+    return result
+
+
+def _registry(args, explicit):
+    home = Path(active_loop_home()).resolve()
+    source = Path(args.config).resolve() if explicit else home / ".loop-config.json"
+    paths = {}
+    collisions = set()
+    loaded = {}
+
+    def load_without_checkout_paths(path):
+        loaded[Path(path)] = Path(path).read_bytes()
+        config = json.loads(loaded[Path(path)].decode("utf-8"), object_pairs_hook=_unique_fields)
+        if not isinstance(config, dict) or not isinstance(config.get("repos_config", {}), dict):
+            raise ValueError("工程登记必须是 JSON 对象")
+        entries = config.get("repos_config", {})
+        seen = set()
+        for name in list(entries):
+            key = name.strip().casefold()
+            if key in seen:
+                collisions.add(key)
+                del entries[name]
+                continue
+            seen.add(key)
+            entry = entries[name]
+            if not isinstance(entry, dict):
+                raise ValueError("单仓登记必须是 JSON 对象")
+            paths[key] = _lookup_repo_dir_in_config(config, name)
+            for field in ("local_path", "path", "dir"):
+                entry.pop(field, None)
+        mapped = config.pop("repo_dirs", {})
+        if not isinstance(mapped, dict):
+            raise ValueError("repo_dirs 必须是 JSON 对象")
+        for name, path in mapped.items():
+            if isinstance(path, str) and path.strip():
+                paths[name.casefold()] = Path(path.strip())
+        return config
+
+    runtime = build_cli_runtime(args, config_loader=load_without_checkout_paths)
+    config = runtime.config
+    if config.get("_repos_source") == "inferred_cwd":
+        raise ValueError("当前目录的仓库尚未登记，请先预览接入")
+    if runtime.mode == "fake":
+        defaults = config.get("forge")
+        kind = defaults if defaults in ("github", "gitlab") else infer_config_forge(config) or "github"
+        targets = bind_repo_owners(resolve_repo_targets(config, default_forge=kind), config.get("owner"))
+    else:
+        targets = runtime.forge.repo_targets
+    groups = normalize_repo_groups(config)
+    ready = None
+    if source == home / ".loop-config.json":
+        ready = run_doctor(config_path=source, machine_only=True)[0] == 0
+    rows = []
+    for repo, target in targets.items():
+        path = paths.get(repo.casefold())
+        binding = "slug_collision" if repo.casefold() in collisions else _binding(path, target)
+        bound = None if binding == "unknown" else binding == "bound"
+        setup = None
+        if bound is False:
+            setup = "repo_half_configured"
+        elif bound and ready is not None:
+            setup = "ready" if ready else "machine_cold"
+        rows.append({
+            "id": repo, "host": _normalize_host_key(target.host), "forge": target.forge, "owner": target.owner,
+            "path": str(path) if path else None, "binding": binding, "bound": bound, "setup": setup,
+            "registration": {k: target.repo_config.get(k) for k in (
+                "allow_offline", "allow_no_ci", "allow_mainline_merge", "default_track")},
+        })
+    faults = WorkspaceFaults(config, [r["id"] for r in rows if r["binding"] == "slug_collision"])
+    with readonly_forge_guard(runtime.forge):
+        status = status_payload(args, runtime.forge, config, RepoScope(), faults, runtime.write_log, runtime.host_store)
+    if any(path.read_bytes() != before for path, before in loaded.items()):
+        raise ValueError("查询期间工程登记发生变化，请刷新")
+    for row in rows:
+        row["coverage"] = ("slug_collision" if row["binding"] == "slug_collision"
+                           else faults.coverage(row["id"]))
+    identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
+                config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]
+    return {"identity": hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+            "repos": rows, "groups": groups, "status": status}
+
+
+def _preview(args, explicit):
+    root = Path(args.repo_dir).resolve(strict=True)
+    if not root.is_dir() or resolve_main_checkout_dir(root) is not None:
+        raise ValueError("请选择本地主检出目录")
+    _, result = init_wizard.run_init(repo_dir=root, dry_run=True, interactive=False,
+                                     config_path=args.config, config_explicit=explicit)
+    registration = result.get("registration") or {}
+    diagnostics = [item["name"] for item in result["doctor"]["checks"] if not item["ok"]]
+    if not registration:
+        diagnostics.append("origin")
+    return {"binding": registration.get("status", "unknown"), "doctor_ok": result["doctor_ok"],
+            "needs_answers": result["needs_answers"], "diagnostics": diagnostics, "wrote_files": result["wrote_files"]}
+
+
+def cmd_workspace(args):
+    explicit = args._config_explicit or bool(os.getenv("LOOP_CONFIG", "").strip())
+    with readonly_etag_cache_scope(persist_writes=False):
+        payload = _preview(args, explicit) if args.verb == "init-preview" else _registry(args, explicit)
+    print(json.dumps({"schema": SCHEMA, "engine_version": __version__, **payload}, ensure_ascii=False))
+    return 0

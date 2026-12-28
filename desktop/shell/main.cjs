@@ -2,7 +2,7 @@ const { app, dialog, ipcMain, Menu } = require('electron')
 const { basename, join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createWindow } = require('./window.cjs')
-const { readStatus, filename } = require('./status.cjs')
+const { readStatus, filename, preview } = require('./status.cjs')
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -12,22 +12,44 @@ app.whenReady().then(() => {
   const win = createWindow(__dirname)
   const page = join(__dirname, 'index.html')
   let selected
-  let busy = false
+  let scan, previewFile, picking = false
   function handle(channel, action) {
     ipcMain.handle(channel, async (event, ...args) => {
-      if (busy || args.length || win.isDestroyed() || event.sender !== win.webContents ||
+      if (args.length || win.isDestroyed() || event.sender !== win.webContents ||
           event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== pathToFileURL(page).href) {
         throw new Error('Invalid request')
       }
-      busy = true
-      try {
-        return await action()
-      } finally {
-        busy = false
-      }
+      return action()
     })
   }
-  handle('loop:status', () => readStatus(selected))
+  async function load(file, history = false) {
+    scan?.abort()
+    const current = scan = new AbortController()
+    const result = await readStatus(file, history, current.signal)
+    if (!result || current !== scan) return null
+    const { previewFile: executable, ...reply } = result
+    previewFile = executable
+    return { ...reply, canPreview: !!executable }
+  }
+  win.on('closed', () => scan?.abort())
+  handle('loop:status', () => load(selected))
+  handle('loop:history', () => load(selected, true))
+  handle('loop:preview', async () => {
+    if (!previewFile || picking) return null
+    const file = previewFile
+    picking = true
+    try {
+      const { canceled, filePaths } = await dialog.showOpenDialog(win, {
+        title: '选择要预览的工程主检出', properties: ['openDirectory'],
+      })
+      if (canceled || file !== previewFile) return null
+      return await preview(file, filePaths[0])
+    } catch {
+      return { error: '预览失败，请核对主检出、远端地址和登记信息。' }
+    } finally {
+      picking = false
+    }
+  })
   handle('loop:select', async () => {
     const { canceled, filePaths } = await dialog.showOpenDialog(win, {
       title: '选择可信的本机 ' + filename, properties: ['openFile', 'showHiddenFiles'],
@@ -37,8 +59,8 @@ app.whenReady().then(() => {
     if (basename(file).toLowerCase() !== filename) {
       return { state: 'unavailable', reason: '请选择 ' + filename, paths: [] }
     }
-    const result = await readStatus(file)
-    if (result.state === 'ready') selected = file
+    const result = await load(file)
+    if (result?.state === 'ready' || result?.canPreview) selected = file
     return result
   })
   win.webContents.on('will-prevent-unload', event => {

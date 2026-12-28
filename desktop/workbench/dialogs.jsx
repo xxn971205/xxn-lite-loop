@@ -1,3 +1,4 @@
+import { Preview as InitPreview } from './preview.jsx'
 import { NoteDraft } from './review.jsx'
 import { planEvidence } from './scope.js'
 import { DecisionDetail } from './inbox.jsx'
@@ -988,7 +989,7 @@ function Data({ a, close }) {
                   {skipped.includes(r.id)
                     ? '允许离线 · 已跳过'
                     : missing.includes(r.id)
-                    ? '未查全'
+                    ? r.coverage === 'denied' ? '授权不足' : r.coverage === 'slug_collision' ? '同名跨站冲突' : '未查全'
                     : uncovered.includes(r.id)
                     ? '未覆盖 · 缺少账号'
                     : __REPLAY__
@@ -1202,7 +1203,15 @@ export function Overlay({ a, pop, close }) {
         />
       )
     case 'onboard':
-      return <Onboard {...p} />
+      return !__REPLAY__ && a.data.canPreview ? (
+        <Dialog close={close} label="接入工程">
+          <DialogTitle close={close} label="接入工程" />
+          <div class="dialog-body stack">
+            <Note>选择一个本地工程，检查登记、绑定与初始化缺项。预览可能查询远端账号和流水线。</Note>
+            <InitPreview />
+          </div>
+        </Dialog>
+      ) : <Onboard {...p} />
     case 'edit':
       return <ConfigEdit {...p} item={pop.item} repo={pop.repo} layer={pop.layer} tier={pop.tier} />
     case 'preview':

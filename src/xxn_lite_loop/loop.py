@@ -685,7 +685,7 @@ def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
         from .guard import cmd_guard
 
         return cmd_guard(args)
-    if args.cmd == "desktop":
+    if args.cmd == "desktop" and args.verb not in {"repos", "init-preview"}:
         from .desktop_catalog import cmd_desktop
         from .installer import build_parser as installer_parser
 
@@ -797,6 +797,10 @@ def _dispatch(args: argparse.Namespace, guard_tail: list[str] | None) -> int:
     from .write_ops import CommitStageError, load_config
 
     try:
+        if args.cmd == "desktop":
+            from .desktop_repos import cmd_workspace
+
+            return cmd_workspace(args)
         if args.cmd == "retro":
             from .commands_retro import cmd_retro
 

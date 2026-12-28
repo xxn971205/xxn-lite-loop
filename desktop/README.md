@@ -36,6 +36,8 @@ python3 package.py runner
 RUNNER=build/runner/Electron.app/Contents/MacOS/Electron
 ../.venv/bin/python test/smoke.py "$RUNNER"
 env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/interaction.cjs
+env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/workspace.cjs
+../.venv/bin/python test/smoke.py "$RUNNER" --sample
 env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/replay.cjs "$PACK"
 ```
 
@@ -75,4 +77,6 @@ python3 package.py win
 | `build/Lite-Loop-arm64.zip` | 解压后打开 Lite Loop.app。上方 launch.py 用系统入口在中文带空格的临时目录启动此包，验证 PATH 外探测与父环境干扰 |
 | `build/Lite-Loop-x64.exe` | 安装至当前用户的 Programs 目录，从开始菜单打开 Lite Loop。通过系统应用管理卸载 |
 
-启动时只查找本机已有的 `loop` 或 `loop.exe`。在 PATH 和用户的 `.local/bin` 查找，macOS 也检查常见安装目录。若未找到，选择可信的 Loop 可执行文件或重新检测。主进程固定调用 `--version`、`status --json` 和 `loop desktop capabilities --schema desktop.v1 --json`。渲染进程只能请求状态或打开系统选择框，不能提交命令或路径。正式入口不读演示数据。当前只显示状态查询涉及的仓库，未接入完整登记清单、配置保存和正文读取。窗口内草稿不落盘。
+启动时只查找本机已有的 `loop` 或 `loop.exe`。在 PATH 和用户的 `.local/bin` 查找，macOS 也检查常见安装目录。若未找到，选择可信的 Loop 可执行文件或重新检测。主进程先核对版本与能力。配套引擎使用 `loop desktop repos --schema desktop.v1 --json` 同轮读取登记和进度。点击**读取历史**才请求 `--include-ended`。旧引擎使用 `status --json`，只能列出状态涉及的工程。接入预览由系统选择框提供主检出目录。渲染进程不能提交命令或路径。配置保存和正文读取暂不可用。
+
+[工程走查](test/workspace.cjs) 使用同源回放入口核对 W01 至 W06 和 D01。[采样](test/sample.cjs) 在隔离目录启动五次正式入口，记录前台查询、十次切页和进程工作集。Windows 在烟测命令后追加 `--sample`。使用本地模拟平台，数据不代表远端网络耗时。当前窗口内按身份和历史模式保留比较依据，退出即丢弃。只有两次都查全的工程参与比较。工程配置变化目前比较四个登记字段。

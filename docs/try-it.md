@@ -329,10 +329,20 @@ loop pr create --brief <简报key> --title <标题> --json
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
 
-- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前仅 `capabilities` 可用。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
 - 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
 - 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
 - 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。
+
+#### 查看工程与历史
+
+运行 `loop desktop repos --schema desktop.v1 --json`。在工作台选择工程组或单仓，点击圆环、待办和工程分布核对同一批需求。参与工程只影响名额，需求按主仓与编号计一次。待办包含在未结束需求中。未开工只含已规划和待规划。
+
+- `repos` 包含登记列表和单仓配置中出现的全部工程。`binding` 核对主检出和远端。`setup` 为初始化状态。指定自定义登记文件或无法核实目录时，就绪状态可能未知。
+- `coverage` 为 `complete` 才能确认查全。`offline` 表示允许离线而跳过，`denied` 表示授权不足，`incomplete` 表示未查全。`missing_owner` 需单独配置该站点的负责人，`slug_collision` 需核对同名工程的站点和登记。命令成功也可能有缺口。
+- `status` 是同轮的 `status.v1`。默认只读未结束需求。点击**读取历史**或加 `--include-ended` 再查已结束需求。刷新后，**上次以来**只比较同一窗口、身份与历史模式下两轮均查全的工程。未再查到的需求仍需核实。
+
+在**工程管理**点击**接入工程**，选择本地主检出。也可进入该目录运行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json`。检查 `binding`、`needs_answers`、`doctor_ok` 与 `diagnostics`。预览可能查询站点账号和流水线，`wrote_files` 为空。确认接入仍需运行 `loop init`。
 
 ### 4. 按组查看进度和巡检
 
