@@ -19,6 +19,8 @@ description: 独立复盘一批已结束需求，先只读汇报，等待用户�
 
 回看已结束单时用 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json --include-ended`，在 `timeline` 查验收证据。可加 `--version 1` 核对设计版本，不用未匹配的正文推断历史设计。
 
+用 `loop desktop config-read --schema desktop.v1 --json` 只核对当前偏好。历史路线以当时的需求记录为准，不能从当前候选反推实际调用。个人偏好与提示原文留在本机。
+
 - 运行 `loop retro metrics --all-ended --since-watermark --json`。按组加 `--group <组名>`，按仓加 `--repo <仓>`，两者互斥。指定起点用 `loop retro metrics --all-ended --since-issue <仓#号> --json`，只取该仓高于指定号码的已结束需求。指定单据用 `loop retro metrics --issue <仓#号> --json`，可重复 `--issue`。
 - 逐仓列出水位区间、实际单号和建议水位。说明 `pending_issues` 中哪些低号仍在途、哪些已结单并补入本轮。没有新结单时如实报告。
 - `loop retro notes --json` 只读盘点，可重复 `--dimension` 过滤。随手便签三维度为 `工程/引擎`、`流程/方法论`、`个人/配置`。日常由搭档或终端用 `loop retro notes --add "<环节与现象>" --dimension 工程/引擎 --issue <仓#号>` 追加，每条最多一个维度和一个需求。盘点时不追加。

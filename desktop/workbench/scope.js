@@ -27,7 +27,7 @@ export function settingsContext(a, tab) {
   const one = singleRepo(a)
   if (tab === '角色模型') {
     const personal = personalContext(a.data)
-    if (a.data.observation) personal.config.ok = true
+    if (!a.data.personalConfig && a.data.observation) personal.config.ok = true
     return personal
   }
   return one || personalContext(a.data)
@@ -156,7 +156,11 @@ export function resolveRoute(key, tier, value, source) {
 export function routeValue(p, key, tier = '') {
   const cfg = p.config
   if (!cfg.ok) return { value: undefined, source: '未核实' }
-  return resolveRoute(key, tier, valueAt(cfg.effective, key), cfg.sources[key] || '未核实')
+  const source = cfg.sources[key] || '未核实'
+  const value = valueAt(cfg.effective, key)
+  if (tier && cfg.routes?.[tier] && tierKeys.includes(key))
+    return { value: valueAt(cfg.routes[tier], key), source: source === '内置' || value === null ? tier : source }
+  return resolveRoute(key, tier, value, source)
 }
 export function routeImpact(row, key, tier) {
   if (!tier || row.reason === 'unknown') return row

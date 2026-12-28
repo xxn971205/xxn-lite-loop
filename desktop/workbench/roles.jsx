@@ -314,6 +314,7 @@ export function Roles({ a, p, items, edit }) {
                 {dirty(id) ? '继续调整' : current?.source === '个人' ? '调整模型' : '单独设置'}
               </Button>
             </div>
+            {current?.methods && <small>仅用于{current.methods.map(k => slots[k]).join('、')}的本地方法包</small>}
             {candidates.length ? (
               <div class="sequence">
                 <div class="between">

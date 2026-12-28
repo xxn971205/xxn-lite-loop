@@ -72,7 +72,6 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
   const [scene, setScene] = useState(replay?.initialScene)
   const demo = __REPLAY__
   const snapshot = demo ? replay.samples[scene] : liveData
-  const { data, reader } = useDocuments(snapshot)
   const [page, setPage] = useState(entry),
     [scope, setScope] = useState('*'),
     [opts, options] = useState(optionsAtStart),
@@ -80,6 +79,8 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     [drawer, setDrawer] = useState(initialIssue),
     [pop, popup] = useState(openingDialog),
     [mobile, setMobile] = useState(false)
+  const needFiles = pop?.type === 'search' || (page === 'settings' && ['文件与覆盖', '提示词'].includes(opts.tab))
+  const { data, reader } = useDocuments(snapshot, needFiles)
   const [theme, paint] = useState(() => getPref('theme', 'light')),
     [density, resize] = useState(() => getPref('density', 'normal')),
     [os, setOS] = useState(() => demo ? getPref('os', 'auto') : 'auto')

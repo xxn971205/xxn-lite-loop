@@ -50,6 +50,7 @@ __all__ = [
     "LegacyJsonPreferenceError",
     "MODEL_CANDIDATE_KEYS",
     "MODEL_ROLE_GUIDANCE",
+    "SUBAGENT_METHODS",
     "MODEL_ROLE_KEYS",
     "ModelCandidate",
     "ModelSlotValue",
@@ -99,6 +100,8 @@ STAGE_SUBSTAGE_MODEL_KEYS: tuple[str, ...] = (
 def _role_guidance(duty: str, trigger: str, pairing_hint: str) -> dict[str, str]:
     return {"duty": duty, "trigger": trigger, "pairing_hint": pairing_hint}
 
+
+SUBAGENT_METHODS = ("intake", "planning", "delivery", "fix")
 
 MODEL_ROLE_GUIDANCE: Mapping[str, dict[str, str]] = MappingProxyType({
     "stage": _role_guidance("阶段 1 至 5 的通用模型", "子阶段未配时用 stage，仍未配则用宿主默认", "选通用模型，按用途排列候选"),

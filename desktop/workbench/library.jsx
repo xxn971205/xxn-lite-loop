@@ -228,6 +228,8 @@ function Hints({ a, p, kit }) {
           ))}
         </div>
       )}
+      {docs.filter(d => !entry || d === entry).flatMap(d =>
+        (d.file?.notices || []).map(note => <Note tone="amber" key={d.id + note}>{d.short} · {note}</Note>))}
       {hasText(file) ? (
         <Reader
           key={key}
@@ -256,8 +258,9 @@ function ValueTable({ a, p, kit, mode }) {
     .map((f) => {
       const origin = source(p, f),
         value = get(p, f)
-      const entry = fileEntry(p, f, personal ? '个人' : '工程', origin, value)
-      const personalValue = fileEntry(p, f, '个人', origin, value)
+      const explicitNull = f.kind === 'model' && a.data.personalConfig?.declarations[f.key] === null
+      const personalValue = explicitNull ? { value: null } : fileEntry(p, f, '个人', origin, value)
+      const entry = personal ? personalValue : fileEntry(p, f, '工程', origin, value)
       return { f, value, origin, entry, personalValue }
     })
   const [q, search] = usePageValue(a, 'pref-field-' + p.id, '')
@@ -332,7 +335,7 @@ function ValueTable({ a, p, kit, mode }) {
             )}
           </div>
           {selected.map(({ f, value, origin, entry, personalValue }) => {
-            const note = personalValue?.note
+            const note = p.config.same_value?.includes(f.key) ? '工程同值' : personalValue?.note
             const usage = personal ? personalUsage(a.data, f, source) : ''
             const layer = personal ? '个人' : '工程'
             const unresolved = origin === '未核实'
@@ -412,6 +415,7 @@ function Prefs({ a, p, kit }) {
         ['raw', '原文'],
       ]
   const key = 'pref-doc:' + p.id
+  const notices = [p.config.file?.error, ...(p.config.notices || [])].filter(Boolean)
   return (
     <div class="lib-content stack g12">
       <div class="between wrap">
@@ -419,7 +423,7 @@ function Prefs({ a, p, kit }) {
           <h2>{name(a, p)}</h2>
           {!p.isBase && (
             <Pill tone={countFields(p) ? 'violet' : 'muted'}>
-              {countFields(p) ? '工程固定 ' + countFields(p) + ' 项' : '沿用默认'}
+              {!p.config.ok ? '待核查' : countFields(p) ? '工程固定 ' + countFields(p) + ' 项' : '沿用默认'}
             </Pill>
           )}
         </div>
@@ -430,6 +434,7 @@ function Prefs({ a, p, kit }) {
         path={file?.path || fileLayer(a.data, p, isBase ? '个人' : '工程')}
         displayPath={kit.displayPath}
       />
+      {notices.map(note => <Note tone="amber" key={note}>{note}</Note>)}
       {mode === 'raw' ? (
         hasText(file) ? (
           <>
@@ -462,8 +467,17 @@ export function Library({ a, hints = false, kit }) {
     (!hints && a.opts.expandFile === '个人') || (hints && a.opts.hint === 'personal')
       ? onlyMe
       : a.opts.documentRepo || singleRepo(a)?.id || onlyMe
-  const [which, set] = usePageValue(a, 'library-' + hints, initial)
+  const [which, choose] = usePageValue(a, 'library-' + hints, initial)
+  const set = id => {
+    if (which === id) return
+    for (const key of Object.keys(a.values)) {
+      if (key.startsWith(hints ? 'hints:' : 'pref-doc:')) delete a.values[key]
+    }
+    choose(id)
+  }
   const p = a.view.repos.find((p) => p.id === which) || me
+  if (a.data.configError) return <Note tone="amber">{a.data.configError}</Note>
+  if (a.data.configId && !a.data.library) return <span role="status">正在读取原文…</span>
   return (
     <div class="lib-grid">
       <LibraryNav {...{ a, selected: p, set, hints }} />

@@ -2,7 +2,7 @@ const { app, dialog, ipcMain, Menu } = require('electron')
 const { basename, join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createWindow } = require('./window.cjs')
-const { readIssue, readStatus, filename, preview } = require('./status.cjs')
+const { readConfig, readIssue, readStatus, filename, preview } = require('./status.cjs')
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -13,10 +13,11 @@ app.whenReady().then(() => {
   const page = join(__dirname, 'index.html')
   let selected
   let scan, previewFile, picking = false
-  let generation = 0, reader, candidate
+  let generation = 0, reader, candidate, configReader
   const pending = new Map()
   function cancelReads() {
     reader = null
+    configReader = null
     for (const job of pending.values()) job.abort()
     pending.clear()
   }
@@ -34,9 +35,13 @@ app.whenReady().then(() => {
     const current = scan = new AbortController()
     const result = await readStatus(file, history, current.signal)
     if (!result || current !== scan) return null
-    const { previewFile: executable, issueFile, ...reply } = result
+    const { previewFile: executable, issueFile, configFile, ...reply } = result
     const scanId = ++generation
     candidate = { scanId, executable }
+    if (configFile) {
+      reply.data.configId = scanId
+      candidate.configReader = { file: configFile, data: reply.data }
+    }
     if (issueFile && reply.data?.identity) {
       const { data } = reply
       const allowed = new Set(data.repos.filter(p => p.coverage === 'complete').map(p => p.id))
@@ -51,6 +56,7 @@ app.whenReady().then(() => {
     if (accepted === true) {
       cancelReads()
       reader = candidate.reader
+      configReader = candidate.configReader
       previewFile = candidate.executable
     }
     candidate = null
@@ -59,6 +65,19 @@ app.whenReady().then(() => {
     cancelReads()
     scan?.abort()
   })
+  handle('loop:config', async id => {
+    if (!configReader || id !== configReader.data.configId || pending.has('config')) return null
+    const job = new AbortController()
+    pending.set('config', job)
+    try {
+      const result = await readConfig(configReader.file, configReader.data, job.signal)
+      return job.signal.aborted ? null : result
+    } catch {
+      return null
+    } finally {
+      if (pending.get('config') === job) pending.delete('config')
+    }
+  }, 1)
   handle('loop:issue', async (id, ref) => {
     const row = reader && id === reader.data.readerId && reader.rows.get(ref)
     if (!row || pending.has(ref)) return null

@@ -700,6 +700,8 @@ function Search({ a, scopeOnly, close, trigger, initial, settingsOnly, resume })
           ))}
         </div>
       )}
+      {!scopeOnly && a.data.configId && !a.data.library && !a.data.configError && <small>正在读取配置原文…</small>}
+      {!scopeOnly && a.data.configError && <small>{a.data.configError}</small>}
       {searching && <BodySearch key={key} reader={a.reader} view={context.view} term={term} />}
       <div ref={r} id="search-results" role="listbox" aria-label="搜索结果" class="search-results">
         {hits.map((hit, k) => (

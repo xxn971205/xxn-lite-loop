@@ -81,7 +81,7 @@ const get = (p, f) =>
     ? p.config.models[f.key.split('.')[1]]
     : valueAt(p.config.effective, f.key)
 const source = (p, f) =>
-  f.prop ? '登记' : f.kind === 'model' ? get(p, f)?.source || '未核实' : p.config.sources[f.key] || '未核实'
+  f.prop ? p.registrationSources?.[f.key] || '登记' : f.kind === 'model' ? get(p, f)?.source || '未核实' : p.config.sources[f.key] || '未核实'
 const raw = (x, f) =>
   x === undefined
     ? '未提供'
@@ -94,7 +94,7 @@ const raw = (x, f) =>
       ? '进入前停下'
       : '自动进入'
     : x === null
-    ? f.nil || '不限'
+    ? f.kind === 'model' ? '显式留空' : f.nil || '不限'
     : f.kind === 'model'
     ? namesFor(x) || (x.count ? x.count + ' 个候选' : roleSource(x))
     : f.kind === 'texts'
@@ -265,7 +265,7 @@ function ComparePrefs({ a, p, list, select, mode }) {
                             <b>{display(r, f)}</b>
                             <small>
                               {origin === '工程' &&
-                              fileEntry(r, f, '个人', origin, get(r, f))?.note === '工程同值' ? (
+                              (r.config.same_value?.includes(f.key) || fileEntry(r, f, '个人', origin, get(r, f))?.note === '工程同值') ? (
                                 <span class="tinted violet">工程固定同值</span>
                               ) : (
                                 cs(origin)
@@ -324,7 +324,7 @@ function Essentials({ a, p }) {
   const names = stops.confirm.map((k) => k.split('.')[1])
   const gates = stops.gate.map((k) => k.substring(k.indexOf('.') + 1).replace(/^进入/, ''))
   const field = (k) => configItems.find((f) => f.key === k)
-  const value = (k) => display(p, field(k))
+  const value = (k) => display(field(k).only === '个人' ? b : p, field(k))
   const go = (tab, opts = {}) => a.go('settings', { tab, ...opts })
   const row = (icon, label, tab, content, action, opts = {}) => (
     <button class="essential" onClick={() => go(tab, opts)}>

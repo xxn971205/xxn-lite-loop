@@ -37,6 +37,7 @@ RUNNER=build/runner/Electron.app/Contents/MacOS/Electron
 ../.venv/bin/python test/smoke.py "$RUNNER"
 ../.venv/bin/python test/observe.py "$RUNNER"
 ../.venv/bin/python test/issues.py "$RUNNER"
+../.venv/bin/python test/config.py "$RUNNER"
 env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/interaction.cjs
 env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/workspace.cjs
 ../.venv/bin/python test/smoke.py "$RUNNER" --sample
@@ -50,11 +51,13 @@ py -3 package.py runner
 ..\.venv\Scripts\python.exe test\smoke.py build\runner\electron.exe
 ..\.venv\Scripts\python.exe test\observe.py build\runner\electron.exe
 ..\.venv\Scripts\python.exe test\issues.py build\runner\electron.exe
+..\.venv\Scripts\python.exe test\config.py build\runner\electron.exe
 ```
 
 - [正式入口烟测](test/smoke.py) 启动构建后的主进程和预加载层。真实 CLI 在临时主目录查询本地模拟平台的 4 仓 20 单，随后切换到空账本。测试核对八区、输入内容按文字显示、外联阻断、缺失 CLI 和手选结果。测试替代系统选择框的返回值。未操作用户工程、登录账号或原生选择框。
 - [运行与巡检](test/observe.py) 从正式窗口走查 W07、R01、R02、R03、R06。隔离夹具包含跨组主线、独立跟进、仅宿主占用、未归属会话、候选与排队。核对角色草稿、任务跳转和返回筛选后，将快照调到过期再刷新。仓根用 `uv run --locked python -m unittest gate.tests.test_desktop_observe gate.tests.test_desktop_repos gate.tests.test_two_tier_concurrency` 对照调度结果并核对缓存、冷却文件。
 - [需求与待办](test/issues.py) 通过正式入口检查首次全文检索、跨仓同号、无权提示、嵌套返回、回复草稿和外部内容隔离。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_issue`，用隔离 HTTP 响应走 GitHub 与 GitLab 适配器，核对版本、权限和证据。真实账号、原生输入法、系统剪贴板及安装包留给环境验证。
+- [配置与原文](test/config.py) 通过正式入口读取四个临时登记仓，检查 3 项值差异、1 项来源差异、全仓例外、角色继承、偏好原文、分层与合并检索、切仓和无效文件。复制使用内存替身。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_config` 核对声明、修订摘要、旧键、工作树回退和文件隔离。桌面按需用 `loop desktop config-read --schema desktop.v1 --json` 读取原文。仅在窗口内查阅，勿将结果写入日志或共享材料。
 - [交互检查](test/interaction.cjs) 走查 P01、P02、P03、P04、P06 的定向步骤。检查组词事件、焦点返回、正文检索、字号和原文切换，核对日常与准备开工场景。角色、模型弹窗与待办覆盖 336 到 1580 的 17 个宽度、浅色舒适和深色紧凑两组外观。原生输入法、实际剪贴板、系统缩放和读屏留给环境验证。
 - [逐屏回放](test/replay.cjs) 按[画面清单](test/screens.json)校验参考 PNG 摘要，清空独立内存会话的演示偏好，逐屏新开窗口，执行附加操作并核对页面或搜索词。可在包目录参数后加图号，如 `06 17 34`。全跑生成 `build/screens/01.png` 至 `48.png` 和 `diff.csv`。不要把个人快照放进回放目录。
 - [首次差异记录](test/first-diff.csv) 来自 macOS arm64、Electron 45、中文系统、1440 × 920 内容区和 2 倍像素比。每图比较 5,299,200 个像素，未过滤任何区域。图 36、37、45 是规范页，34、35 是 Windows 外观预览。图 06、09、13、14、21、26、27、35、42、44、46、48 的弹层有大面积低幅色差，单通道最大差 3 到 10。其余 36 张各有 500 到 1,576 个不同像素。首次排查发现隐藏窗口缺焦点框，回放已开启焦点模拟并用鼠标事件进入相应弹窗。差异记录供后续复查，未据像素比例判定通过。完整 43 条业务路径和双端整体验收尚未完成。

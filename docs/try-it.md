@@ -329,7 +329,7 @@ loop pr create --brief <简报key> --title <标题> --json
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
 
-- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
 - 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
 - 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
 - 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。
@@ -361,6 +361,19 @@ loop pr create --brief <简报key> --title <标题> --json
 - 先看 `state`。`ready` 表示已读到记录。`changed` 需刷新来源，`denied` 表示无权读取或不在范围，`missing` 表示未找到，`unavailable` 表示暂不可用。
 - 无设计记录时 `design` 为空，初始正文见 `request_text`。只有正文、设计与测试三个摘要都匹配时才返回 `design.text`。版本不可用、正文缺失或不符分别标为 `unavailable`、`missing`、`different`。无法还原已被覆盖的原文。
 - `timeline` 列出有效评论及验收依据。`asks` 是待答提问，`targets` 是当前合并目标，`conflict_repo` 标识冲突仓库。轻量查询 `observe` 在 `decisions` 中按主仓和单号附提问与目标信息，不返回整篇设计。
+
+#### 查看配置来源
+
+1. 打开**配置中心**，在**工程差异**切换“生效值不同”和“仅来源不同”。例如个人和工程都写了 2 轮，工程就固定为 2 轮。日后调整个人默认时，该仓不跟随。
+2. 在**偏好与原文**切换个人和工程。个人项的例外统计覆盖全部登记仓。选工程看层级对照或直接查原文。待核查的工程不计入差异。
+3. 在**角色模型**核对候选顺序、用途和来源。从运行中的会话跳转时，显示当前候选。实际使用的模型需要会话证据。
+4. 在**提示词 Hints**选择工程。合并阅读按团队、本机分仓、个人的顺序追加。工作树中缺少某份文件时，单独回到主检出查找同名文件。缺失、空文件和不可读分别显示。
+
+运行 `loop desktop config-read --schema desktop.v1 --json` 可离线对照。输出含个人偏好和提示原文，仅在本机查阅。
+
+- `personal` 和 `repos[].config` 分别列出个人和工程偏好。`declarations` 只含本层声明，包括显式 `null` 和 `[]`。`sources` 标记来源，`effective` 给出生效值，`same_value` 列出固定同值的工程项。`notices` 提示兼容旧键。校验失败时 `ok=false`，看 `file.error` 和可读原文。未核实绑定的工程不读取工程文件。
+- `personal.models` 给出 13 个角色的实际候选来源，`subagent.methods` 标明生效的方法包。`routes` 是当前偏好下的分档默认值。已记录路线见 `observe` 的 `status.issues[].plan`。
+- `repos[].registration` 只解释 4 个登记项和轨道规则。`registry.revision` 和各文件的 `revision` 是原始字节的 SHA-256 摘要。`repos[].hints` 依次列出团队、本机分仓提示，顶层 `hints` 是个人提示。原文查阅或搜索时若登记、偏好已变，先刷新再读。
 
 ### 4. 按组查看进度和巡检
 

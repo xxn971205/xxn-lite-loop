@@ -21,6 +21,7 @@ from .config_layers import resolve_layered_config, resolve_repo_dir_for_issue
 from .config_schema import (
     MODEL_ROLE_GUIDANCE,
     MODEL_ROLE_KEYS,
+    SUBAGENT_METHODS,
     STAGE_SUBSTAGE_MODEL_KEYS,
     LegacyJsonPreferenceError,
     ModelSlotValue,
@@ -1269,7 +1270,7 @@ def read_method_bundle_markdown(
                 f"> [提示词] `{logical_path}`（来源：{source_label}；仅作提醒，与 Loop 规范或工程规范冲突时让位）\n\n{hint_text}"
             )
 
-    if local_home is not None and name in {"intake", "planning", "delivery", "fix"}:
+    if local_home is not None and name in SUBAGENT_METHODS:
         prefs = resolve_layered_config(loop_home=local_home, env=eff_env).effective
         slot = serialize_model_slot_value(prefs.models["subagent"])
         if slot is not None:

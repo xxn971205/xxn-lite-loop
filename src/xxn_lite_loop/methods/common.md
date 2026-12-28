@@ -16,6 +16,7 @@
 - 工程覆盖看 `loop desktop repos --schema desktop.v1 --json` 的逐仓结果，缺口不按零计算。按需加 `--include-ended`。
 - 运行与名额看 `loop desktop observe --schema desktop.v1 --json`。台账未停、宿主在跑、排队和候选分别核对。调度空闲时仍需检查待答事项。
 - 核对需求用 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json`，替换主仓和单号。以摘要匹配的版本和有效记录为准。提问或目标变化后重新核对，窗口草稿不代表正式答复。
+- 本机核对配置用 `loop desktop config-read --schema desktop.v1 --json`。先看 `ok`，再按 `declarations` 和 `sources` 区分显式设置与继承。个人原文与候选用途不写入共享简报或回执。
   仅对用户选定的主检出执行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json`，预览不登记。
 - 按仓读取 `repo_tracks`：`base_branch` 切基线，按需合 `test_branch`，上线合 `release_branch`；未配轨道从默认分支起步发布。
   解决合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边意图与存量不回归；共享测试分支仅经 `loop merge --to-test` 单向合入，严禁反向合入 `loop/<单号>` 或 `loopwork/*`，遇冲突留痕通知复测。
