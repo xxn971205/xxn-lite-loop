@@ -26,7 +26,7 @@ from .forge_factory import (
 from .host_sessions import FileHostSessionStore, resolve_host_sessions_path
 from .http_etag_cache import readonly_etag_cache_scope
 from .paths import active_loop_home
-from .repo_dot_loop import _lookup_repo_dir_in_config, resolve_main_checkout_dir
+from .repo_dot_loop import lookup_repo_dir_in_config, resolve_main_checkout_dir
 from .repo_scope import QuotaBucket, RepoScope
 
 
@@ -157,7 +157,7 @@ def _registry(args, write_repos=()):
             entry = entries[name]
             if not isinstance(entry, dict):
                 raise ValueError("单仓登记必须是 JSON 对象")
-            paths[key] = _lookup_repo_dir_in_config(config, name)
+            paths[key] = lookup_repo_dir_in_config(config, name)
             for field in ("local_path", "path", "dir"):
                 entry.pop(field, None)
         mapped = config.pop("repo_dirs", {})
