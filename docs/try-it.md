@@ -329,7 +329,7 @@ loop pr create --brief <简报key> --title <标题> --json
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
 
-- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read`、`config-preview` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read`、`config-preview`、`config-apply` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
 - 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
 - 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
 - 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。
@@ -394,6 +394,17 @@ loop pr create --brief <简报key> --title <标题> --json
 - 可调字段与层见能力目录的 `fields`。同层同仓同字段只传一次。模型和并发只允许个人层。合并主分支始终需要确认。登记项不参与偏好试算。
 - `repos[].config.impact` 按字段给出原值、试算值、前后来源和保持原因。只换来源时 `changed=false` 且 `source_changed=true`。筛选外工程一起计算，`ok=false` 的工程单列待核实。
 - `routes` 给出直行、定型、实证三档新路线。需要模拟单据显式设置时，在 `edits` 同级加 `"plan":{"confirm":{"需求设计":"开"}}`。可传 `confirm`、`gates`、`review_limit`、`prod_verify`、`retro`，优先于工程、个人与档位预设。试算不改配置、既有路线或运行中的会话。输出只在本机查阅。
+
+#### 保存与恢复偏好
+
+在**预览变更**核对个人默认、工程、文件版本和筛选外影响。点击**确认并保存**只写本次的偏好。登记草稿继续保留。个人设置写本机的 `preferences.yaml`，工程设置写已绑定的主检出内的 `.xxn-loop/preferences.yaml`。不会自动提交 Git。缺少保存能力的引擎仍可试算。
+
+搭档、已登记主检出或独立终端可用 `loop desktop config-apply --schema desktop.v1 --json`。将上例原样保留 `edits`，在同级添加 `"preview_id":"本次试算返回的摘要"`，整个对象从标准输入传入。带 `plan` 的试算不能保存。锁定项、自举工程的工程偏好、工作树、符号链接和无法无损编辑的流式映射或锚点均不可写。
+
+- 返回 0 时核对 `targets` 中的 `verified` 和 `actual` 中的生效值及来源。出现 `WARNING` 时按提示核对，不要重放。
+- 返回 1 时检查输入、文件或目标变化，刷新后再次确认。返回 2 表示工作会话无权保存。
+- 返回 3 时核对写入条件再试。返回 4 或保存中断时，先刷新**配置中心**或用 `loop desktop config-read --schema desktop.v1 --json` 查看 `recovery.targets`。对照声明和当前值。未写入的工程也可能已经继承了新的个人值。不要覆盖后来修改的文件。
+- 多文件逐个替换。窗口只清除已核实目标的草稿，重新试算未完成项后再确认。重启后按文件摘要核实结果，未保存的输入需要重填。要撤销已保存内容，按当前版本重新预览反向调整。
 
 ### 4. 按组查看进度和巡检
 

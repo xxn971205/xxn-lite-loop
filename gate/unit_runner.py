@@ -118,6 +118,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_anti_rot_inventories": 0.477,
     "test_desktop_capabilities": 0.1,
     "test_desktop_config": 0.3,
+    "test_desktop_apply": 0.5,
     "test_desktop_issue": 0.1,
     "test_desktop_observe": 0.1,
     "test_desktop_repos": 0.4,

@@ -294,6 +294,8 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     edit,
     replies,
     setReplies,
+    refreshConfig: () => refresh(true, data.status.filter.include_ended),
+    busy,
     notes,
     setNotes,
     timeOf,
@@ -621,6 +623,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
               {!data.directory ? (scanMessage ? '' : '未能核对本机能力，工具仅供查阅。') :
                 data.directory.missing.length ? '部分工具或字段未核实。' : ''}
               {!data.identity && '旧版仅列出状态涉及的仓库。'}
+              {data.recovery && <button class="link" onClick={() => config()}>上次保存待核实</button>}
               {scanMessage || (data.status.filter.include_ended ? '含已结束需求' : '仅含未结束需求')}
               <button class="link" onClick={() => refresh(dirty, !data.status.filter.include_ended)}>
                 {data.status.filter.include_ended ? '仅看未结束' : '读取历史'}

@@ -18,6 +18,7 @@
 - `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json` 按主仓单号核摘要与记录。提问或目标变更重核，草稿未发。
 - `loop desktop config-read --schema desktop.v1 --json` 查来源，原文与用途不外发。
 - `loop desktop config-preview --schema desktop.v1 --json` 读标准输入，试算各仓与新路线，未知单列。
+- `loop desktop config-apply --schema desktop.v1 --json` 仅由搭档或独立桌面核对目标后传原 `edits` 与 `preview_id`。非搭档工作会话禁写，部分成功先回读。
 - `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 仅预览选定主检出，不登记。
 - 按仓读取 `repo_tracks`：`base_branch` 切基线，按需合 `test_branch`，上线合 `release_branch`；未配轨道从默认分支起步发布。
   解决合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边意图与存量不回归；共享测试分支仅经 `loop merge --to-test` 单向合入，严禁反向合入 `loop/<单号>` 或 `loopwork/*`，遇冲突留痕通知复测。

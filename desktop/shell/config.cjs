@@ -34,6 +34,7 @@ function attachConfiguration(data, settings) {
     })
   }
   return Object.assign(data, {
+    configScope: settings.scope, recovery: settings.recovery, saveId: settings.generation, lastSave: settings.last_save,
     registry, configPath: registry.path, defaults, personalPath: personal.file.path,
     personalConfig: preferences(personal, personal),
   })
@@ -41,7 +42,7 @@ function attachConfiguration(data, settings) {
 
 function sameSnapshot(data, reply) {
   const same = (a, b) => a.path === b.path && a.revision === b.revision && a.state === b.state
-  if (reply.schema !== 'desktop.v1' || reply.engine_version !== data.version ||
+  if (reply.scope !== data.configScope || reply.schema !== 'desktop.v1' || reply.engine_version !== data.version ||
       !same(data.registry, reply.registry) || !same(data.personalConfig.file, reply.personal.file) ||
       data.repos.length !== reply.repos.length) return false
   return data.repos.every((repo, i) => {

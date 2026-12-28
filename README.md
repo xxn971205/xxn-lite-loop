@@ -158,7 +158,7 @@ loop next --json
 - **工程与历史**。用 `loop desktop repos --schema desktop.v1 --json` 核对登记、主检出绑定、就绪和查询覆盖。需要历史时加 `--include-ended`。在主检出运行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 只检查接入缺项。
 - **运行与巡检**。用 `loop desktop observe --schema desktop.v1 --json` 同轮查看未停会话、宿主观测、并发占用和排队原因。跨组主线全机计一次，跟进独立计数。查询不启动巡检。
 - **需求正文与待办**。用 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json` 核对主仓、原文、设计和提问证据。可加 `--version 1` 指定设计版本。工作台的回复与新需求只保存为本窗口草稿。
-- **配置中心**。用 `loop desktop config-read --schema desktop.v1 --json` 核对各工程固定了哪些偏好、模型候选从哪里继承，以及三层提示的原文。输出含个人内容，仅在本机查阅。用 `loop desktop config-preview --schema desktop.v1 --json` 从标准输入读取个人与工程草稿，核对筛选外影响和三档新路线。试算不写入。见[查看配置来源](docs/try-it.md#查看配置来源)。
+- **配置中心**。用 `loop desktop config-read --schema desktop.v1 --json` 核对各工程固定了哪些偏好、模型候选从哪里继承，以及三层提示的原文。输出含个人内容，仅在本机查阅。用 `loop desktop config-preview --schema desktop.v1 --json` 从标准输入读取个人与工程草稿，核对筛选外影响和三档新路线。试算不写入。核对目标层、文件版本和影响后，点击**确认并保存**，或从标准输入向 `loop desktop config-apply --schema desktop.v1 --json` 传原 `edits` 和 `preview_id`。部分写入时先核对各仓实际值。见[查看配置来源](docs/try-it.md#查看配置来源)。
 - **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
 - 用 `loop help --method delivery --bundle` 查看随包方法论。提示词依次加载团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 和个人全局 `<loop_home>/hints.md`。把分仓文件加入主检出的 `.git/info/exclude`，避免提交个人提醒。

@@ -1,3 +1,4 @@
+import { Results, useSave } from './save.jsx'
 import { useTrial, trialRows } from './trial.js'
 import { Process, Limits, Follow } from './decisions.jsx'
 import { Library } from './library.jsx'
@@ -742,6 +743,11 @@ export function Settings({ a }) {
   if (!p) return <Empty title="此范围未登记工程" />
   return (
     <div class="settings stack g20">
+      {!__REPLAY__ && a.data.recovery && <section class="box stack g12">
+        <h3>上次保存中断或未完成 · 已重新核对文件</h3>
+        <Results result={a.data.recovery} />
+        <small>请核对当前偏好，仅重新编辑未完成项。</small>
+      </section>}
       <div class="config-head">
         <TabStrip label="配置分类">
           {tabs.map((t) => (
@@ -1454,7 +1460,7 @@ export function Preview({ a, close }) {
     const f = configItems.find(item => item.key === d.key)
     const before = !config?.ok ? '未核实' : d.kind === 'model' ? roleSource(config.models[roleKey(f)])
       : Object.hasOwn(config.declarations, d.key) ? raw(config.declarations[d.key], f) : '未设置'
-    return [k, { ...d, before, file: config?.file.path }]
+    return [k, { ...d, before, file: config?.file.path, revision: config?.file.revision }]
   })
   const files = previewFiles(Object.fromEntries(drafts))
   const trial = useTrial(a.data, a.edits)
@@ -1465,6 +1471,10 @@ export function Preview({ a, close }) {
     if (!Object.keys(result).length) close()
   }
   const [mode, select] = useState('impact')
+  const { save, panel } = useSave(a, trial, close)
+  if (panel) return panel
+  const preferences = drafts.filter(([, d]) => d.layer !== '登记')
+  const canApply = !__REPLAY__ && a.data.canApply && preferences.length > 0
   const repoFor = (d) => d.kind === 'model' ? settingsContext(a, models)
     : a.data.repos.find((r) => r.id === d.id) || personalContext(a.data)
   const problems = (d) =>
@@ -1491,7 +1501,7 @@ export function Preview({ a, close }) {
             onChange={select}
           />
           <Pill tone="muted" icon="file">
-            未写入文件
+            {canApply ? '待确认 · ' + preferences.length + ' 项偏好' : '未写入文件'}
           </Pill>
         </div>
         <TrialStatus trial={trial} />
@@ -1533,7 +1543,11 @@ export function Preview({ a, close }) {
                           />
                         </div>
                       </div>
-                      <small>{displayPath(d.file, a)}</small>
+                      <small>{displayPath(d.file, a)}
+                        {canApply && d.layer !== '登记' && <span title={d.revision}>
+                          {' · ' + (d.revision ? '版本 ' + d.revision.slice(0, 12) : '尚未创建')}
+                        </span>}
+                      </small>
                       {d.kind !== 'model' && (
                         <div class="line g8 wrap value-diff">
                           <span class="sub">{d.before}</span>
@@ -1595,9 +1609,11 @@ export function Preview({ a, close }) {
         )}
       </div>
       <footer class="dialog-foot">
-        <Button cl="primary" onClick={close}>
-          保留草稿
-        </Button>
+        <Button cl={canApply ? 'ghost' : 'primary'} onClick={close}>保留草稿</Button>
+        {canApply && (trial?.error
+          ? <Button cl="primary" disabled={a.busy} onClick={a.refreshConfig}>刷新并重新试算</Button>
+          : <Button cl="primary" disabled={a.busy || !trial?.token || preferences.some(([, d]) => problems(d))}
+              onClick={save}>确认并保存</Button>)}
       </footer>
     </Dialog>
   )

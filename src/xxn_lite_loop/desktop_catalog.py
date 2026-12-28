@@ -129,10 +129,6 @@ def _tools(cli, installer):
 
 
 def cmd_desktop(args: argparse.Namespace, cli, installer) -> int:
-    if args.verb == WRITE_VERB:
-        from .session_context import require_partner_or_outside_session
-
-        require_partner_or_outside_session(action_label="loop desktop config-apply")
     if args.verb != "capabilities":
         raise ValueError(f"desktop {args.verb} 当前不可用，未写入")
     verbs = _children(_children(cli)["desktop"])

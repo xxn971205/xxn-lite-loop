@@ -1,4 +1,4 @@
-"""Single-scan desktop workspace and explicit, read-only onboarding preview."""
+"""Desktop workspace, registered checkout identities and explicit onboarding preview."""
 from __future__ import annotations
 
 import hashlib
@@ -11,6 +11,7 @@ from . import __version__, init_wizard
 from .action_recheck import RepoReadFaults
 from .commands_query import status_payload
 from .config_schema import _normalize_host_key, normalize_repo_groups
+from .desktop_apply import apply_preferences, attach_recovery, preview_preferences, linked_path
 from .desktop_config import configuration, role_candidates
 from .desktop_issue import decision_context, issue_read
 from .desktop_protocol import SCHEMA
@@ -18,7 +19,8 @@ from .doctor import run_doctor
 from .engine.evaluate import SessionUsage
 from .forge import ForgeAuthError, readonly_forge_guard
 from .forge_factory import (
-    bind_repo_owners, build_cli_runtime, infer_config_forge, load_cli_registry, origin_target_defaults, resolve_repo_targets,
+    bind_repo_owners, build_cli_runtime, configured_main_owner, infer_config_forge, load_cli_registry,
+    origin_target_defaults, resolve_repo_targets,
 )
 from .host_sessions import FileHostSessionStore, resolve_host_sessions_path
 from .http_etag_cache import readonly_etag_cache_scope
@@ -124,7 +126,7 @@ def _observation(usage: SessionUsage, config, store, snap):
     }
 
 
-def _registry(args):
+def _registry(args, write_repos=()):
     home = Path(active_loop_home()).resolve()
     source = None
     paths = {}
@@ -163,7 +165,7 @@ def _registry(args):
                 paths[name.casefold()] = Path(path.strip())
         return config
 
-    reading = args.verb in {"config-read", "config-preview"}
+    reading = args.verb in {"config-read", "config-preview", "config-apply"}
     if reading:
         runtime = load_cli_registry(args, config_loader=load_without_checkout_paths, offline_default="github")
     else:
@@ -180,6 +182,7 @@ def _registry(args):
     elif reading:
         host, scheme = origin_target_defaults(config, runtime.mode, runtime.origin)
         targets = resolve_repo_targets(config, default_forge=runtime.mode, default_host=host, default_scheme=scheme)
+        targets = bind_repo_owners(targets, configured_main_owner(config, next(iter(targets.values()), None)))
     else:
         targets = runtime.forge.repo_targets
     groups = normalize_repo_groups(config)
@@ -187,6 +190,7 @@ def _registry(args):
     if args.verb in {"repos", "observe"} and source == home / ".loop-config.json":
         ready = run_doctor(config_path=source, machine_only=True)[0] == 0
     roots = {}
+    checkouts = {}
     rows = []
     for repo, target in targets.items():
         path = paths.get(repo.casefold())
@@ -196,8 +200,18 @@ def _registry(args):
         elif args.verb != "issue-read" or repo.casefold() == args.issue.rsplit("#", 1)[0].casefold():
             binding = _binding(path, target)
         if binding == "bound":
+            git = path / ".git"
+            info = git.stat()
+            checkouts[repo] = [info.st_dev, info.st_ino]
+            if repo in write_repos:
+                branch = init_wizard._run_git(path, ["symbolic-ref", "--short", "HEAD"])
+                if (not git.is_dir() or git.is_symlink() or linked_path(path)
+                        or not branch or branch.startswith("loopwork/")):
+                    raise ValueError("仅可保存已核实主检出的工程偏好")
             roots[repo] = path
-        elif binding == "mismatch" and args.verb in {"config-read", "config-preview", "observe"}:
+        elif repo in write_repos:
+            raise ValueError("工程绑定已变化，请重新核实主检出")
+        elif binding == "mismatch" and (reading or args.verb == "observe"):
             try:
                 main = resolve_main_checkout_dir(path, loop_home=home)
                 if main and _binding(main, target) == "bound":
@@ -219,15 +233,19 @@ def _registry(args):
     if reading or args.verb == "observe":
         settings = configuration(home, source, hashlib.sha256(loaded[source]).hexdigest(), targets, roots,
                                  originals=args.verb == "config-read")
+        settings["checkouts"] = checkouts
+        settings["scope"] = hashlib.sha256(json.dumps([
+            str(home), str(source), config.get("owner"),
+            [(r["id"], r["forge"], r["host"], r["owner"], r["path"]) for r in rows],
+        ]).encode()).hexdigest()
+        attach_recovery(home, settings)
         if reading:
             if any(path.read_bytes() != before for path, before in loaded.items()):
                 raise ValueError("读取期间工程登记发生变化，请刷新")
             if args.verb == "config-preview":
-                from .desktop_preview import preview_configuration
-
                 if sys.stdin.isatty():
                     raise ValueError("请从标准输入传入草稿 JSON，示例见 config-preview --help")
-                return preview_configuration(settings, json.load(sys.stdin))
+                return preview_preferences(settings, json.load(sys.stdin, object_pairs_hook=_unique_fields))
             return settings
     identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
                 config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]
@@ -288,7 +306,12 @@ def _preview(args, explicit):
 
 def cmd_workspace(args):
     explicit = args._config_explicit or bool(os.getenv("LOOP_CONFIG", "").strip())
+    rc = 0
     with readonly_etag_cache_scope(persist_writes=False):
-        payload = _preview(args, explicit) if args.verb == "init-preview" else _registry(args)
+        if args.verb == "config-apply":
+            rc, payload = apply_preferences(lambda repos: _registry(args, repos),
+                                            lambda: json.load(sys.stdin, object_pairs_hook=_unique_fields))
+        else:
+            payload = _preview(args, explicit) if args.verb == "init-preview" else _registry(args)
     print(json.dumps({"schema": SCHEMA, "engine_version": __version__, **payload}, ensure_ascii=False))
-    return 0
+    return rc

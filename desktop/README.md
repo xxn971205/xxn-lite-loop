@@ -27,7 +27,7 @@ pnpm test
 
 ## 运行桌面定向检查
 
-先执行上方构建步骤。以下命令在 `desktop/` 执行。首次运行需要 curl 下载 Electron 45.0.0。也可预置官方 `electron-v45.0.0-darwin-arm64.zip` 或 `electron-v45.0.0-win32-x64.zip` 到 `build/`。[打包脚本](package.py) 在解压前核对固定 SHA-256。验收运行时独立解压到 `build/runner/`。
+先执行上方构建步骤。以下命令在 `desktop/` 执行。用仓库虚拟环境的 Python 运行 `test/roundtrip.py`，逐一验证 40 项偏好的 64 个允许层组合。每次设值和删键后用新进程核对引擎回读。首次运行需要 curl 下载 Electron 45.0.0。也可预置官方 `electron-v45.0.0-darwin-arm64.zip` 或 `electron-v45.0.0-win32-x64.zip` 到 `build/`。[打包脚本](package.py) 在解压前核对固定 SHA-256。验收运行时独立解压到 `build/runner/`。
 
 macOS arm64 使用以下命令。`PACK` 指向通过核验的交接包根目录。只有逐屏对照需要它。
 
@@ -57,6 +57,7 @@ py -3 package.py runner
 - [正式入口烟测](test/smoke.py) 启动构建后的主进程和预加载层。真实 CLI 在临时主目录查询本地模拟平台的 4 仓 20 单，随后切换到空账本。测试核对八区、输入内容按文字显示、外联阻断、缺失 CLI 和手选结果。测试替代系统选择框的返回值。未操作用户工程、登录账号或原生选择框。
 - [运行与巡检](test/observe.py) 从正式窗口走查 W07、R01、R02、R03、R06。隔离夹具包含跨组主线、独立跟进、仅宿主占用、未归属会话、候选与排队。核对角色草稿、任务跳转和返回筛选后，将快照调到过期再刷新。仓根用 `uv run --locked python -m unittest gate.tests.test_desktop_observe gate.tests.test_desktop_repos gate.tests.test_two_tier_concurrency` 对照调度结果并核对缓存、冷却文件。
 - [需求与待办](test/issues.py) 通过正式入口检查首次全文检索、跨仓同号、无权提示、嵌套返回、回复草稿和外部内容隔离。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_issue`，用隔离 HTTP 响应走 GitHub 与 GitLab 适配器，核对版本、权限和证据。真实账号、原生输入法、系统剪贴板及安装包留给环境验证。
+- [偏好保存](test/save.cjs) 由同一 `test/config.py` 驱动，追加 `--save-only` 可单独运行。通过正式窗口和真实引擎测试修订冲突、连点、部分落盘与未完成项恢复、模型换序。只在临时测试进程注入工程写失败和个人先写的顺序。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_apply` 核对全部允许层、并发、回读和权限。详见[保存与恢复偏好](../docs/try-it.md#保存与恢复偏好)。
 - [配置与原文](test/config.py) 通过正式入口读取四个临时登记仓，检查 3 项值差异、1 项来源差异、全仓例外、角色继承、偏好原文、分层与合并检索、切仓和无效文件。复制使用内存替身。同一入口还验证模型候选换序与用途、两层续改和撤销、筛选外影响、三档新路线、巡检间隔与提示清空，核对配置原始字节。桌面通过标准输入调用 `loop desktop config-preview --schema desktop.v1 --json`，仅展示同一快照的[试算结果](../docs/try-it.md#试算偏好草稿)。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_config` 核对声明、修订摘要、旧键、工作树回退和文件隔离。桌面按需用 `loop desktop config-read --schema desktop.v1 --json` 读取原文。仅在窗口内查阅，勿将结果写入日志或共享材料。
 - [交互检查](test/interaction.cjs) 走查 P01、P02、P03、P04、P06 的定向步骤。检查组词事件、焦点返回、正文检索、字号和原文切换，核对日常与准备开工场景。角色、模型弹窗与待办覆盖 336 到 1580 的 17 个宽度、浅色舒适和深色紧凑两组外观。原生输入法、实际剪贴板、系统缩放和读屏留给环境验证。
 - [逐屏回放](test/replay.cjs) 按[画面清单](test/screens.json)校验参考 PNG 摘要，清空独立内存会话的演示偏好，逐屏新开窗口，执行附加操作并核对页面或搜索词。可在包目录参数后加图号，如 `06 17 34`。全跑生成 `build/screens/01.png` 至 `48.png` 和 `diff.csv`。不要把个人快照放进回放目录。
