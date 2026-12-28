@@ -2,7 +2,7 @@ const { app, dialog, ipcMain, Menu } = require('electron')
 const { basename, join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createWindow } = require('./window.cjs')
-const { readConfig, readIssue, readStatus, filename, preview } = require('./status.cjs')
+const { previewConfig, readConfig, readIssue, readStatus, filename, preview } = require('./status.cjs')
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -78,6 +78,20 @@ app.whenReady().then(() => {
       if (pending.get('config') === job) pending.delete('config')
     }
   }, 1)
+  handle('loop:configPreview', async (id, edits) => {
+    if (!configReader?.data.canTrial || id !== configReader.data.configId || !Array.isArray(edits)) return null
+    pending.get('trial')?.abort()
+    const job = new AbortController()
+    pending.set('trial', job)
+    try {
+      const result = await previewConfig(configReader.file, configReader.data, edits, job.signal)
+      return job.signal.aborted ? null : result
+    } catch {
+      return null
+    } finally {
+      if (pending.get('trial') === job) pending.delete('trial')
+    }
+  }, 2)
   handle('loop:issue', async (id, ref) => {
     const row = reader && id === reader.data.readerId && reader.rows.get(ref)
     if (!row || pending.has(ref)) return null

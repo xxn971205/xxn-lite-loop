@@ -82,7 +82,7 @@ def _preferences(paths, scope, originals):
             "declarations": _json_safe(_flatten_patch(patch))}, patch
 
 
-def _explain(layer, personal, personal_patch, repo_patch):
+def explain_preferences(layer, personal, personal_patch, repo_patch, plan=None):
     layer.update(effective=None, sources={}, same_value=[])
     layer["ok"] = layer["ok"] and personal["ok"]
     if not layer["ok"]:
@@ -97,7 +97,7 @@ def _explain(layer, personal, personal_patch, repo_patch):
         same_value=[k for k in local if inherited[k] == local[k]],
         routes={
             tier: {"review_limit": None, **apply_plan_defaults(
-                {}, tier=tier, personal_patch=personal_patch, repo_patch=repo_patch)}
+                plan or {}, tier=tier, personal_patch=personal_patch, repo_patch=repo_patch)}
             for tier in TIER_PLAN_PRESETS
         },
     )
@@ -119,7 +119,7 @@ def _registration(target):
 
 def configuration(home, source, revision, targets, roots, *, originals):
     personal, patch = _preferences([home / "preferences.yaml"], "personal", originals)
-    _explain(personal, personal, patch, {})
+    explain_preferences(personal, personal, patch, {})
     personal["models"] = role_candidates(personal["effective"]["models"]) if personal["ok"] else {}
     repos = []
     result = {"registry": {"path": str(source), "revision": revision}, "personal": personal,
@@ -133,7 +133,7 @@ def configuration(home, source, revision, targets, roots, *, originals):
             return resolve_repo_dot_loop_files(root, name, loop_home=home) if root else []
 
         layer, local = _preferences(files("preferences.yaml"), "repo", originals)
-        _explain(layer, personal, patch, local)
+        explain_preferences(layer, personal, patch, local)
         row = {"id": repo, "forge": target.forge, "host": _normalize_host_key(target.host),
                "registration": _registration(target), "config": layer}
         if originals:

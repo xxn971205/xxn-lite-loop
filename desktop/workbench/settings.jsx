@@ -1,3 +1,4 @@
+import { useTrial, trialRows } from './trial.js'
 import { Process, Limits, Follow } from './decisions.jsx'
 import { Library } from './library.jsx'
 import { Roles, CandidateEditor } from './roles.jsx'
@@ -852,7 +853,7 @@ function validate(f, v, p, a) {
     (!/^([01]\d|2[0-3]):[0-5]\d-([01]\d|2[0-3]):[0-5]\d$/.test(v) || v.slice(0, 5) >= v.slice(6))
   )
     return '请输入同一天的起止时段，例如 09:00-20:00。'
-  if (f.kind === 'model') {
+  if (f.kind === 'model' && v !== null) {
     const pool = modelList(v)
     if (pool.some((m) => /^:|:$|:\s/.test(m.model)))
       return '候选标识不能以冒号开头或结尾，也不能在冒号后紧接空格。'
@@ -862,16 +863,23 @@ function validate(f, v, p, a) {
   if (f.kind === 'track' && !Object.hasOwn(p.tracks, v)) return '请选择已登记的轨道。'
   return ''
 }
-function Impact({ a, p, f, edits = a.edits, expanded = false, tier: offeredTier = '' }) {
+function TrialStatus({ trial }) {
+  if (!trial) return null
+  if (trial.error) return <Note tone="amber">{trial.error}</Note>
+  return <small role="status">{trial.pending ? '正在试算…' : '已由本机引擎试算'}</small>
+}
+
+function Impact({ a, p, f, trial, edits = a.edits, expanded = false, tier: offeredTier = '' }) {
   const [chosen, pick] = useState(null)
+  if (trial?.pending || trial?.error) return null
   const local = Object.values(edits).filter((d) => d.key === f.key && d.layer !== '个人')
   const personal = !!edits[keyOf(p, '个人', f.key)]
   if (f.kind === 'model') {
     const k = roleKey(f)
     const base = personalContext(a.data)
     const now = base.config.models[k]
-    const later = modelAfter(base, k, edits)
-    const followers = k === 'stage' ? stageOverrides(base.config.models, edits) : []
+    const later = trial ? trial.models[k] : modelAfter(base, k, edits)
+    const followers = k === 'stage' ? stageOverrides(trial?.models || base.config.models, trial ? {} : edits) : []
     return (
       <div class="impact-model">
         {expanded && (
@@ -904,17 +912,20 @@ function Impact({ a, p, f, edits = a.edits, expanded = false, tier: offeredTier 
           <p class="f13 sub">
             <I n="monitor" size={15} />
             {expanded ? '本机各工程 · 仅影响后续会话' : ''}
+            {trial && k === 'subagent' && ' · 仅用于' + later.methods.map(role => slots[role]).join('、') + '的本地方法包'}
             {followers.length ? '　跟随调整 · ' + followers.map((k) => slots[k]).join('、') : ''}
           </p>
         )}
       </div>
     )
   }
-  const all = impactFor(a.data, edits, f, get, source)
-  const prefs = personal ? all : all.filter((x) => local.some((d) => d.id === x.repo.id))
+  const all = trial ? trialRows(a.data, trial, f.key) : impactFor(a.data, edits, f, get, source)
+  const prefs = trial || personal ? all : all.filter((x) => local.some((d) => d.id === x.repo.id))
   const tiers = f.tab === flow ? Object.keys(presets) : []
   const opened = offeredTier || Object.values(edits).find((d) => d.key === f.key && d.tier)?.tier
-  const trials = tiers.map((t) => ({ t, rows: prefs.map((r) => routeImpact(r, f.key, t)) }))
+  const trials = tiers.map((t) => ({
+    t, rows: trial ? trialRows(a.data, trial, f.key, t) : prefs.map((r) => routeImpact(r, f.key, t)),
+  }))
   const different = trials.filter((s) =>
     s.rows.some(
       (r, i) =>
@@ -923,7 +934,7 @@ function Impact({ a, p, f, edits = a.edits, expanded = false, tier: offeredTier 
     )
   )
   const meaningful = different.find((s) => s.rows.some((r, i) => r.changed && !prefs[i].changed))
-  const showTiers = !!opened || different.length > 0
+  const showTiers = (trial && tiers.length > 0) || !!opened || different.length > 0
   const tier = showTiers ? chosen ?? opened ?? meaningful?.t ?? '' : ''
   const rows = trials.find((s) => s.t === tier)?.rows || prefs
   const projected = (value) => raw(value, f)
@@ -983,6 +994,7 @@ function Impact({ a, p, f, edits = a.edits, expanded = false, tier: offeredTier 
             <span class="clip" title={r.repo.id}>
               {uniqueRepo(a.data, r.repo.id)}
             </span>
+            {trial && !a.view.repos.some(p => p.id === r.repo.id) && <small>筛选外</small>}
           </span>
           {r.reason === 'unknown' ? (
             <span class="tinted amber">未核实</span>
@@ -1024,12 +1036,13 @@ function Impact({ a, p, f, edits = a.edits, expanded = false, tier: offeredTier 
     </div>
   )
 }
-function ScopeSentence({ p, layer, a, f, edits }) {
+function ScopeSentence({ p, layer, a, f, edits, trial }) {
   if (layer === '登记') return <span>本机登记 · {uniqueRepo(a.data, p.id)}</span>
   if (layer === '工程')
     return <span>{uniqueRepo(a.data, p.id)} · 工程文件共享后，采用该文件的成员也会受影响。</span>
   if (f.kind === 'model') return <span>个人模型 · 本机所有工程共用</span>
-  const result = impactFor(a.data, edits, f, get, source)
+  if (trial?.pending || trial?.error) return <span>我的个人默认 · 本机所有未单独设置的工程</span>
+  const result = trial ? trialRows(a.data, trial, f.key) : impactFor(a.data, edits, f, get, source)
   const fixed = result.filter((r) => r.origin === '工程').map((r) => r.repo)
   const count = result.filter((r) => ['内置', '个人'].includes(r.origin)).length
   const unknown = result.length - fixed.length - count
@@ -1053,6 +1066,7 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
   const origin = tier && resolveRoute(f.key, tier, original, src).source === tier ? '内置' : src
   const targetValue = (l) => {
     const entry = layerValue(p, f, l, src, original)
+    if (f.kind === 'model' && p.config.declarations?.[f.key] === null) return { value: null, present: true }
     if (tier && entry.present === false && (src === '内置' || (src === '工程' && l === '个人')))
       return { ...entry, value: preset }
     if (l === '个人' && entry.present === false && entry.value === undefined && standard !== undefined)
@@ -1103,7 +1117,7 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
         : display(p, f) + (initial.present ? '' : ' · 继承')
     const after = remove
       ? '移除本层设置'
-      : f.kind === 'model'
+      : f.kind === 'model' && v !== null
       ? modelList(v)
           .map((c) => c.model)
           .join(' → ')
@@ -1151,13 +1165,15 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
     else if (!c.err) edits[c.key] = c.draft
   }
   const affectedEdits = Object.values(edits).some((d) => d.key === f.key)
+  const trial = useTrial(a.data, !f.prop && !err && !hidden?.err && affectedEdits ? edits : {})
+  const ready = canSave && !trial?.pending && !trial?.error
   const currentFile = ['个人', '工程', '登记'].includes(src)
     ? configFile(a, p, src)
     : src === '沿用 stage'
     ? a.data.personalPath
     : null
   function save() {
-    if (!canSave) return
+    if (!ready) return
     a.edit(edits)
     if (Object.keys(edits).length) a.modal('preview')
     else {
@@ -1237,7 +1253,7 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
             )}
             <div class="target-intent">
               <I n={layer === '工程' ? 'folder' : 'monitor'} size={17} />
-              <ScopeSentence {...{ a, p, f, layer, edits }} />
+              <ScopeSentence {...{ a, p, f, layer, edits, trial }} />
             </div>
             {hidden?.dirty && (
               <Note tone={hidden.err ? 'amber' : 'blue'}>
@@ -1325,11 +1341,18 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
                   ) : f.kind === 'texts' ? (
                     <TextListEditor value={v} change={change} />
                   ) : f.kind === 'model' ? (
-                    <CandidateEditor
-                      value={v}
-                      change={change}
-                      models={personalContext(a.data).config.models}
-                    />
+                    <>
+                      {v !== null && <CandidateEditor
+                        value={v}
+                        change={change}
+                        models={personalContext(a.data).config.models}
+                      />}
+                      {!__REPLAY__ && (
+                        <button class="link f13" onClick={() => change(v === null ? original?.candidates || [] : null)}>
+                          {v === null ? '已显式留空 · 改为填写候选' : '显式留空（null）'}
+                        </button>
+                      )}
+                    </>
                   ) : (
                     <input
                       data-first
@@ -1388,7 +1411,8 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
                 </button>
               </div>
             )}
-            {(affectedEdits || f.key === 'models.stage') && !err && <Impact {...{ a, p, f, edits, tier }} />}
+            <TrialStatus trial={trial} />
+            {(affectedEdits || f.key === 'models.stage') && !err && !hidden?.err && <Impact {...{ a, p, f, edits, tier, trial }} />}
             <div class="edit-file">
               <details>
                 <summary>{srcLabel(layer)} · 文件与字段</summary>
@@ -1411,7 +1435,7 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
           {warn ? '放弃编辑' : old && !pending.length ? '返回预览' : '关闭'}
         </Button>
         {!f.lock && p.config.ok && (
-          <Button cl="primary" disabled={!canSave} onClick={save}>
+          <Button cl="primary" disabled={!ready} onClick={save}>
             {pending.length === 1 && pending[0].revert
               ? '恢复原值'
               : pending.length > 1
@@ -1426,6 +1450,7 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
 export function Preview({ a, close }) {
   const drafts = listOf(a.edits)
   const files = previewFiles(a.edits)
+  const trial = useTrial(a.data, a.edits)
   const drop = (k) => {
     const result = { ...a.edits }
     delete result[k]
@@ -1462,6 +1487,9 @@ export function Preview({ a, close }) {
             未写入文件
           </Pill>
         </div>
+        <TrialStatus trial={trial} />
+        {!__REPLAY__ && drafts.some(([, d]) => d.layer === '登记') &&
+          <Note>登记项仅展示本窗口草稿，未计入偏好试算。</Note>}
         {mode === 'impact' ? (
           <>
             {fields.map((key) => {
@@ -1506,11 +1534,13 @@ export function Preview({ a, close }) {
                           <b class="tinted blue">{d.after}</b>
                         </div>
                       )}
-                      {d.kind === 'model' && d.remove && <span class="sub">移除单独设置</span>}
+                      {d.kind === 'model' && (d.remove || d.value === null) && (
+                        <span class="sub">{d.remove ? '移除单独设置' : '显式留空（null）'}</span>
+                      )}
                       {problems(d) && <Note tone="red">{problems(d)}</Note>}
                     </div>
                   ))}
-                  <Impact a={a} p={p} f={f} expanded />
+                  <Impact a={a} p={p} f={f} trial={f.prop ? null : trial} expanded />
                 </section>
               )
             })}
@@ -1540,11 +1570,13 @@ export function Preview({ a, close }) {
                 {removals.length > 0 && (
                   <Note tone="amber">需移除的字段　{removals.join('、')}。请同时核对是否留下空分组。</Note>
                 )}
-                {!!updates.length &&
+                {!!updates.length && !trial?.error && !trial?.pending &&
                   (updates.some(problems) ? (
                     <Note tone="red">请先修正「影响与差异」中的输入错误。</Note>
                   ) : (
-                    <Code caption="仅合并下列字段，保留其他配置" text={serial(updates)} />
+                    <Code caption="仅合并下列字段，保留其他配置" text={serial(
+                      updates.map(d => d.value === null ? { ...d, kind: 'null' } : d)
+                    )} />
                   ))}
               </section>
             ))}

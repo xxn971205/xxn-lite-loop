@@ -19,6 +19,8 @@ def run(root, electron):
     personal = home / "preferences.yaml"
     personal.write_text("""review_limit: 2
 retro: true
+follow:
+  readonly_probe_hints: [first, second]
 confirm:
   确认开工: 开
 gates:
@@ -45,7 +47,8 @@ models:
             (folder / "hints.local.md").write_text("local-marker", encoding="utf-8")
     registry.write_text(json.dumps(settings), encoding="utf-8")
     before = {p: p.read_bytes() for p in [registry, personal, *root.glob("*/.xxn-loop/*")]}
-    subprocess.run([electron, "test/config.cjs", root], env=env, check=True, timeout=60)
+    subprocess.run([electron, "test/config.cjs", root], env=env, check=True, timeout=100)
+    assert not (root / "3/.xxn-loop/preferences.yaml").exists()
     assert all(p.read_bytes() == raw for p, raw in before.items())
 
 

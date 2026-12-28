@@ -14,13 +14,15 @@ AVAILABLE = {
     "observe": "同轮查询工程、台账未停、宿主观测、名额、排队和巡检信号。不刷新宿主，不执行巡检。",
     "issue-read": "按主仓和单号只读正文、有效提问与证据。仅返回摘要匹配的设计。",
     "config-read": "本机读取全部登记工程的偏好来源、路线默认值、模型候选与提示原文。输出仅供本人查阅。",
+    "config-preview": ('从标准输入读取 JSON，如 {"edits":[{"layer":"personal","key":"review_limit","op":"set","value":4}]}。'
+                       '工程层用 layer=repo 并指定 repo，remove 不带 value。可附 plan 显式路线字段。仅本机试算，不写文件。'),
     "init-preview": "仅预览所选主检出的接入缺项和体检结果。不登记、不写文件。",
 }
 
 
 def register_commands(sub):
     desktop = sub.add_parser("desktop", help="桌面能力目录与协议诊断", allow_abbrev=False,
-                             description="开放 capabilities、repos、observe、issue-read、config-read 和 init-preview。其余协议保留。")
+                             description="开放 capabilities、repos、observe、issue-read、config-read、config-preview 和 init-preview。其余协议保留。")
     verbs = desktop.add_subparsers(dest="verb", required=True)
     for verb in VERBS:
         summary = AVAILABLE.get(verb, "保留协议，当前不可用。")

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 
 from . import __version__, init_wizard
@@ -162,7 +163,7 @@ def _registry(args):
                 paths[name.casefold()] = Path(path.strip())
         return config
 
-    reading = args.verb == "config-read"
+    reading = args.verb in {"config-read", "config-preview"}
     if reading:
         runtime = load_cli_registry(args, config_loader=load_without_checkout_paths, offline_default="github")
     else:
@@ -196,7 +197,7 @@ def _registry(args):
             binding = _binding(path, target)
         if binding == "bound":
             roots[repo] = path
-        elif binding == "mismatch" and args.verb in {"config-read", "observe"}:
+        elif binding == "mismatch" and args.verb in {"config-read", "config-preview", "observe"}:
             try:
                 main = resolve_main_checkout_dir(path, loop_home=home)
                 if main and _binding(main, target) == "bound":
@@ -217,10 +218,16 @@ def _registry(args):
         })
     if reading or args.verb == "observe":
         settings = configuration(home, source, hashlib.sha256(loaded[source]).hexdigest(), targets, roots,
-                                 originals=reading)
+                                 originals=args.verb == "config-read")
         if reading:
             if any(path.read_bytes() != before for path, before in loaded.items()):
                 raise ValueError("读取期间工程登记发生变化，请刷新")
+            if args.verb == "config-preview":
+                from .desktop_preview import preview_configuration
+
+                if sys.stdin.isatty():
+                    raise ValueError("请从标准输入传入草稿 JSON，示例见 config-preview --help")
+                return preview_configuration(settings, json.load(sys.stdin))
             return settings
     identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
                 config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]

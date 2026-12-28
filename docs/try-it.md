@@ -329,7 +329,7 @@ loop pr create --brief <简报key> --title <标题> --json
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
 
-- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read`、`config-preview` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
 - 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
 - 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
 - 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。
@@ -374,6 +374,26 @@ loop pr create --brief <简报key> --title <标题> --json
 - `personal` 和 `repos[].config` 分别列出个人和工程偏好。`declarations` 只含本层声明，包括显式 `null` 和 `[]`。`sources` 标记来源，`effective` 给出生效值，`same_value` 列出固定同值的工程项。`notices` 提示兼容旧键。校验失败时 `ok=false`，看 `file.error` 和可读原文。未核实绑定的工程不读取工程文件。
 - `personal.models` 给出 13 个角色的实际候选来源，`subagent.methods` 标明生效的方法包。`routes` 是当前偏好下的分档默认值。已记录路线见 `observe` 的 `status.issues[].plan`。
 - `repos[].registration` 只解释 4 个登记项和轨道规则。`registry.revision` 和各文件的 `revision` 是原始字节的 SHA-256 摘要。`repos[].hints` 依次列出团队、本机分仓提示，顶层 `hints` 是个人提示。原文查阅或搜索时若登记、偏好已变，先刷新再读。
+
+#### 试算偏好草稿
+
+在**配置中心**选中字段和调整范围。个人默认在所有工程间共用，工程设置只针对选中的仓。点**固定当前值**可以保留同值，阻止以后跟随上层变化。在**预览变更**逐层继续调整或移除草稿。移除草稿会撤销这次调整。编辑器里的**移除该层设置**则会试算删键后的继承结果。关闭窗口会丢弃草稿。
+
+也可运行 `loop desktop config-preview --schema desktop.v1 --json`，从标准输入传入一个 JSON 对象。下例把个人审稿上限设为 4，并将工程固定为 2。把 `team/app` 换成已登记的工程。
+
+```json
+{
+  "edits": [
+    {"layer":"personal","key":"review_limit","op":"set","value":4},
+    {"layer":"repo","repo":"team/app","key":"review_limit","op":"set","value":2}
+  ]
+}
+```
+
+- 用 `set` 明确给出 `value`。工程的 `review_limit` 设为 `null` 会遮盖个人整数，定型路线按预设取 2。把 `follow.readonly_probe_hints` 设为 `[]` 会清空提示。要恢复继承，用 `"op":"remove"` 并去掉 `value`。
+- 可调字段与层见能力目录的 `fields`。同层同仓同字段只传一次。模型和并发只允许个人层。合并主分支始终需要确认。登记项不参与偏好试算。
+- `repos[].config.impact` 按字段给出原值、试算值、前后来源和保持原因。只换来源时 `changed=false` 且 `source_changed=true`。筛选外工程一起计算，`ok=false` 的工程单列待核实。
+- `routes` 给出直行、定型、实证三档新路线。需要模拟单据显式设置时，在 `edits` 同级加 `"plan":{"confirm":{"需求设计":"开"}}`。可传 `confirm`、`gates`、`review_limit`、`prod_verify`、`retro`，优先于工程、个人与档位预设。试算不改配置、既有路线或运行中的会话。输出只在本机查阅。
 
 ### 4. 按组查看进度和巡检
 

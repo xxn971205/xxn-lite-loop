@@ -75,6 +75,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 核对运行与名额 | `loop desktop observe --schema desktop.v1 --json` 同轮查看台账未停、宿主状态、占用与排队。过期观测按未知处理，角色候选只表示当前配置 |
 | 读取正文与提问 | `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json` 用登记主仓和单号查当前正文。加 `--version 1` 核对指定版本。仅 `matched` 可作设计依据，窗口草稿不算答复 |
 | 核对偏好与提示词 | `loop desktop config-read --schema desktop.v1 --json` 在本机读取逐项来源、角色候选和三层提示原文。共享材料只写核对结论 |
+| 试算偏好草稿 | `loop desktop config-preview --schema desktop.v1 --json` 从标准输入读取 JSON。按层传 `edits`，用 `set` 设值或 `remove` 恢复继承。核对全部工程和三档新路线，不落盘 |
 | 查看或校验分层配置 | `loop config show` / `loop config check` / `loop config template` / `loop config plan-defaults` |
 | 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `xxn-lite-loop-help`） |
 | 查看版本、检查更新或查看发布内容 | `loop --version` / `loop-install --check` / `loop-install --changelog` |
