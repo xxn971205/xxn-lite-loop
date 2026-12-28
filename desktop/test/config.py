@@ -13,7 +13,9 @@ def run(root, electron):
     env = fixture(root)
     env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), str(Path(shutil.which("git")).parent)])
     home = Path(env["XXN_LOOP_HOME"])
-    registry = Path(env["LOOP_CONFIG"])
+    registry = home / ".loop-config.json"
+    Path(env["LOOP_CONFIG"]).rename(registry)
+    env["LOOP_CONFIG"] = str(registry)
     settings = json.loads(registry.read_text())
     settings["repos_config"] = {}
     personal = home / "preferences.yaml"
@@ -45,6 +47,8 @@ models:
         (folder / "hints.md").write_text(f"team-marker-{n}", encoding="utf-8")
         if n == 0:
             (folder / "hints.local.md").write_text("local-marker", encoding="utf-8")
+    settings["repos_config"]["sample/project-1"].update(
+        tracks={"daily": {"base": "main"}, "stable": {"base": "release"}}, default_track="daily")
     registry.write_text(json.dumps(settings), encoding="utf-8")
     before = {p: p.read_bytes() for p in [registry, personal, *root.glob("*/.xxn-loop/*")]}
     if "--save-only" not in sys.argv:
@@ -68,6 +72,11 @@ if os.environ.get("FIXTURE_PARTIAL"):
     env.pop("PYTHONPATH")
     subprocess.run([electron, "test/config.cjs", root, "reopen"], env=env, check=True, timeout=45)
     assert registry.read_bytes() == before[registry]
+    subprocess.run([electron, "test/config.cjs", root, "registration"], env=env, check=True, timeout=60)
+    entry = settings["repos_config"]["sample/project-1"]
+    entry["allow_mainline_merge"] = True
+    del entry["default_track"]
+    assert json.loads(registry.read_bytes()) == settings
     assert "review_limit: 4" in personal.read_text(encoding="utf-8")
     assert "review_limit: 2" in (root / "1/.xxn-loop/preferences.yaml").read_text(encoding="utf-8")
     assert all(b"personal-marker" not in p.read_bytes() for p in home.glob(".desktop-*"))

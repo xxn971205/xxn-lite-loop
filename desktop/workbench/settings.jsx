@@ -746,7 +746,7 @@ export function Settings({ a }) {
       {!__REPLAY__ && a.data.recovery && <section class="box stack g12">
         <h3>上次保存中断或未完成 · 已重新核对文件</h3>
         <Results result={a.data.recovery} />
-        <small>请核对当前偏好，仅重新编辑未完成项。</small>
+        <small>请核对当前配置，仅重新编辑未完成项。</small>
       </section>}
       <div class="config-head">
         <TabStrip label="配置分类">
@@ -1181,7 +1181,7 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
   function save() {
     if (!ready) return
     a.edit(edits)
-    if (Object.keys(edits).length) a.modal('preview')
+    if (Object.keys(edits).length) a.modal('preview', { registration: f.prop ? p.id : '' })
     else {
       close()
       a.notify('草稿已恢复至原值')
@@ -1283,6 +1283,8 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
                       '沿用通用',
                       '通用阶段的候选'
                     )
+                  : f.kind === 'track'
+                  ? Object.keys(p.tracks).length === 1 ? '将自动选择唯一轨道' : '创建新路线时需指定轨道'
                   : layer === '工程'
                   ? '将沿用上层设置'
                   : '将恢复内置默认'}
@@ -1404,7 +1406,7 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
                 </div>
               </>
             )}
-            {['工程', '个人'].includes(layer) && target.present === true && (
+            {(!__REPLAY__ || layer !== '登记') && target.present === true && (
               <div>
                 <button
                   class="link f13"
@@ -1413,12 +1415,12 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
                     warning(false)
                   }}
                 >
-                  {remove ? '改为填写新值' : '移除该层设置，恢复继承'}
+                  {remove ? '改为填写新值' : f.kind === 'track' ? '移除默认轨道' : f.prop ? '移除登记值，恢复关闭' : '移除该层设置，恢复继承'}
                 </button>
               </div>
             )}
             <TrialStatus trial={trial} />
-            {(affectedEdits || f.key === 'models.stage') && !err && !hidden?.err && <Impact {...{ a, p, f, edits, tier, trial }} />}
+            {(__REPLAY__ || !f.prop) && (affectedEdits || f.key === 'models.stage') && !err && !hidden?.err && <Impact {...{ a, p, f, edits, tier, trial }} />}
             <div class="edit-file">
               <details>
                 <summary>{srcLabel(layer)} · 文件与字段</summary>
@@ -1437,7 +1439,7 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
       </div>
       <footer class="dialog-foot">
         {!f.lock && p.config.ok && <small>只预览，不写入文件</small>}
-        <Button cl="ghost" onClick={() => (old && !pending.length ? a.modal('preview') : dismiss())}>
+        <Button cl="ghost" onClick={() => (old && !pending.length ? a.modal('preview', { registration: f.prop ? p.id : '' }) : dismiss())}>
           {warn ? '放弃编辑' : old && !pending.length ? '返回预览' : '关闭'}
         </Button>
         {!f.lock && p.config.ok && (
@@ -1453,9 +1455,19 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
     </Dialog>
   )
 }
-export function Preview({ a, close }) {
-  const drafts = listOf(a.edits).map(([k, d]) => {
-    if (__REPLAY__ || d.layer === '登记') return [k, d]
+export function Preview({ a, close, registration = '' }) {
+  const group = d => d.layer === '登记' ? d.id : ''
+  const groups = [...new Set(Object.values(a.edits).map(group))]
+  const [chosen, choose] = useState(registration)
+  const selected = __REPLAY__ ? '' : groups.includes(chosen) ? chosen : groups[0] || ''
+  const target = a.data.repos.find(r => r.id === selected)
+  const drafts = listOf(a.edits).filter(([, d]) => __REPLAY__ || group(d) === selected).map(([k, d]) => {
+    if (__REPLAY__) return [k, d]
+    if (d.layer === '登记') {
+      const field = configItems.find(item => item.key === d.key)
+      return [k, { ...d, before: display(target, field) + ' · ' + source(target, field),
+        file: a.data.registry.path, revision: a.data.registry.revision }]
+    }
     const config = d.layer === '个人' ? a.data.personalConfig : a.data.repos.find(r => r.id === d.id)?.config
     const f = configItems.find(item => item.key === d.key)
     const before = !config?.ok ? '未核实' : d.kind === 'model' ? roleSource(config.models[roleKey(f)])
@@ -1463,7 +1475,7 @@ export function Preview({ a, close }) {
     return [k, { ...d, before, file: config?.file.path, revision: config?.file.revision }]
   })
   const files = previewFiles(Object.fromEntries(drafts))
-  const trial = useTrial(a.data, a.edits)
+  const trial = useTrial(a.data, a.edits, selected)
   const drop = (k) => {
     const result = { ...a.edits }
     delete result[k]
@@ -1471,10 +1483,9 @@ export function Preview({ a, close }) {
     if (!Object.keys(result).length) close()
   }
   const [mode, select] = useState('impact')
-  const { save, panel } = useSave(a, trial, close)
+  const { save, panel } = useSave(a, trial, close, selected)
   if (panel) return panel
-  const preferences = drafts.filter(([, d]) => d.layer !== '登记')
-  const canApply = !__REPLAY__ && a.data.canApply && preferences.length > 0
+  const canApply = !__REPLAY__ && a.data.canApply && drafts.length > 0
   const repoFor = (d) => d.kind === 'model' ? settingsContext(a, models)
     : a.data.repos.find((r) => r.id === d.id) || personalContext(a.data)
   const problems = (d) =>
@@ -1501,12 +1512,21 @@ export function Preview({ a, close }) {
             onChange={select}
           />
           <Pill tone="muted" icon="file">
-            {canApply ? '待确认 · ' + preferences.length + ' 项偏好' : '未写入文件'}
+            {canApply ? '待确认 · ' + drafts.length + (selected ? ' 项登记' : ' 项偏好') : '未写入文件'}
           </Pill>
         </div>
+        {!__REPLAY__ && groups.length > 1 && <div class="between wrap">
+          <ButtonSelect label="本次保存范围" value={selected} onChange={choose}
+            options={groups.map(id => [id, id ? '本机登记 · ' + id : '个人与工程偏好'])} />
+          <small>分开确认，其他草稿保留</small>
+        </div>}
+        {target && <div class="stack g8">
+          <b>{target.id} · {target.forge} · {target.host} · {target.owner || '账号未核实'}</b>
+          <code>{displayPath(target.path, a)}</code>
+          <Note tone="amber">仅改本机登记，不提交、推送或合并。保存不会新增、撤销或改写单次授权。后续代合仍须核对有效授权、目标快照和检查结果。</Note>
+          {drafts.map(([, d]) => <small key={d.key}>{configItems.find(f => f.key === d.key).help}</small>)}
+        </div>}
         <TrialStatus trial={trial} />
-        {!__REPLAY__ && drafts.some(([, d]) => d.layer === '登记') &&
-          <Note>登记项仅展示本窗口草稿，未计入偏好试算。</Note>}
         {mode === 'impact' ? (
           <>
             {fields.map((key) => {
@@ -1544,7 +1564,7 @@ export function Preview({ a, close }) {
                         </div>
                       </div>
                       <small>{displayPath(d.file, a)}
-                        {canApply && d.layer !== '登记' && <span title={d.revision}>
+                        {canApply && <span title={d.revision}>
                           {' · ' + (d.revision ? '版本 ' + d.revision.slice(0, 12) : '尚未创建')}
                         </span>}
                       </small>
@@ -1553,6 +1573,7 @@ export function Preview({ a, close }) {
                           <span class="sub">{d.before}</span>
                           <I n="arrow" size={15} />
                           <b class="tinted blue">{d.after}</b>
+                          {trial?.impact && <span>生效为 {trial.impact[key].after === null ? '' : raw(trial.impact[key].after, f) + ' · '}{trial.impact[key].origin}</span>}
                         </div>
                       )}
                       {d.kind === 'model' && (d.remove || d.value === null) && (
@@ -1561,7 +1582,7 @@ export function Preview({ a, close }) {
                       {problems(d) && <Note tone="red">{problems(d)}</Note>}
                     </div>
                   ))}
-                  <Impact a={a} p={p} f={f} trial={f.prop ? null : trial} expanded />
+                  {!selected && <Impact a={a} p={p} f={f} trial={f.prop ? null : trial} expanded />}
                 </section>
               )
             })}
@@ -1612,8 +1633,8 @@ export function Preview({ a, close }) {
         <Button cl={canApply ? 'ghost' : 'primary'} onClick={close}>保留草稿</Button>
         {canApply && (trial?.error
           ? <Button cl="primary" disabled={a.busy} onClick={a.refreshConfig}>刷新并重新试算</Button>
-          : <Button cl="primary" disabled={a.busy || !trial?.token || preferences.some(([, d]) => problems(d))}
-              onClick={save}>确认并保存</Button>)}
+          : <Button cl="primary" disabled={a.busy || !trial?.token || drafts.some(([, d]) => problems(d))}
+              onClick={save}>{selected ? '确认保存本机登记' : '确认并保存'}</Button>)}
       </footer>
     </Dialog>
   )

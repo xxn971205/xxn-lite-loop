@@ -3,16 +3,16 @@ import { modelList, sameValue } from '../prototype/preferences.js'
 import { routeValue } from './scope.js'
 
 function operation(d) {
-  const target = d.layer === '个人' ? { layer: 'personal' } : { layer: 'repo', repo: d.id }
+  const target = d.layer === '个人' ? { layer: 'personal' } : { layer: d.layer === '登记' ? 'registration' : 'repo', repo: d.id }
   if (d.remove) return { ...target, key: d.key, op: 'remove' }
   const value = d.kind === 'model' && d.value !== null ? modelList(d.value) : d.value
   return { ...target, key: d.key, op: 'set', value }
 }
 
-export function useTrial(data, edits) {
+export function useTrial(data, edits, registration = '') {
   const [last, setLast] = useState()
   const { configId, canTrial } = data
-  const operations = __REPLAY__ ? [] : Object.values(edits).filter(d => d.layer !== '登记').map(operation)
+  const operations = __REPLAY__ ? [] : Object.values(edits).filter(d => registration ? d.layer === '登记' && d.id === registration : d.layer !== '登记').map(operation)
   const request = operations.length ? JSON.stringify(operations) : ''
   useEffect(() => {
     if (!request || !configId || !canTrial) return

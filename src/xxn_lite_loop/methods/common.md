@@ -16,7 +16,7 @@
 - 沿用上述命令和参数，将 capabilities 换成以下动词。repos 查覆盖，缺口不计零，历史加 `--include-ended`。observe 分看台账未停、宿主在跑、排队和候选，空闲仍查待答。
 - issue-read 加 `--issue "team/app#12"` 核摘要与记录，提问或目标变更重核，草稿未发。init-preview 加 `--repo-dir .` 仅预览主检出，不登记。
 - config-read 查来源，原文与用途不外发。config-preview 读标准输入试算各仓与新路线，未知单列。
-- `loop desktop config-apply --schema desktop.v1 --json` 由搭档或独立桌面确认后传原 edits 和 preview_id。非搭档工作会话禁写，部分成功先回读。
+- `loop desktop config-apply --schema desktop.v1 --json` 由搭档或独立桌面确认后传原 edits 和 preview_id。非搭档工作会话禁写，部分成功先回读。登记用 `layer=registration` 和 `repo` 按单仓单独确认，不混入偏好或路线。代合仍要核实有效授权、目标和检查。
 - 按仓读取 `repo_tracks`：`base_branch` 切基线，按需合 `test_branch`，上线合 `release_branch`；未配轨道从默认分支起步发布。
   解决合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边意图与存量不回归；共享测试分支仅经 `loop merge --to-test` 单向合入，严禁反向合入 `loop/<单号>` 或 `loopwork/*`，遇冲突留痕通知复测。
 - 顶层角色分别遵循 `methods/partner.md`（搭档）、`methods/scheduler.md`（调度）与 `methods/patrol.md`（巡检），经 `loop help --method <名称>` 只读获取。

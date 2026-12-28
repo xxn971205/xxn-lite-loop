@@ -105,6 +105,7 @@ def render_config_template(scope: str = "personal") -> str:
         "# 用 loop desktop config-read --schema desktop.v1 --json 在本机核对逐项来源与提示原文，输出含个人内容。",
         "# 用 loop desktop config-preview --schema desktop.v1 --json 从标准输入读取草稿，试算各工程与新路线，不写文件。",
         "# 确认影响后，将原 edits 与 preview_id 从标准输入传给 loop desktop config-apply --schema desktop.v1 --json。冲突先重算。",
+        "# 本机登记用 layer=registration 和 repo 按单仓单独试算与确认。保存不改变单次授权。",
         "# 在所选主检出用 loop desktop init-preview --repo-dir . --schema desktop.v1 --json 只读预览。",
         "# 字段严格与 config_schema.py 同源；未知字段会被 loop config check 拒收。",
         "# 注意：无测试期望禁进阶段交付、Git 只走脚本、先记账再推进、回执验真、设计变更重确认五条底线不可关闭。",

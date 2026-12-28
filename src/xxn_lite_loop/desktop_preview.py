@@ -4,6 +4,7 @@ from .config_layers import _flatten_patch, _json_safe, apply_plan_defaults
 from .config_schema import validate_preferences_mapping
 from .desktop_config import explain_preferences, role_candidates
 from .desktop_fields import field_directory
+from .desktop_registration import project_registration
 from .update_check import DEFAULT_RELEASE_REPO
 
 
@@ -17,19 +18,20 @@ def _drafts(request, repos):
             raise ValueError(f"edits[{i}] 缺少字段名")
         key, layer, op = edit["key"], edit.get("layer"), edit.get("op")
         field = fields.get(key)
-        if layer not in ("personal", "repo") or not field or layer not in field["layers"] or field["lock"]:
+        if not field or layer not in field["layers"] or field["lock"]:
             raise ValueError(f"{key} 在此层不可调整")
         required = {"layer", "key", "op"}
-        if layer == "repo":
+        if layer != "personal":
             required.add("repo")
         if op == "set":
             required.add("value")
         if op not in ("set", "remove") or set(edit) != required:
             raise ValueError(f"{key} 设值须含 value，删键不得带 value，请核对目标层与参数")
         repo = edit.get("repo")
-        if layer == "repo":
+        if layer != "personal":
             if not isinstance(repo, str) or repo not in repos:
                 raise ValueError(f"{key} 请选择已登记的工程")
+        if layer == "repo":
             if repo.casefold() == DEFAULT_RELEASE_REPO.casefold() and repos[repo]["host"] == "github.com":
                 raise ValueError(f"{key} 自举工程禁止设置工程偏好")
             if not repos[repo]["config"]["ok"]:
@@ -38,6 +40,9 @@ def _drafts(request, repos):
         if key in changes:
             raise ValueError(f"{key} 在同一目标层重复")
         changes[key] = edit
+    if any(e["layer"] == "registration" for e in request["edits"]):
+        if len(drafts) != 1 or "plan" in request or any(e["layer"] != "registration" for e in request["edits"]):
+            raise ValueError("本机登记须按单仓单独确认，不能混入偏好或路线")
     return drafts
 
 
@@ -92,6 +97,9 @@ def _project(saved, patch, plan, keys, changes, personal=None, personal_patch=No
 def preview_configuration(settings, request):
     repos = {row["id"]: row for row in settings["repos"]}
     drafts = _drafts(request, repos)
+    if drafts and request["edits"][0]["layer"] == "registration":
+        repo, changes = next(iter(drafts.items()))
+        return project_registration(settings, repo, changes)
     plan = request.get("plan", {})
     if not isinstance(plan, dict) or set(plan) - {"confirm", "gates", "review_limit", "prod_verify", "retro"}:
         raise ValueError("plan 只支持确认、阶段入口、审稿上限、生产验证和复盘字段")
