@@ -37,6 +37,7 @@ RUNNER=build/runner/Electron.app/Contents/MacOS/Electron
 ../.venv/bin/python test/smoke.py "$RUNNER"
 ../.venv/bin/python test/observe.py "$RUNNER"
 ../.venv/bin/python test/issues.py "$RUNNER"
+../.venv/bin/python test/retro.py "$RUNNER"
 ../.venv/bin/python test/config.py "$RUNNER"
 env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/interaction.cjs
 env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/workspace.cjs
@@ -51,12 +52,14 @@ py -3 package.py runner
 ..\.venv\Scripts\python.exe test\smoke.py build\runner\electron.exe
 ..\.venv\Scripts\python.exe test\observe.py build\runner\electron.exe
 ..\.venv\Scripts\python.exe test\issues.py build\runner\electron.exe
+..\.venv\Scripts\python.exe test\retro.py build\runner\electron.exe
 ..\.venv\Scripts\python.exe test\config.py build\runner\electron.exe
 ```
 
 - [正式入口烟测](test/smoke.py) 启动构建后的主进程和预加载层。真实 CLI 在临时主目录查询本地模拟平台的 4 仓 20 单，随后切换到空账本。测试核对八区、输入内容按文字显示、外联阻断、缺失 CLI 和手选结果。测试替代系统选择框的返回值。未操作用户工程、登录账号或原生选择框。
 - [运行与巡检](test/observe.py) 从正式窗口走查 W07、R01、R02、R03、R06。隔离夹具包含跨组主线、独立跟进、仅宿主占用、未归属会话、候选与排队。核对角色草稿、任务跳转和返回筛选后，将快照调到过期再刷新。仓根用 `uv run --locked python -m unittest gate.tests.test_desktop_observe gate.tests.test_desktop_repos gate.tests.test_two_tier_concurrency` 对照调度结果并核对缓存、冷却文件。
 - [需求与待办](test/issues.py) 通过正式入口检查首次全文检索、跨仓同号、无权提示、嵌套返回、回复草稿和外部内容隔离。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_issue`，用隔离 HTTP 响应走 GitHub 与 GitLab 适配器，核对版本、权限和证据。真实账号、原生输入法、系统剪贴板及安装包留给环境验证。
+- [复盘与改进](test/retro.py) 在正式窗口核对候选、未绑定摩擦、草稿、跨仓报告、切换版本与外部内容隔离。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_retro` 检查单项回执、覆盖缺口和凭据归属。见[本机文件格式](../docs/try-it.md#核对复盘与改进凭据)。
 - [偏好保存](test/save.cjs) 由同一 `test/config.py` 驱动，追加 `--save-only` 可单独运行。通过正式窗口和真实引擎测试修订冲突、连点、部分落盘与未完成项恢复、模型换序。只在临时测试进程注入工程写失败和个人先写的顺序。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_apply` 核对全部允许层、并发、回读和权限。详见[保存与恢复偏好](../docs/try-it.md#保存与恢复偏好)。
 - **本机登记**。`test/config.py` 还会按单仓确认代合开关和移除默认轨道，检查实际值及其他登记不变。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_apply.SaveRegistration` 验证四项往返、过期、拒写与恢复。隔离平台夹具另测开关关闭再开启后，有效、缺少及目标过期的授权。
 - [配置与原文](test/config.py) 通过正式入口读取四个临时登记仓，检查 3 项值差异、1 项来源差异、全仓例外、角色继承、偏好原文、分层与合并检索、切仓和无效文件。复制使用内存替身。同一入口还验证模型候选换序与用途、两层续改和撤销、筛选外影响、三档新路线、巡检间隔与提示清空，核对配置原始字节。桌面通过标准输入调用 `loop desktop config-preview --schema desktop.v1 --json`，仅展示同一快照的[试算结果](../docs/try-it.md#试算偏好草稿)。仓根运行 `uv run --locked python -m unittest gate.tests.test_desktop_config` 核对声明、修订摘要、旧键、工作树回退和文件隔离。桌面按需用 `loop desktop config-read --schema desktop.v1 --json` 读取原文。仅在窗口内查阅，勿将结果写入日志或共享材料。

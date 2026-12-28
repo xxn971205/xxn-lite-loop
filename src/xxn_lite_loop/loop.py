@@ -685,7 +685,7 @@ def _dispatch_offline_cmd(args: argparse.Namespace) -> int | None:
         from .guard import cmd_guard
 
         return cmd_guard(args)
-    if args.cmd == "desktop" and args.verb not in {"repos", "observe", "issue-read", "config-read", "init-preview", "config-preview", "config-apply"}:
+    if args.cmd == "desktop" and args.verb == "capabilities":
         from .desktop_catalog import cmd_desktop
         from .installer import build_parser as installer_parser
 

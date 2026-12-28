@@ -93,7 +93,7 @@ export function findDocuments({ data, view, scope, terms }, notes = [], kind = '
   const source = { data, view, scope, notes }
   if (kind !== 'settings') {
     for (const row of notesIn(source).scoped) {
-      add(row.text || row.raw, {
+      add([row.text, row.raw].join('\n'), {
         page: 'retro',
         options: { tab: '摩擦记录', note: row.id },
         title: plainTitle(row.text || row.raw),

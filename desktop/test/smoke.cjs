@@ -27,7 +27,7 @@ app.once('browser-window-created', (_event, win) => {
     try {
       await check("document.querySelectorAll('.projects-nav button').length === 4")
       console.log('status.v1 rendered four repositories in', process.uptime() * 1000, 'ms')
-      assert.deepEqual(await run('Object.keys(window.loop).sort()'), ['cancelIssue', 'config', 'configApply', 'configPreview', 'finishScan', 'history', 'issue', 'preview', 'select', 'status'])
+      assert.deepEqual(await run('Object.keys(window.loop).sort()'), ['cancelIssue', 'config', 'configApply', 'configPreview', 'finishScan', 'history', 'issue', 'preview', 'retro', 'select', 'status'])
       assert.ok(await run("!window.require && !window.process && Object.isFrozen(window.loop)"))
       for (const title of ['工作台','待我处理','需求池','运行与巡检','复盘中心','配置中心','工程管理','工具与帮助']) {
         await run(`document.querySelector('.navrow[aria-label="${title}"]').click()`)

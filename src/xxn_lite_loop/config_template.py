@@ -102,6 +102,7 @@ def render_config_template(scope: str = "personal") -> str:
         "# 用 loop desktop repos --schema desktop.v1 --json 核对登记和覆盖，按需加 --include-ended。",
         "# 用 loop desktop observe --schema desktop.v1 --json 核对当前角色候选、名额和巡检信号。",
         "# 用 loop desktop issue-read --issue team/app#12 --schema desktop.v1 --json 按登记主仓和单号核对正文与提问。",
+        "# 用 loop desktop retro-inventory --schema desktop.v1 --json 对账。同协议 retro-reports 查本机索引，retro-report --plan-sha256 <摘要> 查详情。",
         "# 用 loop desktop config-read --schema desktop.v1 --json 在本机核对逐项来源与提示原文，输出含个人内容。",
         "# 用 loop desktop config-preview --schema desktop.v1 --json 从标准输入读取草稿，试算各工程与新路线，不写文件。",
         "# 确认影响后，将原 edits 与 preview_id 从标准输入传给 loop desktop config-apply --schema desktop.v1 --json。冲突先重算。",

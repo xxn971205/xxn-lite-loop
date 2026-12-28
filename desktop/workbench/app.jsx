@@ -80,7 +80,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     [pop, popup] = useState(openingDialog),
     [mobile, setMobile] = useState(false)
   const needFiles = pop?.type === 'search' || (page === 'settings' && ['文件与覆盖', '提示词'].includes(opts.tab))
-  const { data, reader } = useDocuments(snapshot, needFiles)
+  const { data, reader, loadRetro } = useDocuments(snapshot, needFiles, pop?.type === 'search' && !pop.settingsOnly)
   const [theme, paint] = useState(() => getPref('theme', 'light')),
     [density, resize] = useState(() => getPref('density', 'normal')),
     [os, setOS] = useState(() => demo ? getPref('os', 'auto') : 'auto')
@@ -266,6 +266,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     data,
     view,
     reader,
+    loadRetro,
     scene,
     opts,
     options,

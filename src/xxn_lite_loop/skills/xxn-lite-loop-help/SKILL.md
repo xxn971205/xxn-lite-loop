@@ -88,6 +88,8 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 将示例替换为登记主仓和单号，运行 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json`。用 `--version 1` 核对设计版本，用 `--include-ended` 包含已结束单。正文与设计摘要不符时先刷新。按 `asks` 和 `timeline` 复核问题与依据，窗口草稿不会发送。
 
+用 `loop desktop retro-inventory --schema desktop.v1 --json` 核对新增、补结、首次及未查到的保留项。运行 `loop desktop retro-reports --schema desktop.v1 --json` 查索引，加 `--include-content` 仅在本机查看摩擦和报告。按返回的完整摘要运行 `loop desktop retro-report --plan-sha256 <摘要> --schema desktop.v1 --json` 查一份报告。浏览不写便签或水位。
+
 用 `loop desktop config-read --schema desktop.v1 --json` 在本机查看来源和原文。个人与工程声明见 `personal.declarations` 与 `repos[].config.declarations`。工程固定同值见 `same_value`。若 `ok=false`，先核对 `file.error`。三层提示按团队、本机分仓、个人顺序追加，缺少一层不由其他层代替。
 
 将 `{"edits":[{"layer":"personal","key":"review_limit","op":"set","value":4}]}` 从标准输入传给 `loop desktop config-preview --schema desktop.v1 --json`。工程层用 `layer=repo` 并带 `repo`。显式空值与空列表用 `set`，恢复继承用不含 `value` 的 `remove`。核对筛选外工程的 `impact`、待核实项和三档 `routes`。试算不落盘。
