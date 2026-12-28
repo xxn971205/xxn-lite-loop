@@ -26,7 +26,7 @@ def launch(root):
     shim.write_text("""#!/bin/sh
 [ -z "$ELECTRON_RUN_AS_NODE" ] || exit 6
 printf '%s\\n' "$*" >> "$HOME/seen"
-if [ "$1" = status ]; then
+if [ "$2" = repos ]; then
   "$CLI" "$@" > "$HOME/result" || exit 7
   /bin/cat "$HOME/result"
 else
@@ -47,11 +47,11 @@ fi
             time.sleep(0.025)
         time.sleep(0.5)
         assert (root / "seen").read_text().splitlines() == [
-            "--version", "status --json", "desktop capabilities --schema desktop.v1 --json",
+            "--version", "desktop capabilities --schema desktop.v1 --json", "desktop repos --schema desktop.v1 --json",
         ]
-        assert len(json.loads(result.read_text(encoding="utf-8"))["issues"]) == 20
+        assert len(json.loads(result.read_text(encoding="utf-8"))["status"]["issues"]) == 16
         assert app_pids(bundle)
-        print("LaunchServices, non-PATH discovery, RunAsNode disabled, 20 issues OK")
+        print("LaunchServices, non-PATH discovery, RunAsNode disabled, 16 live issues OK")
     finally:
         for pid in app_pids(bundle):
             os.kill(pid, signal.SIGTERM)

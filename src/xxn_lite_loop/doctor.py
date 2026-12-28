@@ -139,6 +139,7 @@ def run_doctor(
     env: Mapping[str, str] | None = None,
     host_sessions: str | None = None,
     host_terminate_cmd: str | None = None,
+    machine_only: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     """Run strictly read-only environment, CLI tool, config, preference, method, and hook diagnostics."""
     env_map = os.environ if env is None else env
@@ -227,7 +228,10 @@ def run_doctor(
         else:
             checks.append({"name": "loop_home_layout", "ok": True, "errors": []})
 
-        pref_check = validate_preferences_for_doctor(loop_home=resolved_home, config_data=loaded_cfg, cwd=eff_cwd)
+        pref_check = validate_preferences_for_doctor(
+            loop_home=resolved_home, config_data=None if machine_only else loaded_cfg,
+            cwd=None if machine_only else eff_cwd,
+        )
         if not pref_check["ok"]:
             env_ok = False
         checks.append(pref_check)

@@ -6,7 +6,7 @@ import re
 
 from . import __version__
 from .desktop_fields import field_directory
-from .desktop_protocol import PREVIEW_VERBS, SCHEMA, VERBS, WRITE_VERB
+from .desktop_protocol import AVAILABLE, PREVIEW_VERBS, SCHEMA, VERBS, WRITE_VERB
 from .role_table import MAIN_CHECKOUT_COMMAND_ROLE_TABLE as ROLES, MAIN_CHECKOUT_RECORD_ACTION_KINDS
 from .schema_core import KIND_SCHEMAS
 
@@ -140,7 +140,7 @@ def cmd_desktop(args: argparse.Namespace, cli, installer) -> int:
         "schema": SCHEMA, "engine_version": __version__, "fields": field_directory(),
         "tools": list(_tools(cli, installer)), "retired": RETIRED,
         "protocol": [{
-            "verb": verb, "available": verb == "capabilities", "help": verbs[verb].prog + " --help",
+            "verb": verb, "available": verb in AVAILABLE, "help": verbs[verb].prog + " --help",
             "effect": "write" if verb == WRITE_VERB else "preview" if verb in PREVIEW_VERBS else "read",
             "role": ROLES.get(("desktop", verb)),
         } for verb in VERBS],

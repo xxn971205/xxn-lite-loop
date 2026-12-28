@@ -308,6 +308,14 @@ function Setup({ a }) {
                     <div class="access-data">
                       <span>登记标识</span>
                       <b>{p.id}</b>
+                      {p.host && <>
+                        <span>站点与负责人</span>
+                        <div>{p.host} · {p.owner || '未配置账号'}</div>
+                      </>}
+                      {p.lastSuccess && <>
+                        <span>上次查全</span>
+                        <div>{new Date(p.lastSuccess.at).toLocaleString('zh-CN')} · 当时 {p.lastSuccess.count} 条，未计入本次</div>
+                      </>}
                       <span>本地主检出</span>
                       <code>{p.path ? displayPath(p.path, a) : '本次未读取路径'}</code>
                       {(!ready || p.bound !== true) && (
@@ -326,7 +334,7 @@ function Setup({ a }) {
                           ? '未配置账号'
                           : issueCount
                           ? '已查到 ' + issueCount
-                          : '未查全'}
+                          : access}
                       </div>
                     </div>
                     <div class="wrap g8">

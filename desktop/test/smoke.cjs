@@ -1,5 +1,6 @@
 const { app, dialog } = require('electron')
-const { join } = require('node:path')
+const { join, delimiter } = require('node:path')
+const { readFileSync, writeFileSync, existsSync } = require('node:fs')
 const { setTimeout: delay } = require('node:timers/promises')
 const assert = require('node:assert/strict')
 
@@ -26,7 +27,7 @@ app.once('browser-window-created', (_event, win) => {
     try {
       await check("document.querySelectorAll('.projects-nav button').length === 4")
       console.log('status.v1 rendered four repositories in', process.uptime() * 1000, 'ms')
-      assert.deepEqual(await run('Object.keys(window.loop).sort()'), ['select', 'status'])
+      assert.deepEqual(await run('Object.keys(window.loop).sort()'), ['history', 'preview', 'select', 'status'])
       assert.ok(await run("!window.require && !window.process && Object.isFrozen(window.loop)"))
       for (const title of ['工作台','待我处理','需求池','运行与巡检','复盘中心','配置中心','工程管理','工具与帮助']) {
         await run(`document.querySelector('.navrow[aria-label="${title}"]').click()`)
@@ -44,7 +45,46 @@ app.once('browser-window-created', (_event, win) => {
         }
       }
       assert.deepEqual(await run(`(${toolWalk})()`), [84, 45])
+      await run("document.querySelector('.navrow[aria-label=工作台]').click()")
+      await check("document.querySelector('.donut-label b')?.textContent === '16'")
+      await run("document.querySelector('.coverage-line .link').click()")
+      await check("document.querySelector('.history-jump')?.textContent.includes('4')")
+      assert.equal(await run("document.querySelector('.distribution-switch b').textContent"), '20')
+      await run("document.querySelector('.history-jump').click()")
+      await check("document.querySelectorAll('.issue-line').length === 4")
+      await run("document.querySelector('.coverage-line .link').click()")
+      await check("document.body.innerText.includes('仅含未结束需求')")
+      await run("document.querySelector('.navrow[aria-label=工作台]').click()")
+      await check("document.querySelector('.donut-label b')?.textContent === '16'")
+      console.log('On demand: 16 live, 20 total, 4 ended, back to live OK')
       console.log('R05: 84 dialogs and simulated copies, 45 fields and 2 redirects OK')
+      const config = process.env.LOOP_CONFIG
+      const original = readFileSync(config, 'utf8')
+      const checkout = join(process.argv[2], '新工程')
+      process.env.PATH += delimiter + process.env.SMOKE_GIT
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [checkout] })
+      await run("document.querySelector('.navrow[aria-label=工程管理]').click()")
+      await check("document.querySelectorAll('.access-line').length === 4")
+      await run("document.querySelector('[aria-label=接入新工程]').click()")
+      await check("!!document.querySelector('dialog .outline')")
+      await run("document.querySelector('dialog .outline').click()")
+      await check("document.querySelector('dialog').innerText.includes('单仓或多仓')")
+      assert.equal(readFileSync(config, 'utf8'), original)
+      assert.equal(existsSync(join(checkout, '.xxn-loop')), false)
+      await run("document.querySelector('dialog [aria-label=关闭]').click()")
+      for (const change of [{ host: 'other.example' }, { owner: 'other' }]) {
+        writeFileSync(config, JSON.stringify({ ...JSON.parse(original), ...change }))
+        await run("document.querySelector('[aria-label=刷新本机状态]').click()")
+        await check("document.querySelector('h1').innerText === '工作台' && !document.body.innerText.includes('正在读取')")
+        assert.equal(await run("!!document.querySelector('.change-open')"), false)
+        if (change.owner) assert.ok(await run("!document.body.innerText.includes('隔离标记')"))
+        await run("document.querySelector('.navrow[aria-label=工程管理]').click()")
+        await check("document.querySelector('h1').innerText === '工程管理'")
+      }
+      writeFileSync(config, original)
+      await run("document.querySelector('[aria-label=刷新本机状态]').click()")
+      await check("document.querySelector('.donut-label b')?.textContent === '16'")
+      console.log('Native preview result, no registration writes, site and owner changes OK')
       assert.deepEqual(errors, [])
       await run(`window.blocks = []
         document.addEventListener('securitypolicyviolation', e => blocks.push(e.violatedDirective))
@@ -62,7 +102,7 @@ app.once('browser-window-created', (_event, win) => {
       assert.deepEqual(external, [])
       process.env.LOOP_STORE = join(process.argv[2], 'empty.json')
       await run("document.querySelector('[aria-label=刷新本机状态]').click()")
-      await check("document.querySelector('.projects-nav') && !document.querySelector('.projects-nav button')")
+      await check("document.querySelectorAll('.projects-nav button').length === 4 && document.body.innerText.includes('暂无在办需求')")
       assert.deepEqual(await run('Object.keys(localStorage)'), [])
       assert.ok(await run("!document.body.innerText.includes('隔离标记')"))
       process.env.LOOP_STORE = join(process.argv[2], 'store.json')

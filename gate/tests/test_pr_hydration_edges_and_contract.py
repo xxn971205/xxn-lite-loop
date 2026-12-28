@@ -719,10 +719,11 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
         self.assertEqual(violations, [], "\n".join(violations))
 
     def test_readonly_skip_merged_prs_only_enabled_in_status_and_next(self) -> None:
-        """AC-3 static boundary guard: only `commands_query.py:cmd_status` and `cmd_next` may pass
+        """AC-3 static boundary guard: only status (including the shared desktop snapshot) and next may pass
         `readonly_skip_merged_prs=True`, and every defining function defaults it to `False`."""
         allowed_true_sites = {
             ("commands_query.py", "cmd_status"),
+            ("commands_query.py", "status_payload"),
             ("commands_query.py", "cmd_next"),
         }
         guarded_defs = {
@@ -736,6 +737,7 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
         violations: list[str] = []
         seen_defs: set[tuple[str, str]] = set()
         seen_true_sites: set[tuple[str, str]] = set()
+        status_callers = set()
 
         for path in sorted(pkg_root.rglob("*.py")):
             rel = path.relative_to(pkg_root).as_posix()
@@ -755,13 +757,15 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
                 for node in ast.walk(fn):
                     if not isinstance(node, ast.Call):
                         continue
+                    if isinstance(node.func, ast.Name) and node.func.id == "status_payload":
+                        status_callers.add((r, qname))
                     for kw in node.keywords:
                         if kw.arg != "readonly_skip_merged_prs":
                             continue
                         if isinstance(kw.value, ast.Constant) and kw.value.value is True:
                             if (r, qname) not in allowed_true_sites:
                                 violations.append(
-                                    f"{r}:{qname} (line {node.lineno}) sets readonly_skip_merged_prs=True outside cmd_status/cmd_next"
+                                    f"{r}:{qname} (line {node.lineno}) sets readonly_skip_merged_prs=True outside status/next"
                                 )
                             else:
                                 seen_true_sites.add((r, qname))
@@ -776,6 +780,7 @@ class TestStaticPrHydrationDataflowContract(unittest.TestCase):
 
         self.assertEqual(seen_defs, guarded_defs)
         self.assertEqual(seen_true_sites, allowed_true_sites)
+        self.assertEqual(status_callers, {("commands_query.py", "cmd_status"), ("desktop_repos.py", "_registry")})
         self.assertEqual(violations, [], "\n".join(violations))
 
 

@@ -1,30 +1,41 @@
 import { render } from '../prototype/vendor/preact.mjs'
-import { h, Button, Logo, useState, useEffect } from '../workbench/ui.jsx'
+import { h, Button, Logo, useState, useEffect, useRef } from '../workbench/ui.jsx'
 import { Shell } from '../workbench/app.jsx'
+import { workspace } from './workspace.js'
+import { Preview } from '../workbench/preview.jsx'
 
 function Connect() {
   const [result, show] = useState()
   const [busy, setBusy] = useState(true)
+  const [scan] = useState(workspace)
+  const pending = useRef()
   async function load(method, dirty = false) {
+    if (pending.current === method) return
+    pending.current = method
     setBusy(true)
-    try {
-      const next = await method()
-      if (!next) return
-      if (dirty && (next.state !== 'ready' || next.data.status.owner !== result.data.status.owner)) {
-        if (!confirm('连接中断或负责人已改变。继续会丢弃本窗口草稿和便签，取消则保留原窗口。')) return
+    const previous = result?.data
+    const next = await scan(method, method === window.loop.history, reply => {
+      if (!dirty) return true
+      if (previous.identity && reply.data && !reply.data.identity && reply.data.status.owner === previous.status.owner) {
+        show({ state: 'ready', data: { ...previous, directory: null, canPreview: false },
+          message: '未能核对本机能力，保留上次快照和草稿。' })
+        return false
       }
-      show(next)
-    } catch {
-      if (dirty) return alert('连接中断，已保留原窗口和草稿。')
-      show({ state: 'unavailable', reason: '本机连接中断', paths: [] })
-    } finally {
+      if (reply.data && reply.data.status.owner === previous.status.owner &&
+          reply.data.identity === previous.identity) return true
+      return confirm('连接中断或工程身份已改变。继续会丢弃本窗口草稿和便签，取消则保留原窗口。')
+    })
+    if (next) show(next)
+    if (pending.current === method) {
+      pending.current = null
       setBusy(false)
     }
   }
   useEffect(() => { load(window.loop.status) }, [])
   if (result?.state === 'ready') {
-    return <Shell key={result.data.status.owner} liveData={result.data}
-      refresh={dirty => !busy && load(window.loop.status, dirty)} />
+    return <Shell key={result.data.identity || result.data.status.owner} liveData={result.data}
+      busy={busy} message={result.message}
+      refresh={(dirty, history) => load(history ? window.loop.history : window.loop.status, dirty)} />
   }
   return (
     <main class="connect">
@@ -34,6 +45,9 @@ function Connect() {
         {!busy && (
           <div class="stack">
             <p>仅连接已安装的 Loop。未连接时不会载入示例或安装软件。</p>
+            {result.lastSuccess && <p>上次查全于 {new Date(result.lastSuccess.at).toLocaleString('zh-CN')}，
+              当时{result.lastSuccess.history ? '含历史' : '未结束'} {result.lastSuccess.count} 条。本次状态未知。</p>}
+            {result.canPreview && <Preview />}
             {!!result.paths.length && <details>
               <summary>已检查的路径</summary>
               {result.paths.map(path => <div key={path}><code>{path}</code></div>)}

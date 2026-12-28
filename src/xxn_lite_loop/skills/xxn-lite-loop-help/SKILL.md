@@ -82,6 +82,8 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`。按 `protocol[].available` 判断本机支持什么。旧版没有这个命令时，用 `loop status --json` 看进度，保留本窗口草稿。未知字段不写入。查用法时看 `example_effect`，实际操作前核对 `operation_effects`、`authorization` 和 `directory`。目录不授予权限。
 
+用 `loop desktop repos --schema desktop.v1 --json` 核对工程。缺账号时为该站点单独设置 `owner`。遇到同名冲突先检查登记站点与主检出远端。需要历史时加 `--include-ended`。在选定主检出运行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json`，按 `needs_answers` 补充答案并核对 `doctor_ok`。预览不写入。
+
 ### 查不到需求、停在等待或合并受阻
 
 - 全局查询只返回查到的需求。若内网仓设置了 `repos_config.<repo>.allow_offline`（布尔值，默认 `false`），值为 `true` 时离线只列入 `offline_skipped_repos`，不冻结其他仓。要核实该仓，请接通网络后显式指定 `--repo` 查询，仍离线会报错。
