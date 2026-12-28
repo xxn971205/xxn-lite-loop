@@ -73,6 +73,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | 核对桌面工具、字段和权限 | `loop desktop capabilities --schema desktop.v1 --json` 只读列出示例和实际后果，不执行示例。缺少协议时仍可用 `loop status --json` |
 | 核对工程与历史 | `loop desktop repos --schema desktop.v1 --json` 按主仓汇总，按需加 `--include-ended`。仅在选定主检出后用 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 预览，不写入 |
 | 核对运行与名额 | `loop desktop observe --schema desktop.v1 --json` 同轮查看台账未停、宿主状态、占用与排队。过期观测按未知处理，角色候选只表示当前配置 |
+| 读取正文与提问 | `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json` 用登记主仓和单号查当前正文。加 `--version 1` 核对指定版本。仅 `matched` 可作设计依据，窗口草稿不算答复 |
 | 查看或校验分层配置 | `loop config show` / `loop config check` / `loop config template` / `loop config plan-defaults` |
 | 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `xxn-lite-loop-help`） |
 | 查看版本、检查更新或查看发布内容 | `loop --version` / `loop-install --check` / `loop-install --changelog` |

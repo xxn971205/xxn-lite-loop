@@ -1,3 +1,4 @@
+import { replyKey, suspended } from './issues.js'
 import {
   h,
   Fragment,
@@ -32,15 +33,15 @@ import {
 import { IssueCrosslinks } from './catalog.jsx'
 import { reviewSummary } from './retrospective.js'
 
-function Ask({ a, i, q, index }) {
-  const key = i.issue + '@' + index,
-    saved = a.replies[key],
+function Ask({ a, i, q }) {
+  const key = replyKey(i, q),
+    saved = a.replies[key]?.expired ? null : a.replies[key],
     decision = saved?.decision || '',
     note = saved?.note || ''
   const remember = (patch) =>
     a.setReplies((prev) => {
       const copy = { ...prev },
-        record = { ...copy[key], ...patch }
+        record = { ...saved, issue: i.issue, ...patch }
       if (!record.decision && !record.note && !record.body) delete copy[key]
       else copy[key] = record
       return copy
@@ -51,6 +52,9 @@ function Ask({ a, i, q, index }) {
     r = a.data.repos.find((p) => p.id === i.repo)
   const body = [
     i.issue + ' · ' + q.topic,
+    q.key,
+    q.head,
+    ...Object.entries(q.targets || {}).map(([repo, t]) => repo + ' · ' + t.base_branch + ' · ' + t.head),
     decision && '意向为「' + decision + '」',
     note,
     merge ? '请复核目标快照、检查结果和候选提交，等待我另行确认合并。' : '请先核对原提问，等我确认后再落账。',
@@ -95,7 +99,8 @@ function Ask({ a, i, q, index }) {
       {merge && (
         <>
           <div class="rows box">
-            <Row name="合入目标">{a.demo ? <code>{i.repo} · main</code> : '回原单查看目标快照'}</Row>
+            {q.targets ? <Targets rows={q.targets} /> :
+              <Row name="合入目标">{a.demo ? <code>{i.repo} · main</code> : '回原单查看目标快照'}</Row>}
             <Row name="候选版本">
               {q.pr ? 'PR / MR #' + q.pr : '原单核实'}
               {q.head && <code title={q.head}>{q.head}</code>}
@@ -159,7 +164,9 @@ function Ask({ a, i, q, index }) {
       )}
       {saved && (
         <div class="wrap" style={{ justifyContent: 'flex-end' }}>
-          <Button cl="ghost sm" onClick={() => remember({ decision: '', note: '', body: '' })}>
+          <Button cl="ghost sm" onClick={() => {
+            if (confirm('放弃这条回复草稿？')) remember({ decision: '', note: '', body: '' })
+          }}>
             清空回复
           </Button>
         </div>
@@ -167,13 +174,39 @@ function Ask({ a, i, q, index }) {
     </section>
   )
 }
+function Targets({ rows }) {
+  return Object.entries(rows).map(([repo, t]) => (
+    <Row name={repo} key={repo}><code>{t.base_branch} · {t.head}</code></Row>
+  ))
+}
+
+function Expired({ a, i }) {
+  const keys = Object.keys(a.replies).filter(k => a.replies[k].expired && (!i || a.replies[k].issue === i.issue))
+  if (!keys.length) return null
+  function discard() {
+    if (!confirm('放弃这些已失效的回复草稿？')) return
+    a.setReplies(prev => Object.fromEntries(Object.entries(prev).filter(([k]) => !keys.includes(k))))
+  }
+  return (
+    <Note tone="amber">
+      {keys.length} 条回复草稿已失效，提问、目标或可见范围已变化。请核对最新记录。
+      <button class="link" onClick={discard}>清理失效草稿</button>
+    </Note>
+  )
+}
+
 export function DecisionDetail({ a, i, change }) {
   const q = i.unanswered_asks || []
   const external = i.lifecycle === '被外部关闭'
   const blocked = external || i.blocked || !!i.blockers?.length
   return (
     <div class="stack g20">
+      {i.conflict_repo && (
+        <Note tone="red">主干合并冲突 · {i.conflict_repo} {i.conflict_files?.join('、')}</Note>
+      )}
+      {a.page !== 'inbox' && <Expired a={a} i={i} />}
       <IssueCrosslinks {...{ a, i, change }} deal />
+      {!a.demo && <button class="link" onClick={() => change('evidence')}>查看提问依据与验收记录</button>}
       {blocked && (
         <section class="stack g12">
           <Note tone="red" icon="alert">
@@ -195,15 +228,22 @@ export function DecisionDetail({ a, i, change }) {
         </section>
       )}
       {pendingQuestions(i).map(({ question, index }) =>
-        question.topic === '合并主分支' && mainConflict(i) ? (
+        suspended(i, question) ? (
           <section class="stack g8" key={index}>
             <h3>合并主分支 · 暂缓</h3>
             <Note tone="amber" icon="shield">
-              先处理主干冲突，再核对最新的合并提问。
+              {question.drifted ? '目标提交已变化，请重新核对。' : '先处理主干冲突，再核对最新的合并提问。'}
             </Note>
+            {!a.demo && <details>
+              <summary>查看原提问与目标</summary>
+              <p>{question.summary}</p>
+              <Targets rows={question.targets || {}} />
+              <p>当前目标</p>
+              <Targets rows={i.targets || {}} />
+            </details>}
           </section>
         ) : (
-          <Ask key={index} i={i} q={question} index={index} a={a} />
+          <Ask key={replyKey(i, question)} i={i} q={question} a={a} />
         )
       )}
       {!q.length &&
@@ -274,14 +314,16 @@ function Quiet({ a, gaps }) {
   )
 }
 
-const hasReply = (a, i) => Object.keys(a.replies).some((key) => key.startsWith(i.issue + '@'))
+const hasReply = (a, i) => Object.values(a.replies).some(r => !r.expired && r.issue === i.issue)
 const bodyFor = (i) => {
   const q = mainConflict(i) || i.unanswered_asks?.[0]
+  if (i.conflict_repo) return '主干合并冲突 · ' + i.conflict_repo
   if (i.blocked) return i.blockers?.[0]?.summary || action(i)[3]
   return q?.summary || i.waiting?.find((w) => w.on === '用户')?.why || action(i)[3]
 }
 export function Inbox({ a }) {
-  const list = a.view.todo,
+  const priority = i => Number(!!(i.conflict_repo || mainConflict(i)))
+  const list = [...a.view.todo].sort((x, y) => priority(y) - priority(x)),
     gaps = new Set([...a.view.offline, ...a.view.missing, ...a.view.uncovered]).size
   const [filter, select] = usePageValue(a, 'filter', a.opts.filter || '全部')
   const [q, search] = usePageValue(a, 'decide-q', '')
@@ -308,7 +350,7 @@ export function Inbox({ a }) {
     if (detail.current && chosen && a.returning)
       detail.current.scrollTop = a.values['waiting-y-' + chosen.issue] || 0
   }, [chosen])
-  if (!list.length) return <Quiet {...{ a, gaps }} />
+  if (!list.length) return <><Expired a={a} /><Quiet {...{ a, gaps }} /></>
   const editTab = (tab) => a.open(chosen, tab)
   const choose = (i) => {
     pick(i.issue)
@@ -317,6 +359,7 @@ export function Inbox({ a }) {
   }
   return (
     <div class="stack g12 inbox-page">
+      <Expired a={a} />
       <div class="between wrap g12">
         <Segments
           label="待办分类"

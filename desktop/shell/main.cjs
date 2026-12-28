@@ -2,7 +2,7 @@ const { app, dialog, ipcMain, Menu } = require('electron')
 const { basename, join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createWindow } = require('./window.cjs')
-const { readStatus, filename, preview } = require('./status.cjs')
+const { readIssue, readStatus, filename, preview } = require('./status.cjs')
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -13,25 +13,62 @@ app.whenReady().then(() => {
   const page = join(__dirname, 'index.html')
   let selected
   let scan, previewFile, picking = false
-  function handle(channel, action) {
+  let generation = 0, reader
+  const pending = new Map()
+  function cancelReads() {
+    reader = null
+    for (const job of pending.values()) job.abort()
+    pending.clear()
+  }
+  function handle(channel, action, count = 0) {
     ipcMain.handle(channel, async (event, ...args) => {
-      if (args.length || win.isDestroyed() || event.sender !== win.webContents ||
+      if (args.length !== count || win.isDestroyed() || event.sender !== win.webContents ||
           event.senderFrame !== win.webContents.mainFrame || event.senderFrame.url !== pathToFileURL(page).href) {
         throw new Error('Invalid request')
       }
-      return action()
+      return action(...args)
     })
   }
   async function load(file, history = false) {
+    cancelReads()
     scan?.abort()
     const current = scan = new AbortController()
     const result = await readStatus(file, history, current.signal)
     if (!result || current !== scan) return null
-    const { previewFile: executable, ...reply } = result
+    const { previewFile: executable, issueFile, ...reply } = result
+    if (issueFile && reply.data?.identity) {
+      const { data } = reply
+      const allowed = new Set(data.repos.filter(p => p.coverage === 'complete').map(p => p.id))
+      const issues = data.status.issues.filter(i => allowed.has(i.repo))
+      data.readerId = ++generation
+      reader = { file: issueFile, data, rows: new Map(issues.map(i => [i.issue, i])) }
+    }
     previewFile = executable
     return { ...reply, canPreview: !!executable }
   }
-  win.on('closed', () => scan?.abort())
+  win.on('closed', () => {
+    cancelReads()
+    scan?.abort()
+  })
+  handle('loop:issue', async (id, ref) => {
+    const row = reader && id === generation && reader.rows.get(ref)
+    if (!row || pending.has(ref)) return null
+    const job = new AbortController()
+    pending.set(ref, job)
+    try {
+      const result = await readIssue(reader.file, reader.data, row, job.signal)
+      return job.signal.aborted ? null : result
+    } catch {
+      return { state: 'unavailable' }
+    } finally {
+      if (pending.get(ref) === job) pending.delete(ref)
+    }
+  }, 2)
+  handle('loop:cancelIssue', (id, ref) => {
+    if (id !== generation) return
+    pending.get(ref)?.abort()
+    pending.delete(ref)
+  }, 2)
   handle('loop:status', () => load(selected))
   handle('loop:history', () => load(selected, true))
   handle('loop:preview', async () => {

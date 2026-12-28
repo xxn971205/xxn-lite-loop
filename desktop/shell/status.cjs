@@ -77,7 +77,20 @@ function toWorkbench(status, version, registry, history = false) {
     if (!Number.isSafeInteger(i.number) || i.number <= 0 || i.issue.toLowerCase() !== issue.toLowerCase() ||
         typeof i.title !== 'string' || !text(i.lifecycle) || (!history && i.lifecycle === '已结束') ||
         ['missing_owner', 'slug_collision', 'offline'].includes(p.coverage)) throw Error('Invalid issue')
-    unique.set(issue, { ...i, repo: p.id, issue })
+    const context = registry?.decisions?.[i.issue]
+    const row = { ...i, repo: p.id, issue }
+    if (context) {
+      const questions = new Map(context.asks.map(q => [q.key, q]))
+      row.unanswered_asks = i.unanswered_asks.map(q => ({ ...q, ...questions.get(q.key) }))
+      row.targets = context.targets
+      row.conflict_repo = context.conflict_repo
+      row.conflict_files = context.conflict_files
+      if (row.conflict_repo && !row.unanswered_asks.some(q => q.topic === '主干合并冲突')) {
+        row.blocked = true
+        row.blockers = [{ kind: 'mainline_conflict', summary: '主干合并冲突 · ' + row.conflict_repo }, ...i.blockers]
+      }
+    }
+    unique.set(issue, row)
   }
   if (registry?.observation) validateObservation(registry.observation, unique)
   const canonical = list => list.map(id => byId.get(id.toLowerCase()).id)
@@ -132,7 +145,7 @@ async function readStatus(selected, history = false, signal) {
       const probe = await run(file, ['--version'], opts)
       const version = /^xxn-lite-loop (\d+\.\d+\.\d+[\w.+-]*)$/.exec(probe.stdout.trim())?.[1]
       if (!version) continue
-      let catalog = null, supported = null, canPreview = false
+      let catalog = null, supported = null, canPreview = false, canRead = false
       try {
         const { directory } = await import('../workbench/directory.js')
         const reply = await run(file, ['desktop', 'capabilities', ...flags], opts)
@@ -141,6 +154,7 @@ async function readStatus(selected, history = false, signal) {
         const has = (verb, effect) => !!catalog && raw.protocol.some(v =>
           v.verb === verb && v.available === true && v.effect === effect)
         supported = ['observe', 'repos'].find(v => has(v, 'read'))
+        canRead = supported && has('issue-read', 'read')
         canPreview = has('init-preview', 'preview')
       } catch {
         if (signal?.aborted) return null
@@ -156,7 +170,7 @@ async function readStatus(selected, history = false, signal) {
         validate(status, history)
         if (supported === 'observe' && !raw.observation) throw Error('Missing observation')
         const data = toWorkbench(status, version, supported ? raw : null, history)
-        return { state: 'ready', data: { ...data, directory: catalog, canPreview }, previewFile: canPreview && file }
+        return { state: 'ready', data: { ...data, directory: catalog, canPreview }, previewFile: canPreview && file, issueFile: canRead && file }
       } catch (error) {
         if (signal?.aborted) return null
         if (error.stderr?.includes('slug_collision')) reason = '登记存在同名仓库冲突，请核对站点和工程标识'
@@ -169,4 +183,31 @@ async function readStatus(selected, history = false, signal) {
   return { state: 'unavailable', reason, paths }
 }
 
-module.exports = { readStatus, toWorkbench, filename, preview }
+function sameDocument(reply, expected) {
+  const { design, request_text } = reply
+  if (!expected) return design === null && (request_text === null || text(request_text))
+  if (request_text !== null || design?.version !== expected.version) return false
+  if (design.state !== 'matched') return ['missing', 'different'].includes(design.state) && design.text == null
+  return text(design.text) && ['hash', 'design_hash', 'te_hash'].every(k => text(design[k]) && design[k] === expected[k])
+}
+
+async function readIssue(file, data, row, signal) {
+  const args = ['desktop', 'issue-read', ...flags, '--identity', data.identity, '--issue', row.issue]
+  if (row.design) args.push('--version', String(row.design.version))
+  if (data.status.filter.include_ended) args.push('--include-ended')
+  const { stdout } = await run(file, args, { ...options(file, signal), timeout: 60000, maxBuffer: 32 * 1024 * 1024 })
+  const reply = JSON.parse(stdout)
+  if (reply.schema !== 'desktop.v1' || reply.engine_version !== data.version || reply.identity !== data.identity)
+    return { state: 'changed' }
+  if (reply.state !== 'ready')
+    return { state: ['denied', 'missing', 'changed'].includes(reply.state) ? reply.state : 'unavailable' }
+  const { design, request_text, timeline } = reply
+  const repo = data.repos.find(p => p.id === row.repo)
+  if (reply.issue !== row.issue || reply.host !== repo.host || reply.forge !== repo.forge ||
+      !sameDocument(reply, row.design) ||
+      !Array.isArray(timeline) || !timeline.every(r => text(r.key) && typeof r.text === 'string'))
+    return { state: 'changed' }
+  return { state: 'ready', design, request_text, timeline, source: reply.source, host: repo.host }
+}
+
+module.exports = { readIssue, readStatus, toWorkbench, filename, preview }

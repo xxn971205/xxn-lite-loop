@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Any
 
 from ..forge import HostSessionSnapshot, format_fq_key
@@ -748,6 +748,7 @@ def loop_status(
     offline_skipped_repos: Collection[str] | None = None,
     scope: RepoScope = RepoScope(),
     usage: SessionUsage | None = None,
+    on_issue: Callable[[FoldedIssue], None] | None = None,
 ) -> dict[str, Any]:
     """Pure function: (issues, config, host_sessions) -> Schema v1 JSON status output."""
     eff_sessions = (
@@ -797,6 +798,8 @@ def loop_status(
             derived=derived,
         )
         issue_items.append(item)
+        if on_issue is not None:
+            on_issue(folded)
         if lc in by_lifecycle:
             by_lifecycle[lc] += 1
         total_actions += len(iss_actions)

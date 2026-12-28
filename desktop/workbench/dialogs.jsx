@@ -1,3 +1,4 @@
+import { BodySearch, searchable, useDocument } from './documents.jsx'
 import { Preview as InitPreview } from './preview.jsx'
 import { NoteDraft } from './review.jsx'
 import { planEvidence } from './scope.js'
@@ -84,6 +85,7 @@ function Timeline({ i }) {
   )
 }
 function Evidence({ i, a }) {
+  const message = useDocument(a, i)
   const h1 = i.history || {},
     merged = h1.merged_prs || []
   return (
@@ -120,6 +122,22 @@ function Evidence({ i, a }) {
         <Row name="用户验收">需用户确认记录</Row>
       </div>
       <Note>阶段 5 核对上线准备。主分支合并、部署和用户验收各有独立记录。</Note>
+      {!a.demo && (
+        <section class="stack g8 evidence-log">
+          <h3>有效记录 · {i.issue}</h3>
+          {i.conflict_repo && <Note tone="red">主干合并冲突 · {i.conflict_repo} {i.conflict_files.join('、')}</Note>}
+          {message || i.detail.timeline.map(r => (
+            <details key={r.key}>
+              <summary>{r.key} · {r.at} · 评论 #{r.comment_id}</summary>
+              <p>{r.text}</p>
+              {Array.isArray(r.checks) && r.checks.map(c => (
+                <p key={c.id}>{String(c.id)} · {c.ok ? '通过' : '未通过'} · {String(c.evidence)}</p>
+              ))}
+              {r.conflict_repo && <p>冲突仓库 · {r.conflict_repo} {r.conflict_files?.join('、')}</p>}
+            </details>
+          ))}
+        </section>
+      )}
       <h3>耗时与成本</h3>
       <MetricRows i={i} />
     </div>
@@ -283,7 +301,7 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
                 <button class="link" onClick={() => change('design')}>
                   {i.design
                     ? 'v' + i.design.version + (i.design.baseline_established ? ' · 基准已建立' : '')
-                    : i.requestText
+                    : i.requestText || a.reader
                     ? '查看原文'
                     : '未记录'}{' '}
                   <I n="right" size={14} />
@@ -541,19 +559,21 @@ function NewIssue({ a, existing, seed, close }) {
   )
 }
 
-function Search({ a, scopeOnly, close, initial, settingsOnly }) {
-  const [q, search] = useState(initial || ''),
-    [at, set] = useState(0),
+function Search({ a, scopeOnly, close, trigger, initial, settingsOnly, resume }) {
+  const [q, search] = useState(resume?.q || initial || ''),
+    [at, set] = useState(resume?.at || 0),
     r = useRef(null)
-  const [everywhere, expand] = useState(false)
-  const [category, filter] = useState('all')
+  const [everywhere, expand] = useState(resume?.everywhere || false)
+  const [category, filter] = useState(resume?.category || 'all')
+  useLayoutEffect(() => { if (resume) r.current.scrollTop = resume.y }, [])
   const kind = scopeOnly ? 'scope' : settingsOnly ? 'settings' : 'all'
   const scope = scopeOptions(a.data).find(([k]) => k === a.scope)?.[1] || '当前范围'
   const cache = useRef(null)
   const key = JSON.stringify([q, everywhere, a.scope, kind])
-  if (cache.current?.key !== key)
+  if (cache.current?.key !== key || cache.current.data !== a.data)
     cache.current = {
       key,
+      data: a.data,
       ...discover(
         { ...a, scope: everywhere ? '*' : a.scope },
         q.trim(),
@@ -564,6 +584,8 @@ function Search({ a, scopeOnly, close, initial, settingsOnly }) {
       ),
     }
   const { context, results } = cache.current
+  const term = context.terms.join(' ')
+  const searching = !a.demo && kind === 'all' && ['all', 'text'].includes(category) && searchable(term)
   const groups = settingsOnly
     ? [
         ['all', '全部'],
@@ -583,7 +605,7 @@ function Search({ a, scopeOnly, close, initial, settingsOnly }) {
     const row = hits[idx]
     if (!row) return
     if (row.switch) return a.choose(row.scope)
-    if (row.i) return a.open(row.i, row.tab, row.term)
+    if (row.i) return a.open(row.i, row.tab, row.term, { q, at: idx, everywhere, category, y: r.current.scrollTop })
     if (['new', 'appearance', 'tool', 'digest'].includes(row.page))
       return a.modal(row.page, { ...row.options, scope: row.scope })
     a.choose(row.scope, row.page, row.options || {}, true)
@@ -610,6 +632,7 @@ function Search({ a, scopeOnly, close, initial, settingsOnly }) {
   return (
     <Dialog
       close={close}
+      trigger={trigger}
       label={scopeOnly ? '切换范围' : settingsOnly ? '查找配置' : '全局搜索'}
       cl={'search-dialog' + (!scopeOnly ? ' discover' : '')}
     >
@@ -677,6 +700,7 @@ function Search({ a, scopeOnly, close, initial, settingsOnly }) {
           ))}
         </div>
       )}
+      {searching && <BodySearch key={key} reader={a.reader} view={context.view} term={term} />}
       <div ref={r} id="search-results" role="listbox" aria-label="搜索结果" class="search-results">
         {hits.map((hit, k) => (
           <button
@@ -702,7 +726,7 @@ function Search({ a, scopeOnly, close, initial, settingsOnly }) {
         {!hits.length && (
           <Empty
             icon="search"
-            title="没有匹配结果"
+            title={searching ? '已检索范围内暂无匹配' : '没有匹配结果'}
             desc={
               results.length
                 ? '其他分类还有匹配的结果。'
@@ -1187,7 +1211,7 @@ export function Overlay({ a, pop, close }) {
     case 'scope':
     case 'search':
       return (
-        <Search {...p} scopeOnly={pop.type === 'scope'} initial={pop.query} settingsOnly={pop.settingsOnly} />
+        <Search {...p} trigger={pop.trigger} scopeOnly={pop.type === 'scope'} initial={pop.query} resume={pop.resume} settingsOnly={pop.settingsOnly} />
       )
     case 'data':
       return <Data {...p} />

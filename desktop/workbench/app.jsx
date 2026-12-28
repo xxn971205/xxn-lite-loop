@@ -1,3 +1,5 @@
+import { useDocuments } from './documents.jsx'
+import { expireReplies } from './issues.js'
 import {
   h,
   Fragment,
@@ -69,7 +71,8 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
   const { entry = 'home', optionsAtStart = {}, initialIssue, openingDialog } = replay || {}
   const [scene, setScene] = useState(replay?.initialScene)
   const demo = __REPLAY__
-  const data = demo ? replay.samples[scene] : liveData
+  const snapshot = demo ? replay.samples[scene] : liveData
+  const { data, reader } = useDocuments(snapshot)
   const [page, setPage] = useState(entry),
     [scope, setScope] = useState('*'),
     [opts, options] = useState(optionsAtStart),
@@ -85,6 +88,14 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     [edits, edit] = useState({}),
     [notes, setNotes] = useState([]),
     [message, toast] = useState('')
+  const activeIssue = drawer && data.status.issues.find(i => i.issue === drawer.i.issue)
+  useLayoutEffect(() => {
+    if (demo) return
+    setReplies(prev => expireReplies(prev, snapshot.status.issues))
+  }, [snapshot])
+  useLayoutEffect(() => {
+    if (drawer && !activeIssue) setDrawer(null)
+  }, [drawer, activeIssue])
   const timers = useRef(null),
     main = useRef(null),
     view = scoped(data, scope),
@@ -94,7 +105,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
   const modal = (type, props = {}) => {
       setMobile(false)
       const origin = pop?.origin || captureFocus(main.current.querySelector('.canvas'))
-      popup({ type, origin, ...props })
+      popup({ type, origin, trigger: pop?.trigger || document.activeElement, ...props })
     },
     close = () => popup(null)
   function notify(s) {
@@ -127,6 +138,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
             ? {
                 ...drawer,
                 tab: frame.values.drawerTab || drawer.tab,
+                focus: captureFocus(document.querySelector('.drawer')),
                 offset: document.querySelector('.drawer .dialog-body')?.scrollTop || 0,
               }
             : null,
@@ -163,7 +175,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     const retained = !opt && k === page ? sameSection(page, opts, frame.values) : {}
     go(k, opt ?? retained.opts, value, deeper, retained.values)
   }
-  function open(i, tab, readTerm = '') {
+  function open(i, tab, readTerm = '', search) {
     const within = view.repos.some((p) => p.id === i.repo)
     if (!within) go('home', {}, 'r:' + i.repo, true)
     setMobile(false)
@@ -172,7 +184,9 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     if (within && pop?.origin) returnFocus.current = pop.origin
     if (readTerm) delete frame.values['text:' + i.issue]
     setDrawer({
-      i,
+      i: { issue: i.issue, number: i.number },
+      search: search && { ...pop, resume: search },
+      crossScope: !within,
       tab,
       readTerm,
       digest: within ? captureDigest() : null,
@@ -183,7 +197,11 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
   function closeDrawer() {
     if (drawer?.viaDigest && previous?.digest) return back()
     setDrawer(null)
-    if (drawer?.digest) {
+    if (drawer?.search) {
+      if (drawer.crossScope && previous) back()
+      returnFocus.current = null
+      popup(drawer.search)
+    } else if (drawer?.digest) {
       returnFocus.current = null
       popup(drawer.digest)
     }
@@ -204,7 +222,10 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
       restorePosition(main.current, saved.position, !saved.drawer && !saved.digest)
       if (saved.drawer) {
         const body = document.querySelector('.drawer .dialog-body')
-        if (body) body.scrollTop = saved.drawer.offset
+        if (body) {
+          body.scrollTop = saved.drawer.offset
+          restoreFocus(body.closest('.drawer'), saved.drawer.focus)
+        }
         returnFocus.current = saved.drawer.origin
       }
     } else if (!drawer && !pop) main.current.querySelector('h1')?.focus({ preventScroll: true })
@@ -243,6 +264,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
   const a = {
     data,
     view,
+    reader,
     scene,
     opts,
     options,
@@ -635,8 +657,8 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
           )}
         </div>
       </main>
-      {drawer && (
-        <Issue key={drawer.i.issue + '|' + (drawer.readTerm || '')} a={a} {...drawer} close={closeDrawer} />
+      {activeIssue && (
+        <Issue key={drawer.i.issue + '|' + (drawer.readTerm || '')} a={a} {...drawer} i={activeIssue} close={closeDrawer} />
       )}
       {pop && <Overlay key={pop.type} pop={pop} a={a} close={close} />}
       {message && (

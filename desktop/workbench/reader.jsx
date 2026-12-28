@@ -1,3 +1,4 @@
+import { useDocument } from './documents.jsx'
 import {
   h,
   Fragment,
@@ -197,6 +198,10 @@ export function Reader({
     if (first.current && memo.scroll != null) {
       root.current.scrollTop = memo.scroll
       anchor.current = { index: at, top: root.current.scrollTop }
+    }
+    if (query && !raw && text.toLowerCase().includes(query.toLowerCase()) && !root.current.querySelector('mark')) {
+      mode(true)
+      return
     }
     if (query) matches(0, first.current || memo.value === value ? memo.index : 0)
     else if (first.current && memo.scroll == null && at) jump(Math.min(at, list.length - 1))
@@ -458,14 +463,15 @@ export function Reader({
   )
 }
 export function DesignText({ a, i, readTerm, shelf = false }) {
+  const message = useDocument(a, i)
   const doc = i.design?.text || i.requestText,
     design = !!i.design?.text
   if (!doc)
     return (
       <Empty
         icon="book"
-        title={designStatus(i)}
-        desc={i.design && i.design.state !== 'different' ? '请重新核对设计正文。' : undefined}
+        title={message || (i.detail && !i.design ? '需求原文缺失' : designStatus(i))}
+        desc={!message && i.design ? '没有与该版本匹配的正文。' : undefined}
       />
     )
   return (
@@ -482,7 +488,8 @@ export function DesignText({ a, i, readTerm, shelf = false }) {
             </span>
           )}
         </div>
-        {!a.demo && checkedVersion(i.design) && <small>已核对版本 · {i.design.hash}</small>}
+        {i.detail && <small>{i.detail.host} · {i.issue} · {i.detail.source || '来源未记录'}</small>}
+        {!a.demo && checkedVersion(i.design) && <small>已核对版本 · {i.design.hash} · 设计 {i.design.design_hash} · 测试 {i.design.te_hash}</small>}
       </div>
       <Reader
         key={i.issue}

@@ -22,6 +22,16 @@ app.whenReady().then(async () => {
   await visit('issues/design/482')
   await js(`(${reading})()`)
   console.log('P01 P02 keyboard, composition, search, reading, focus OK')
+  await js("Array.from(document.querySelectorAll('.drawer-tabs button')).find(b => b.textContent === '进展').click()")
+  await delay(80)
+  assert.equal(await js("document.querySelectorAll('.timeline .done').length"), 3)
+  assert.ok(await js("document.querySelector('.timeline .here').textContent.includes('环境验证')"))
+  await visit('scene/partial')
+  await js("document.querySelector('.navrow[aria-label=待我处理]').click()")
+  await delay(80)
+  assert.equal(await js("document.querySelector('.need-detail h3').textContent"), '主干合并冲突')
+  assert.equal(await js("document.querySelectorAll('.need-detail textarea').length"), 1)
+  console.log('D02 D05: three completed stages, current verification, conflict before merge OK')
   await visit('scene/planned')
   assert.ok(await js("document.body.innerText.includes('未开工 8')"))
   await visit('home')
@@ -51,7 +61,17 @@ app.whenReady().then(async () => {
     }
   }
   console.log('P03 P04 17 widths, two appearances, roles, model dialog and inbox OK')
-  app.quit()
+  win.setContentSize(1440, 920)
+  await visit('retro/friction')
+  await js(`(${notes})()`)
+  const second = new BrowserWindow({ show: false, webPreferences: { partition: 'interaction', backgroundThrottling: false } })
+  await second.loadFile(resolve('build/replay/index.html'), { hash: 'retro/friction' })
+  await delay(120)
+  assert.ok(await second.webContents.executeJavaScript("!!document.querySelector('h1') && !document.body.innerText.includes('独立窗口标记')"))
+  second.destroy()
+  assert.ok(await js("document.body.innerText.includes('独立窗口标记')"))
+  console.log('TE-16 L04: global and issue notes, linked draft, discard prompt and window isolation OK')
+  app.exit()
 }).catch(error => { console.error(error); app.exit(1) })
 
 async function keyboard() {
@@ -125,4 +145,42 @@ async function reading() {
   await wait()
   if (!document.querySelector('.drawer[open]') || document.querySelector('.reading-focus')) throw Error('Layers')
   if (!document.activeElement.matches('.open-reader')) throw Error('Focus restore')
+}
+
+async function notes() {
+  const wait = () => new Promise(resolve => setTimeout(resolve, 65))
+  async function click(selector, label = '') {
+    const button = Array.from(document.querySelectorAll(selector)).find(b => b.textContent.includes(label))
+    if (!button) throw Error(selector + label)
+    button.click()
+    await wait()
+  }
+  async function set(selector, value) {
+    const el = document.querySelector(selector)
+    el.value = value
+    el.dispatchEvent(new Event(el.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }))
+    await wait()
+  }
+  for (const kind of ['全局', '需求']) {
+    await click('[aria-label=记录摩擦]')
+    await set('dialog textarea', '独立窗口标记' + kind)
+    if (kind === '需求') {
+      await click('[aria-label=记录归属] button', '需求')
+      await set('[aria-label=筛选关联需求]', '#68')
+      const option = document.querySelector('[aria-label=关联需求] option:nth-child(2)')
+      await set('[aria-label=关联需求]', option.value)
+    }
+    await click('dialog .primary')
+  }
+  await set('[aria-label=标记便签]', '拟转单')
+  await click('button', '起草改进需求')
+  if (!document.querySelector('[aria-label=主仓]')?.value) throw Error('No primary repository')
+  await click('dialog footer .primary')
+  await click('.context-back')
+  await click('[aria-label=删除此草稿]')
+  if (!document.body.innerText.includes('确认删除')) throw Error('Missing discard question')
+  await click('.projects-nav button')
+  if (document.body.innerText.includes('独立窗口标记全局')) throw Error('Unbound note in repository')
+  await click('.projects-nav button')
+  if (!document.body.innerText.includes('独立窗口标记全局')) throw Error('Lost unbound note')
 }
