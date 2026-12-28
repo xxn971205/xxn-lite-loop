@@ -24,6 +24,23 @@ from xxn_lite_loop.design_validate import check_no_host_call_table
 
 
 class TestWheelAndInstallers(unittest.TestCase):
+    def test_desktop_leaks_under_archive_prefixes(self) -> None:
+        from gate.probes.desktop_isolation import check_members
+
+        check_members(["xxn_lite_loop/desktop.py", "xxn_lite_loop/schemas/desktop.v1.schema.json"])
+        for member in ("desktop/package.json", "xxn_lite_loop-4.1.2/desktop/vendor/LICENSE",
+                       "xxn_lite_loop/assets/runtime.js"):
+            with self.subTest(member=member), self.assertRaisesRegex(ValueError, re.escape(member)):
+                check_members([member])
+
+    def test_desktop_excluded_from_both_python_targets(self) -> None:
+        project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(project["project"]["dependencies"], [])
+        for target in ("wheel", "sdist"):
+            with self.subTest(target=target):
+                config = project["tool"]["hatch"]["build"]["targets"].get(target, {})
+                self.assertIn("/desktop", config.get("exclude", []))
+
     def test_pyproject_version_is_4_1_2_and_wheel_contains_all_assets_and_exec_bit(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(pyproject["project"]["version"], "4.1.2")
@@ -90,7 +107,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                     sh_mode = (zf.getinfo("xxn_lite_loop/hooks/loop-guard.sh").external_attr >> 16) & 0o777
                     self.assertTrue(sh_mode & 0o100, f"loop-guard.sh missing exec bit: {oct(sh_mode)}")
 
-                forbidden_prefixes = ("gate/", "tests/", "scripts/", "references/", "hooks/", "drill/")
+                forbidden_prefixes = ("desktop/", "gate/", "tests/", "scripts/", "references/", "hooks/", "drill/")
                 leaked = [n for n in names if n.startswith(forbidden_prefixes)]
                 self.assertEqual(leaked, [], f"Non-package files leaked into wheel: {leaked}")
 

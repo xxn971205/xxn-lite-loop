@@ -4,7 +4,8 @@
 
 ## 1. 运行时与架构底线
 
-- **技术栈**：纯标准库 Python `>=3.11`，由 `uv` 管理锁定依赖（`uv.lock`），运行时零第三方包，须同时通过 macOS 与 Windows 验证。
+- **引擎与 CLI 技术栈**：纯标准库 Python `>=3.11`，由 `uv` 管理锁定依赖（`uv.lock`），运行时零第三方包，须同时通过 macOS 与 Windows 验证。
+- **可选桌面依赖例外**（#373 方案 C）。仅仓根 `desktop/` 可使用 Node.js `>=22.6`、esbuild `0.25.12`、随源 Preact `11.2.0`（保留 MIT 许可）、Electron 和边界 TypeScript 类型。依赖清单、`pnpm-lock.yaml`、构建、验收夹具和桌面产物均留在该目录。引擎与 CLI 保持纯标准库，安装脚本不调用桌面工具，wheel 与 sdist 均排除 `/desktop`。合成场景仅用于验收，现场快照和个人草稿不进入仓库或发行包。
 - **模块边界与依赖图**：按职责内聚与低阅读负担自然拆分模块，不设机械行数硬上限；`src/xxn_lite_loop/` 内必须保持 AST 零循环依赖、禁止除入口外反向导入 `loop.py`、禁止业务代码访问 `forge.data` 或 `forge.path`（由 `gate/tests/test_command_split_and_commit_stages.py` 强制守护）。
 - **三段提交与退出码**：所有写命令严格遵守 Stage A（前置拒绝/未写，`rc=1`）、守门拦截（`rc=2`）、Stage B 可重试故障（`rc=3`）、Stage B 部分已落盘需人工恢复（`rc=4`，输出恢复命令与 JSON）、Stage C 派生同步失败降级告警（`rc=0` + `WARNING:`）。
 - **契约与零宿主绑定（决定清单第 18 条）**：任何文档、模板、提示词或运行输出严禁写入特定宿主工具映射、专有工具名或固定模型绑定（由 `check_no_host_call_table` 与 `skills_catalog.py` 守护）。
@@ -24,6 +25,7 @@
 | `main` PR CI | `pull_request`（目标分支为 `main`，`tier=full`） | macOS 与 Windows 每次执行 Fast Gate 和 wheel 洁净舱冷装，`engine=true` 时两端追加 Full Gate - Scenarios。macOS 在单个 `fast-gate-macos` 作业内依次执行三步，Windows 分作业执行。Ubuntu 仅执行 `changes`、`ci-result` 和引擎变更时的 `full-gate-exhaustive`。引擎与打包路径以 `.github/workflows/ci.yml` 的 `changes` 为准。唯一必过检查为 `CI Result`，合并前分支须与 `main` 同步，合入后不重跑 |
 | 手动 CI | `workflow_dispatch`（强制 `tier=full`、`engine=true`、`packaging=true`） | 改动 CI 自身，或需在任意分支复核双平台全量与 macOS 单作业顺序链路时手动触发 |
 
+- **桌面检查**。`desktop/`、引擎 Python 代码、共享契约和 Schema、`pyproject.toml`、关联检查或工作流改动时，以及手动 CI 时，在现有 Fast Gate 作业末尾单独执行 [桌面检查](desktop/README.md)。`loop/**` 使用 Ubuntu 和 Windows，`main` 与手动 CI 使用 macOS 和 Windows。保持 `Run fast gate` 计时独立。必跑子步骤全部成功才回传成功标记，`CI Result` 按平台核对。
 - **日常 PR 推进节奏**：本地仅跑 `fast` 与改动定向单测（不与 CI 重复跑全量场景），并在本地独立分支/工作树完成非作者独立验证、修完阻断项后再一次性推送开 PR 触发对应档位的 CI，避免未验先推导致 CI 反复取消重跑。
 - **工程体检与「软途硬关」入口**：唯一规范见 `docs/testing-health-standard.md`，受保护基线见 `policy/health-check.json`，执行脚本见 `gate/health_gate.py`。日常 `gate/run.py fast` 尾部仅离线观测提醒；新业务需求启动前必跑 `uv run --locked python gate/health_gate.py check --target-issue <N> --milestone <vM.m>`，越线或取证不全返回 `2` 阻断；CI `changes` 作业运行受信基线 `verify-policy` 守护受保护文件。
 

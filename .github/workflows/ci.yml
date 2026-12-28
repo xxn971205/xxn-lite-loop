@@ -17,12 +17,13 @@ jobs:
       tier: ${{ steps.detect.outputs.tier }}
       engine: ${{ steps.detect.outputs.engine }}
       packaging: ${{ steps.detect.outputs.packaging }}
+      desktop: ${{ steps.detect.outputs.desktop }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Detect tier, engine, and packaging changes
+      - name: Detect tier and changed paths
         id: detect
         shell: bash
         env:
@@ -40,6 +41,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
             echo "engine=true" >> "$GITHUB_OUTPUT"
             echo "packaging=true" >> "$GITHUB_OUTPUT"
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
@@ -57,6 +59,12 @@ jobs:
             echo "packaging=true" >> "$GITHUB_OUTPUT"
           else
             echo "packaging=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if grep -Eq '^(desktop/|src/xxn_lite_loop/(.*\.py$|schemas/|contracts/|desktop/)|pyproject\.toml$|gate/probes/desktop_isolation\.py$|gate/tests/test_(scaffold_and_boundary|packaging_and_installers|status_json|desktop.*)\.py$|\.github/workflows/ci\.yml$)' <<< "$files"; then
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "desktop=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Verify health-check policy (trusted base)
@@ -105,6 +113,8 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+    outputs:
+      desktop: ${{ steps.desktop.outputs.verified }}
     steps:
       - uses: actions/checkout@v4
 
@@ -291,6 +301,11 @@ jobs:
         if: needs.changes.outputs.engine == 'true'
         run: uv run --locked python gate/run.py --lane noncore-scenarios
 
+      - name: Check desktop
+        id: desktop
+        if: needs.changes.outputs.desktop == 'true'
+        uses: ./desktop/ci
+
   fast-gate-windows:
     name: Fast Gate (windows-latest)
     needs: [changes]
@@ -299,6 +314,8 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+    outputs:
+      desktop: ${{ steps.desktop.outputs.verified }}
     steps:
       - uses: actions/checkout@v4
 
@@ -317,6 +334,11 @@ jobs:
 
       - name: Run fast gate
         run: uv run --locked python gate/run.py fast
+
+      - name: Check desktop
+        id: desktop
+        if: needs.changes.outputs.desktop == 'true'
+        uses: ./desktop/ci
 
   fast-gate-ubuntu:
     name: Fast Gate (ubuntu-latest)
@@ -327,6 +349,8 @@ jobs:
     env:
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
+    outputs:
+      desktop: ${{ steps.desktop.outputs.verified }}
     steps:
       - uses: actions/checkout@v4
 
@@ -345,6 +369,11 @@ jobs:
 
       - name: Run fast gate
         run: uv run --locked python gate/run.py fast
+
+      - name: Check desktop
+        id: desktop
+        if: needs.changes.outputs.desktop == 'true'
+        uses: ./desktop/ci
 
   wheel-cleanroom:
     name: Wheel Cleanroom Cold Install (ubuntu-latest)
@@ -786,6 +815,10 @@ jobs:
           TIER: ${{ needs.changes.outputs.tier }}
           ENGINE: ${{ needs.changes.outputs.engine }}
           PACKAGING: ${{ needs.changes.outputs.packaging }}
+          DESKTOP: ${{ needs.changes.outputs.desktop }}
+          DESKTOP_MACOS: ${{ needs.fast-gate-macos.outputs.desktop }}
+          DESKTOP_WINDOWS: ${{ needs.fast-gate-windows.outputs.desktop }}
+          DESKTOP_UBUNTU: ${{ needs.fast-gate-ubuntu.outputs.desktop }}
           FAST_MACOS: ${{ needs.fast-gate-macos.result }}
           FAST_WINDOWS: ${{ needs.fast-gate-windows.result }}
           FAST_UBUNTU: ${{ needs.fast-gate-ubuntu.result }}
@@ -844,6 +877,20 @@ jobs:
               exit 1
             fi
           }
+
+          case "${DESKTOP}" in
+            true) desktop_expected="success" ;;
+            false) desktop_expected="" ;;
+            *) echo "ERROR: invalid or missing desktop output (${DESKTOP})" >&2; exit 1 ;;
+          esac
+          expect_result "desktop-windows" "${DESKTOP_WINDOWS}" "${desktop_expected}"
+          if [ "${TIER}" = "full" ]; then
+            expect_result "desktop-macos" "${DESKTOP_MACOS}" "${desktop_expected}"
+            expect_result "desktop-ubuntu" "${DESKTOP_UBUNTU}" ""
+          else
+            expect_result "desktop-macos" "${DESKTOP_MACOS}" ""
+            expect_result "desktop-ubuntu" "${DESKTOP_UBUNTU}" "${desktop_expected}"
+          fi
 
           engine_expected="skipped"
           if [ "${ENGINE}" = "true" ]; then
