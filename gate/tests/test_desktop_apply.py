@@ -66,10 +66,14 @@ class SavePreferences(unittest.TestCase):
         self.assertFalse(self.project.exists())
 
     def test_preflight_all_files(self):
-        for text in ["{review_limit: 2}", "confirm: {确认开工: 开}", "models:\n  stage: &alias"]:
-            self.me.write_text(text, encoding="utf-8")
+        for text in (
+            "{review_limit: 2}", "confirm: {确认开工: 开}",
+            "models:\n  stage: &alias", "models:\r\n  stage: &alias",
+        ):
+            original = text.encode()
+            self.me.write_bytes(original)
             self.apply(self.preview(PIN, MINE), PIN, MINE, rc=1)
-            self.assertEqual(self.me.read_bytes(), text.encode())
+            self.assertEqual(self.me.read_bytes(), original)
             self.assertFalse(self.project.exists())
 
     def test_partial_and_interruption(self):
