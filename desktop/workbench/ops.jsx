@@ -40,10 +40,40 @@ import {
 } from '../prototype/model.js'
 import { capacity, limitText } from './capacity.js'
 import { sessionChoice } from './scope.js'
-import { catalog, commands, replacementFor, isReplacement } from './capabilities.js'
+import { consequences } from './directory.js'
+import { catalog, commands, configItems, replacementFor, isReplacement } from './capabilities.js'
 export { catalog, commands }
 const isWrite = (c) => c.kind?.startsWith('会')
+const layerNames = { personal: '个人', repo: '工程', registration: '本机登记' }
+const exampleNames = { help: '只显示用法', preview: '预览', read: '只读查询' }
+
+function FieldReference({ fields }) {
+  return (
+    <div class="stack">
+      <b>字段与默认值</b>
+      {configItems.map(f => {
+        const row = fields[f.key]
+        const range = row?.type === 'number' ? (row.max == null ? '≥ ' + row.min : row.min + ' 至 ' + row.max)
+          : row?.values?.join(' / ')
+        return (
+          <details key={f.key}>
+            <summary>{f.label} · {f.key}</summary>
+            {row ? (
+              <div class="stack g8">
+                <span>{row.layers.map(l => layerNames[l]).join(' / ')} · 默认 {JSON.stringify(row.default)}</span>
+                <small>{[range, row.constraint, row.lock, row.nullable && '空值表示' + row.null, row.remove]
+                  .filter(Boolean).join('。')}</small>
+              </div>
+            ) : <small>本机字段未核实</small>}
+          </details>
+        )
+      })}
+    </div>
+  )
+}
 export function ToolBody({ a, c }) {
+  const directory = a.data.directory
+  const tool = directory?.tools[c.route]
   const supportsScope = /^loop (status|next|patrol|retro metrics) /.test(c.cmd) && !c.cmd.endsWith('--help')
   const global = /^loop (reconcile|doctor|help) /.test(c.cmd) && !c.cmd.endsWith('--help')
   const tail = supportsScope ? scopeTail(a.scope) : ''
@@ -53,7 +83,14 @@ export function ToolBody({ a, c }) {
       {a.scope !== '*' && (tail || global) && (
         <small>{tail ? scopeOptions(a.data).find(([k]) => k === a.scope)?.[1] : '全局查询'}</small>
       )}
-      {isWrite(c) && (
+      {!__REPLAY__ && (tool ? (
+        <div class="stack g8">
+          <b>示例{exampleNames[tool.example_effect]} · 实际操作{consequences[tool.effect]}</b>
+          <span>{tool.authorization} · {tool.directory}</span>
+          <small>恢复建议 · {tool.recovery}</small>
+        </div>
+      ) : <Note tone="amber">本机尚未核实此入口，仅显示参考用法。</Note>)}
+      {isWrite(c) && !tool && (
         <Note tone="amber" icon="shield">
           操作{c.kind}，下方仅提供用法查询。
         </Note>
@@ -63,6 +100,7 @@ export function ToolBody({ a, c }) {
       ) : (
         <Code caption={c.cmd.endsWith('--help') ? '查看用法' : c.kind || '只读'} text={c.cmd + tail} />
       )}
+      {directory && c.cmd === 'loop config show --json' && <FieldReference fields={directory.fields} />}
     </div>
   )
 }
@@ -70,10 +108,12 @@ export function Tools({ a }) {
   const [q, search] = usePageValue(a, 'q', ''),
     [cat, select] = usePageValue(a, 'category', a.opts.category || Object.keys(catalog)[0])
   const replacement = replacementFor(q)
+  const redirect = a.data.directory?.retired[replacement?.cmd]
   const filtered = replacement
     ? commands.filter((c) => isReplacement(c, replacement))
     : commands.filter((c) =>
-        q ? includes([c.name, c.cmd, c.desc, c.category].join(' '), q) : c.category === cat
+        q ? includes([c.name, c.cmd, c.desc, c.category, a.data.directory?.tools[c.route]?.recovery].join(' '), q)
+          : c.category === cat
       )
   return (
     <div class="stack g20">
@@ -119,7 +159,7 @@ export function Tools({ a }) {
           {replacement && (
             <Note tone="amber">
               <b>{replacement.cmd} 已停用。</b>
-              {replacement.why}
+              {redirect?.reason || replacement.why}
             </Note>
           )}
           {!filtered.length ? (

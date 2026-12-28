@@ -332,6 +332,7 @@ class TestCliSubcommandInventory(unittest.TestCase):
 
     # Every parser subcommand mapped to `(minimal valid argv, patch target path)` for real `loop.main` dispatch verification.
     CLI_DISPATCH_CASES: dict[str, tuple[list[str], str]] = {
+        "desktop": (["desktop", "capabilities", "--schema", "desktop.v1", "--json"], "xxn_lite_loop.desktop_catalog.cmd_desktop"),
         "new": (["new", "--repo", "o/r", "--title", "t", "--file", "f.md"], "xxn_lite_loop.commands_partner.cmd_new"),
         "record": (["record", "plan", "--issue", "o/r#1"], "xxn_lite_loop.commands_partner.cmd_record"),
         "receipt": (["receipt", "--brief", "o/r#1:brief:1#1", "--file", "f.md"], "xxn_lite_loop.receipt.cmd_receipt"),
@@ -377,7 +378,9 @@ class TestCliSubcommandInventory(unittest.TestCase):
 
         write_allowed: set[str] = set()
         for subcmd in sorted(parser_subcmds - readonly_subcmds):
-            if subcmd == "record":
+            if subcmd == "desktop":
+                probe_tokens = ["desktop", "config-apply"]
+            elif subcmd == "record":
                 probe_tokens = ["record", "plan"]
             elif subcmd == "pr":
                 probe_tokens = ["pr", "create"]

@@ -30,6 +30,7 @@ MAIN_CHECKOUT_COMMAND_ROLE_TABLE: dict[tuple[str, str | None], ManagementRole] =
     ("patrol", None): "巡检",
     ("record", "patrol"): "巡检",
     # 搭档
+    ("desktop", "config-apply"): "搭档",
     ("new", None): "搭档",
     ("design", None): "搭档",
     ("reask", None): "搭档",

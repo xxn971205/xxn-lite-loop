@@ -5,12 +5,17 @@ import { Shell } from '../workbench/app.jsx'
 function Connect() {
   const [result, show] = useState()
   const [busy, setBusy] = useState(true)
-  async function load(method) {
+  async function load(method, dirty = false) {
     setBusy(true)
     try {
       const next = await method()
-      if (next) show(next)
+      if (!next) return
+      if (dirty && (next.state !== 'ready' || next.data.status.owner !== result.data.status.owner)) {
+        if (!confirm('连接中断或负责人已改变。继续会丢弃本窗口草稿和便签，取消则保留原窗口。')) return
+      }
+      show(next)
     } catch {
+      if (dirty) return alert('连接中断，已保留原窗口和草稿。')
       show({ state: 'unavailable', reason: '本机连接中断', paths: [] })
     } finally {
       setBusy(false)
@@ -18,8 +23,8 @@ function Connect() {
   }
   useEffect(() => { load(window.loop.status) }, [])
   if (result?.state === 'ready') {
-    return <Shell key={result.data.capturedAt} liveData={result.data}
-      refresh={() => !busy && load(window.loop.status)} />
+    return <Shell key={result.data.status.owner} liveData={result.data}
+      refresh={dirty => !busy && load(window.loop.status, dirty)} />
   }
   return (
     <main class="connect">

@@ -60,7 +60,17 @@ async function readStatus(selected) {
       const { stdout } = await run(file, ['status', '--json'], {
         ...options, timeout: 60000, maxBuffer: 32 * 1024 * 1024,
       })
-      return { state: 'ready', data: toWorkbench(JSON.parse(stdout), version) }
+      const data = toWorkbench(JSON.parse(stdout), version)
+      try {
+        const { directory } = await import('../workbench/directory.js')
+        const reply = await run(file, ['desktop', 'capabilities', '--schema', 'desktop.v1', '--json'], {
+          ...options, maxBuffer: 1024 * 1024,
+        })
+        data.directory = directory(JSON.parse(reply.stdout), version)
+      } catch {
+        data.directory = null
+      }
+      return { state: 'ready', data }
     } catch {
       break
     }

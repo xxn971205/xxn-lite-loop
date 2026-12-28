@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .claim_marker import main_checkout_hint
+from .desktop_protocol import PREVIEW_VERBS, READ_VERBS, VERBS, WRITE_VERB
 from .guard_git import GitContext, TrackConfig, _join_dir, evaluate_git_command, resolve_git_context
 from .guard_hook import (
     EffectiveProtocol,
@@ -65,13 +66,14 @@ _LOOP_READONLY_CMDS = {
     "--help", "-h", "help",
 }
 _LOOP_PUBLIC_HELP_SUBCMDS = frozenset({
-    "ask-downgrade", "brief", "claim", "close", "config", "design",
+    "ask-downgrade", "brief", "claim", "close", "config", "design", "desktop",
     "design-check", "design-convert", "design-split", "doctor", "follow",
     "guard", "help", "init", "merge", "new", "next", "patrol", "pr",
     "reask", "receipt", "reconcile", "record", "retro", "ruling",
     "status", "stop", "sync", "template", "void", "where",
 })
 _LOOP_PUBLIC_HELP_SUBACTIONS: dict[str, frozenset[str]] = {
+    "desktop": frozenset(VERBS),
     "pr": frozenset({"create"}),
     "follow": frozenset({"cursor", "check-reply", "poll", "send", "fetch-media"}),
     "retro": frozenset({"metrics", "validate", "redact", "apply", "notes"}),
@@ -422,6 +424,15 @@ def _evaluate_loop_cli(
         if any(_has_flag_token(rest, flag) for flag in ("--mainline", "--action", "--update-branch", "--pr", "--merge-method")):
             return False, "--to-test 与其他合并参数互斥", "请单独执行 loop merge --to-test --issue <仓#号>"
         return True, "放行", ""
+
+    if subcmd == "desktop":
+        if subarg in READ_VERBS or subarg in PREVIEW_VERBS:
+            return True, "放行", ""
+        if subarg == WRITE_VERB:
+            if role == "搭档":
+                return True, "放行", ""
+            return False, "非搭档会话禁止执行 loop desktop config-apply（I5）", "请由搭档核对配置目标与授权"
+        return False, "未知的 loop desktop 子命令", "请查看 loop desktop --help"
 
     if subcmd == "follow":
         return _evaluate_loop_follow_cli(rest, role)

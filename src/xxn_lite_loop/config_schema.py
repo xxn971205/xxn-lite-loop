@@ -562,6 +562,9 @@ def normalize_repo_groups(config: Mapping[str, Any]) -> dict[str, list[str]]:
     return result
 
 
+REPO_BOOL_FLAGS = ("allow_mainline_merge", "allow_no_ci", "allow_offline")
+
+
 def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
     normalize_repo_groups(config)
     entries = config.get("repos_config", {})
@@ -579,7 +582,7 @@ def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
         owner = entry.get("owner")
         if owner is not None and (not isinstance(owner, str) or not owner.strip()):
             raise ValidationError(f"repos_config.{repo}.owner 必须是非空字符串")
-        for flag in ("allow_mainline_merge", "allow_no_ci", "allow_offline"):
+        for flag in REPO_BOOL_FLAGS:
             resolve_repo_bool_flag(entry, flag, repo=repo)
 
 
@@ -716,6 +719,15 @@ def _validate_models_map(raw: Any, *, source_label: str) -> dict[str, ModelSlotV
     return out
 
 
+PATROL_RANGES = {
+    "grace_seconds": (0, None),
+    "ci_pending_grace_seconds": (0, 3600),
+    "interval_minutes": (5, 120),
+    "context_pct": (1, 100),
+    "unit_context_pct": (1, 100),
+}
+
+
 def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int | None]:
     mapping = _require_str_mapping(raw, field_desc=f"{source_label} 中的 patrol")
     unknown = set(mapping.keys()) - PATROL_FIELDS
@@ -724,18 +736,11 @@ def _validate_patrol_map(raw: Any, *, source_label: str) -> dict[str, int | None
     out: dict[str, int | None] = {}
     for k, v in mapping.items():
         fpath = f"{source_label}:patrol.{k}"
-        if k == "grace_seconds":
-            out[k] = _require_int(v, fpath, min_value=0)
-        elif k == "ci_pending_grace_seconds":
-            out[k] = _require_int(v, fpath, min_value=0, max_value=3600)
-        elif k == "interval_minutes":
-            out[k] = _require_int(v, fpath, min_value=5, max_value=120)
-        elif k == "unit_context_pct" and v is None:
+        if k == "unit_context_pct" and v is None:
             out[k] = None
-        elif k in {"context_pct", "unit_context_pct"}:
-            out[k] = _require_int(v, fpath, min_value=1, max_value=100)
         else:
-            out[k] = _require_int(v, fpath, min_value=1)
+            lower, upper = PATROL_RANGES.get(k, (1, None))
+            out[k] = _require_int(v, fpath, min_value=lower, max_value=upper)
     return out
 
 
