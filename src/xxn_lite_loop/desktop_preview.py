@@ -1,4 +1,3 @@
-"""Evaluate window drafts against one local configuration snapshot."""
 from __future__ import annotations
 
 from .config_layers import _flatten_patch, _json_safe, apply_plan_defaults

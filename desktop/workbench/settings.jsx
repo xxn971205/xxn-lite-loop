@@ -1448,8 +1448,15 @@ export function ConfigEdit({ a, repo: p, item: f, layer: forcedLayer, tier: ente
   )
 }
 export function Preview({ a, close }) {
-  const drafts = listOf(a.edits)
-  const files = previewFiles(a.edits)
+  const drafts = listOf(a.edits).map(([k, d]) => {
+    if (__REPLAY__ || d.layer === '登记') return [k, d]
+    const config = d.layer === '个人' ? a.data.personalConfig : a.data.repos.find(r => r.id === d.id)?.config
+    const f = configItems.find(item => item.key === d.key)
+    const before = !config?.ok ? '未核实' : d.kind === 'model' ? roleSource(config.models[roleKey(f)])
+      : Object.hasOwn(config.declarations, d.key) ? raw(config.declarations[d.key], f) : '未设置'
+    return [k, { ...d, before, file: config?.file.path }]
+  })
+  const files = previewFiles(Object.fromEntries(drafts))
   const trial = useTrial(a.data, a.edits)
   const drop = (k) => {
     const result = { ...a.edits }
