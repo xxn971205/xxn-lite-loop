@@ -1,0 +1,62 @@
+name: Check desktop
+description: Verify Python distribution isolation and the locked desktop build
+outputs:
+  verified:
+    description: Set only when every required step passed
+    value: ${{ steps.verify.outputs.result }}
+runs:
+  using: composite
+  steps:
+    - name: Install both Python distributions without Node
+      id: isolation
+      shell: bash
+      run: uv run --locked python -m gate.probes.desktop_isolation
+
+    - uses: actions/setup-node@v4
+      id: node
+      with:
+        node-version: '22'
+
+    - uses: pnpm/action-setup@v4
+      id: pnpm
+      with:
+        package_json_file: desktop/package.json
+
+    - name: Install desktop dependencies
+      id: install
+      working-directory: desktop
+      shell: bash
+      run: pnpm install --frozen-lockfile
+
+    - name: Build desktop assets
+      id: build
+      working-directory: desktop
+      shell: bash
+      run: pnpm build
+
+    - name: Test desktop assets and fixtures
+      id: test
+      working-directory: desktop
+      shell: bash
+      run: pnpm test
+
+    - name: Verify all required desktop steps
+      id: verify
+      if: always()
+      shell: bash
+      env:
+        ISOLATION: ${{ steps.isolation.outcome }}
+        NODE: ${{ steps.node.outcome }}
+        PNPM: ${{ steps.pnpm.outcome }}
+        INSTALL: ${{ steps.install.outcome }}
+        BUILD: ${{ steps.build.outcome }}
+        TEST: ${{ steps.test.outcome }}
+      run: |
+        set -euo pipefail
+        for step in ISOLATION NODE PNPM INSTALL BUILD TEST; do
+          if [ "${!step}" != success ]; then
+            echo "ERROR: desktop ${step} outcome=${!step}" >&2
+            exit 1
+          fi
+        done
+        echo "result=success" >> "$GITHUB_OUTPUT"
