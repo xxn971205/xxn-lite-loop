@@ -7,6 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
+from gate.tests.claim_git_helpers import rewrite_pointer
 from gate.tests.test_remote_path_sanitization import (
     _EnvGuard, _WriteSpyForge, _chdir, _git, _init_git_repo, _make_loop_env,
 )
@@ -126,8 +127,8 @@ class TestOutboundRedact(unittest.TestCase):
             for term in ("MAIN_TERM", "WT_TERM"):
                 self.assertIn("<repo>/.xxn-loop/redact.yaml", self.blocked(term))
             self.blocked("---\nrepos: [team/app, team/lib]\n---\nOTHER_TERM")
-            (linked / ".git").write_text("gitdir: missing", encoding="utf-8")
-            self.blocked("安全文本")
+            rewrite_pointer(linked / ".git", b"gitdir: missing\n")
+            self.assertIn("无法确认工作树归属", self.blocked("安全文本"))
 
     def test_uncloned_and_damaged_paths(self):
         repo = self.root / "repo"
