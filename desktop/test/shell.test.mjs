@@ -207,14 +207,15 @@ test('originals are bound to the scanned registry, checkout and preference revis
   const file = { path: 'prefs', revision: 'B', state: '有内容' }
   const config = { file: { path: 'project', revision: null, state: '未配置' } }
   const repo = { id: 'team/a', forge: 'github', host: 'github.com', config }
-  const data = { version: '4.1.2', registry, personalConfig: { file }, repos: [repo] }
+  const data = { version: '4.1.2', configScope: 'A', registry, personalConfig: { file }, repos: [repo] }
   const reply = {
-    schema: 'desktop.v1', engine_version: data.version, registry, personal: { file },
+    schema: 'desktop.v1', scope: data.configScope, engine_version: data.version, registry, personal: { file },
     hints: { layer: 'personal', text: 'private' },
     repos: [{ ...repo, hints: [{ layer: 'team' }, { layer: 'local' }] }],
   }
   assert.equal(originals(data, reply).library.hints.text, 'private')
   for (const patch of [
+    { scope: 'B' },
     { registry: { ...registry, revision: 'C' } },
     { personal: { file: { ...file, path: 'other' } } },
     { personal: { file: { ...file, revision: 'D' } } },

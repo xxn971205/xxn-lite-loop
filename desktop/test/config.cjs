@@ -31,6 +31,26 @@ app.once('browser-window-created', (_, win) => {
   win.webContents.once('did-finish-load', async () => {
     try {
       await click('.navrow[aria-label=配置中心]')
+      if (process.argv[3] === 'reopen') {
+        await click('.projects-nav button', 'project-1')
+        await click('.config-head button', '确认与流程')
+        await click('.node', '审稿')
+        await contains('4 轮')
+        await contains('2 轮')
+        await click('.config-head button', '角色模型')
+        await click('.map-row', '通用阶段')
+        await check('document.querySelector(".role-inspector .sequence")?.innerText.indexOf("elm") >= 0')
+        const order = await js('document.querySelector(".role-inspector .sequence").innerText')
+        assert.ok(order.indexOf('elm') < order.indexOf('oak'))
+        console.log('TE-23: fresh app reads personal and project declarations and candidate order OK')
+        app.exit()
+        return
+      }
+      if (process.argv[3] === 'save') {
+        await require('./save.cjs')({ root, click, input, check, js, contains })
+        app.exit()
+        return
+      }
       await click('.segments button', '工程差异 4')
       assert.deepEqual(await js("Array.from(document.querySelectorAll('[aria-label=差异类型] option'), o => o.textContent)"),
         ['全部差异', '生效值不同 · 3', '仅来源不同 · 1'])

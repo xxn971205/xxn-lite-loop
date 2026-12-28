@@ -13,12 +13,10 @@
   仅高危（安全/权限/守门/数据一致性/状态迁移/并发）、争议边界或项目要求时按需追加独立评审；第 2 轮仅复核缺陷修复与回归，阻塞归零方可交回。
 - **真跑实证**：逐条跑真命令真用例留真实输出；同一 `HEAD` 已有全量本地基础门禁真实通过输出且代码未变时，非作者聚焦改动域探针与真入口黑盒验证，不重复重型测试，另报基线抖动与新增缺陷。
 - `loop desktop capabilities --schema desktop.v1 --json` 查示例和后果，不替代角色、认领或授权。旧版保留状态与草稿。
-- `loop desktop repos --schema desktop.v1 --json` 查覆盖，缺口不计零。历史加 `--include-ended`。
-- `loop desktop observe --schema desktop.v1 --json` 分看台账未停、宿主在跑、排队和候选。空闲仍查待答。
-- `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json` 按主仓单号核摘要与记录。提问或目标变更重核，草稿未发。
-- `loop desktop config-read --schema desktop.v1 --json` 查来源，原文与用途不外发。
-- `loop desktop config-preview --schema desktop.v1 --json` 读标准输入，试算各仓与新路线，未知单列。
-- `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 仅预览选定主检出，不登记。
+- 沿用上述命令和参数，将 capabilities 换成以下动词。repos 查覆盖，缺口不计零，历史加 `--include-ended`。observe 分看台账未停、宿主在跑、排队和候选，空闲仍查待答。
+- issue-read 加 `--issue "team/app#12"` 核摘要与记录，提问或目标变更重核，草稿未发。init-preview 加 `--repo-dir .` 仅预览主检出，不登记。
+- config-read 查来源，原文与用途不外发。config-preview 读标准输入试算各仓与新路线，未知单列。
+- `loop desktop config-apply --schema desktop.v1 --json` 由搭档或独立桌面确认后传原 edits 和 preview_id。非搭档工作会话禁写，部分成功先回读。
 - 按仓读取 `repo_tracks`：`base_branch` 切基线，按需合 `test_branch`，上线合 `release_branch`；未配轨道从默认分支起步发布。
   解决合并冲突须结合 `fix-merge-conflicts`、`why` 与 `blast-radius` 核验双边意图与存量不回归；共享测试分支仅经 `loop merge --to-test` 单向合入，严禁反向合入 `loop/<单号>` 或 `loopwork/*`，遇冲突留痕通知复测。
 - 顶层角色分别遵循 `methods/partner.md`（搭档）、`methods/scheduler.md`（调度）与 `methods/patrol.md`（巡检），经 `loop help --method <名称>` 只读获取。

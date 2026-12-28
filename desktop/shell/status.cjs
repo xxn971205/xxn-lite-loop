@@ -121,7 +121,7 @@ async function previewConfig(file, data, edits, signal) {
   try {
     const reply = JSON.parse((await task).stdout)
     if (!sameSnapshot(data, reply)) return { error: '配置已变化，请刷新后重新试算。' }
-    return { models: reply.personal.models, repos: reply.repos.map(row => row.config) }
+    return { token: reply.preview_id, models: reply.personal.models, repos: reply.repos.map(row => row.config) }
   } catch (err) {
     if (err.code === 1 && err.stderr?.startsWith('ERROR: ')) return { error: err.stderr.slice(7).trim() }
     throw err
@@ -168,7 +168,7 @@ async function readStatus(selected, history = false, signal) {
       const probe = await run(file, ['--version'], opts)
       const version = /^xxn-lite-loop (\d+\.\d+\.\d+[\w.+-]*)$/.exec(probe.stdout.trim())?.[1]
       if (!version) continue
-      let catalog = null, supported = null, canPreview = false, canRead = false, canConfig = false, canTrial = false
+      let catalog = null, supported = null, canPreview = false, canRead = false, canConfig = false, canTrial = false, canApply = false
       try {
         const { directory } = await import('../workbench/directory.js')
         const reply = await run(file, ['desktop', 'capabilities', ...flags], opts)
@@ -179,6 +179,7 @@ async function readStatus(selected, history = false, signal) {
         supported = ['observe', 'repos'].find(v => has(v, 'read'))
         canConfig = has('config-read', 'read')
         canTrial = canConfig && has('config-preview', 'preview')
+        canApply = canTrial && has('config-apply', 'write')
         canRead = supported && has('issue-read', 'read')
         canPreview = has('init-preview', 'preview')
       } catch {
@@ -195,7 +196,7 @@ async function readStatus(selected, history = false, signal) {
         validate(status, history)
         if (supported === 'observe' && !raw.observation) throw Error('Missing observation')
         const data = toWorkbench(status, version, supported ? raw : null, history)
-        return { state: 'ready', data: { ...data, directory: catalog, canPreview, canTrial }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: canRead && file }
+        return { state: 'ready', data: { ...data, directory: catalog, canPreview, canTrial, canApply }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: canRead && file }
       } catch (error) {
         if (signal?.aborted) return null
         if (canConfig && error.stderr?.includes('models.partner'))
@@ -239,4 +240,22 @@ async function readIssue(file, data, row, signal) {
   return { state: 'ready', design, request_text, timeline, source: reply.source, host: repo.host }
 }
 
-module.exports = { readConfig, readIssue, readStatus, toWorkbench, filename, preview, previewConfig }
+async function applyConfig(file, data, request) {
+  const task = run(file, ['desktop', 'config-apply', ...flags],
+    { ...options(file), timeout: 60000, maxBuffer: 32 * 1024 * 1024 })
+  task.child.stdin.on('error', () => {})
+  task.child.stdin.end(JSON.stringify(request))
+  const { stdout, code = 0 } = await task.catch(error => error)
+  if (code === 1) return { code, error: '配置已变化或无法无损保存。请核对文件，刷新后重新试算。' }
+  if (code === 2) return { code, error: '工作会话禁止保存，请由搭档或独立桌面确认。' }
+  const reply = JSON.parse(stdout)
+  if (reply.schema !== 'desktop.v1' || reply.engine_version !== data.version ||
+      ![0, 3, 4].includes(code)) throw Error('Unverified save')
+  if (code === 3 && !reply.targets) return { code, error: '暂时无法写入，请核对后重试。' }
+  if (!Array.isArray(reply.targets) || !Array.isArray(reply.actual) ||
+      !request.edits.every(e => reply.targets.some(t => t.repo === (e.repo ?? null) && t.keys.includes(e.key))) ||
+      (code === 0 && reply.targets.some(t => t.state !== 'verified'))) throw Error('Unverified result')
+  return { code, targets: reply.targets, actual: reply.actual, warning: reply.warning }
+}
+
+module.exports = { applyConfig, readConfig, readIssue, readStatus, toWorkbench, filename, preview, previewConfig }

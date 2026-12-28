@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('loop', Object.freeze({
   history: () => ipcRenderer.invoke('loop:history'),
   finishScan: (id, accepted) => ipcRenderer.invoke('loop:finishScan', id, accepted),
   configPreview: (id, edits) => ipcRenderer.invoke('loop:configPreview', id, edits),
+  configApply: (id, token) => ipcRenderer.invoke('loop:configApply', id, token),
   config: id => ipcRenderer.invoke('loop:config', id),
   issue: (id, ref) => ipcRenderer.invoke('loop:issue', id, ref),
   cancelIssue: (id, ref) => ipcRenderer.invoke('loop:cancelIssue', id, ref),

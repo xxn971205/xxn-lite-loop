@@ -47,9 +47,30 @@ models:
             (folder / "hints.local.md").write_text("local-marker", encoding="utf-8")
     registry.write_text(json.dumps(settings), encoding="utf-8")
     before = {p: p.read_bytes() for p in [registry, personal, *root.glob("*/.xxn-loop/*")]}
-    subprocess.run([electron, "test/config.cjs", root], env=env, check=True, timeout=100)
+    if "--save-only" not in sys.argv:
+        subprocess.run([electron, "test/config.cjs", root], env=env, check=True, timeout=100)
     assert not (root / "3/.xxn-loop/preferences.yaml").exists()
     assert all(p.read_bytes() == raw for p, raw in before.items())
+    (root / "sitecustomize.py").write_text("""
+import os
+if os.environ.get("FIXTURE_PARTIAL"):
+    from xxn_lite_loop import desktop_apply
+    write = desktop_apply.atomic_write_text
+    def fail_project(path, *args, **kwargs):
+        if path.parent.name == ".xxn-loop":
+            raise OSError("fixture")
+        return write(path, *args, **kwargs)
+    desktop_apply.atomic_write_text = fail_project
+    desktop_apply.write_order = lambda drafts: [None, "sample/project-1"]
+""", encoding="utf-8")
+    env["PYTHONPATH"] = str(root)
+    subprocess.run([electron, "test/config.cjs", root, "save"], env=env, check=True, timeout=100)
+    env.pop("PYTHONPATH")
+    subprocess.run([electron, "test/config.cjs", root, "reopen"], env=env, check=True, timeout=45)
+    assert registry.read_bytes() == before[registry]
+    assert "review_limit: 4" in personal.read_text(encoding="utf-8")
+    assert "review_limit: 2" in (root / "1/.xxn-loop/preferences.yaml").read_text(encoding="utf-8")
+    assert all(b"personal-marker" not in p.read_bytes() for p in home.glob(".desktop-*"))
 
 
 if __name__ == "__main__":

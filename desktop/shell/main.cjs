@@ -2,7 +2,7 @@ const { app, dialog, ipcMain, Menu } = require('electron')
 const { basename, join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createWindow } = require('./window.cjs')
-const { previewConfig, readConfig, readIssue, readStatus, filename, preview } = require('./status.cjs')
+const { applyConfig, previewConfig, readConfig, readIssue, readStatus, filename, preview } = require('./status.cjs')
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -65,6 +65,17 @@ app.whenReady().then(() => {
     cancelReads()
     scan?.abort()
   })
+  handle('loop:configApply', async (id, token) => {
+    const current = configReader
+    if (!current?.plan || id !== current.data.configId || token !== current.plan.preview_id) return null
+    const request = current.plan
+    current.plan = null
+    try {
+      return await applyConfig(current.file, current.data, request)
+    } catch {
+      return null
+    }
+  }, 2)
   handle('loop:config', async id => {
     if (!configReader || id !== configReader.data.configId || pending.has('config')) return null
     const job = new AbortController()
@@ -80,11 +91,15 @@ app.whenReady().then(() => {
   }, 1)
   handle('loop:configPreview', async (id, edits) => {
     if (!configReader?.data.canTrial || id !== configReader.data.configId || !Array.isArray(edits)) return null
+    const current = configReader
+    current.plan = null
     pending.get('trial')?.abort()
     const job = new AbortController()
     pending.set('trial', job)
     try {
-      const result = await previewConfig(configReader.file, configReader.data, edits, job.signal)
+      const result = await previewConfig(current.file, current.data, edits, job.signal)
+      if (!job.signal.aborted && current.data.canApply && typeof result.token === 'string')
+        current.plan = { preview_id: result.token, edits }
       return job.signal.aborted ? null : result
     } catch {
       return null
