@@ -78,6 +78,10 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 > 请按编码和验收用不同厂商、巡检和调度优先节省用量的思路，给我一份个人偏好草案。标明哪些阶段沿用默认模型，等我确认后再保存。
 
+### 桌面工具显示能力受限
+
+运行 `loop desktop capabilities --schema desktop.v1 --json`。按 `protocol[].available` 判断本机支持什么。旧版没有这个命令时，用 `loop status --json` 看进度，保留本窗口草稿。未知字段不写入。查用法时看 `example_effect`，实际操作前核对 `operation_effects`、`authorization` 和 `directory`。目录不授予权限。
+
 ### 查不到需求、停在等待或合并受阻
 
 - 全局查询只返回查到的需求。若内网仓设置了 `repos_config.<repo>.allow_offline`（布尔值，默认 `false`），值为 `true` 时离线只列入 `offline_skipped_repos`，不冻结其他仓。要核实该仓，请接通网络后显式指定 `--repo` 查询，仍离线会报错。

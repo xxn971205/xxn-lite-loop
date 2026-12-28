@@ -36,6 +36,8 @@ app.once('browser-window-created', (_event, win) => {
           assert.equal(await run("document.querySelectorAll('img, script:not([src])').length"), 0)
         }
       }
+      assert.deepEqual(await run(`(${toolWalk})()`), [84, 45])
+      console.log('R05: 84 dialogs and simulated copies, 45 fields and 2 redirects OK')
       assert.deepEqual(errors, [])
       await run(`window.blocks = []
         document.addEventListener('securitypolicyviolation', e => blocks.push(e.violatedDirective))
@@ -64,6 +66,16 @@ app.once('browser-window-created', (_event, win) => {
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [process.env.SMOKE_CLI] })
       await run("document.querySelector('.connect .primary').click()")
       await check("document.querySelectorAll('.projects-nav button').length === 4")
+      if (process.env.SMOKE_OLD_SRC) {
+        await run(`(${makeDraft})()`)
+        await check("document.body.innerText.includes('降级前的窗口草稿')")
+        process.env.PYTHONPATH = process.env.SMOKE_OLD_SRC
+        await run("document.querySelector('[aria-label=刷新本机状态]').click()")
+        await check("document.body.innerText.includes('未能核对本机能力')")
+        assert.ok(await run("document.body.innerText.includes('降级前的窗口草稿')"))
+        assert.equal(await run("document.querySelectorAll('.projects-nav button').length"), 4)
+        console.log('Old engine: status and draft retained on downgrade')
+      }
       console.log('8 areas, sandbox, external content, missing CLI and native picker result OK')
       app.exit()
     } catch (error) {
@@ -73,3 +85,65 @@ app.once('browser-window-created', (_event, win) => {
   })
 })
 require('../build/app/main.cjs')
+
+async function toolWalk() {
+  const find = selector => document.querySelector(selector)
+  const step = () => new Promise(resolve => setTimeout(resolve, 0))
+  const input = find('[aria-label=搜索工具]')
+  const search = async query => {
+    input.value = query
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await step()
+  }
+  const snippets = new Set()
+  let fields = 0
+  let copied
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+    writeText: async value => { copied = value },
+  } })
+  for (const category of document.querySelectorAll('.tool-layout nav button')) {
+    category.click()
+    await step()
+    for (const button of document.querySelectorAll('.tool-layout .fieldline')) {
+      button.click()
+      await step()
+      const dialog = find('dialog[open]')
+      const snippet = dialog.querySelector('pre').textContent
+      if (!dialog.innerText.includes('恢复建议') || dialog.querySelector('input, textarea') ||
+          dialog.querySelectorAll('button').length !== 2) throw Error(snippet)
+      for (const detail of dialog.querySelectorAll('details')) {
+        detail.querySelector('summary').click()
+        if (!detail.open || !detail.innerText.includes('默认')) throw Error(detail.innerText)
+        fields++
+      }
+      dialog.querySelector('.code button').click()
+      await step()
+      if (copied !== snippet) throw Error('Copy mismatch ' + snippet)
+      snippets.add(snippet)
+      dialog.querySelector('[aria-label=关闭]').click()
+      await step()
+    }
+  }
+  delete navigator.clipboard
+  for (const [q, name] of [['loop ask', '调度记录提问'], ['loop problem', '记录问题'],
+    ['合并', '基线、联调与主干'], ['恢复', '同步与补账']]) {
+    await search(q)
+    const result = find('.tool-layout').innerText
+    if (!result.includes(name) || (q.startsWith('loop') && !result.includes('已停用'))) throw Error(q)
+  }
+  return [snippets.size, fields]
+}
+
+async function makeDraft() {
+  document.querySelector('[aria-label=新建需求]').click()
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const input = document.querySelector('#draft-name')
+  input.value = '降级前的窗口草稿'
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const repo = document.querySelector('select[aria-label=主仓]')
+  repo.selectedIndex = 1
+  repo.dispatchEvent(new Event('change', { bubbles: true }))
+  await new Promise(resolve => setTimeout(resolve, 20))
+  document.querySelector('dialog footer .primary').click()
+}

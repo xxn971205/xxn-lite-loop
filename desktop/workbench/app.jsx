@@ -556,9 +556,7 @@ export function Shell({ replay, liveData, refresh }) {
               </button>
             ) : (
               <button class="snapshot" aria-label="刷新本机状态" title="刷新本机状态"
-                onClick={() => {
-                  if (!dirty || confirm('刷新会清空本窗口的草稿和便签，仍要刷新吗？')) refresh()
-                }}>
+                onClick={() => refresh(dirty)}>
                 <I n="repeat" size={15} />
                 <span>本机 Loop {data.version}</span>
                 <time>{timeOf(data.capturedAt)}</time>
@@ -597,7 +595,9 @@ export function Shell({ replay, liveData, refresh }) {
           {!__REPLAY__ && (
             <div class="coverage-line mb" role="status">
               <I n="info" size={15} />
-              当前只读取需求状态，工程仅列出查询结果涉及的仓库。配置保存不可用，草稿仅在本窗口保留。
+              {!data.directory ? '未能核对本机能力，工具仅供查阅。' :
+                data.directory.missing.length ? '部分工具或字段未核实。' : ''}
+              工程仅列出状态涉及的仓库。配置来源和保存不可用，草稿仅在本窗口保留。
             </div>
           )}
           {incomplete && (

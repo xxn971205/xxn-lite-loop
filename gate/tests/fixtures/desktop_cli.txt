@@ -1,0 +1,54 @@
+loop | --config --forge --forge=auto --forge=fake --forge=github --forge=gitlab --host-sessions --host-terminate-cmd --store --version
+loop ask | --brief --file --refs
+loop ask-downgrade | --issue --json --to --to=定型 --to=实证 --to=直行
+loop brief | --action --attempt --issue --json --key --refs --session --session=修复 --session=复盘 --session=裁决 --session=跟进 --session=阶段 --stage --title --workdir
+loop claim | --brief --claim --join --json --mode --mode=light --mode=worktree --release --repo --resume-claim
+loop close | --action --all-steps --at-stage --issue --json --reason --result --result=完成 --result=放弃 --result=暂停
+loop config | --json --repo-dir --scope --scope=json --scope=personal --scope=repo action action=check action=plan-defaults action=show action=template
+loop design | --companion-out --detail-link --file --issue --json --max-chars --origin --refs --stage
+loop design-check | --file --json --repos --tier --tier=定型 --tier=实证 --tier=直行
+loop design-convert | --companion-out --detail-link --file --finalized --json --max-chars --out --repo --repos --source-link --title
+loop design-split | --detail-link --file --json --max-chars --out-body --out-companion
+loop desktop capabilities | --json --schema --schema=desktop.v1
+loop desktop config-apply | --json --schema --schema=desktop.v1
+loop desktop config-preview | --json --schema --schema=desktop.v1
+loop desktop config-read | --json --schema --schema=desktop.v1
+loop desktop init-preview | --json --schema --schema=desktop.v1
+loop desktop issue-read | --json --schema --schema=desktop.v1
+loop desktop observe | --json --schema --schema=desktop.v1
+loop desktop repos | --json --schema --schema=desktop.v1
+loop desktop retro-inventory | --json --schema --schema=desktop.v1
+loop desktop retro-report | --json --schema --schema=desktop.v1
+loop desktop retro-reports | --json --schema --schema=desktop.v1
+loop doctor | --format --format=json --format=text --json
+loop follow check-reply | --file --group --issue --json --markdown --reply-in-thread --reply-to --scenario --scenario=defect-triage --scenario=need-confirm --scenario=normal --scenario=tech-sync
+loop follow cursor | --claim --expected-cursor --expected-git-cursor --group --issue --json --save-poll-cursor
+loop follow fetch-media | --claim --file-key --group --issue --json --max-bytes --message-id --type --type=image
+loop follow poll | --claim --group --issue --json --limit --quiet-if-empty --save-empty-cursor
+loop follow send | --claim --dry-run --expected-sha256 --file --group --idempotency-key --issue --json --markdown --reply-in-thread --reply-to --scenario --scenario=defect-triage --scenario=need-confirm --scenario=normal --scenario=tech-sync
+loop guard | --json --print-hook-paths --protocol --protocol=auto --protocol=cli --protocol=decision-json --protocol=exit-code --require-session-root --session-root --shell --shell=auto --shell=cmd --shell=posix --shell=powershell --stdin-json command
+loop help | --bundle --include-ended --issue --json --method --question --repo-dir --skill --skills --topic --topic=auto --topic=config --topic=next --topic=partner --topic=retro --topic=skills --topic=stuck
+loop init | --allow-mainline-merge --allow-mainline-merge=no --allow-mainline-merge=yes --allow-no-ci --allow-no-ci=no --allow-no-ci=yes --confirm --dry-run --env-only --extra-repo --forge --forge=github --forge=gitlab --host --json --merge-method --merge-method=merge --merge-method=rebase --merge-method=squash --mode --mode=multi --mode=single --owner --repo --repo-dir --verify-cmd --yes
+loop merge | --action --issue --json --mainline --merge-method --merge-method=merge --merge-method=rebase --merge-method=squash --pr --repo --to-test --update-branch
+loop new | --file --json --repo --title
+loop next | --group --issue --json --repo
+loop patrol | --dry-run --evidence --force --group --ignore-grace --issue --json --obs-id --observed-at --prescreen --record-finding --record-finding=偏离 --record-finding=失联 --record-finding=轮数过多 --repo --target
+loop pr create | --body --body-file --brief --claim --json --title
+loop problem | --brief --file --refs
+loop reask | --ask --json
+loop receipt | --brief --claim --companion-out --design-file --detail-link --file --json --max-chars --refs
+loop reconcile | --issue --json
+loop record | --action --attempt --body --claim --file --issue --json --key --no-apply-preferences --refs --repo-dir --stage kind
+loop retro apply | --approval --dry-run --issue --json --loop-repo --out-dir --plan --redact-config --repo-dir
+loop retro metrics | --all-ended --group --issue --json --repo --repo-dir --since-issue --since-watermark
+loop retro notes | --add --apply --dimension --file --issue --json --pending-issue --resolve-id --set-watermark --track-id --wontfix-id
+loop retro redact | --check --claim --file --issue --json --out --redact-config --repo-dir
+loop retro validate | --file --json
+loop ruling | --brief --claim --file --json --refs
+loop status | --group --include-ended --issue --json --repo
+loop stop | --action --issue --json
+loop sync | --adopt-log --cleanup-obsolete-prs --issue --json
+loop template | --brief --companion-out --design-file --detail-link --file --json --markdown --max-chars --repo-dir --scenario --scenario=defect-triage --scenario=need-confirm --scenario=normal --scenario=tech-sync --session --title --unit --validate name name=bell name=brief name=confirm name=design name=follow name=plan name=receipt name=retro name=ruling
+loop void | --comment --issue --json --reason
+loop where | --issue --json
+loop-install | --changelog --check --dry-run --from --json --no-cache --offline --source --target --to --upgrade --version --with-helper-skills

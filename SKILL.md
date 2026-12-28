@@ -70,6 +70,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 | --- | --- |
 | 体检本机环境与平台 CLI | `loop doctor --format text` |
 | 首次初始化或引导接入新仓库 | `loop init`（先预览可用 `loop init --dry-run`，按 `needs_answers` 补齐答案并确认后写配置） |
+| 核对桌面工具、字段和权限 | `loop desktop capabilities --schema desktop.v1 --json` 只读列出示例和实际后果，不执行示例。缺少协议时仍可用 `loop status --json` |
 | 查看或校验分层配置 | `loop config show` / `loop config check` / `loop config template` / `loop config plan-defaults` |
 | 不知下一步或排障求助 | `loop help`（或调用随包只读向导技能 `xxn-lite-loop-help`） |
 | 查看版本、检查更新或查看发布内容 | `loop --version` / `loop-install --check` / `loop-install --changelog` |

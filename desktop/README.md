@@ -51,6 +51,12 @@ py -3 package.py runner
 - [逐屏回放](test/replay.cjs) 按[画面清单](test/screens.json)校验参考 PNG 摘要，清空独立内存会话的演示偏好，逐屏新开窗口，执行附加操作并核对页面或搜索词。可在包目录参数后加图号，如 `06 17 34`。全跑生成 `build/screens/01.png` 至 `48.png` 和 `diff.csv`。不要把个人快照放进回放目录。
 - [首次差异记录](test/first-diff.csv) 来自 macOS arm64、Electron 45、中文系统、1440 × 920 内容区和 2 倍像素比。每图比较 5,299,200 个像素，未过滤任何区域。图 36、37、45 是规范页，34、35 是 Windows 外观预览。图 06、09、13、14、21、26、27、35、42、44、46、48 的弹层有大面积低幅色差，单通道最大差 3 到 10。其余 36 张各有 500 到 1,576 个不同像素。首次排查发现隐藏窗口缺焦点框，回放已开启焦点模拟并用鼠标事件进入相应弹窗。差异记录供后续复查，未据像素比例判定通过。完整 43 条业务路径和双端整体验收尚未完成。
 
+### 工具目录与旧版兼容
+
+`pnpm test` 通过仓根的锁定 Python 环境读取配套引擎目录，按路由、示例、字段约束和层级核对原型。修改命令参数时检查 [CLI 变体清单](../gate/tests/fixtures/desktop_cli.txt) 指出的差异，核对实际后果、角色和桌面去向后更新对应行。用 `uv run --locked python -m unittest gate.tests.test_desktop_capabilities` 在仓根复查。
+
+正式入口烟测逐项打开 84 个工具和 45 个字段，检查两条停用转向。复制使用内存替身，不更改系统剪贴板。要验证刷新后仍保留草稿，在烟测命令最后追加可信旧版引擎的 `src` 绝对路径。测试仅在隔离子进程切换源码，保留同一负责人和模拟平台。
+
 ## 打出早期试装包
 
 先运行 `pnpm build` 和 `pnpm test`。打包只复制 `build/app`。macOS 使用系统打包工具，Windows 安装器需要可用的 NSIS 3 编译器 `makensis`，也可用环境变量 `MAKENSIS` 指定其位置。
@@ -69,4 +75,4 @@ python3 package.py win
 | `build/Lite-Loop-arm64.zip` | 解压后打开 Lite Loop.app。上方 launch.py 用系统入口在中文带空格的临时目录启动此包，验证 PATH 外探测与父环境干扰 |
 | `build/Lite-Loop-x64.exe` | 安装至当前用户的 Programs 目录，从开始菜单打开 Lite Loop。通过系统应用管理卸载 |
 
-启动时只查找本机已有的 `loop` 或 `loop.exe`。在 PATH 和用户的 `.local/bin` 查找，macOS 也检查常见安装目录。若未找到，选择可信的 Loop 可执行文件或重新检测。主进程只调用 `--version` 和 `status --json`。渲染进程只能请求状态或打开系统选择框，不能提交命令或路径。正式入口不读演示数据。当前只显示状态查询涉及的仓库，未接入完整登记清单、配置保存和正文读取。窗口内草稿不落盘。
+启动时只查找本机已有的 `loop` 或 `loop.exe`。在 PATH 和用户的 `.local/bin` 查找，macOS 也检查常见安装目录。若未找到，选择可信的 Loop 可执行文件或重新检测。主进程固定调用 `--version`、`status --json` 和 `loop desktop capabilities --schema desktop.v1 --json`。渲染进程只能请求状态或打开系统选择框，不能提交命令或路径。正式入口不读演示数据。当前只显示状态查询涉及的仓库，未接入完整登记清单、配置保存和正文读取。窗口内草稿不落盘。

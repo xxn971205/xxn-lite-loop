@@ -37,6 +37,14 @@ def check_fragment(command: str) -> None:
 
 
 class PublicSurfaceParity(unittest.TestCase):
+    def test_desktop_directory_is_discoverable(self):
+        command = "loop desktop capabilities --schema desktop.v1 --json"
+        for path in (README_PATH, TRY_IT_PATH, SKILL_PATH, HELP_SKILL_PATH, RETRO_SKILL_PATH,
+                     REPO_ROOT / "src/xxn_lite_loop/methods/common.md"):
+            self.assertIn(command, path.read_text(encoding="utf-8"), path)
+        self.assertIn(command, render_config_template("personal"))
+        check_public_cli_tokens(loop.build_parser(), command.split()[1:])
+
     def assert_anchors(self, path: Path, *anchors: str) -> None:
         text = path.read_text(encoding="utf-8")
         missing = [a for a in anchors if a not in text]

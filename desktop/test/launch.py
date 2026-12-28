@@ -46,7 +46,9 @@ fi
         while time.monotonic() - start < 15 and not (result.exists() and result.stat().st_size):
             time.sleep(0.025)
         time.sleep(0.5)
-        assert (root / "seen").read_text().splitlines() == ["--version", "status --json"]
+        assert (root / "seen").read_text().splitlines() == [
+            "--version", "status --json", "desktop capabilities --schema desktop.v1 --json",
+        ]
         assert len(json.loads(result.read_text(encoding="utf-8"))["issues"]) == 20
         assert app_pids(bundle)
         print("LaunchServices, non-PATH discovery, RunAsNode disabled, 20 issues OK")

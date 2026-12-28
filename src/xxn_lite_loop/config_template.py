@@ -98,6 +98,7 @@ def render_config_template(scope: str = "personal") -> str:
     )
     lines: list[str] = [
         title,
+        "# 用 loop desktop capabilities --schema desktop.v1 --json 查看字段允许层、默认值和空值含义。",
         "# 字段严格与 config_schema.py 同源；未知字段会被 loop config check 拒收。",
         "# 注意：无测试期望禁进阶段交付、Git 只走脚本、先记账再推进、回执验真、设计变更重确认五条底线不可关闭。",
         "",

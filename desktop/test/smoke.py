@@ -8,7 +8,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from gate.cli_worker import scrub_hermetic_env
-from gate.tests.test_status_json import FakeForge, OWNER, _add_rec
+from gate.self_host_upgrade import check_status_window
+from gate.tests.test_status_json import FakeForge, OWNER, _add_rec, assert_valid_status_v1
 
 
 def fixture(root):
@@ -43,6 +44,11 @@ if __name__ == "__main__":
         cli = Path(sys.executable).parent / ("loop.exe" if os.name == "nt" else "loop")
         env["PATH"] = str(cli.parent)
         status = json.loads(subprocess.check_output([cli, "status", "--json"], env=env, cwd=root))
+        assert_valid_status_v1(status)
         assert len(status["issues"]) == 20
+        ok, reasons = check_status_window(cli, repo_root=root, env=env)
+        assert ok, reasons
+        if len(sys.argv) > 2:
+            env["SMOKE_OLD_SRC"] = str(Path(sys.argv[2]).resolve())
         env["SMOKE_CLI"] = str(cli)
         subprocess.run([electron, "test/smoke.cjs", root], env=env, check=True, timeout=45)
