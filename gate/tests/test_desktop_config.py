@@ -1,10 +1,15 @@
+import contextlib
 import hashlib
+import io
 import json
+import os
 import unittest
+from unittest.mock import patch
 
 from gate.tests import test_repo_scope_and_patrol_isolation as scope
 from gate.tests.claim_git_helpers import init_main_checkout, run_git
 from gate.tests.test_desktop_repos import FLAGS
+from xxn_lite_loop import loop
 
 
 class DesktopConfig(unittest.TestCase):
@@ -12,6 +17,8 @@ class DesktopConfig(unittest.TestCase):
         self.env = scope.RepoScopeTest()
         self.addCleanup(self.env.doCleanups)
         self.env.setUp()
+        for key in ("LOOP_FORGE", "LOOP_CONFIG", "LOOP_STORE"):
+            os.environ.pop(key, None)
         self.me = self.env.home / "preferences.yaml"
         self.me.write_text("review_limit: 2\nconfirm:\n  确认开工: 开\n", encoding="utf-8")
         self.main = init_main_checkout(self.env.root / "api", "api", f"https://github.com/{scope.REPO}.git")
@@ -39,7 +46,7 @@ class DesktopConfig(unittest.TestCase):
         self.assertEqual(config["sources"]["confirm.确认开工"], "工程")
         self.assertIsNone(config["declarations"]["review_limit"])
         self.assertEqual(config["declarations"]["follow.readonly_probe_hints"], [])
-        self.assertEqual(config["routes"]["定型"]["review_limit"], 2)
+        self.check_route_defaults(config)
         self.assertEqual(row["registration"]["declarations"], {"allow_no_ci": False})
         self.assertEqual(row["registration"]["effective"]["default_track"], "daily")
         self.assertEqual(len(row["registration"]["sources"]), 4)
@@ -47,6 +54,67 @@ class DesktopConfig(unittest.TestCase):
         summary = self.env.cli("desktop", "observe", *FLAGS)["configuration"]
         self.assertEqual(summary["repos"][0]["config"]["sources"], config["sources"])
         self.assertNotIn("text", summary["personal"]["file"])
+
+    def check_route_defaults(self, config):
+        self.assertEqual({tier: route["review_limit"] for tier, route in config["routes"].items()},
+                         {"直行": None, "实证": None, "定型": 2})
+
+    def test_omitted_limit_uses_tier(self):
+        self.me.unlink()
+        data, row = self.read()
+        self.check_route_defaults(data["personal"])
+        self.check_route_defaults(row["config"])
+
+    def test_syntax_error_identifies_preferences(self):
+        self.me.write_text("review_limit: [\n", encoding="utf-8")
+        self.env.cli("desktop", "observe", *FLAGS, rc=1)
+        self.assertIn("preferences.yaml", self.env.stderr)
+        data, _ = self.read()
+        self.assertEqual(data["personal"]["file"]["state"], "校验失败")
+
+    def test_observe_only_reads_verified_project_preferences(self):
+        self.env.config.update(repos=[scope.REPO], groups={})
+        self.project.write_text("review_limit: 0\n", encoding="utf-8")
+        reply = self.env.cli("desktop", "observe", *FLAGS, cwd=self.main)
+        self.assertFalse(reply["configuration"]["repos"][0]["config"]["ok"])
+        other = self.env.root / ".xxn-loop"
+        other.mkdir()
+        (other / "preferences.yaml").write_text("patrol:\n  interval_minutes: 45\n", encoding="utf-8")
+        reply = self.env.cli("desktop", "observe", *FLAGS, cwd=self.env.root)
+        self.assertEqual(reply["observation"]["patrol_interval_minutes"],
+                         reply["configuration"]["personal"]["effective"]["patrol"]["interval_minutes"])
+
+    def desktop(self, verb, *options):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.chdir(self.env.root), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = loop.main([*options, "desktop", verb, *FLAGS])
+        self.assertEqual(rc, 0, err.getvalue())
+        return json.loads(out.getvalue())
+
+    def test_offline_read_respects_forge_selection(self):
+        run_git(self.main, "remote", "set-url", "origin", f"https://gitlab.com/{scope.REPO}.git")
+        (self.env.home / ".loop-config.json").write_text(json.dumps(self.env.config), encoding="utf-8")
+        for env, options in [("gitlab", []), ("github", ["--forge", "gitlab"])]:
+            with patch.dict(os.environ, LOOP_FORGE=env):
+                row = self.desktop("config-read", *options)["repos"][0]
+                self.assertEqual((row["forge"], row["host"]), ("gitlab", "gitlab.com"))
+                self.assertTrue(row["config"]["ok"])
+
+    def test_offline_read_without_forge_or_origin(self):
+        (self.env.home / ".loop-config.json").write_text(json.dumps(self.env.config), encoding="utf-8")
+        reply = self.desktop("config-read")
+        self.assertTrue(reply["repos"][0]["config"]["ok"])
+
+    def test_active_registry_owns_paths_and_revision(self):
+        (self.env.home / ".loop-config.json").write_text(json.dumps(self.env.config), encoding="utf-8")
+        active = self.env.root / ".loop-config.json"
+        active.write_text(json.dumps({"owner": scope.OWNER, "repos": [scope.REPO]}), encoding="utf-8")
+        scope.FakeForge(self.env.root / ".fake-forge.json").save()
+        for reply in [self.desktop("observe")["configuration"], self.desktop("config-read")]:
+            self.assertEqual(reply["registry"]["path"], str(active.resolve()))
+            self.assertEqual(reply["registry"]["revision"], hashlib.sha256(active.read_bytes()).hexdigest())
+            self.assertEqual(len(reply["repos"]), 1)
+            self.assertEqual(reply["repos"][0]["config"]["file"]["state"], "未核实")
 
     def test_empty_list_clears_while_omission_inherits(self):
         self.me.write_text("follow:\n  readonly_probe_hints: [inspect]\n", encoding="utf-8")

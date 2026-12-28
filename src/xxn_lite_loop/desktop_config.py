@@ -95,8 +95,11 @@ def _explain(layer, personal, personal_patch, repo_patch):
         effective=values,
         sources={k: "工程" if k in local else "个人" if k in mine else "内置" for k in _flatten_patch(values)},
         same_value=[k for k in local if inherited[k] == local[k]],
-        routes={tier: apply_plan_defaults({}, tier=tier, personal_patch=personal_patch, repo_patch=repo_patch)
-                for tier in TIER_PLAN_PRESETS},
+        routes={
+            tier: {"review_limit": None, **apply_plan_defaults(
+                {}, tier=tier, personal_patch=personal_patch, repo_patch=repo_patch)}
+            for tier in TIER_PLAN_PRESETS
+        },
     )
 
 

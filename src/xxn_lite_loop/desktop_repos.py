@@ -16,7 +16,9 @@ from .desktop_protocol import SCHEMA
 from .doctor import run_doctor
 from .engine.evaluate import SessionUsage
 from .forge import ForgeAuthError, readonly_forge_guard
-from .forge_factory import bind_repo_owners, build_cli_runtime, infer_config_forge, resolve_repo_targets
+from .forge_factory import (
+    bind_repo_owners, build_cli_runtime, infer_config_forge, load_cli_registry, origin_target_defaults, resolve_repo_targets,
+)
 from .host_sessions import FileHostSessionStore, resolve_host_sessions_path
 from .http_etag_cache import readonly_etag_cache_scope
 from .paths import active_loop_home
@@ -121,16 +123,20 @@ def _observation(usage: SessionUsage, config, store, snap):
     }
 
 
-def _registry(args, explicit):
+def _registry(args):
     home = Path(active_loop_home()).resolve()
-    source = Path(args.config).resolve() if explicit else home / ".loop-config.json"
+    source = None
     paths = {}
     collisions = set()
     loaded = {}
 
     def load_without_checkout_paths(path):
-        loaded[Path(path)] = Path(path).read_bytes()
-        config = json.loads(loaded[Path(path)].decode("utf-8"), object_pairs_hook=_unique_fields)
+        nonlocal source
+        source = Path(path).resolve()
+        paths.clear()
+        collisions.clear()
+        loaded[source] = source.read_bytes()
+        config = json.loads(loaded[source].decode("utf-8"), object_pairs_hook=_unique_fields)
         if not isinstance(config, dict) or not isinstance(config.get("repos_config", {}), dict):
             raise ValueError("工程登记必须是 JSON 对象")
         entries = config.get("repos_config", {})
@@ -157,18 +163,22 @@ def _registry(args, explicit):
         return config
 
     reading = args.verb == "config-read"
-    runtime = None
     if reading:
-        config = load_without_checkout_paths(source)
+        runtime = load_cli_registry(args, config_loader=load_without_checkout_paths, offline_default="github")
     else:
-        runtime = build_cli_runtime(args, config_loader=load_without_checkout_paths)
-        config = runtime.config
-        if config.get("_repos_source") == "inferred_cwd":
-            raise ValueError("当前目录的仓库尚未登记，请先预览接入")
-    if runtime is None or runtime.mode == "fake":
+        runtime = build_cli_runtime(args, config_loader=load_without_checkout_paths, discover_repo_from_cwd=False)
+    config = runtime.config
+    if config.get("_repos_source") == "inferred_cwd":
+        raise ValueError("当前目录的仓库尚未登记，请先预览接入")
+    if source is None:
+        raise ValueError("未找到工程登记，请先预览接入")
+    if runtime.mode == "fake":
         defaults = config.get("forge")
         kind = defaults if defaults in ("github", "gitlab") else infer_config_forge(config) or "github"
         targets = bind_repo_owners(resolve_repo_targets(config, default_forge=kind), config.get("owner"))
+    elif reading:
+        host, scheme = origin_target_defaults(config, runtime.mode, runtime.origin)
+        targets = resolve_repo_targets(config, default_forge=runtime.mode, default_host=host, default_scheme=scheme)
     else:
         targets = runtime.forge.repo_targets
     groups = normalize_repo_groups(config)
@@ -206,11 +216,10 @@ def _registry(args, explicit):
                 "allow_offline", "allow_no_ci", "allow_mainline_merge", "default_track")},
         })
     if reading or args.verb == "observe":
-        path, raw = next(iter(loaded.items()))
-        settings = configuration(home, path.resolve(), hashlib.sha256(raw).hexdigest(), targets, roots,
+        settings = configuration(home, source, hashlib.sha256(loaded[source]).hexdigest(), targets, roots,
                                  originals=reading)
         if reading:
-            if path.read_bytes() != raw:
+            if any(path.read_bytes() != before for path, before in loaded.items()):
                 raise ValueError("读取期间工程登记发生变化，请刷新")
             return settings
     identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
@@ -273,6 +282,6 @@ def _preview(args, explicit):
 def cmd_workspace(args):
     explicit = args._config_explicit or bool(os.getenv("LOOP_CONFIG", "").strip())
     with readonly_etag_cache_scope(persist_writes=False):
-        payload = _preview(args, explicit) if args.verb == "init-preview" else _registry(args, explicit)
+        payload = _preview(args, explicit) if args.verb == "init-preview" else _registry(args)
     print(json.dumps({"schema": SCHEMA, "engine_version": __version__, **payload}, ensure_ascii=False))
     return 0

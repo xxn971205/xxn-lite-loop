@@ -908,6 +908,7 @@ def resolve_forge_mode(
     store_explicit: bool,
     store_path: str | Path,
     origin_remote: RemoteRepoInfo | None,
+    fallback: RealForgeKind | None = None,
 ) -> ForgeMode:
     """Resolve effective forge mode (`fake`, `github`, or `gitlab`) preserving `--store` backward compatibility.
 
@@ -951,6 +952,8 @@ def resolve_forge_mode(
 
     if origin_remote is not None and origin_remote.forge is not None:
         return origin_remote.forge
+    if fallback is not None:
+        return fallback
 
     raise ValidationError(
         "无法在 --forge auto 模式下自动识别平台：未检测到 --store / .fake-forge.json，"
@@ -959,16 +962,26 @@ def resolve_forge_mode(
     )
 
 
-def build_cli_runtime(
+@dataclass(frozen=True)
+class CliRegistry:
+    mode: ForgeMode
+    config: dict[str, Any]
+    config_path: Path | None
+    config_explicit: bool
+    store_path: Path
+    origin: RemoteRepoInfo | None
+
+
+def load_cli_registry(
     args: argparse.Namespace,
     *,
     env: Mapping[str, str] | None = None,
     cwd: str | Path | None = None,
     runner: SubprocessRunner | None = None,
-    fake_forge_cls: Callable[[Any], Any] = FakeForge,
     config_loader: Callable[[str | Path], dict[str, Any]] = load_config,
-) -> CliRuntime:
-    """Resolve config, forge backend, host session store, and write log for CLI commands."""
+    offline_default: RealForgeKind | None = None,
+) -> CliRegistry:
+    """Select the registry and platform without loading preferences or contacting the forge."""
     eff_env = env if env is not None else os.environ
     eff_cwd = Path(cwd) if cwd is not None else Path.cwd()
 
@@ -1024,6 +1037,7 @@ def build_cli_runtime(
         store_explicit=store_explicit,
         store_path=store_path,
         origin_remote=origin_remote,
+        fallback=offline_default,
     )
 
     if mode == "fake":
@@ -1034,28 +1048,7 @@ def build_cli_runtime(
                 raise ValidationError(f"配置文件 {config_path} 根节点必须是 JSON 对象")
             config = dict(loaded_fake)
             loaded_config_path = config_path
-        config["repos"] = _repo_names(config)
-        if config["repos"]:
-            config.setdefault("_repos_source", "explicit")
-        else:
-            config.setdefault("_repos_source", "empty")
-        from .config_layers import hydrate_runtime_config
-
-        hydrate_runtime_config(
-            config,
-            config_explicit=config_explicit,
-            config_path=config_path if config_explicit else loaded_config_path,
-            repo_dir=getattr(args, "repo_dir", None),
-            target_repo=_extract_repo_hint_from_args(args),
-            cwd=eff_cwd,
-            env=eff_env,
-        )
-        forge_store_arg = str(store_path) if cwd is not None else getattr(args, "store", str(store_path))
-        forge = fake_forge_cls(forge_store_arg)
-        forge.repos_config = _repo_config_map(config)
-        forge.owner_config = config
-        write_log: WriteLogStore = JsonlWriteLogStore(fallback_dir=store_path.parent)
-        return CliRuntime(mode="fake", forge=forge, host_store=forge, config=config, write_log=write_log)
+        return CliRegistry(mode, config, loaded_config_path, config_explicit, store_path, origin_remote)
 
     # Real forge mode (`github` or `gitlab`)
     if config_explicit and config is None:
@@ -1068,6 +1061,52 @@ def build_cli_runtime(
     # B3: Ensure origin remote coordinates are probed even if `mode` came from `config.forge`
     if origin_remote is None and (not config.get("repos") or not config.get("host")):
         origin_remote = detect_origin_remote(cwd=eff_cwd, runner=runner)
+
+    return CliRegistry(mode, config, loaded_config_path, config_explicit, store_path, origin_remote)
+
+
+def build_cli_runtime(
+    args: argparse.Namespace,
+    *,
+    env: Mapping[str, str] | None = None,
+    cwd: str | Path | None = None,
+    runner: SubprocessRunner | None = None,
+    fake_forge_cls: Callable[[Any], Any] = FakeForge,
+    config_loader: Callable[[str | Path], dict[str, Any]] = load_config,
+    discover_repo_from_cwd: bool = True,
+) -> CliRuntime:
+    """Resolve config, forge backend, host session store, and write log for CLI commands."""
+    eff_env = env if env is not None else os.environ
+    eff_cwd = Path(cwd) if cwd is not None else Path.cwd()
+
+    registry = load_cli_registry(args, env=env, cwd=cwd, runner=runner, config_loader=config_loader)
+    mode, config = registry.mode, registry.config
+    store_path, origin_remote = registry.store_path, registry.origin
+    preference_cwd = eff_cwd if discover_repo_from_cwd else None
+
+    if mode == "fake":
+        config["repos"] = _repo_names(config)
+        if config["repos"]:
+            config.setdefault("_repos_source", "explicit")
+        else:
+            config.setdefault("_repos_source", "empty")
+        from .config_layers import hydrate_runtime_config
+
+        hydrate_runtime_config(
+            config,
+            config_explicit=registry.config_explicit,
+            config_path=registry.config_path,
+            repo_dir=getattr(args, "repo_dir", None),
+            target_repo=_extract_repo_hint_from_args(args),
+            cwd=preference_cwd,
+            env=eff_env,
+        )
+        forge_store_arg = str(store_path) if cwd is not None else getattr(args, "store", str(store_path))
+        forge = fake_forge_cls(forge_store_arg)
+        forge.repos_config = _repo_config_map(config)
+        forge.owner_config = config
+        write_log: WriteLogStore = JsonlWriteLogStore(fallback_dir=store_path.parent)
+        return CliRuntime(mode="fake", forge=forge, host_store=forge, config=config, write_log=write_log)
 
     # Cold-start repo inference when config omits `repos` (track provenance for patrol global stop-check completeness)
     config["repos"] = _repo_names(config)
@@ -1100,11 +1139,11 @@ def build_cli_runtime(
 
     hydrate_runtime_config(
         config,
-        config_explicit=config_explicit,
-        config_path=config_path if config_explicit else loaded_config_path,
+        config_explicit=registry.config_explicit,
+        config_path=registry.config_path,
         repo_dir=getattr(args, "repo_dir", None),
         target_repo=_extract_repo_hint_from_args(args),
-        cwd=eff_cwd,
+        cwd=preference_cwd,
         env=eff_env,
     )
     from .host_sessions import resolve_host_session_store

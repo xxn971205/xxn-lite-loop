@@ -832,7 +832,10 @@ def parse_preferences_yaml(
     source_label: str = "preferences.yaml",
 ) -> dict[str, Any]:
     """Parse and validate standalone `preferences.yaml` text (rejecting duplicate YAML keys)."""
-    parsed = parse_yaml_document(text, reject_duplicate_keys=True)
+    try:
+        parsed = parse_yaml_document(text, reject_duplicate_keys=True)
+    except ValidationError as exc:
+        raise ValidationError(f"{source_label}: {exc}") from exc
     return validate_preferences_mapping(parsed, scope=scope, source_label=source_label)
 
 
