@@ -12,6 +12,7 @@ from .commands_query import status_payload
 from .config_schema import (
     MODEL_ROLE_KEYS, STAGE_SUBSTAGE_MODEL_KEYS, _normalize_host_key, normalize_repo_groups, resolve_runtime_model_slot,
 )
+from .desktop_issue import decision_context, issue_read
 from .desktop_protocol import SCHEMA
 from .doctor import run_doctor
 from .engine.evaluate import SessionUsage
@@ -183,12 +184,16 @@ def _registry(args, explicit):
         targets = runtime.forge.repo_targets
     groups = normalize_repo_groups(config)
     ready = None
-    if source == home / ".loop-config.json":
+    if args.verb != "issue-read" and source == home / ".loop-config.json":
         ready = run_doctor(config_path=source, machine_only=True)[0] == 0
     rows = []
     for repo, target in targets.items():
         path = paths.get(repo.casefold())
-        binding = "slug_collision" if repo.casefold() in collisions else _binding(path, target)
+        binding = "unknown"
+        if repo.casefold() in collisions:
+            binding = "slug_collision"
+        elif args.verb != "issue-read" or repo.casefold() == args.issue.rsplit("#", 1)[0].casefold():
+            binding = _binding(path, target)
         bound = None if binding == "unknown" else binding == "bound"
         setup = None
         if bound is False:
@@ -201,6 +206,14 @@ def _registry(args, explicit):
             "registration": {k: target.repo_config.get(k) for k in (
                 "allow_offline", "allow_no_ci", "allow_mainline_merge", "default_track")},
         })
+    identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
+                config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]
+    stamp = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    if args.verb == "issue-read":
+        detail = issue_read(args, runtime, rows, stamp)
+        if any(path.read_bytes() != before for path, before in loaded.items()):
+            return {"state": "changed"}
+        return {"identity": stamp, **detail}
     faults = WorkspaceFaults(config, [r["id"] for r in rows if r["binding"] == "slug_collision"])
     usage = SessionUsage() if args.verb == "observe" else None
     host = runtime.host_store
@@ -215,18 +228,24 @@ def _registry(args, explicit):
         reader = _FrozenHostSessionStore(snap)
     else:
         reader = host
+    decisions = {}
+
+    def collect_decisions(folded):
+        context = decision_context(folded)
+        if context["asks"] or context["conflict_repo"]:
+            decisions[folded.ref] = context
+
     with readonly_forge_guard(runtime.forge):
-        status = status_payload(args, runtime.forge, config, RepoScope(), faults, runtime.write_log, reader, usage=usage)
+        status = status_payload(args, runtime.forge, config, RepoScope(), faults, runtime.write_log, reader,
+                                usage=usage, on_issue=collect_decisions if usage is not None else None)
     if any(path.read_bytes() != before for path, before in loaded.items()):
         raise ValueError("查询期间工程登记发生变化，请刷新")
     for row in rows:
         row["coverage"] = ("slug_collision" if row["binding"] == "slug_collision"
                            else faults.coverage(row["id"]))
-    identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
-                config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]
-    return {"identity": hashlib.sha256(json.dumps(identity).encode()).hexdigest(),
+    return {"identity": stamp,
             "repos": rows, "groups": groups, "status": status,
-            **({"observation": _observation(usage, config, host, snap)} if usage is not None else {})}
+            **({"decisions": decisions, "observation": _observation(usage, config, host, snap)} if usage is not None else {})}
 
 
 def _preview(args, explicit):

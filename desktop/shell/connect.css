@@ -16,3 +16,19 @@
 .connect summary {
   cursor: pointer;
 }
+.body-search {
+  padding: 6px 16px;
+  color: var(--sub);
+  overflow-wrap: anywhere;
+  max-height: 92px;
+  overflow: auto;
+}
+.evidence-log p {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.evidence-log summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}

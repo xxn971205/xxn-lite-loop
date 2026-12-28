@@ -329,7 +329,7 @@ loop pr create --brief <简报key> --title <标题> --json
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
 
-- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
 - 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
 - 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
 - 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。
@@ -349,6 +349,18 @@ loop pr create --brief <简报key> --title <标题> --json
 - `status` 是同轮的 `status.v1`。默认只读未结束需求。点击**读取历史**或加 `--include-ended` 再查已结束需求。刷新后，**上次以来**只比较同一窗口、身份与历史模式下两轮均查全的工程。未再查到的需求仍需核实。
 
 在**工程管理**点击**接入工程**，选择本地主检出。也可进入该目录运行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json`。检查 `binding`、`needs_answers`、`doctor_ok` 与 `diagnostics`。预览可能查询站点账号和流水线，`wrote_files` 为空。确认接入仍需运行 `loop init`。
+
+#### 读需求正文和待办
+
+1. 按 ⌘ K 或 Ctrl + K，输入主仓和编号，例如 `team/app #12 设计`。输入至少两个字可按需检索当前范围的正文。点击**取消检索**停止。无权读取和未查全的需求不计入已检索数。
+2. 在**需求池**选择**连读设计**，或打开详情中的**需求设计**或**需求原文**。切换**原文**可核对原句。按 Esc 逐层返回。
+3. 在**待我处理**核对提问、选项与目标提交。先处理主干冲突。刷新后提问或目标变化时旧草稿失效。新需求需指定主仓。草稿只在本窗口保留，不会建单、答复或合并。
+
+命令行运行 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json`，将示例换成登记主仓和单号。已结束需求加 `--include-ended`。加 `--identity` 和上次 `observe` 的身份摘要可限定读取来源。加 `--version 1` 可核对指定设计版本，省略时读当前版。
+
+- 先看 `state`。`ready` 表示已读到记录。`changed` 需刷新来源，`denied` 表示无权读取或不在范围，`missing` 表示未找到，`unavailable` 表示暂不可用。
+- 无设计记录时 `design` 为空，初始正文见 `request_text`。只有正文、设计与测试三个摘要都匹配时才返回 `design.text`。版本不可用、正文缺失或不符分别标为 `unavailable`、`missing`、`different`。无法还原已被覆盖的原文。
+- `timeline` 列出有效评论及验收依据。`asks` 是待答提问，`targets` 是当前合并目标，`conflict_repo` 标识冲突仓库。轻量查询 `observe` 在 `decisions` 中按主仓和单号附提问与目标信息，不返回整篇设计。
 
 ### 4. 按组查看进度和巡检
 

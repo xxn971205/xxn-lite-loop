@@ -159,3 +159,44 @@ test('partial PR reads keep both healthy and partially covered issues visible', 
     assert.equal(portfolio(view)[0].total, 1)
   }
 })
+
+test('reply identity survives reordering but never another question, commit, conflict or repository', async () => {
+  const { replyKey, activeReply, expireReplies } = await import('../workbench/issues.js')
+  const question = { key: 'ask:合并主分支:mainline:p1:r1', topic: '合并主分支', summary: '是否合入',
+    targets: { 'team/a': { base_branch: 'main', head: '12345678a' } } }
+  const i = { issue: 'team/a#12', unanswered_asks: [question] }
+  const key = replyKey(i, question)
+  const drafts = { [key]: { issue: i.issue, note: '复核后再定' } }
+  assert.equal(activeReply({ ...i, unanswered_asks: [{ key: 'another' }, question] }, key), true)
+  for (const next of [{ ...i, issue: 'team/b#12' }, { ...i, unanswered_asks: [] },
+    { ...i, unanswered_asks: [{ ...question, key: 'ask:new' }] },
+    { ...i, unanswered_asks: [{ ...question, summary: '替换提问' }] },
+    { ...i, unanswered_asks: [{ ...question, targets: { 'team/a': { base_branch: 'main', head: '12345678b' } } }] },
+    { ...i, unanswered_asks: [question, { topic: '主干合并冲突' }] }]) {
+    assert.equal(activeReply(next, key), false)
+    const stale = expireReplies(drafts, [next])
+    assert.equal(stale[key].expired, true)
+    assert.equal(expireReplies(stale, [i])[key].expired, true)
+  }
+})
+
+test('a cancelled body search cannot publish late text or cancel a concurrent reader', async () => {
+  const { readingSession } = await import('../workbench/issues.js')
+  const calls = [], canceled = [], results = []
+  const reader = readingSession({
+    issue: (id, ref) => new Promise(resolve => calls.push({ id, ref, resolve })),
+    cancelIssue: (id, ref) => canceled.push([id, ref]),
+  }, 7, (...args) => results.push(args))
+  const ref = 'team/a#12'
+  const search = reader.read(ref)
+  const drawer = reader.read(ref)
+  search.cancel()
+  assert.deepEqual(canceled, [])
+  drawer.cancel()
+  assert.deepEqual(canceled, [[7, ref]])
+  const newer = reader.read(ref)
+  calls[0].resolve({ request_text: '过期' })
+  calls[1].resolve({ request_text: '新正文' })
+  await Promise.all([newer.done, search.done])
+  assert.deepEqual(results, [[ref, { request_text: '新正文' }]])
+})

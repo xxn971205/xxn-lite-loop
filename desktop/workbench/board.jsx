@@ -1,3 +1,4 @@
+import { BodySearch, searchable } from './documents.jsx'
 import {
   h,
   Fragment,
@@ -736,6 +737,7 @@ export function Pool({ a }) {
       : a.opts.filter || (!a.view.live.length && a.view.issues.length && history ? 'ended' : 'all')
   const drafts = a.drafts.filter((i) => a.view.repos.some((r) => r.id === i.repo))
   const all = [...drafts, ...a.view.issues]
+  const searching = !a.demo && mode === 'read' && filter !== 'draft' && searchable(q)
   const filtered = all.filter((i) => matchesRequirement(i, q, tier, mode === 'read'))
   const entries = categoryOptions(all, filter, history)
   const inView = filtered.filter((i) => inCategory(i, filter))
@@ -851,6 +853,7 @@ export function Pool({ a }) {
             cl="end modes"
           />
         </div>
+        {searching && <BodySearch key={q} reader={a.reader} view={a.view} term={q} />}
         {top === 'backlog' && (
           <div class="between wrap sub-status">
             <Segments
@@ -910,7 +913,7 @@ export function Pool({ a }) {
       ) : mode === 'read' && rows.length ? (
         <DesignShelf {...{ a, rows, q }} />
       ) : mode === 'list' || !rows.length ? (
-        <IssueTable items={rows} a={a} reset={q || tier ? reset : null} empty="没有匹配的需求" />
+        <IssueTable items={rows} a={a} reset={q || tier ? reset : null} empty={searching ? '已检索范围内暂无匹配' : '没有匹配的需求'} />
       ) : (
         <div class="kanban" onKeyDown={(e) => moveRow(e, '.kanban-card')}>
           {Object.entries(buckets)

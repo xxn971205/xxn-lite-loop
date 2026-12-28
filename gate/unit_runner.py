@@ -117,6 +117,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_public_surface_parity": 0.488,
     "test_anti_rot_inventories": 0.477,
     "test_desktop_capabilities": 0.1,
+    "test_desktop_issue": 0.1,
     "test_desktop_observe": 0.1,
     "test_desktop_repos": 0.4,
     "test_telemetry_containment_and_scientific_retro": 0.447,

@@ -143,14 +143,14 @@ export function IssueCrosslinks({ a, i, change, deal = false }) {
   )
   const links = reportsFor(a.data, i)
   const ended = bucket(i) === 'ended'
-  const ready = !!issueBody(i)
+  const ready = !!issueBody(i) || !!a.reader
   if (!ended && !(deal && ready) && !links.length && !notes.length) return null
   return (
     <div class="issue-cross">
       {deal && ready && (
         <button onClick={() => change('design')}>
           <I n="book" size={15} />
-          {i.design?.text ? '核对需求设计 v' + i.design.version : '阅读需求原文'}
+          {i.design ? '核对需求设计 v' + i.design.version : '阅读需求原文'}
           <I n="right" size={14} />
         </button>
       )}

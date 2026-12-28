@@ -14,7 +14,13 @@ function Connect() {
     pending.current = method
     setBusy(true)
     const previous = result?.data
-    const next = await scan(method, method === window.loop.history, reply => {
+    let scanId
+    const request = async () => {
+      const reply = await method()
+      scanId = reply?.scanId
+      return reply
+    }
+    const next = await scan(request, method === window.loop.history, reply => {
       if (!dirty) return true
       if (previous.identity && reply.data && !reply.data.identity && reply.data.status.owner === previous.status.owner) {
         show({ state: 'ready', data: { ...previous, directory: null, canPreview: false },
@@ -25,6 +31,7 @@ function Connect() {
           reply.data.identity === previous.identity) return true
       return confirm('连接中断或工程身份已改变。继续会丢弃本窗口草稿和便签，取消则保留原窗口。')
     })
+    if (scanId) window.loop.finishScan(scanId, next?.scanId === scanId)
     if (next) show(next)
     if (pending.current === method) {
       pending.current = null

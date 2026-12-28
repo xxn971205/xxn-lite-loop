@@ -387,11 +387,11 @@ export function moveRow(e, selector, activate = false) {
   next.scrollIntoView({ block: 'nearest', inline: 'nearest' })
   if (activate) next.click()
 }
-export function Dialog({ children, close, label, drawer = false, cl = '' }) {
+export function Dialog({ children, close, label, trigger, drawer = false, cl = '' }) {
   const ref = useRef(null)
   useLayoutEffect(() => {
     const el = ref.current,
-      prev = document.activeElement
+      prev = trigger || document.activeElement
     el.showModal()
     ;(
       el.querySelector('[data-first]:not(:disabled)') ||
