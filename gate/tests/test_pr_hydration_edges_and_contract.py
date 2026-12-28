@@ -172,6 +172,15 @@ class TestHydrationRecoveryAndEdgeCases(NonHydratedTestBase):
             encoding="utf-8",
         )
 
+        dictionary = self.home / "redact.yaml"
+        dictionary.write_text("v: 1\nterms: [修复 P1]", encoding="utf-8")
+        before = (self.home / "write-log.jsonl").read_bytes()
+        with mock.patch.object(self.inner_forge, "add_comment") as add, self.assertRaisesRegex(ValidationError, "外发敏感词"):
+            self.run_ruling(brief_fq=f"{issue_ref}:brief:{ru_unit}#1", file_path=ru_file, cwd=wd_ru)
+        add.assert_not_called()
+        self.assertEqual(before, (self.home / "write-log.jsonl").read_bytes())
+        dictionary.unlink()
+
         # Inject a concurrent `stopped` right before record_entry's independent get_issue (3rd get_issue call)
         orig_get_issue = self.forge.get_issue
         seen = {"n": 0}

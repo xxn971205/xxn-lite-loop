@@ -497,6 +497,16 @@ class TestPartnerCommandsWakeupAndHelpReuse(unittest.TestCase):
             self.assertEqual(p_conf.returncode, 0, p_conf.stderr)
             self.assertTrue(json.loads(p_conf.stdout)["wakeup"]["scheduler"]["needed"])
 
+            dictionary = loop_home / "redact.yaml"
+            dictionary.write_text("v: 1\nterms: [轮入口确认]", encoding="utf-8")
+            before = store_path.read_bytes(), (loop_home / "write-log.jsonl").read_bytes()
+            blocked = _run_cli(["reask", "--ask", f"{iss}:{ask_key}"], cwd=partner_dir,
+                               loop_home=loop_home, config_path=cfg_path, store_path=store_path)
+            self.assertEqual(blocked.returncode, 1, blocked.stderr)
+            self.assertIn("外发敏感词", blocked.stderr)
+            self.assertEqual(before, (store_path.read_bytes(), (loop_home / "write-log.jsonl").read_bytes()))
+            dictionary.unlink()
+
             p_reask = _run_cli(
                 ["reask", "--ask", f"{iss}:{ask_key}"],
                 cwd=partner_dir,

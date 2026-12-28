@@ -785,6 +785,16 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5")
         ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
         item = dict(pid="P1", baseline="s1", repo=REPO, repro="bench --all", smoke_repro="bench --one")
+        dictionary = h.loop_home / "redact.yaml"
+        dictionary.write_text("v: 1\nterms: [PRIVATE_REPRO]", encoding="utf-8")
+        log = h.loop_home / "write-log.jsonl"
+        before = log.read_bytes(), h.issue_data(self.ref)["comments"]
+        rejected = _confirm_md(decision="拒绝", problems=[item, dict(item, pid="P2", repro="PRIVATE_REPRO")])
+        result = h.record("confirm", self.ref, rejected, refs=[ask], cwd_role=ROLE_PARTNER, expect_ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("外发敏感词", result.stderr)
+        self.assertNotIn("PRIVATE_REPRO", result.stderr)
+        self.assertEqual(before, (log.read_bytes(), h.issue_data(self.ref)["comments"]))
         h.record("confirm", self.ref, _confirm_md(decision="拒绝", problems=[item]), refs=[ask], cwd_role=ROLE_PARTNER)
         problem, = fold_issue(h.issue_data(self.ref), HARNESS_OWNER).pending_problems()
         self.assertEqual((problem.repo, problem.smoke_repro), (REPO, "bench --one"))

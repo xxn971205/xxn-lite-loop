@@ -11,8 +11,8 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from .repo_dot_loop import discover_repo_dir
-from .config_layers import GENERIC_RULE_ISOLATION_GUIDANCE, _format_methods_and_hints_lines
+from .config_layers import GENERIC_RULE_ISOLATION_GUIDANCE, _format_methods_and_hints_lines, diagnose_outbound
+from .repo_dot_loop import discover_repo_dir, outbound_config_path
 from .config_schema import (
     reject_legacy_json_preferences,
     normalize_repo_groups,
@@ -133,7 +133,8 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
 def run_doctor(
     *,
     config_path: str | Path = ".loop-config.json",
-    config_explicit: bool = False,
+    config_explicit: bool | None = None,
+    fake: bool = False,
     tool_probe: Callable[[str], str | bool | None] | None = None,
     cwd: str | None = None,
     env: Mapping[str, str] | None = None,
@@ -180,6 +181,8 @@ def run_doctor(
     )
 
     cfg_path = Path(config_path)
+    if config_explicit is None:
+        config_explicit = cfg_path != Path(".loop-config.json")
     if not cfg_path.is_absolute():
         cfg_path = Path(eff_cwd) / cfg_path
     local_home = (
@@ -187,11 +190,15 @@ def run_doctor(
         if (resolved_home is None or (os.name != "nt" and is_windows_style_path(resolved_home)))
         else Path(resolved_home)
     )
-    active_cfg_path: Path | None = cfg_path if cfg_path.is_file() else None
-    if active_cfg_path is None and not config_explicit and local_home is not None:
-        home_cfg = local_home / ".loop-config.json"
-        if home_cfg.is_file():
-            active_cfg_path = home_cfg
+    active_cfg_path = outbound_config_path(
+        local_home, Path(eff_cwd), explicit=cfg_path if config_explicit else None, fake=fake,
+    )
+    if active_cfg_path and not (active_cfg_path.exists() or active_cfg_path.is_symlink()):
+        active_cfg_path = None
+    outbound = diagnose_outbound(local_home, Path(eff_cwd), active_cfg_path, explicit=config_explicit)
+    if not outbound["ok"]:
+        env_ok = False
+    checks.append(outbound)
 
     loaded_cfg: dict[str, Any] | None = None
     if active_cfg_path is not None:
@@ -317,7 +324,7 @@ def run_doctor(
         "hooks": hooks,
         "rule_isolation": GENERIC_RULE_ISOLATION_GUIDANCE,
         "methods_overrides": methods_overrides,
-        "drift_warnings": list(methods_overrides["drift_warnings"]),
+        "drift_warnings": [*methods_overrides["drift_warnings"], *outbound["drift_warnings"]],
         "hints_summary": hints_summary,
         "zero_token_patrol": patrol_probe,
         "checks": checks,
@@ -334,6 +341,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     raw_hs = getattr(args, "host_sessions", None)
     rc, report = run_doctor(
         config_path=cfg_arg,
+        fake=getattr(args, "forge", None) == "fake",
         config_explicit=config_explicit,
         host_terminate_cmd=getattr(args, "host_terminate_cmd", None),
         host_sessions=raw_hs if isinstance(raw_hs, str) else None,

@@ -12,20 +12,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
-from .repo_dot_loop import resolve_repo_dot_loop_files
+from .redact_vocab import (
+    ALLOWED_REDACT_YAML_KEYS, RedactConfig, SensitiveVocabulary, _compile_safe_regex,
+    _ordered_vocab_entries, _term_pattern, _vocab_dedup_key, load_redact_yaml,
+    load_redact_yaml_union, parse_redact_yaml_text,
+)
 from .engine import FoldedIssue
 from .paths import active_loop_home, canonicalize_posix_path
 from .remote_path_guard import find_local_machine_path_leaks, sanitize_local_machine_paths
 from .retro_domains import (
     domain_spellings, iter_internal_host_spans, normalize_host, private_host, replace_internal_hosts, scan_source_hosts,
 )
-from .schema import ValidationError, parse_yaml_document
+from .schema import ValidationError
 from .session_context import resolve_retro_redact_session
 from .skills_catalog import check_no_host_or_model_binding
 
-ALLOWED_REDACT_YAML_KEYS: frozenset[str] = frozenset(
-    {"v", "terms", "regex", "domains", "people", "replacements"}
-)
 ALLOWED_DRAFT_EXTENSIONS: frozenset[str] = frozenset({".md", ".txt", ".json"})
 
 _GENERIC_TITLE_STOPWORDS: frozenset[str] = frozenset(
@@ -139,24 +140,6 @@ class RedactionBlockedError(ValidationError):
 
 
 @dataclass(frozen=True)
-class RedactConfig:
-    terms: tuple[str, ...]
-    regexes: tuple[tuple[str, re.Pattern[str]], ...]
-    domains: tuple[str, ...]
-    people: tuple[str, ...]
-    replacements: dict[str, str]
-    sources: tuple[str, ...]
-
-
-@dataclass(frozen=True)
-class SensitiveVocabulary:
-    terms_by_category: dict[str, tuple[str, ...]]
-    custom_regexes: tuple[tuple[str, re.Pattern[str]], ...]
-    replacements: dict[str, str]
-    sources: tuple[str, ...]
-
-
-@dataclass(frozen=True)
 class RedactionResult:
     redacted_text: str
     sha256: str
@@ -190,177 +173,6 @@ def _is_valid_term(term: str, *, min_ascii_len: int = 3) -> bool:
     if any("\u4e00" <= ch <= "\u9fff" for ch in t):
         return len(t) >= 2 and t not in _GENERIC_TITLE_STOPWORDS
     return len(t) >= min_ascii_len and t.lower() not in _GENERIC_TITLE_STOPWORDS
-
-
-def _compile_safe_regex(raw_pattern: str, source_label: str) -> re.Pattern[str]:
-    if not isinstance(raw_pattern, str) or not raw_pattern.strip():
-        raise ValidationError(f"{source_label} 中的 regex 项必须为非空字符串")
-    try:
-        compiled = re.compile(raw_pattern)
-    except re.error as exc:
-        raise ValidationError(f"{source_label} 包含非法正则表达式 {raw_pattern!r}：{exc}") from exc
-    # Reject empty-matching and zero-width assertion regexes structurally via regex AST min_width (e.g. `.*`, `^`, `a*`, `(?=example)`, `\b`)
-    re_parser = getattr(re, "_parser", None)
-    if re_parser is not None:
-        min_width, _ = re_parser.parse(raw_pattern).getwidth()
-        if min_width == 0:
-            raise ValidationError(f"{source_label} 禁止零宽或可空匹配正则表达式 {raw_pattern!r}（fail-closed）")
-    if compiled.search("") is not None:
-        raise ValidationError(f"{source_label} 禁止空匹配正则表达式 {raw_pattern!r}（fail-closed）")
-    return compiled
-
-
-def parse_redact_yaml_text(text: str, *, source_label: str = "redact.yaml") -> RedactConfig:
-    """Parse and strictly validate a `redact.yaml` document (fail-closed on unknown/duplicate keys or bad regex)."""
-    if not isinstance(text, str) or not text.strip():
-        raise ValidationError(f"{source_label} 内容为空")
-    parsed = parse_yaml_document(text, reject_duplicate_keys=True)
-    if not isinstance(parsed, dict):
-        raise ValidationError(f"{source_label} 顶层必须是键值映射")
-
-    unknown = sorted(set(parsed.keys()) - ALLOWED_REDACT_YAML_KEYS)
-    if unknown:
-        raise ValidationError(
-            f"{source_label} 包含禁止/未知字段 {unknown}（仅允许 {sorted(ALLOWED_REDACT_YAML_KEYS)}，禁止 allowlist/exclude 绕过）"
-        )
-
-    v = parsed.get("v")
-    if v != 1 or isinstance(v, bool):
-        raise ValidationError(f"{source_label} 必填字段 v 必须为整数 1，收到 {v!r}")
-
-    def _str_list(key: str) -> tuple[str, ...]:
-        val = parsed.get(key)
-        if val is None:
-            return ()
-        if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
-            raise ValidationError(f"{source_label}.{key} 必须为非空字符串列表")
-        return tuple(dict.fromkeys(x.strip() for x in val))
-
-    terms = _str_list("terms")
-    domains = _str_list("domains")
-    people = _str_list("people")
-
-    raw_regexes = parsed.get("regex")
-    compiled_regexes: list[tuple[str, re.Pattern[str]]] = []
-    if raw_regexes is not None:
-        if not isinstance(raw_regexes, list):
-            raise ValidationError(f"{source_label}.regex 必须为正则表达式字符串列表")
-        seen_pat: set[str] = set()
-        for pat in raw_regexes:
-            if not isinstance(pat, str):
-                raise ValidationError(f"{source_label}.regex 项必须为字符串，收到 {pat!r}")
-            c = _compile_safe_regex(pat, source_label)
-            if pat not in seen_pat:
-                seen_pat.add(pat)
-                compiled_regexes.append((pat, c))
-
-    raw_repl = parsed.get("replacements")
-    replacements: dict[str, str] = {}
-    if raw_repl is not None:
-        if not isinstance(raw_repl, dict):
-            raise ValidationError(f"{source_label}.replacements 必须是字符串键值映射")
-        for k, val in raw_repl.items():
-            if not isinstance(k, str) or not k.strip() or not isinstance(val, str) or not val.strip():
-                raise ValidationError(f"{source_label}.replacements 的键和值必须为非空字符串")
-            replacements[k.strip()] = val.strip()
-
-    return RedactConfig(
-        terms=terms,
-        regexes=tuple(compiled_regexes),
-        domains=domains,
-        people=people,
-        replacements=replacements,
-        sources=(source_label,),
-    )
-
-
-def load_redact_yaml(path: str | Path) -> RedactConfig:
-    """Read and validate a single `redact.yaml` file (fail-closed on missing/unreadable/invalid)."""
-    p = Path(path)
-    if not p.is_file():
-        raise ValidationError(f"redact.yaml 文件不存在：{p}")
-    try:
-        raw = p.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ValidationError(f"读取 {p} 失败：{exc}") from exc
-    return parse_redact_yaml_text(raw, source_label=str(p))
-
-
-def load_redact_yaml_union(
-    *,
-    loop_home: str | Path | None = None,
-    repo_dirs: Sequence[str | Path] = (),
-    extra_paths: Sequence[str | Path] = (),
-    extra_configs: Sequence[RedactConfig] = (),
-) -> RedactConfig:
-    """Load and union `<loop_home>/redact.yaml`, all `<repo_dir>/.xxn-loop/redact.yaml`, explicit files, and in-memory configs.
-    Strict union only (tighten-only). Any existing corrupt/invalid file fails closed.
-    """
-    candidates: list[tuple[Path, bool]] = []
-    home_dir = Path(loop_home) if loop_home is not None else Path(active_loop_home())
-    candidates.append((home_dir / "redact.yaml", False))
-    for rdir in repo_dirs:
-        rp = Path(rdir)
-        if not rp.is_dir():
-            raise ValidationError(f"来源仓目录不存在或不是目录，无法校验 .xxn-loop/redact.yaml：{rdir}")
-        try:
-            paths = resolve_repo_dot_loop_files(rp, "redact.yaml", loop_home=home_dir)
-        except (OSError, ValueError, RuntimeError) as exc:
-            raise ValidationError(f"无法校验来源仓 {rp} 的脱敏配置，fail-closed 阻断：{exc}") from exc
-        candidates.extend((path, False) for path in paths)
-    for ep in extra_paths:
-        candidates.append((Path(ep), True))
-
-    seen_real: set[str] = set()
-    terms: list[str] = []
-    domains: list[str] = []
-    people: list[str] = []
-    regex_map: dict[str, re.Pattern[str]] = {}
-    replacements: dict[str, str] = {}
-    sources: list[str] = []
-
-    def _merge(cfg: RedactConfig) -> None:
-        terms.extend(cfg.terms)
-        domains.extend(cfg.domains)
-        people.extend(cfg.people)
-        for pat, comp in cfg.regexes:
-            regex_map.setdefault(pat, comp)
-        for k, v in cfg.replacements.items():
-            replacements[k] = v
-        sources.extend(cfg.sources)
-
-    for path, required in candidates:
-        try:
-            if not path.parent.is_dir() and (path.parent.is_symlink() or path.parent.exists()):
-                raise ValidationError(f"redact.yaml 父目录无效或为悬空符号链接，fail-closed 阻断：{path.parent}")
-            path.lstat()
-        except FileNotFoundError:
-            if required:
-                raise ValidationError(f"指定的 redact.yaml 不存在：{path}")
-            continue
-        except OSError as exc:
-            raise ValidationError(f"无法检查 redact.yaml，fail-closed 阻断：{path}：{exc}") from exc
-        if path.is_symlink() and not path.exists():
-            raise ValidationError(f"redact.yaml 为悬空符号链接，fail-closed 阻断：{path}")
-        real_key = os.path.realpath(str(path))
-        if real_key in seen_real:
-            continue
-        seen_real.add(real_key)
-        _merge(load_redact_yaml(path))
-
-    for extra_cfg in extra_configs:
-        if not isinstance(extra_cfg, RedactConfig):
-            raise ValidationError(f"extra_configs 项必须为 RedactConfig，收到 {type(extra_cfg).__name__}")
-        _merge(extra_cfg)
-
-    return RedactConfig(
-        terms=tuple(dict.fromkeys(terms)),
-        regexes=tuple(regex_map.items()),
-        domains=tuple(dict.fromkeys(domains)),
-        people=tuple(dict.fromkeys(people)),
-        replacements=replacements,
-        sources=tuple(sources),
-    )
 
 
 def extract_sensitive_terms(
@@ -509,64 +321,8 @@ def extract_sensitive_terms(
         custom_regexes=redact_cfg.regexes if redact_cfg is not None else (),
         replacements=dict(redact_cfg.replacements) if redact_cfg is not None else {},
         sources=redact_cfg.sources if redact_cfg is not None else (),
+        rules=redact_cfg.rules if redact_cfg is not None else (),
     )
-
-
-_SUBDOMAIN_PREFIX = r"(?:(?<![A-Za-z0-9_.-])(?:[A-Za-z0-9_-]++\.)+)?"
-
-
-def _term_pattern(term: str, *, domain: bool = False) -> re.Pattern[str]:
-    escaped = re.escape(term)
-    prefix = _SUBDOMAIN_PREFIX if domain else ""
-    # Pure ASCII word-like terms use ASCII word boundaries so English words are not split mid-word,
-    # while still matching adjacent Chinese characters, slashes, dots, or punctuation.
-    if term.isascii() and term[0].isalnum() and term[-1].isalnum():
-        return re.compile(rf"{prefix}(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])", re.IGNORECASE)
-    return re.compile(rf"{prefix}{escaped}", re.IGNORECASE if term.isascii() else 0)
-
-
-def _vocab_dedup_key(term: str) -> str:
-    """Match `_term_pattern` case sensitivity: ASCII terms are case-insensitive; non-ASCII terms are case-sensitive."""
-    return term.lower() if term.isascii() else term
-
-
-def _ordered_vocab_entries(vocab: SensitiveVocabulary) -> list[tuple[str, str, str, bool]]:
-    """Return deterministic `(term, category, replacement, is_domain)` sorted by length descending, then lexicographically."""
-    cat_labels = {
-        "repo": "仓名",
-        "org": "组织",
-        "domain": "域名",
-        "group": "群名",
-        "person": "人员",
-        "title": "业务词",
-        "custom": "敏感词",
-    }
-    seen_keys: set[str] = set()
-    raw_entries: list[tuple[str, str]] = []
-    domain_keys = {_vocab_dedup_key(term) for term in vocab.terms_by_category.get("domain", ())}
-    for k in sorted(vocab.replacements.keys(), key=lambda s: (-len(s), s)):
-        dk = _vocab_dedup_key(k)
-        if dk not in seen_keys:
-            seen_keys.add(dk)
-            raw_entries.append((k, "custom"))
-    for cat in ("repo", "domain", "org", "group", "person", "title", "custom"):
-        for term in vocab.terms_by_category.get(cat, ()):
-            dk = _vocab_dedup_key(term)
-            if dk not in seen_keys:
-                seen_keys.add(dk)
-                raw_entries.append((term, cat))
-    raw_entries.sort(key=lambda item: (-len(item[0]), item[0].lower(), item[0], item[1]))
-
-    counters: dict[str, int] = {}
-    out: list[tuple[str, str, str, bool]] = []
-    for term, cat in raw_entries:
-        if term in vocab.replacements:
-            repl = vocab.replacements[term]
-        else:
-            counters[cat] = counters.get(cat, 0) + 1
-            repl = f"[已脱敏-{cat_labels.get(cat, cat)}-{counters[cat]}]"
-        out.append((term, cat, repl, cat == "domain" or _vocab_dedup_key(term) in domain_keys))
-    return out
 
 
 def redact_text(text: str, vocab: SensitiveVocabulary) -> RedactionResult:
@@ -699,15 +455,18 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         _add("internal_domain", "命中未脱敏高危信息（internal_domain）", line=_line_of(first_internal[0]))
 
     # 2. Vocabulary terms & custom regex residuals
+    rule_info = {rule.pattern: f"{rule.source} {rule.name}" for rule in vocab.rules}
     for term, cat, _, is_domain in _ordered_vocab_entries(vocab):
-        m_term = _term_pattern(term, domain=is_domain).search(text)
+        pattern = _term_pattern(term, domain=is_domain)
+        m_term = pattern.search(text)
         if m_term is not None:
-            _add(f"vocab_{cat}", f"残余敏感词（类别={cat}，词长={len(term)}）", line=_line_of(m_term.start()))
+            _add(f"vocab_{cat}", f"残余敏感词（类别={cat}，匹配长度={len(m_term[0])}）{rule_info.get(pattern, '')}", line=_line_of(m_term.start()))
 
-    for pat_str, comp in vocab.custom_regexes:
+    for number, (_, comp) in enumerate(vocab.custom_regexes, 1):
         m_custom = comp.search(text)
         if m_custom is not None:
-            _add("custom_regex", f"命中 redact.yaml 自定义脱敏正则 {pat_str!r}", line=_line_of(m_custom.start()))
+            label = rule_info.get(comp, f"regex#{number}")
+            _add("custom_regex", f"命中 {label}，匹配长度={len(m_custom[0])}", line=_line_of(m_custom.start()))
 
     # 3. Fenced and inline / bare unredacted business code & SQL hard blocker
     m_fence = _ANY_FENCE_MARKER_RE.search(text)
@@ -720,7 +479,7 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         if not snippet or _SAFE_INLINE_TOKEN_RE.match(snippet):
             continue
         if _INLINE_CODE_EXPR_RE.search(snippet):
-            _add("code_block_not_redacted", f"行内反引号包含未脱敏业务代码/表达式片段：{snippet[:48]!r}", line=_line_of(m.start()))
+            _add("code_block_not_redacted", "行内反引号包含未脱敏业务代码/表达式", line=_line_of(m.start()))
 
     m_sql = _BARE_SQL_BLOCK_RE.search(text)
     sel_line = _find_bare_select_sql_line(text) if m_sql is None else None
@@ -733,7 +492,7 @@ def verify_redacted_for_outbound(text: str, vocab: SensitiveVocabulary) -> Outbo
         if not stripped or stripped.startswith("[已脱敏"):
             continue
         if _BARE_CODE_LINE_RE.search(line):
-            _add("code_block_not_redacted", f"包含未脱敏裸业务代码行：{stripped[:48]!r}", line=line_no)
+            _add("code_block_not_redacted", "包含未脱敏裸业务代码行", line=line_no)
 
     return OutboundCheckResult(ok=not violations, violations=tuple(violations))
 

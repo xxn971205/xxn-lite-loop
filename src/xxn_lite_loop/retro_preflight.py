@@ -13,13 +13,15 @@ from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .action_recheck import fold_issue_for_command
 from .config_schema import _unique_config_repos, parse_preferences_yaml, resolve_repo_owner
-from .forge import ForgeAuthError, now_iso, readonly_forge_guard
+from .forge import ForgeAuthError, readonly_forge_guard
 from .forge_factory import MultiRepoForge, _scope_env_for_host, parse_git_remote_url
 from .forge_github import GitHubForge
 from .forge_gitlab import GitLabForge
 from .forge_http import _normalize_github_cli_host
 from .forge_merge import lookup_repo_config
 from .retro_domains import forge_private_hosts
+from .redact_vocab import outbound_guard
+from .repo_dot_loop import repo_value
 from .remote_path_guard import assert_no_remote_local_path_leaks
 from .session_context import require_partner_or_outside_session
 from .retro_redact import (
@@ -36,11 +38,11 @@ from .retro_redact import (
     verify_redacted_for_outbound,
 )
 from .retro_report import ALLOWED_PERSONAL_TARGET_FILES
-from .schema import ValidationError, parse_markdown_frontmatter, validate_record
+from .schema import ValidationError
 from .store import FakeForge
 from .track_rules import parse_repo_tracks
 from .write_log import WriteLogStore, resolve_write_log_store
-from .write_ops import _require_management_ctx, _require_workdir_ctx, require_issue_owner
+from .write_ops import preflight_intake, _require_management_ctx, _require_workdir_ctx, require_issue_owner
 
 PROTECTED_BRANCH_NAMES: frozenset[str] = frozenset({"main", "master", "trunk", "develop"})
 PROTECTED_BRANCH_PREFIXES: tuple[str, ...] = ("release/", "hotfix/")
@@ -290,7 +292,7 @@ def _preflight_personal_item(item: Mapping[str, Any], home_canon: Path) -> dict[
         if violations:
             raise ValidationError(f"个人 hints.md 校验失败：{'; '.join(violations)}")
     elif fname == "redact.yaml":
-        parsed_redact = parse_redact_yaml_text(content, source_label=f"retro:{item['id']}:redact.yaml")
+        parsed_redact = parse_redact_yaml_text(content, source_label="<loop_home>/redact.yaml")
 
     return {"dest_path": resolved_dest, "content": content, "redact_cfg": parsed_redact}
 
@@ -314,24 +316,6 @@ def _validate_engineering_issue_labels(raw_labels: Any, item_id: str) -> list[st
             raise ValidationError(f"工程普通 issue 项 {item_id!r} 禁止添加 loop 标签（发起新需求请走 new_loop_demand）")
         cleaned.append(lbl)
     return cleaned
-
-
-def _validate_new_loop_demand_intake(body: str, repo: str, owner: str) -> None:
-    meta, _ = parse_markdown_frontmatter(body.replace("\r\n", "\n").replace("\r", "\n"))
-    if "by" in meta:
-        raise ValidationError("工程 new_loop_demand 正文 frontmatter 不允许手动填写 by（I5）")
-    validate_record(
-        {
-            "v": 1, "kind": "intake", "key": meta.get("key") or "intake",
-            "by": "搭档", "stage": "", "refs": [], "at": now_iso(),
-            "owner": owner, "source": meta.get("source", "用户"),
-            "repos": meta.get("repos", [repo]),
-            "brought": meta.get(
-                "brought", {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-            ),
-        },
-        f"新建需求 {repo}",
-    )
 
 
 @contextmanager
@@ -361,11 +345,20 @@ def _preflight_engineering_item(
     home_canon: Path,
     out_dir: str | Path | None,
     plan_id: str,
+    repo_dirs: Mapping[str, str | Path],
+    extra_configs: Sequence[RedactConfig] = (),
     require_confirm_flags: bool = True,
 ) -> dict[str, Any]:
     iid = str(item["id"])
     mode = str(item["delivery_mode"])
     target = item["target"]
+
+    def guard_options(repo: str) -> dict[str, Any]:
+        root = repo_value(repo_dirs, repo)
+        return {
+            "loop_home": home_canon, "cwd": cwd, "extra_configs": extra_configs,
+            "repo_dir": Path(cwd or Path.cwd()) / root if root else None,
+        }
 
     if mode == "issue":
         title = str(item.get("title") or "").strip()
@@ -373,11 +366,12 @@ def _preflight_engineering_item(
         if not title or not body:
             raise ValidationError(f"工程 issue 项 {iid!r} 必须提供非空 title 与 body")
         labels = _validate_engineering_issue_labels(item.get("labels"), iid)
+        _, _, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         assert_no_remote_local_path_leaks(
             {"title": title, "body": body, "labels": labels},
+            guard=outbound_guard(config, repo, **guard_options(repo)),
             context=f"retro apply 工程 issue {iid}",
         )
-        _, _, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         return {
             "repo": repo,
             "owner": _resolve_repo_owner(forge, repo, config),
@@ -401,7 +395,8 @@ def _preflight_engineering_item(
             raise ValidationError(f"工程 new_loop_demand 项 {iid!r} 的工作目录 {eff_cwd!r} 不存在或不是目录")
         _, _, repo = _verify_engineering_forge_routing(forge, target, config=config, source_issues=source_issues)
         effective_owner = _resolve_repo_owner(forge, repo, config)
-        _validate_new_loop_demand_intake(body, repo, effective_owner)
+        preflight_intake(body.replace("\r\n", "\n").replace("\r", "\n"), repo, title, effective_owner,
+                         config, **guard_options(repo))
         with _new_loop_demand_workdir(cwd, env):
             cwd_ctx, _ = _require_management_ctx(
                 os.getcwd(),
@@ -502,19 +497,20 @@ def _preflight_loop_item(
     if not out_title or not out_body:
         raise ValidationError(f"Loop 去向项 {iid!r} 必须提供非空 outbound_title 与 outbound_body")
 
-    combined = f"{out_title}\n\n{out_body}"
-    if counterexample:
-        combined = f"{combined}\n\n{counterexample}"
-    check = verify_redacted_for_outbound(combined, vocab)
-    if not check.ok:
-        raise RedactionBlockedError(
-            f"Loop 去向项 {iid!r} 出仓脱敏硬复检拦截（命中 {len(check.violations)} 项未脱敏内容）",
-            violations=check.violations,
-        )
-    assert_no_remote_local_path_leaks(
-        {"outbound_title": out_title, "outbound_body": out_body, "counterexample_summary": counterexample},
-        context=f"retro apply Loop 项 {iid}",
-    )
+    final_body = out_body
+    if counterexample and counterexample not in final_body:
+        final_body = f"{final_body}\n\n## 脱敏反例摘要\n\n{counterexample}"
+    payloads = {"outbound_title": out_title, "outbound_body": out_body,
+                "counterexample_summary": counterexample, "final_body": final_body}
+    for field, text in payloads.items():
+        if text:
+            check = verify_redacted_for_outbound(text, vocab)
+            if not check.ok:
+                raise RedactionBlockedError(
+                    f"Loop 去向 {loop_repo}（public）{field} 出仓脱敏硬复检拦截",
+                    violations=[{**v, "field": field} for v in check.violations],
+                )
+    assert_no_remote_local_path_leaks(payloads, context="retro apply Loop")
 
     if require_confirm_flags and approval_entry.get("user_reviewed_redacted") is not True:
         raise ValidationError(f"Loop 去向项 {iid!r} 必须经用户过目脱敏全文并设置 user_reviewed_redacted=true")
@@ -523,9 +519,6 @@ def _preflight_loop_item(
         loop_adapter = _resolve_independent_loop_forge(
             target, business_forge=business_forge, env=env, loop_forge_factory=loop_forge_factory
         )
-        final_body = out_body
-        if counterexample and counterexample not in final_body:
-            final_body = f"{final_body}\n\n## 脱敏反例摘要\n\n{counterexample}"
         return {
             "adapter": loop_adapter,
             "loop_repo": loop_repo,

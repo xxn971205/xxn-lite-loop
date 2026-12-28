@@ -17,6 +17,7 @@ from .config_layers import resolve_patrol_grace_seconds_map
 from .config_schema import _unique_config_repos, normalize_repo_groups, resolve_issue_owner
 from .telemetry_metrics import sanitize_session_telemetry
 from .engine import (
+    resolve_issue_participating_repos,
     BRIEF_KEY_RE,
     FoldedIssue,
     _unit_has_delivery,
@@ -49,6 +50,7 @@ from .patrol_runtime import (
 )
 from .pr_hydration import _resolve_hydration_fold, hydrate_issue_prs
 from .reconcile import commit_pending_duplicates, reconcile_issue_with_state
+from .redact_vocab import outbound_guard, sanitize_outbound_sensitive_in_value, sanitize_outbound_sensitive_text
 from .remote_path_guard import sanitize_local_machine_paths, sanitize_local_paths_in_value
 from .schema import ValidationError, parse_comment_record
 from .session_context import resolve_session_context
@@ -275,6 +277,8 @@ def _run_step2_record_finding(
             forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
         )
         folded = fold_issue(iss, owner, exclude_comment_ids=(dup_cids | untrusted_voids) or None)
+        guard = outbound_guard(config, issue_ref, participants=resolve_issue_participating_repos(folded))
+        guard.check({"evidence": [raw_ev, obs_id, raw_evidence_obj, json.dumps(raw_evidence_obj, ensure_ascii=False)]})
         att = (folded.unit_attempts.get(unit_id) or {}).get(att_num)
         if att is None or att.brief is None:
             return {"status": "已失效", "recorded": False, "reason": f"未找到目标简报 {target}"}
@@ -598,6 +602,10 @@ def _cmd_patrol_scan(
         if selection.repos:
             scope = "group" if selection.group else "repo"
 
+    if not dry_run:
+        repos = [args.issue] if args.issue else list(selection.repos) or _unique_config_repos(config)
+        for repo in repos or [""]:
+            outbound_guard(config, repo)
     if prescreen and not target_refs:
         wl_store.load_all_entries()
     grace_by_issue = resolve_patrol_grace_seconds_map(
@@ -914,6 +922,7 @@ def _cmd_patrol_scan(
                     commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
                 has_existing_anomaly = issue_anomaly_view_freeze_reason(folded) is not None
                 vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
+                    config=config,
                     forge=forge,
                     owner=owner,
                     wl_store=wl_store,
@@ -949,6 +958,7 @@ def _cmd_patrol_scan(
                 reconcile_issues = list(report.mismatches)
                 has_existing_anomaly = True
                 vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
+                    config=config,
                     forge=forge,
                     owner=owner,
                     wl_store=wl_store,
@@ -993,6 +1003,7 @@ def _cmd_patrol_scan(
             has_existing_anomaly = bool(reconcile_issues) or issue_anomaly_view_freeze_reason(folded) is not None
             folded_before_patrol_write = folded
             vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
+                config=config,
                 forge=forge,
                 owner=owner,
                 wl_store=wl_store,
@@ -1011,8 +1022,11 @@ def _cmd_patrol_scan(
                 rt_issue_updates.setdefault(folded.ref, {}).update(rt_patch)
             reconcile_issues.extend(vs_mismatches)
 
+        guard = outbound_guard(config, folded.ref, participants=resolve_issue_participating_repos(folded))
         if reconcile_issues:
-            sanitized_reconcile_issues = sanitize_local_paths_in_value(reconcile_issues)
+            sanitized_reconcile_issues = sanitize_outbound_sensitive_in_value(
+                sanitize_local_paths_in_value(reconcile_issues), guard
+            )
             ev_sig = _canonical_reconcile_evidence_sig(sanitized_reconcile_issues)
             already_reported = any(
                 _canonical_reconcile_evidence_sig(sanitize_local_paths_in_value(p.get("evidence"))) == ev_sig
@@ -1060,8 +1074,8 @@ def _cmd_patrol_scan(
             evidence: dict[str, Any],
             body_msg: str,
         ) -> None:
-            clean_evidence = sanitize_local_paths_in_value(evidence)
-            clean_body_msg = sanitize_local_machine_paths(body_msg)
+            clean_evidence = sanitize_outbound_sensitive_in_value(sanitize_local_paths_in_value(evidence), guard)
+            clean_body_msg = sanitize_outbound_sensitive_text(sanitize_local_machine_paths(body_msg), guard)
             if dry_run:
                 would_record.append(
                     {"issue": folded.ref, "unit": unit_id, "attempt": attempt, "finding": finding_kind, "target": target_bkey, "evidence": clean_evidence}

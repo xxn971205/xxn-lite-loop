@@ -26,7 +26,7 @@ from .claim_store import (
 )
 from .config_schema import discover_mapped_repo_dirs
 from .engine import (
-    _batch_problems_for_unit, check_d1_completion_conditions,
+    _batch_problems_for_unit, _is_retro_ended, check_d1_completion_conditions, is_retro_on,
     compute_branch_lineage, current_stage_obj, default_work_branch,
     is_merge_unit, render_brief_body, resolve_issue_participating_repos,
 )
@@ -40,6 +40,8 @@ from .pr_hydration import (
     record_pre_close_mainline_observations,
     resolve_carry_over_pr, resolve_expected_base_branch, resolve_target_repo,
 )
+from .redact_vocab import outbound_guard
+from .remote_path_guard import assert_no_remote_local_path_leaks
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import (
     ValidationError,
@@ -254,6 +256,7 @@ def cmd_brief(
                 if source and forge.get_branch_head(repo, source) is None:
                     raise ValidationError(f"仓库 {repo} 起点分支 {source!r} 不存在，未创建需求基线")
 
+        pending_anchors = {}
         if is_merge_unit(unit_id):
             from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX, BaselineAnchorStore, extract_trusted_remote_anchors
 
@@ -266,7 +269,7 @@ def cmd_brief(
                     continue
                 eff_anchor = a_store.get_anchor(issue_ref, r_name, baseline_branch=bl_branch) or remote_anchors.get(r_name)
                 if not eff_anchor and isinstance(cfg_anchors.get(r_name), str) and cfg_anchors[r_name].strip():
-                    eff_anchor, _ = a_store.record_anchor_immutable(issue_ref, r_name, bl_branch, cfg_anchors[r_name].strip())
+                    eff_anchor = pending_anchors[r_name] = cfg_anchors[r_name].strip()
                 if eff_anchor:
                     ref_tok = f"{BASELINE_ANCHOR_REF_PREFIX}{r_name}:{eff_anchor}"
                     if ref_tok not in refs:
@@ -290,12 +293,15 @@ def cmd_brief(
             fields["repo"] = batch_repo
         if batch_problems is not None:
             fields["problems"] = batch_problems
-        if baseline_repos:
+        if baseline_repos or pending_anchors:
             record_entry(
                 forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd,
                 write_log=wl_store, pre_folded=(issue, folded), dry_run=True,
                 management_command=("brief", None),
             )
+
+        for name, anchor in pending_anchors.items():
+            a_store.record_anchor_immutable(issue_ref, name, bl_branch, anchor)
 
         created_repos: list[str] = []
         current_repo = ""
@@ -1277,6 +1283,30 @@ def _record_close_with_sent_recovery(
         ) from exc
 
 
+def _baseline_void(target_cid: int, target_key: str, result_val: str) -> tuple[dict[str, Any], str]:
+    void_key = f"void:{target_cid}"
+    void_reason = f"搭档止损收尾（{result_val}）自动消解历史纯基线对账异常记录（{target_key}）"
+    meta = {
+        "key": void_key,
+        "comment": target_cid,
+        "reason": void_reason,
+        "stage": "",
+        "refs": [],
+    }
+    body = f"经搭档止损收尾（{result_val}）自动作废历史纯基线对账异常评论 #{target_cid}（{target_key}）"
+    return meta, body
+
+
+def _preflight_voids(
+    targets: list[tuple[int, str, str]], result_val: str, forge: Any, config: dict[str, Any],
+    issue_ref: str, cwd: str, wl_store: WriteLogStore,
+) -> None:
+    for cid, key, _ in targets:
+        meta, body = _baseline_void(cid, key, result_val)
+        record_entry(forge, config, issue_ref, "void", meta, body, cwd=cwd, dry_run=True,
+                     write_log=wl_store, management_command=("void", None))
+
+
 def _void_pure_baseline_reconcile_comments(
     forge: Any,
     config: dict[str, Any],
@@ -1303,15 +1333,7 @@ def _void_pure_baseline_reconcile_comments(
     rec_hint = f"原样重跑 `{retry_cmd}`" if retry_cmd else f"核对远端评论后重试 `loop close --issue {issue_ref}`"
     for target_cid, target_key, target_kind in targets:
         void_key = f"void:{target_cid}"
-        void_reason = f"搭档止损收尾（{result_val}）自动消解历史纯基线对账异常记录（{target_key}）"
-        meta = {
-            "key": void_key,
-            "comment": target_cid,
-            "reason": void_reason,
-            "stage": "",
-            "refs": [],
-        }
-        body = f"经搭档止损收尾（{result_val}）自动作废历史纯基线对账异常评论 #{target_cid}（{target_key}）"
+        meta, body = _baseline_void(target_cid, target_key, result_val)
         capture_forge = _CaptureAddCommentForge(forge)
         try:
             v_res = record_entry(
@@ -1641,6 +1663,7 @@ def _cmd_close_all_steps(
             )
             else []
         )
+        _preflight_voids(void_targets, result_val, forge, config, issue_ref, cwd, wl_store)
         if is_stoploss_close:
             bl_warns = _collect_stoploss_baseline_warnings(issue, folded, forge=forge, wl_store=wl_store)
             all_baseline_warnings.extend(
@@ -1727,6 +1750,7 @@ def _cmd_close_all_steps(
             pre_issue, pre_folded, owner, wl_store=wl_store
         )
         if pre_void_targets:
+            _preflight_voids(pre_void_targets, result_val, forge, config, issue_ref, cwd, wl_store)
             report_pre = reconcile_issue(
                 pre_issue,
                 owner,
@@ -1990,7 +2014,7 @@ def _cmd_close_all_steps(
         wrote_this_call = True
         completed_steps.append(step)
 
-    sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store) if wrote_this_call else None
+    sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, config=config, write_log=wl_store) if wrote_this_call else None
     if ended:
         out_status = "已结束"
     elif next_required == "retro":
@@ -2097,6 +2121,13 @@ def cmd_close(
             forge, pre_close_raw, owner, write_log=wl_store
         )
         require_issue_has_intake(lock_issue_ref, pre_close_folded, action_label="收尾关闭")
+        guard = outbound_guard(config, lock_issue_ref, participants=resolve_issue_participating_repos(pre_close_folded))
+        labels = set(pre_close_raw.get("labels") or [])
+        needs_retro = is_retro_on(pre_close_folded.plan) and not _is_retro_ended(pre_close_folded)
+        if needs_retro and "loop:待复盘" not in labels:
+            assert_no_remote_local_path_leaks({"labels": sorted(labels | {"loop:待复盘"})}, guard=guard)
+        final_labels = sorted((labels - {"loop:待复盘"}) | {"loop:已结束"})
+        assert_no_remote_local_path_leaks({"labels": final_labels}, guard=guard)
         if getattr(args, "all_steps", False):
             return _cmd_close_all_steps(
                 args,
@@ -2151,7 +2182,7 @@ def cmd_close(
                         f"close-step:{step}",
                         report_step.mismatches,
                         cwd,
-                        write_log=wl_store,
+                        write_log=wl_store, guard=guard,
                     )
                     out_mismatch: dict[str, Any] = {
                         "status": "对账不符",
@@ -2196,7 +2227,7 @@ def cmd_close(
                                 f"WARNING: 需求 {issue_ref} 打上 loop:已结束 后清理本机认领索引部分失败：{'；'.join(purge_errors)}",
                                 file=sys.stderr,
                             )
-                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, config=config, write_log=wl_store)
                 out_step: dict[str, Any] = {"status": "新记", "step": step, "issue": issue_ref}
                 if report_step.warnings:
                     out_step["worktree_warnings"] = report_step.warnings
@@ -2264,7 +2295,7 @@ def cmd_close(
                     "close",
                     report.mismatches,
                     cwd,
-                    write_log=wl_store,
+                    write_log=wl_store, guard=guard,
                 )
                 print(
                     json.dumps(
@@ -2318,6 +2349,7 @@ def cmd_close(
             if (ctx.role == "搭档" and not args.action and is_stoploss_close)
             else []
         )
+        _preflight_voids(void_targets, result_val, forge, config, issue_ref, cwd, wl_store)
         landed_close_ids: list[int] = []
         voided_baseline_comments: list[dict[str, Any]] = []
         retry_cmd_single = _close_retry_command(args, issue_ref)
@@ -2379,7 +2411,7 @@ def cmd_close(
                 retry_cmd=retry_cmd_single,
                 wrote_so_far=wrote_close,
             )
-        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, config=config, write_log=wl_store)
         out_close: dict[str, Any] = {"status": res["status"], "url": res["url"], "key": res["key"]}
         if ctx.role == "搭档" and not args.action:
             out_close["wakeup"] = build_wakeup_signals(
@@ -2672,6 +2704,37 @@ def cmd_stop(
         if local_brief_key not in refs:
             refs = [local_brief_key] + refs
 
+        for_tag = f"stop-fail:{issue_ref}:{unit_id}#{attempt}"
+        bell_fields = {
+            "key": f"bell:{for_tag}",
+            "stage": unit_id,
+            "attempt": attempt,
+            "refs": [local_brief_key],
+            "to": "搭档",
+            "for": for_tag,
+        }
+        fail_msg = f"宿主结束会话 {fq_brief} 失败（查宿主状态仍在运行），请搭档排查处理后作废本门铃"
+        stopped_fields = {
+            "key": f"stopped:{local_brief_key}",
+            "stage": unit_id,
+            "attempt": attempt,
+            "brief": local_brief_key,
+            "reason": reason,
+            "refs": refs,
+        }
+        verified_body = f"调度已结束会话 {fq_brief} 并查宿主状态确认已不在运行：{reason}"
+        unverified_body = f"调度已撤销会话 {fq_brief} 的写权限（宿主状态未查）：{reason}"
+        guard = outbound_guard(config, issue_ref, participants=resolve_issue_participating_repos(stop_folded))
+        if guard.rules:
+            for kind, fields, body in (
+                ("stopped", stopped_fields, verified_body),
+                ("stopped", {**stopped_fields, "host_verified": False}, unverified_body),
+                ("bell", bell_fields, fail_msg),
+            ):
+                record_entry(forge, config, issue_ref, kind, fields, body, cwd=cwd, write_log=wl_store,
+                             dry_run=True, allow_stop_cmd=True, pre_folded=(pre_stop_raw, stop_folded),
+                             management_command=("stop", None))
+
         for retry in (False, True):
             if retry:
                 time.sleep(_STOP_RECHECK_SECONDS)
@@ -2699,16 +2762,6 @@ def cmd_stop(
             return 3
 
         if _host_running(host_snap, fq_brief):
-            for_tag = f"stop-fail:{issue_ref}:{unit_id}#{attempt}"
-            bell_fields = {
-                "key": f"bell:{for_tag}",
-                "stage": unit_id,
-                "attempt": attempt,
-                "refs": [local_brief_key],
-                "to": "搭档",
-                "for": for_tag,
-            }
-            fail_msg = f"宿主结束会话 {fq_brief} 失败（查宿主状态仍在运行），请搭档排查处理后作废本门铃"
             res = record_entry(
                 forge,
                 config,
@@ -2736,19 +2789,7 @@ def cmd_stop(
             print(json.dumps(out_fail, ensure_ascii=False))
             return 0
 
-        stopped_body = (
-            f"调度已结束会话 {fq_brief} 并查宿主状态确认已不在运行：{reason}"
-            if host_snap.trusted
-            else f"调度已撤销会话 {fq_brief} 的写权限（宿主状态未查）：{reason}"
-        )
-        stopped_fields = {
-            "key": f"stopped:{local_brief_key}",
-            "stage": unit_id,
-            "attempt": attempt,
-            "brief": local_brief_key,
-            "reason": reason,
-            "refs": refs,
-        }
+        stopped_body = verified_body if host_snap.trusted else unverified_body
         if not host_snap.trusted:
             stopped_fields["host_verified"] = False
         res = record_entry(

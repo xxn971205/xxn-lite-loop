@@ -51,6 +51,7 @@ from .pr_ownership import (
     provenance_line as _provenance_line,
     verify_pr_ownership,
 )
+from .redact_vocab import outbound_guard
 from .remote_path_guard import assert_no_remote_local_path_leaks
 from .schema import ValidationError
 from .write_log import WriteLogStore
@@ -660,6 +661,7 @@ def cmd_pr_create(
             raise ValidationError(str(exc)) from exc
         assert_no_remote_local_path_leaks(
             {"pr_title": clean_title, "pr_body": final_body},
+            guard=outbound_guard(config, target_repo),
             context=f"创建 PR ({target_repo}: {head_branch} -> {base_branch})",
         )
 

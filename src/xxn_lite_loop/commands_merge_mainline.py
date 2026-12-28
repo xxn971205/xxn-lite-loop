@@ -52,6 +52,7 @@ from .pr_hydration import (
     resolve_expected_base_branch,
 )
 from .reconcile import reconcile_issue
+from .redact_vocab import outbound_guard
 from .remote_path_guard import assert_no_remote_local_path_leaks
 from .schema import ValidationError, is_fix_batch_unit, is_valid_mainline_targets
 from .wakeup import build_wakeup_signals
@@ -918,6 +919,7 @@ def cmd_merge_mainline(
         target_repo = (getattr(args, "repo", None) or "").strip() or str(
             raw_issue.get("repo") or issue_ref.rsplit("#", 1)[0]
         )
+        outbound_guard(config, target_repo)
         repos_cfg = config.get("repos_config", {})
         target_platform = _resolve_target_platform(forge, config, target_repo)
         target_origin = _resolve_target_origin(forge, config, target_repo, target_platform)
@@ -1025,7 +1027,7 @@ def cmd_merge_mainline(
                         cause=exc,
                     ) from exc
                 pending_store.clear(issue_ref, ml_ua_key)
-                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, config=config, write_log=wl_store)
                 rec_out: dict[str, Any] = {
                     "status": "已合并",
                     "merged": False,
@@ -1089,7 +1091,7 @@ def cmd_merge_mainline(
                 live_landed = settled["landed_sha"]
                 # p_phase == "prepared" (or platform_merged_unattributed): NEVER fabricate bot witness!
                 pending_store.clear(issue_ref, ml_ua_key)
-                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+                sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, config=config, write_log=wl_store)
                 unattr_out: dict[str, Any] = {
                     "status": "已落盘（执行归属未知）",
                     "merged": False,
@@ -1542,6 +1544,7 @@ def cmd_merge_mainline(
                 )
             assert_no_remote_local_path_leaks(
                 {"pr_title": pr_title, "pr_body": pr_body},
+                guard=outbound_guard(config, target_repo),
                 context=f"创建主干 PR {target_repo} ({issue_ref})",
             )
             base_rec_cmd = _build_mainline_merge_cmd(
@@ -1961,7 +1964,7 @@ def cmd_merge_mainline(
         # ------------------------------------------------------------------
         # Stage C: Non-fatal derived view refresh & structured JSON output
         # ------------------------------------------------------------------
-        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+        sync_warn = _try_nonfatal_sync(forge, issue_ref, owner, config=config, write_log=wl_store)
         out_ok: dict[str, Any] = {
             "status": "已合并",
             "merged": True,
