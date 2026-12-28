@@ -42,6 +42,7 @@ from .engine.actions import mainline_routes
 from .engine.lifecycle import _session_already_pending_stop
 from .engine.derived import DerivedIssueState, derive_issue_state
 from .pr_hydration import record_pre_close_mainline_observations, resolve_expected_base_branch
+from .redact_vocab import outbound_guard
 from .remote_path_guard import assert_no_remote_local_path_leaks, normalize_design_origin
 from .schema import (
     MAINLINE_ASK_KEY_RE,
@@ -687,7 +688,7 @@ def cmd_record(
                     if landed_cids:
                         raise_stage_b_partial_remote_error(issue_ref, landed_cids, exc)
                     raise
-            _try_nonfatal_sync(forge, issue_ref, owner)
+            _try_nonfatal_sync(forge, issue_ref, owner, config=config)
         else:
             res = record_entry(
                 forge,
@@ -1079,6 +1080,7 @@ def cmd_design(
         # Preflight issue body + design comment BEFORE writing companion file or mutating issue["body"]!
         assert_no_remote_local_path_leaks(
             {"design_body": prep.content},
+            guard=outbound_guard(config, args.issue, participants=expected_repos_for_issue(folded, issue) or ()),
             context=f"更新设计正文 {args.issue}",
         )
         # Atomicity: dry-run validate + write companion file BEFORE mutating issue["body"]!
@@ -1114,7 +1116,7 @@ def cmd_design(
             except ForgeError as exc:
                 raise_stage_b_partial_remote_error(args.issue, [], exc, mutated_body=True)
 
-        sync_warn, sync_status = _try_nonfatal_sync_detail(forge, args.issue, owner, write_log=wl_store)
+        sync_warn, sync_status = _try_nonfatal_sync_detail(forge, args.issue, owner, config=config, write_log=wl_store)
         out: dict[str, Any] = {
             "url": res["url"], "key": res["key"], "hash": full_hash,
             "design_hash": d_hash, "te_hash": t_hash, "missing": missing,

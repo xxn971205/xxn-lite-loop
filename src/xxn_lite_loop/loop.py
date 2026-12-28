@@ -760,7 +760,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from .repo_dot_loop import repo_config_path
 
-    with repo_config_path(args.config if args._config_explicit else None):
+    with repo_config_path(args.config if args._config_explicit else None, fake=args.forge == "fake"):
         return _dispatch(args, guard_tail)
 
 

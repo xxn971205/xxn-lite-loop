@@ -64,7 +64,6 @@ from .write_ops import (
     _resolve_fallback_dir,
     _resolve_write_log,
     _sync_labels_and_ledger,
-    _try_nonfatal_sync_detail,
     fold_issue_for_command,
     hydrate_and_fold_issue,
     require_issue_has_intake,
@@ -530,6 +529,15 @@ def cmd_sync(
             for iss in forge.list_loop_issues(_unique_config_repos(config), config["owner"])
         ]
 
+    if not cleanup_obsolete:
+        wl_store = _resolve_write_log(write_log, forge=forge)
+        for ref in target_refs:
+            owner = require_issue_owner(config, ref, forge)
+            fresh = forge.get_issue(ref)
+            if _issue_eligible_for_sync(fresh, owner, cleanup_obsolete=False, explicit_issue=explicit_issue):
+                reconcile_issue_write_log(fresh, owner, write_log=wl_store, record_duplicates=False)
+                _sync_labels_and_ledger(forge, ref, owner, config=config, write_log=wl_store, preflight_only=True)
+
     synced: list[str] = []
     skipped_anomaly: list[dict[str, Any]] = []
     skipped_without_intake: list[str] = []
@@ -592,12 +600,15 @@ def cmd_sync(
                         if after_entries[cid].get("duplicate_delivery") is True:
                             issue_had_local_recovery = True
                             logged_duplicates.append({"issue": ref, "comment_id": cid})
-                    if issue_had_local_recovery:
-                        warn_msg, sync_status = _try_nonfatal_sync_detail(forge, ref, owner, write_log=wl_store)
-                        if warn_msg:
-                            sync_warnings.append(warn_msg)
-                    else:
-                        sync_status = _sync_labels_and_ledger(forge, ref, owner, write_log=wl_store)
+                    try:
+                        sync_status = _sync_labels_and_ledger(forge, ref, owner, config=config, write_log=wl_store)
+                    except (ForgeError, CommitStageError) as exc:
+                        if not issue_had_local_recovery:
+                            raise
+                        warning = f"已补记重复项，但派生视图刷新失败，请重试 loop sync --issue {ref}：{exc}"
+                        print(f"WARNING: {warning}", file=sys.stderr)
+                        sync_warnings.append(warning)
+                        sync_status = {}
                     if sync_status.get("view_sync_skipped_due_to_anomaly"):
                         skipped_anomaly.append({"issue": ref, "reason": str(sync_status.get("reason") or "")})
                     else:

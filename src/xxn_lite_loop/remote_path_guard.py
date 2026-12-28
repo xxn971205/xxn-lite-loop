@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .paths import is_windows_style_path, parse_loop_workdir, workdir_matches_attempt
+from .redact_vocab import OutboundGuard
 from .schema import ValidationError, render_record_comment
 
 REDACTED_LOCAL_PATH = "<redacted-local-path>"
@@ -179,6 +180,7 @@ def assert_no_remote_local_path_leaks(
     payloads: Mapping[str, Any] | Sequence[tuple[str, Any]] | str,
     *,
     context: str = "",
+    guard: OutboundGuard | None = None,
 ) -> None:
     """Fail-closed Stage-A preflight guard rejecting any local machine path before remote writes."""
     if isinstance(payloads, str):
@@ -188,6 +190,9 @@ def assert_no_remote_local_path_leaks(
     else:
         items = [(str(k), v) for k, v in payloads]
 
+    if guard:
+        for label, raw in items:
+            guard.check({label: raw})
     hits: list[str] = []
     for label, raw in items:
         if raw is None:
@@ -204,9 +209,8 @@ def assert_no_remote_local_path_leaks(
         else:
             found = find_local_machine_path_leaks(str(raw))
         if found:
-            sample = "、".join(repr(x) for x in found[:3])
             extra = f" 等共 {len(found)} 处" if len(found) > 3 else ""
-            hits.append(f"{label} 命中 {sample}{extra}")
+            hits.append(f"{label} 命中本机路径{extra}")
 
     if hits:
         prefix = f"外发远端前检测到本机绝对/临时路径泄漏（{context}）" if context else "外发远端前检测到本机绝对/临时路径泄漏"
@@ -217,7 +221,7 @@ def assert_no_remote_local_path_leaks(
 
 def assert_rendered_records_no_local_path_leaks(
     comments: Sequence[tuple[dict[str, Any], str]], *,
-    render_title: str = "", design_content: str | None = None, context: str = "",
+    render_title: str = "", design_content: str | None = None, context: str = "", guard: OutboundGuard | None = None,
 ) -> None:
     payloads = [
         (str(record["key"]), render_record_comment(render_title, record, body))
@@ -225,6 +229,11 @@ def assert_rendered_records_no_local_path_leaks(
     ]
     if design_content is not None:
         payloads.append(("design_content", design_content))
+    if guard:
+        for index, (record, body) in enumerate(comments, 1):
+            guard.check({f"comment#{index}.body": body.strip(), f"comment#{index}": payloads[index - 1][1],
+                         f"comment#{index}.fields": record})
+        guard.check({"design_content": design_content})
     assert_no_remote_local_path_leaks(payloads, context=context)
 
 

@@ -26,6 +26,7 @@ from .repo_dot_loop import (
     resolve_repo_dot_loop_file,
 )
 from .track_rules import parse_repo_tracks
+from .redact_vocab import validate_outbound_policy
 from .schema import (
     VALID_CONFIRM_NODES,
     VALID_CONFIRM_SWITCH_VALUES,
@@ -564,6 +565,7 @@ def normalize_repo_groups(config: Mapping[str, Any]) -> dict[str, list[str]]:
 
 def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
     normalize_repo_groups(config)
+    validate_outbound_policy(config)
     entries = config.get("repos_config", {})
     if not isinstance(entries, Mapping):
         raise ValidationError("repos_config 必须是仓库配置对象")
@@ -575,6 +577,7 @@ def validate_repos_config_flags(config: Mapping[str, Any]) -> None:
         if key in seen:
             raise ValidationError(f"repos_config 中仓库名重复（忽略大小写）：{repo}")
         seen.add(key)
+        validate_outbound_policy(entry)
         parse_repo_tracks(entry, repo=repo)
         owner = entry.get("owner")
         if owner is not None and (not isinstance(owner, str) or not owner.strip()):

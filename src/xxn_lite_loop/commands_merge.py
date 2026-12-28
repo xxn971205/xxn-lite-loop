@@ -13,6 +13,7 @@ from .action_recheck import _recheck_action, _resolve_action_or_issue_ref
 from .config_layers import resolve_ci_pending_grace_seconds_for_issue
 from .config_schema import resolve_repo_bool_flag, validate_repos_config_flags
 from .engine import (
+    resolve_issue_participating_repos,
     _completion_basis_info,
     _latest_review_has_blocking,
     _valid_merge_confirm_for_attempt,
@@ -48,6 +49,8 @@ from .pr_hydration import (
     resolve_target_repo,
 )
 from .pr_ownership import verify_pr_ownership
+from .redact_vocab import outbound_guard, sanitize_outbound_sensitive_text
+from .remote_path_guard import sanitize_local_machine_paths
 from .reconcile import commit_pending_duplicates, reconcile_issue
 from .schema import ValidationError
 from .worktree_gc import reclaim_worktrees
@@ -295,6 +298,7 @@ def cmd_merge(
         *,
         clear_pending: bool = False,
     ) -> int:
+        detail = sanitize_outbound_sensitive_text(sanitize_local_machine_paths(detail), guard)
         fields = {
             "key": f"merge:{target_ua_key}:失败",
             "stage": target_unit_id,
@@ -319,7 +323,7 @@ def cmd_merge(
         )
         if clear_pending:
             pending_store.clear(target_issue_ref, target_ua_key)
-        sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner, write_log=wl_store)
+        sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner, config=config, write_log=wl_store)
         out_fail: dict[str, Any] = {
             "status": res["status"],
             "merged": False,
@@ -528,7 +532,7 @@ def cmd_merge(
                                 file=sys.stderr,
                             )
                     pending_store.clear(target_issue_ref, target_ua_key)
-                    sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner, write_log=wl_store)
+                    sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner, config=config, write_log=wl_store)
                     out_ok: dict[str, Any] = {
                         "status": "新记",
                         "merged": True,
@@ -581,7 +585,7 @@ def cmd_merge(
                             f"merge:{target_ua_key}",
                             report_now.mismatches,
                             cwd,
-                            write_log=wl_store,
+                            write_log=wl_store, guard=guard,
                         )
                         print(
                             json.dumps(
@@ -660,6 +664,8 @@ def cmd_merge(
         )
         _, pre_folded_gate = hydrate_and_fold_issue(forge, pre_raw_issue, owner, write_log=wl_store)
         require_issue_has_intake(hinted_issue_ref, pre_folded_gate, action_label="合并 PR")
+        guard = outbound_guard(config, hinted_issue_ref, participants=resolve_issue_participating_repos(pre_folded_gate))
+        guard.check({"title": pre_raw_issue.get("title")})
         # Step 0 (B2): Settle persisted pending 4-tuple read-only BEFORE regular open prechecks or new merge_pr
         if hinted_ua_key and "#" in hinted_ua_key:
             pending_rec = pending_store.load(hinted_issue_ref, hinted_ua_key)
@@ -740,7 +746,7 @@ def cmd_merge(
                 f"merge:{ua_key}",
                 report.mismatches,
                 cwd,
-                write_log=wl_store,
+                write_log=wl_store, guard=guard,
             )
             print(
                 json.dumps(
@@ -912,10 +918,9 @@ def cmd_merge(
                 forge, config, target_repo, cli_merge_method, preserve_dual_parent=bool(required_ancestor_sha),
             )
 
-        if report.pending_duplicates:
-            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
-
         if fail_reason is not None:
+            if report.pending_duplicates:
+                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
             return _write_merge_failure_for(
                 issue_ref, unit_id, attempt, ua_key, pr_id, fail_reason, fail_detail
             )
@@ -939,10 +944,14 @@ def cmd_merge(
                 anchor_store = BaselineAnchorStore(fallback_dir=_resolve_fallback_dir(wl_store, forge=forge))
                 try:
                     anchor_sha = anchor_store.get_anchor(issue_ref, target_repo, baseline_branch=expected_base)
+                    _sync_labels_and_ledger(
+                        forge, issue_ref, owner, config=config, write_log=wl_store,
+                        anchor_to_publish=(target_repo, anchor_sha or base_sha), preflight_only=True,
+                    )
                     if anchor_sha is None:
                         anchor_sha, _ = anchor_store.record_anchor_immutable(issue_ref, target_repo, expected_base, base_sha)
                     _sync_labels_and_ledger(
-                        forge, issue_ref, owner, write_log=wl_store, anchor_to_publish=(target_repo, anchor_sha)
+                        forge, issue_ref, owner, config=config, write_log=wl_store, anchor_to_publish=(target_repo, anchor_sha)
                     )
                 except (ForgeError, CommitStageError, OSError) as exc:
                     print(json.dumps(
@@ -959,6 +968,8 @@ def cmd_merge(
                     return 3
 
         # Step 3 (B2): Atomic merge_pr with locked repo, pr_id, full head SHA, loop/* base_branch, no auto/queue
+        if report.pending_duplicates:
+            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
         try:
             merge_res = forge.merge_pr(
                 issue_ref,

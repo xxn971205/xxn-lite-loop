@@ -11,8 +11,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .redact_vocab import load_redact_yaml_union, read_outbound_config
 from .repo_dot_loop import (
-    _lookup_repo_dir_in_config, _loop_worktree_root, _norm_path, _unique_config_repos,
+    outbound_config_path,
+    lookup_repo_dir_in_config, _loop_worktree_root, _norm_path, _unique_config_repos,
     discover_mapped_repo_dirs, discover_repo_dir, hints_sources, resolve_repo_dot_loop_file,
 )
 from .config_schema import (
@@ -292,7 +294,7 @@ def resolve_repo_dir_for_issue(
     elif len(unique_repos) >= 2:
         return None
 
-    mapped = _lookup_repo_dir_in_config(config, main_repo) if isinstance(config, Mapping) and main_repo else None
+    mapped = lookup_repo_dir_in_config(config, main_repo) if isinstance(config, Mapping) and main_repo else None
     if not discover_from_cwd or cwd is None:
         return mapped
 
@@ -876,6 +878,43 @@ def format_config_check_text(payload: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def diagnose_outbound(
+    home: Path | None, cwd: Path, path: Path | None, *, explicit: bool, repo_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"name": "outbound_redact", "ok": True, "drift_warnings": []}
+    try:
+        cfg = read_outbound_config(path)
+        mapped = [p for _, p in discover_mapped_repo_dirs(cfg) if p.exists() or p.is_symlink()]
+        current = Path(repo_dir) if repo_dir else discover_repo_dir(cwd, home)
+        if current and (current.exists() or current.is_symlink()):
+            mapped.append(current)
+        load_redact_yaml_union(loop_home=home, repo_dirs=mapped)
+        default = cfg.get("outbound_redact", "public")
+        result["default"] = default
+        result["repos"] = {k: v.get("outbound_redact", default) for k, v in cfg.get("repos_config", {}).items()}
+        local = cwd / ".loop-config.json"
+        personal = home / ".loop-config.json" if home else None
+        if not explicit and personal and personal.is_file() and local.is_file() and local != personal:
+            other = local if path == personal else personal
+            try:
+                alt = read_outbound_config(other)
+                alt_default = alt.get("outbound_redact", "public")
+                different = default != alt_default or {
+                    k.casefold(): v for k, v in result["repos"].items() if v != default
+                } != {
+                    k.casefold(): v["outbound_redact"] for k, v in alt.get("repos_config", {}).items()
+                    if v.get("outbound_redact", alt_default) != alt_default
+                }
+            except ValidationError:
+                different = True
+            if different:
+                source = "<loop_home>" if path == personal else "cwd"
+                result["drift_warnings"].append(f"outbound_redact 配置漂移，运行态以 {source}/.loop-config.json 为准")
+    except (ValueError, OSError) as exc:
+        result.update(ok=False, error=str(exc))
+    return result
+
+
 def _resolve_cli_json_paths(args: argparse.Namespace, home_path: Path | None) -> tuple[bool, Path | None, Path | None]:
     env_cfg = (os.environ.get("LOOP_CONFIG") or "").strip()
     explicit_flag = bool(getattr(args, "_config_explicit", False))
@@ -888,8 +927,7 @@ def _resolve_cli_json_paths(args: argparse.Namespace, home_path: Path | None) ->
         explicit_cfg_path = None
     if config_explicit:
         return True, explicit_cfg_path, explicit_cfg_path
-    home_json = (home_path / ".loop-config.json") if home_path is not None else None
-    return False, None, (home_json if (home_json is not None and home_json.is_file()) else None)
+    return False, None, outbound_config_path(home_path, Path.cwd(), fake=getattr(args, "forge", None) == "fake")
 
 
 def cmd_config(args: argparse.Namespace) -> int:
@@ -970,6 +1008,9 @@ def cmd_config(args: argparse.Namespace) -> int:
                     for he in h_errs:
                         _append_unique(hints_errors, he)
 
+        outbound = diagnose_outbound(home_path, cwd, active_json_path, explicit=config_explicit, repo_dir=explicit_repo_arg)
+        if not outbound["ok"]:
+            _append_unique(config_errors, outbound["error"])
         ok = not (layout_errors or config_errors or hints_errors)
         if config_errors:
             layered = None
@@ -992,7 +1033,8 @@ def cmd_config(args: argparse.Namespace) -> int:
             "effective": layered.effective.to_dict() if layered is not None else None,
             "sources": {k: dict(v) for k, v in layered.sources.items()} if layered is not None else {},
             "methods_overrides": methods_overrides,
-            "drift_warnings": list(methods_overrides["drift_warnings"]),
+            "outbound_redact": outbound,
+            "drift_warnings": [*methods_overrides["drift_warnings"], *outbound["drift_warnings"]],
             "hints_summary": hints_summary,
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2) if as_json else format_config_check_text(payload))

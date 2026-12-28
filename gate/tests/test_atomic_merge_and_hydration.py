@@ -569,6 +569,21 @@ class TestB2AtomicMergeAndPendingSettle(unittest.TestCase):
         self.assertEqual(out_d["reason"], "PR 状态被改")
         self.assertEqual(list((home_d / "merge-pending").glob("*.json")), [])
 
+    def test_merge_sanitizes_dynamic_conflict_detail(self):
+        from xxn_lite_loop.forge import ForgeConflictError
+
+        ref, _, _, key = _seed_merge_ready_issue(self.forge, self.home)
+        (self.home / "redact.yaml").write_text("v: 1\nterms: [REMOTE_SECRET]", encoding="utf-8")
+        live = FakeForge(self.store_path)
+        with mock.patch.object(live, "merge_pr", side_effect=ForgeConflictError("REMOTE_SECRET /tmp/detail")):
+            rc, out, _ = self._run_merge(key, forge=live)
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["reason"], "冲突")
+        comments = str(live.get_issue(ref)["comments"])
+        self.assertIn("[已脱敏]", comments)
+        for token in ("REMOTE_SECRET", "/tmp/detail"):
+            self.assertNotIn(token, comments + str(out))
+
     def test_cmd_merge_invokes_forge_merge_pr_with_strict_loop_base_and_no_queue(self) -> None:
         issue_ref, expected_base, _, action_key = _seed_merge_ready_issue(self.forge, self.home)
         captured: list[dict[str, Any]] = []

@@ -543,6 +543,54 @@ class TestReceiptResumeD4A(unittest.TestCase):
         self.forge.reload()
         self.assertEqual(reconcile_issue_write_log(self.forge.get_issue(ref), "alice", write_log=self.wl), [])
 
+    def test_backfill_only_checks_new_ledger_and_sync_is_strict(self):
+        for term in ("OnlyReceipt", "OnlyLedger"):
+            with self.subTest(term=term):
+                ref, brief, wd = self._setup_session(title="OnlyLedger", stages=[("3.1", "交付")], with_initial_design=True)
+                path = wd / "receipt.md"
+                path.write_text(
+                    "---\nstatus: 完成\nreviews: [{round: 1, pass: true, blocking: 0, summary: ok}]\n"
+                    "checks: [{id: C1, ok: true, evidence: ok}]\n---\nOnlyReceipt", encoding="utf-8",
+                )
+                argv = ["receipt", "--brief", brief["fq_key"], "--file", str(path)]
+                rc, _, err = self._run_cli(argv, cwd=wd)
+                self.assertEqual(rc, 0, err)
+                self.forge.reload()
+                comments = self.forge.get_issue(ref)["comments"]
+                terminal = next(c for c in comments if (parse_comment_record(c) or {}).get("kind") == "receipt")
+                self._remove_write_log_entry(ref, terminal["id"])
+                dictionary = self.home / "redact.yaml"
+                calls = []
+
+                def observe(live, stack):
+                    for method in ("add_comment", "update_comment", "update_issue"):
+                        def record(*args, fn=getattr(live, method), name=method, **kwargs):
+                            calls.append((name, kwargs))
+                            return fn(*args, **kwargs)
+                        stack.enter_context(mock.patch.object(live, method, record))
+
+                dictionary.write_text("v: 1\nregex: ['a*']", encoding="utf-8")
+                rc, _, err = self._run_cli(argv, cwd=wd, patch_forge=observe)
+                self.assertEqual(rc, 1, err)
+                self.assertNotIn(terminal["id"], self.wl.load_issue_entries(ref))
+                self.assertEqual(calls, [])
+                dictionary.write_text(f"v: 1\nterms: [{term}]", encoding="utf-8")
+                rc, _, err = self._run_cli(argv, cwd=wd, patch_forge=observe)
+                self.assertEqual(rc, 0, err)
+                self.assertIn(terminal["id"], self.wl.load_issue_entries(ref))
+                if term == "OnlyLedger":
+                    self.assertIn("WARNING:", err)
+                    self.assertEqual(calls, [])
+                    rc, _, err = self._run_cli(["sync", "--issue", ref], cwd=self.home / "roles/搭档", patch_forge=observe)
+                    self.assertEqual(rc, 1, err)
+                    self.assertEqual(calls, [])
+                else:
+                    self.assertEqual([name for name, _ in calls], ["update_issue", "update_comment"])
+                    self.assertNotIn("body", calls[0][1])
+                    self.forge.reload()
+                    self.assertEqual(reconcile_issue_write_log(self.forge.get_issue(ref), "alice", write_log=self.wl), [])
+                dictionary.unlink()
+
     def test_terminal_landed_unlogged_pure_backfill_vs_subcomment_unlogged_rc4(self) -> None:
         # 1) Terminal receipt landed on platform, write-log OSError -> rc=3 -> verbatim retry pure backfill (0 new comments)
         ref1, b1, wd1 = self._setup_session(title="TerminalUnlogged", stages=[("3.1", "交付")], with_initial_design=True)
@@ -613,6 +661,14 @@ class TestReceiptResumeD4A(unittest.TestCase):
         self.assertEqual(rc_nx1b, 0, err_nx1b)
         stop_act1b = next(a for a in json.loads(out_nx1b)["actions"] if a["type"] == "结束会话")
         self.forge.set_session(b1b["fq_key"], state="exited")
+        dictionary = self.home / "redact.yaml"
+        dictionary.write_text("v: 1\nterms: [TerminalUnloggedThenStop]", encoding="utf-8")
+        before = self.wl_path.read_bytes(), self.store_path.read_bytes()
+        rc, _, err = self._run_cli(["stop", "--action", stop_act1b["key"]], cwd=self.home / "roles/调度")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("外发敏感词", err)
+        self.assertEqual(before, (self.wl_path.read_bytes(), self.store_path.read_bytes()))
+        dictionary.unlink()
         rc_st1b, _, err_st1b = self._run_cli(["stop", "--action", stop_act1b["key"]], cwd=self.home / "roles" / "调度")
         self.assertEqual(rc_st1b, 0, err_st1b)
         rc_after_stop, out_as, err_as = self._run_cli(argv1b, cwd=wd1b)
@@ -975,6 +1031,15 @@ class TestReceiptResumeD4A(unittest.TestCase):
         rc_n, out_n, err_n = self._run_cli(["next", "--issue", ref, "--json"], cwd=self.home / "roles" / "调度")
         self.assertEqual(rc_n, 0, err_n)
         self.assertFalse(any("corrupt" in str(a.get("key", "")) for a in json.loads(out_n)["actions"]))
+
+        dictionary = self.home / "redact.yaml"
+        dictionary.write_text("v: 1\nterms: [LateDuplicate]", encoding="utf-8")
+        before = self.wl_path.read_bytes(), self.store_path.read_bytes()
+        rc, _, err = self._run_cli(["sync", "--issue", ref], cwd=self.home / "roles/搭档")
+        self.assertEqual(rc, 1, err)
+        self.assertIn("外发敏感词", err)
+        self.assertEqual(before, (self.wl_path.read_bytes(), self.store_path.read_bytes()))
+        dictionary.unlink()
 
         rc_p, out_p, err_p = self._run_cli(["patrol", "--issue", ref], cwd=self.home / "roles" / "巡检")
         self.assertEqual(rc_p, 0, err_p)

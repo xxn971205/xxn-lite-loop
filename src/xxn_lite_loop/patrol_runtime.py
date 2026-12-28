@@ -367,6 +367,7 @@ def _compute_expected_and_actual_view_digests(
 
 def _evaluate_view_sync_for_issue(
     *,
+    config: dict[str, Any] | None = None,
     forge: Any,
     owner: str,
     wl_store: WriteLogStore,
@@ -474,7 +475,7 @@ def _evaluate_view_sync_for_issue(
 
     refresh_error = ""
     try:
-        sync_res = _sync_labels_and_ledger(forge, folded.ref, owner, write_log=wl_store)
+        sync_res = _sync_labels_and_ledger(forge, folded.ref, owner, config=config, write_log=wl_store)
     except (ForgeError, CommitStageError) as exc:
         sync_res = {"synced": False}
         refresh_error = str(exc)

@@ -33,6 +33,7 @@ from .engine import (
     is_carry_over_rework_attempt,
     latest_valid_mainline_ask,
     plan_supports_back_to_planning,
+    resolve_issue_participating_repos,
     review_limit_exceeded,
     ruling_policy_for_unit,
 )
@@ -67,6 +68,9 @@ from .paths import (
     is_cwd_within_exact_loop_home,
     is_merge_unit,
     resolve_ctx_unit_against_briefs,
+)
+from .redact_vocab import (
+    OutboundGuard, outbound_guard, sanitize_outbound_sensitive_in_value, sanitize_outbound_sensitive_text,
 )
 from .remote_path_guard import (
     assert_no_remote_local_path_leaks,
@@ -1004,12 +1008,16 @@ def record_entry(
 
     # Stage A outbound local-path preflight (runs BEFORE dry_run return & BEFORE any remote write).
     canonical_issue_ref = str(issue.get("ref") or issue_ref)
+    participants = resolve_issue_participating_repos(owner_folded)
+    if kind in ("intake", "plan", "brief"):
+        participants.extend(rec.get("repos") or [])
     preview_allowed_repos = resolve_brief_repos(owner_folded) if rec.get("kind") == "brief" else None
     preview_check_rec = prepare_record_for_leak_check(
         canonical_issue_ref, rec, allowed_repos=preview_allowed_repos
     )
     assert_rendered_records_no_local_path_leaks(
         [(preview_check_rec, body)], render_title=issue["title"],
+        guard=outbound_guard(config, canonical_issue_ref, participants=participants),
         context=f"写入记录 {canonical_issue_ref}:{rec['key']}",
     )
 
@@ -1100,6 +1108,7 @@ def record_entry(
         )
         assert_rendered_records_no_local_path_leaks(
             [(fresh_check_rec, body)], render_title=fresh_issue["title"],
+            guard=outbound_guard(config, fresh_ref, participants=[*participants, *resolve_issue_participating_repos(fresh_folded)]),
             context=f"写入记录 {fresh_ref}:{rec['key']}",
         )
         rendered = render_record_comment(fresh_issue["title"], rec, body)
@@ -1128,7 +1137,7 @@ def record_entry(
             forge,
             issue_ref,
             owner,
-            write_log=wl_store,
+            config=config, write_log=wl_store,
         )
 
     result: dict[str, Any] = {
@@ -1170,14 +1179,22 @@ def _record_reconcile_mismatch_bell(
     cwd: str,
     *,
     write_log: WriteLogStore | None = None,
+    guard: OutboundGuard | None = None,
 ) -> dict[str, Any]:
+    guard = guard or outbound_guard(config, issue_ref)
+    mismatches = [
+        {k: sanitize_outbound_sensitive_in_value(v, guard) for k, v in mismatch.items()}
+        for mismatch in mismatches
+    ]
     cids_tag = sanitize_local_machine_paths(
         ",".join(_format_reconcile_mismatch_tag(m) for m in mismatches)
     )
+    cids_tag = sanitize_outbound_sensitive_text(cids_tag, guard)
     action_tag = f"reconcile-mismatch:{issue_ref}:{scope}:{cids_tag}"
     detail = sanitize_local_machine_paths(
         "；".join(_format_reconcile_mismatch_detail(m) for m in mismatches)
     )
+    detail = sanitize_outbound_sensitive_text(detail, guard)
     fields = {
         "key": f"bell:{action_tag}",
         "stage": "",
@@ -1198,6 +1215,39 @@ def _record_reconcile_mismatch_bell(
     )
 
 
+def preflight_intake(
+    raw_markdown: str, repo: str, title: str, owner: str, config: Mapping[str, Any], **guard_options: Any,
+) -> tuple[dict[str, Any], str]:
+    meta, body = parse_markdown_frontmatter(raw_markdown)
+    if "by" in meta:
+        raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
+
+    intake_fields = {
+        "at": now_iso(),
+        "key": meta.get("key") or "intake",
+        "owner": owner,
+        "source": meta.get("source", "用户"),
+        "repos": meta.get("repos", [repo]),
+        "brought": meta.get(
+            "brought",
+            {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
+        ),
+    }
+    record = {**intake_fields, "v": 1, "kind": "intake", "by": "搭档", "stage": "", "refs": []}
+    intake_body = f"新建需求 {repo}"
+    validate_record(record, intake_body)
+    guard = outbound_guard(config, repo, participants=intake_fields["repos"], **guard_options)
+    guard.check({"intake_body": intake_body, "intake_fields": record})
+    intake_preview = render_record_comment(title, record, intake_body)
+    assert_no_remote_local_path_leaks(
+        {"title": title, "body": body, "intake_comment": intake_preview, "labels": ["loop"]},
+        guard=guard,
+        context=f"新建需求 {repo}",
+    )
+
+    return intake_fields, body
+
+
 def create_demand_issue_with_intake(
     forge: Any,
     config: dict[str, Any],
@@ -1214,34 +1264,8 @@ def create_demand_issue_with_intake(
     if ctx.role != "搭档":
         raise ValidationError(f"loop new 只能由搭档执行，当前目录角色为 {ctx.role!r}（I5）")
 
-    meta, body = parse_markdown_frontmatter(raw_markdown)
-    if "by" in meta:
-        raise ValidationError("公共字段 by 由脚本按工作目录推断，不允许手动填写（I5）")
-
-    intake_fields = {
-        "v": 1,
-        "kind": "intake",
-        "key": meta.get("key") or "intake",
-        "by": "搭档",
-        "stage": "",
-        "refs": [],
-        "at": now_iso(),
-        "owner": owner,
-        "source": meta.get("source", "用户"),
-        "repos": meta.get("repos", [repo]),
-        "brought": meta.get(
-            "brought",
-            {"需求说明": "正文", "设计": "无", "测试期望": "无", "阶段拆分": "无"},
-        ),
-    }
+    intake_fields, body = preflight_intake(raw_markdown, repo, title, owner, config)
     wl_store = _resolve_write_log(write_log, forge=forge)
-    validate_record(dict(intake_fields), f"新建需求 {repo}")
-    intake_preview = render_record_comment(title, dict(intake_fields), f"新建需求 {repo}#0")
-    assert_no_remote_local_path_leaks(
-        {"title": title, "body": body, "intake_comment": intake_preview},
-        context=f"新建需求 {repo}",
-    )
-
     with wl_store.write_session():
         issue = forge.create_issue(
             repo=repo,
@@ -1250,27 +1274,20 @@ def create_demand_issue_with_intake(
             assignee=owner,
             labels=["loop"],
         )
-        intake_payload = {
-            "key": intake_fields["key"],
-            "owner": intake_fields["owner"],
-            "source": intake_fields["source"],
-            "repos": intake_fields["repos"],
-            "brought": intake_fields["brought"],
-        }
         try:
             res = record_entry(
                 forge,
                 config,
                 issue["ref"],
                 "intake",
-                intake_payload,
-                f"新建需求 {issue['ref']}",
+                intake_fields,
+                f"新建需求 {repo}",
                 cwd=cwd,
                 skip_sync=True,
                 write_log=wl_store,
                 management_command=("new", None),
             )
-        except ForgeError as exc:
+        except (ForgeError, ValidationError) as exc:
             raise_stage_b_partial_remote_error(issue["ref"], [], exc, created_issue=True)
 
     sync_warn: str | None = None
@@ -1282,7 +1299,7 @@ def create_demand_issue_with_intake(
                 forge,
                 issue["ref"],
                 owner,
-                write_log=wl_store,
+                config=config, write_log=wl_store,
             )
     except (ForgeError, TimeoutError, OSError) as exc:
         sync_warn = f"派生视图刷新失败（不影响已提交结果），请由搭档或调度运行 `loop sync --issue {issue['ref']}` 修复：{exc}"

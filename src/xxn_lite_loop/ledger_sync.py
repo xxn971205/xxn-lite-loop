@@ -11,9 +11,10 @@ from typing import Any, Sequence
 from .action_recheck import hydrate_and_fold_issue
 from .body_hash import issue_body_sha256
 from .commit_errors import CommitStageError
-from .engine import _unresolved_reconcile_bell, compute_labels, render_ledger_body
+from .engine import _unresolved_reconcile_bell, compute_labels, render_ledger_body, resolve_issue_participating_repos
 from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, now_iso
 from .patrol_store import PatrolRuntimeStore
+from .redact_vocab import outbound_guard
 from .remote_path_guard import assert_no_remote_local_path_leaks
 from .schema import ValidationError, parse_comment_record, render_record_comment
 from .write_log import (
@@ -154,8 +155,10 @@ def _sync_labels_and_ledger(
     owner: str,
     *,
     write_log: WriteLogStore | None = None,
+    config: dict[str, Any] | None = None,
     write_log_entries: list[dict[str, Any]] | None = None,
     anchor_to_publish: tuple[str, str] | None = None,
+    preflight_only: bool = False,
 ) -> dict[str, Any]:
     """Refresh derived views (frozen on active anomaly), or publish one pre-merge anchor without changing labels."""
     wl_store = resolve_write_log_store(write_log, forge=forge)
@@ -182,6 +185,9 @@ def _sync_labels_and_ledger(
         }
     issue, folded = hydrate_and_fold_issue(forge, raw_issue, owner, write_log=wl_store, write_log_entries=all_entries)
 
+    guard = outbound_guard(config or {}, canonical_ref, participants=resolve_issue_participating_repos(folded))
+    if preflight_only and not folded.intake:
+        return {}
     if anchor_to_publish is None:
         freeze_reason = issue_anomaly_view_freeze_reason(folded)
         if freeze_reason is not None:
@@ -197,7 +203,9 @@ def _sync_labels_and_ledger(
     preflight_payloads: dict[str, Any] = {"ledger_comment": rendered}
     if anchor_to_publish is None:
         preflight_payloads["labels"] = labels
-    assert_no_remote_local_path_leaks(preflight_payloads, context=f"同步台账 {canonical_ref}")
+    assert_no_remote_local_path_leaks(preflight_payloads, context=f"同步台账 {canonical_ref}", guard=guard)
+    if preflight_only:
+        return {}
     if anchor_to_publish is None:
         forge.update_issue(canonical_ref, labels=labels)
 
@@ -230,6 +238,7 @@ def _try_nonfatal_sync_detail(
     owner: str,
     *,
     write_log: WriteLogStore | None = None,
+    config: dict[str, Any] | None = None,
     write_log_entries: list[dict[str, Any]] | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     """Stage C: Best-effort derived view refresh returning `(warning_or_none, sync_status)`."""
@@ -238,7 +247,7 @@ def _try_nonfatal_sync_detail(
             forge,
             issue_ref,
             owner,
-            write_log=write_log,
+            config=config, write_log=write_log,
             write_log_entries=write_log_entries,
         )
         return None, res if isinstance(res, dict) else {}
@@ -254,6 +263,7 @@ def _try_nonfatal_sync(
     owner: str,
     *,
     write_log: WriteLogStore | None = None,
+    config: dict[str, Any] | None = None,
     write_log_entries: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Stage C: Best-effort derived view refresh after committed write (never masks committed success)."""
@@ -261,6 +271,6 @@ def _try_nonfatal_sync(
         forge,
         issue_ref,
         owner,
-        write_log=write_log,
+        config=config, write_log=write_log,
         write_log_entries=write_log_entries,
     )[0]

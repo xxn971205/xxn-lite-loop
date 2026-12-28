@@ -614,7 +614,7 @@ def cmd_receipt(
                     cause=exc,
                 ) from exc
 
-            _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+            _try_nonfatal_sync(forge, issue_ref, owner, config=config, write_log=wl_store)
             issue_lock.close()
             _print_receipt_output(
                 str(rc_comment.get("url", "")),
@@ -1151,7 +1151,7 @@ def cmd_receipt(
         terminal_comment = _post_and_log_comment(term_rec, term_body, is_terminal=True)
 
         # Step C: Non-fatal derived sync (labels + ledger view).
-        _try_nonfatal_sync(forge, issue_ref, owner, write_log=wl_store)
+        _try_nonfatal_sync(forge, issue_ref, owner, config=config, write_log=wl_store)
 
     _print_receipt_output(
         str(terminal_comment.get("url", "")),

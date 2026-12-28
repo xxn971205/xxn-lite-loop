@@ -18,14 +18,39 @@ from .paths import canonicalize_posix_path
 _CONFIG_PATH: ContextVar[str | None] = ContextVar("repo_config_path", default=None)
 
 
+_FAKE_CLI: ContextVar[bool | None] = ContextVar("fake_cli", default=None)
+
+
+def outbound_config_path(home: Path | None, cwd: Path, *, explicit: Path | None = None,
+                         fake: bool = False) -> Path | None:
+    if explicit:
+        return explicit
+    local = cwd / ".loop-config.json"
+    personal = home / ".loop-config.json" if home else None
+    if not fake and personal and (personal.exists() or personal.is_symlink()):
+        return personal
+    return local if local.exists() or local.is_symlink() else None
+
+
+def cli_uses_default_config() -> bool:
+    return _FAKE_CLI.get() is not None and not (_CONFIG_PATH.get() or os.environ.get("LOOP_CONFIG", "").strip())
+
+
+def cli_outbound_path(home: Path, cwd: Path) -> Path | None:
+    explicit = _CONFIG_PATH.get() or os.environ.get("LOOP_CONFIG", "").strip()
+    return outbound_config_path(home, cwd, explicit=Path(explicit) if explicit else None, fake=bool(_FAKE_CLI.get()))
+
+
 @contextmanager
-def repo_config_path(explicit: str | None) -> Iterator[None]:
+def repo_config_path(explicit: str | None, *, fake: bool = False) -> Iterator[None]:
     """Scope --config to one CLI invocation, including offline commands."""
+    fake_token = _FAKE_CLI.set(fake)
     token = _CONFIG_PATH.set(explicit)
     try:
         yield
     finally:
         _CONFIG_PATH.reset(token)
+        _FAKE_CLI.reset(fake_token)
 
 
 def _norm_path(path: Path, *, strict: bool = False) -> Path:
@@ -82,11 +107,14 @@ def discover_repo_dir(cwd: str | Path, loop_home: Path | None) -> Path | None:
         if _is_home(root, home):
             return None
         settings = root / ".xxn-loop"
+        redact = settings / "redact.yaml"
+        if redact.exists() or redact.is_symlink() or settings.is_symlink():
+            return root
         if any((settings / name).is_file() for name in ("preferences.yaml", "hints.md", "hints.local.md")):
             return root
         marker = root / ".git"
         if marker.exists() or marker.is_symlink():
-            return root if marker.is_file() else None
+            return root if marker.is_file() or marker.is_symlink() else None
     return None
 
 
@@ -211,15 +239,21 @@ def hints_sources(repo: Path | None, home: Path | None) -> list[tuple[str, str, 
     return result
 
 
-def _lookup_repo_dir_in_config(config: Mapping[str, Any], repo_name: str) -> Path | None:
+def repo_value(entries: Mapping[str, Any], name: str) -> Any:
+    if name in entries:
+        return entries[name]
+    return next((v for k, v in entries.items() if str(k).strip().casefold() == name.casefold()), None)
+
+
+def lookup_repo_dir_in_config(config: Mapping[str, Any], repo_name: str) -> Path | None:
     repo_dirs = config.get("repo_dirs")
     if isinstance(repo_dirs, Mapping):
-        mapped = repo_dirs.get(repo_name)
+        mapped = repo_value(repo_dirs, repo_name)
         if isinstance(mapped, str) and mapped.strip():
             return Path(mapped.strip())
     repos_cfg = config.get("repos_config")
     if isinstance(repos_cfg, Mapping):
-        rcfg = repos_cfg.get(repo_name)
+        rcfg = repo_value(repos_cfg, repo_name)
         if isinstance(rcfg, Mapping):
             for key in ("local_path", "path", "dir"):
                 val = rcfg.get(key)
@@ -256,7 +290,7 @@ def discover_mapped_repo_dirs(config_data: Mapping[str, Any] | None) -> list[tup
     result: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
     for name in ordered_names:
-        mapped = _lookup_repo_dir_in_config(config_data, name)
+        mapped = lookup_repo_dir_in_config(config_data, name)
         if mapped is None:
             continue
         norm_path = _norm_path(mapped)
