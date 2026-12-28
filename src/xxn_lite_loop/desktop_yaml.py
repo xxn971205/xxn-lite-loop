@@ -39,6 +39,11 @@ def _rows(lines):
         yield i, len(code) - len(body), name, code
 
 
+def _list_item(code):
+    body = code.lstrip()
+    return body == "-" or body.startswith("- ")
+
+
 def _edit(lines, newline, key, edit):
     rows = list(_rows(lines))
     group, dot, leaf = key.partition(".")
@@ -51,7 +56,7 @@ def _edit(lines, newline, key, edit):
     if parent and dot:
         end = next((i for i, *_ in top if i > parent[0]), end)
         nested = [r for r in rows if parent[0] < r[0] < end]
-        children = [r for r in nested if r[1] == nested[0][1] and not r[3].lstrip().startswith("- ")]
+        children = [r for r in nested if r[1] == nested[0][1] and not _list_item(r[3])]
     field = next((r for r in children if r[2] == leaf), None) if dot else parent
     if not field:
         if edit["op"] == "remove":
@@ -67,7 +72,7 @@ def _edit(lines, newline, key, edit):
     for i, depth, _, child in rows:
         if i <= index:
             continue
-        if depth < indent or (depth == indent and not child.lstrip().startswith("- ")):
+        if depth < indent or (depth == indent and not _list_item(child)):
             break
         _erase(lines, i, child)
     if edit["op"] == "remove":

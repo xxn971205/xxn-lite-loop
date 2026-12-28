@@ -17,6 +17,7 @@ class SavePreferences(unittest.TestCase):
     setUp = config.DesktopConfig.setUp
     preview = config.DesktopConfig.preview
     read = config.DesktopConfig.read
+    desktop = config.DesktopConfig.desktop
 
     def apply(self, preview, *edits, rc=0, cwd=None):
         with patch("sys.stdin", io.StringIO(json.dumps({"edits": edits, "preview_id": preview["preview_id"]}))):
@@ -197,3 +198,43 @@ class SavePreferences(unittest.TestCase):
             reply = self.apply(self.preview(MINE, PIN), MINE, PIN, rc=4)
         self.assertEqual([r["state"] for r in reply["targets"]], ["verified", "changed"])
         self.assertEqual(self.me.read_bytes(), b"review_limit: 9")
+
+    def test_registered_scope_without_top_level_owner(self):
+        from xxn_lite_loop.forge_github import GitHubForge
+
+        self.enterContext(patch.object(GitHubForge, "list_loop_issues", return_value=[]))
+        login = self.enterContext(patch.object(GitHubForge, "authenticated_user", return_value="alice"))
+        registry = self.env.home / ".loop-config.json"
+        for owner in (None, "per-repo"):
+            with self.subTest(owner=owner):
+                if owner:
+                    self.entry["owner"] = owner
+                registry.write_text(json.dumps({"forge": "github", "repos": [REPO],
+                                                "repos_config": {REPO: self.entry}}), encoding="utf-8")
+                observed = self.desktop("observe")
+                self.assertEqual(observed["status"]["owner"], owner or "alice")
+                if not owner:
+                    login.return_value = "bob"
+                    self.assertNotEqual(observed["identity"], self.desktop("observe")["identity"])
+                    login.return_value = "alice"
+                saved = observed["configuration"]
+                with patch("sys.stdin", io.StringIO(json.dumps({"edits": [PIN]}))):
+                    plan = self.desktop("config-preview")
+                self.assertEqual(saved["scope"], self.desktop("config-read")["scope"])
+                self.assertEqual(saved["scope"], plan["scope"])
+                self.assertNotIn("last_save", saved)
+                with patch("sys.stdin", io.StringIO(json.dumps({"edits": [PIN], "preview_id": plan["preview_id"]}))):
+                    result = self.desktop("config-apply")
+                refreshed = self.desktop("observe")["configuration"]
+                self.assertEqual(refreshed["generation"], plan["preview_id"])
+                self.assertEqual(refreshed["last_save"], result["targets"])
+                self.assertEqual(self.desktop("config-read")["last_save"], refreshed["last_save"])
+                self.project.unlink()
+
+    def test_indentless_model_with_standalone_dash(self):
+        self.me.write_text("models:\n  stage:\n  -\n    model: elm\n  fix: fir\n", encoding="utf-8")
+        edit = dict(MINE, key="models.stage", value=["birch", "oak"])
+        self.apply(self.preview(edit), edit)
+        self.assertEqual(self.read()[0]["personal"]["models"]["delivery"]["candidates"],
+                         [{"model": "birch"}, {"model": "oak"}])
+        self.assertIn("  fix: fir", self.me.read_text(encoding="utf-8"))

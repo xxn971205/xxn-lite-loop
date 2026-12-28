@@ -19,7 +19,7 @@ from .doctor import run_doctor
 from .engine.evaluate import SessionUsage
 from .forge import ForgeAuthError, readonly_forge_guard
 from .forge_factory import (
-    bind_repo_owners, build_cli_runtime, configured_main_owner, infer_config_forge, load_cli_registry,
+    bind_repo_owners, build_cli_runtime, infer_config_forge, load_cli_registry,
     origin_target_defaults, resolve_repo_targets,
 )
 from .host_sessions import FileHostSessionStore, resolve_host_sessions_path
@@ -129,12 +129,13 @@ def _observation(usage: SessionUsage, config, store, snap):
 def _registry(args, write_repos=()):
     home = Path(active_loop_home()).resolve()
     source = None
+    registered_owner = None
     paths = {}
     collisions = set()
     loaded = {}
 
     def load_without_checkout_paths(path):
-        nonlocal source
+        nonlocal source, registered_owner
         source = Path(path).resolve()
         paths.clear()
         collisions.clear()
@@ -142,6 +143,7 @@ def _registry(args, write_repos=()):
         config = json.loads(loaded[source].decode("utf-8"), object_pairs_hook=_unique_fields)
         if not isinstance(config, dict) or not isinstance(config.get("repos_config", {}), dict):
             raise ValueError("工程登记必须是 JSON 对象")
+        registered_owner = config.get("owner")
         entries = config.get("repos_config", {})
         seen = set()
         for name in list(entries):
@@ -182,7 +184,6 @@ def _registry(args, write_repos=()):
     elif reading:
         host, scheme = origin_target_defaults(config, runtime.mode, runtime.origin)
         targets = resolve_repo_targets(config, default_forge=runtime.mode, default_host=host, default_scheme=scheme)
-        targets = bind_repo_owners(targets, configured_main_owner(config, next(iter(targets.values()), None)))
     else:
         targets = runtime.forge.repo_targets
     groups = normalize_repo_groups(config)
@@ -234,9 +235,11 @@ def _registry(args, write_repos=()):
         settings = configuration(home, source, hashlib.sha256(loaded[source]).hexdigest(), targets, roots,
                                  originals=args.verb == "config-read")
         settings["checkouts"] = checkouts
+        # Offline edits share the declared file scope. Only the live window identity includes inferred logins.
         settings["scope"] = hashlib.sha256(json.dumps([
-            str(home), str(source), config.get("owner"),
-            [(r["id"], r["forge"], r["host"], r["owner"], r["path"]) for r in rows],
+            str(home), str(source), registered_owner,
+            [(r["id"], r["forge"], r["host"], targets[r["id"]].repo_config.get("owner"), r["path"])
+             for r in rows],
         ]).encode()).hexdigest()
         attach_recovery(home, settings)
         if reading:
