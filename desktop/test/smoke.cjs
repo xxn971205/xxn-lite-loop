@@ -1,4 +1,4 @@
-require('./harness.cjs')
+const { viewport, fail } = require('./harness.cjs')
 const { app, dialog } = require('electron')
 const { join, delimiter } = require('node:path')
 const { readFileSync, writeFileSync, existsSync } = require('node:fs')
@@ -29,6 +29,7 @@ app.once('browser-window-created', (_event, win) => {
       await check("document.querySelectorAll('.projects-nav button').length === 4")
       console.log('status.v1 rendered four repositories in', process.uptime() * 1000, 'ms')
       await require('./slices.cjs')(win, '01', '.toolbar', ['刷新本机状态'])
+      await viewport(wc, 1440, 920)
       assert.ok(await run("document.querySelector('.snapshot time')?.getClientRects().length && document.querySelector('.snapshot time').textContent && document.querySelector('.snapshot').textContent.includes('本机 Loop')"))
       assert.deepEqual(await run('Object.keys(window.loop).sort()'), ['cancelIssue', 'config', 'configApply', 'configPreview', 'finishScan', 'history', 'issue', 'preview', 'retro', 'select', 'status'])
       assert.ok(await run("!window.require && !window.process && Object.isFrozen(window.loop)"))
@@ -131,8 +132,7 @@ app.once('browser-window-created', (_event, win) => {
       console.log('8 areas, sandbox, external content, missing CLI and native picker result OK')
       app.exit()
     } catch (error) {
-      console.error(error)
-      app.exit(1)
+      fail(error)
     }
   })
 })

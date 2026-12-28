@@ -1,4 +1,4 @@
-require('./harness.cjs')
+const { fail } = require('./harness.cjs')
 const { app } = require('electron')
 const { resolve } = require('node:path')
 const { statSync } = require('node:fs')
@@ -50,8 +50,7 @@ app.once('browser-window-created', (_, win) => {
       assert.ok(rss <= 650 && size <= 800 * 1024, 'memory or asset size')
       app.exit()
     } catch (e) {
-      console.error(e)
-      app.exit(1)
+      fail(e)
     }
   })
 })

@@ -1,4 +1,4 @@
-require('./harness.cjs')
+const { viewport, fail } = require('./harness.cjs')
 const { app, BrowserWindow } = require('electron')
 const assert = require('node:assert/strict')
 const { resolve } = require('node:path')
@@ -6,12 +6,12 @@ const { setTimeout: delay } = require('node:timers/promises')
 
 app.setPath('userData', resolve('build/navigation-profile'))
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ width: 600, height: 800, useContentSize: true, show: false,
+  const win = new BrowserWindow({ show: false,
     webPreferences: { partition: 'navigation', backgroundThrottling: false } })
   const wc = win.webContents
   const js = code => wc.executeJavaScript(code)
   await win.loadFile(resolve('build/replay/index.html'), { hash: 'home' })
-  wc.debugger.attach()
+  await viewport(wc, 600, 800)
   const send = (name, params) => wc.debugger.sendCommand(name, params)
   await send('Emulation.setFocusEmulationEnabled', { enabled: true })
   const focused = () => js('document.activeElement.getAttribute("aria-label") || document.activeElement.tagName')
@@ -42,7 +42,7 @@ app.whenReady().then(async () => {
   await click('.navrow[aria-label=需求池]')
   assert.equal(await focused(), 'H1')
   assert.equal(await js("document.activeElement.textContent"), '需求池')
-  win.setContentSize(1440, 920)
+  await viewport(wc, 1440, 920)
   await delay(100)
   await click('.collapse-btn')
   assert.equal(await focused(), '展开导航')
@@ -64,6 +64,7 @@ app.whenReady().then(async () => {
   for (const factor of [1.25, 1.5]) {
     wc.setZoomFactor(factor)
     await delay(100)
+    assert.equal(await js('innerWidth'), 1440 / factor)
     await click('.finder')
     await press('Tab', 9)
     assert.deepEqual(await js(`[matchMedia('(forced-colors: active)').matches,
@@ -74,4 +75,4 @@ app.whenReady().then(async () => {
   }
   console.log('P03 P04 renderer zoom 125/150%, forced colors, reduced motion and keyboard focus OK')
   app.exit()
-}).catch(e => { console.error(e); app.exit(1) })
+}).catch(fail)

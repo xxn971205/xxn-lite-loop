@@ -1,4 +1,4 @@
-require('./harness.cjs')
+const { viewport, fail } = require('./harness.cjs')
 const { app, BrowserWindow } = require('electron')
 const assert = require('node:assert/strict')
 const { resolve } = require('node:path')
@@ -8,7 +8,7 @@ app.commandLine.appendSwitch('force-prefers-reduced-motion')
 app.setPath('userData', resolve('build/interaction-profile'))
 app.whenReady().then(async () => {
   const win = new BrowserWindow({
-    show: false, width: 1440, height: 920, useContentSize: true, enableLargerThanScreen: true,
+    show: false,
     webPreferences: { partition: 'interaction', backgroundThrottling: false },
   })
   const wc = win.webContents
@@ -16,6 +16,7 @@ app.whenReady().then(async () => {
   async function visit(hash) {
     await win.loadURL('about:blank')
     await win.loadFile(resolve('build/replay/index.html'), { hash })
+    await viewport(win.webContents, 1440, 920)
     await delay(120)
   }
   await visit('home')
@@ -47,7 +48,7 @@ app.whenReady().then(async () => {
     for (const route of ['settings/roles', 'settings/model-preview', 'settings/tracks', 'inbox']) {
       await visit(route)
       for (const width of widths) {
-        win.setContentSize(width, 820)
+        await viewport(wc, width, 820)
         await delay(70)
         const state = await js(`(() => {
           const html = document.documentElement
@@ -62,7 +63,6 @@ app.whenReady().then(async () => {
     }
   }
   console.log('P03 P04 17 widths, four appearances, roles, model dialog, tracks and inbox OK')
-  win.setContentSize(1440, 920)
   await visit('retro/friction')
   await js(`(${notes})()`)
   const second = new BrowserWindow({ show: false, webPreferences: { partition: 'interaction', backgroundThrottling: false } })
@@ -73,7 +73,7 @@ app.whenReady().then(async () => {
   assert.ok(await js("document.body.innerText.includes('独立窗口标记')"))
   console.log('TE-16 L04: global and issue notes, linked draft, discard prompt and window isolation OK')
   app.exit()
-}).catch(error => { console.error(error); app.exit(1) })
+}).catch(fail)
 
 async function keyboard() {
   const wait = () => new Promise(resolve => setTimeout(resolve, 60))

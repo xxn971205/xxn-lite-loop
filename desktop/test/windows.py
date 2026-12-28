@@ -3,11 +3,19 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
 def run(*args):
-    subprocess.run(args, check=True, timeout=600)
+    with tempfile.TemporaryDirectory() as directory:
+        error = Path(directory) / "electron-error.txt"
+        env = dict(os.environ, DESKTOP_TEST_ERROR=str(error))
+        try:
+            subprocess.run(args, check=True, timeout=600, env=env)
+        finally:
+            if error.exists():
+                print(error.read_text(encoding="utf-8"), file=sys.stderr)
 
 
 if __name__ == "__main__":

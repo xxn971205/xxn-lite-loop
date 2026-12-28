@@ -1,4 +1,4 @@
-require('./harness.cjs')
+const { viewport, fail } = require('./harness.cjs')
 const { app, BrowserWindow } = require('electron')
 const assert = require('node:assert/strict')
 const { resolve } = require('node:path')
@@ -6,12 +6,13 @@ const { setTimeout: delay } = require('node:timers/promises')
 
 app.setPath('userData', resolve('build/workspace-profile'))
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false, width: 1440, height: 920,
+  const win = new BrowserWindow({ show: false,
     webPreferences: { partition: 'workspace', backgroundThrottling: false } })
   const js = code => win.webContents.executeJavaScript(code)
   async function visit(hash) {
     await win.loadURL('about:blank')
     await win.loadFile(resolve('build/replay/index.html'), { hash })
+    await viewport(win.webContents, 1440, 920)
     await delay(80)
   }
   const click = async (selector, label = '', index = 0) => {
@@ -76,7 +77,4 @@ app.whenReady().then(async () => {
   }
   console.log('W06: returned from both issue and configuration to the same row and scroll position')
   app.exit()
-}).catch(error => {
-  console.error(error)
-  app.exit(1)
-})
+}).catch(fail)

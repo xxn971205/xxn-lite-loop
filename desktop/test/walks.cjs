@@ -1,4 +1,4 @@
-require('./harness.cjs')
+const { viewport, fail } = require('./harness.cjs')
 const { app, BrowserWindow } = require('electron')
 const assert = require('node:assert/strict')
 const { resolve } = require('node:path')
@@ -55,8 +55,7 @@ app.setPath('userData', resolve('build/walk-profile'))
 app.whenReady().then(async () => {
   const { tasks } = await import(pathToFileURL(resolve('prototype/fixtures/scenarios.js')).href)
   assert.deepEqual(Object.keys(observations), tasks.map(t => t.id))
-  const win = new BrowserWindow({ show: false, width: 1440, height: 920, useContentSize: true,
-    enableLargerThanScreen: true, webPreferences: { partition: 'walks', backgroundThrottling: false } })
+  const win = new BrowserWindow({ show: false, webPreferences: { partition: 'walks', backgroundThrottling: false } })
   const wc = win.webContents
   const js = code => wc.executeJavaScript(code)
   const errors = []
@@ -64,6 +63,7 @@ app.whenReady().then(async () => {
   for (const { id, to } of tasks) {
     await win.loadURL('about:blank')
     await win.loadFile(resolve('build/replay/index.html'), { hash: to })
+    await viewport(win.webContents, 1440, 920)
     await js('document.fonts.ready.then(() => true)')
     await delay(100)
     if (id === 'P05') {
@@ -78,4 +78,4 @@ app.whenReady().then(async () => {
   }
   assert.deepEqual(errors, [])
   app.exit()
-}).catch(error => { console.error(error); app.exit(1) })
+}).catch(fail)

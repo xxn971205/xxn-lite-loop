@@ -1,16 +1,16 @@
+const { viewport } = require('./harness.cjs')
 const assert = require('node:assert/strict')
 const { mkdirSync, writeFileSync } = require('node:fs')
 const { setTimeout: delay } = require('node:timers/promises')
 
 module.exports = async function capture(win, id, selector, labels) {
   const wc = win.webContents
-  const original = win.getContentSize()
   const js = code => wc.executeJavaScript(code)
   const theme = await js('document.documentElement.dataset.theme')
   const folder = 'build/slices'
   mkdirSync(folder, { recursive: true })
   try {
-    win.setContentSize(id === '01' ? 1280 : 728, 820)
+    await viewport(wc, id === '01' ? 1280 : 728, 820)
     for (const mode of ['light', 'dark']) {
       await js(`document.documentElement.dataset.theme = '${mode}'`)
       await delay(180)
@@ -33,7 +33,7 @@ module.exports = async function capture(win, id, selector, labels) {
     console.log('TE-4', id, 'light/dark OK')
   } finally {
     await js(`document.documentElement.dataset.theme = ${JSON.stringify(theme)} || 'light'`)
-    win.setContentSize(...original)
+    if (wc.debugger.isAttached()) wc.debugger.detach()
     await delay(120)
   }
 }
