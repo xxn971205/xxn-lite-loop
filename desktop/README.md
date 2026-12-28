@@ -35,6 +35,7 @@ macOS arm64 使用以下命令。`PACK` 指向通过核验的交接包根目录�
 python3 package.py runner
 RUNNER=build/runner/Electron.app/Contents/MacOS/Electron
 ../.venv/bin/python test/smoke.py "$RUNNER"
+../.venv/bin/python test/observe.py "$RUNNER"
 env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/interaction.cjs
 env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/workspace.cjs
 ../.venv/bin/python test/smoke.py "$RUNNER" --sample
@@ -46,9 +47,11 @@ Windows x64 在 PowerShell 中运行下列命令。固定渲染的逐像素对�
 ```powershell
 py -3 package.py runner
 ..\.venv\Scripts\python.exe test\smoke.py build\runner\electron.exe
+..\.venv\Scripts\python.exe test\observe.py build\runner\electron.exe
 ```
 
 - [正式入口烟测](test/smoke.py) 启动构建后的主进程和预加载层。真实 CLI 在临时主目录查询本地模拟平台的 4 仓 20 单，随后切换到空账本。测试核对八区、输入内容按文字显示、外联阻断、缺失 CLI 和手选结果。测试替代系统选择框的返回值。未操作用户工程、登录账号或原生选择框。
+- [运行与巡检](test/observe.py) 从正式窗口走查 W07、R01、R02、R03、R06。隔离夹具包含跨组主线、独立跟进、仅宿主占用、未归属会话、候选与排队。核对角色草稿、任务跳转和返回筛选后，将快照调到过期再刷新。仓根用 `uv run --locked python -m unittest gate.tests.test_desktop_observe gate.tests.test_desktop_repos gate.tests.test_two_tier_concurrency` 对照调度结果并核对缓存、冷却文件。
 - [交互检查](test/interaction.cjs) 走查 P01、P02、P03、P04、P06 的定向步骤。检查组词事件、焦点返回、正文检索、字号和原文切换，核对日常与准备开工场景。角色、模型弹窗与待办覆盖 336 到 1580 的 17 个宽度、浅色舒适和深色紧凑两组外观。原生输入法、实际剪贴板、系统缩放和读屏留给环境验证。
 - [逐屏回放](test/replay.cjs) 按[画面清单](test/screens.json)校验参考 PNG 摘要，清空独立内存会话的演示偏好，逐屏新开窗口，执行附加操作并核对页面或搜索词。可在包目录参数后加图号，如 `06 17 34`。全跑生成 `build/screens/01.png` 至 `48.png` 和 `diff.csv`。不要把个人快照放进回放目录。
 - [首次差异记录](test/first-diff.csv) 来自 macOS arm64、Electron 45、中文系统、1440 × 920 内容区和 2 倍像素比。每图比较 5,299,200 个像素，未过滤任何区域。图 36、37、45 是规范页，34、35 是 Windows 外观预览。图 06、09、13、14、21、26、27、35、42、44、46、48 的弹层有大面积低幅色差，单通道最大差 3 到 10。其余 36 张各有 500 到 1,576 个不同像素。首次排查发现隐藏窗口缺焦点框，回放已开启焦点模拟并用鼠标事件进入相应弹窗。差异记录供后续复查，未据像素比例判定通过。完整 43 条业务路径和双端整体验收尚未完成。
@@ -77,6 +80,6 @@ python3 package.py win
 | `build/Lite-Loop-arm64.zip` | 解压后打开 Lite Loop.app。上方 launch.py 用系统入口在中文带空格的临时目录启动此包，验证 PATH 外探测与父环境干扰 |
 | `build/Lite-Loop-x64.exe` | 安装至当前用户的 Programs 目录，从开始菜单打开 Lite Loop。通过系统应用管理卸载 |
 
-启动时只查找本机已有的 `loop` 或 `loop.exe`。在 PATH 和用户的 `.local/bin` 查找，macOS 也检查常见安装目录。若未找到，选择可信的 Loop 可执行文件或重新检测。主进程先核对版本与能力。配套引擎使用 `loop desktop repos --schema desktop.v1 --json` 同轮读取登记和进度。点击**读取历史**才请求 `--include-ended`。旧引擎使用 `status --json`，只能列出状态涉及的工程。接入预览由系统选择框提供主检出目录。渲染进程不能提交命令或路径。配置保存和正文读取暂不可用。
+启动时只查找本机已有的 `loop` 或 `loop.exe`。在 PATH 和用户的 `.local/bin` 查找，macOS 也检查常见安装目录。若未找到，选择可信的 Loop 可执行文件或重新检测。主进程先核对版本与能力。配套引擎使用 `loop desktop observe --schema desktop.v1 --json` 同轮读取登记、进度、会话、名额和巡检信号。点击**读取历史**才请求 `--include-ended`。缺少观测能力时回退到 `desktop repos`，只核对台账会话。更早版本使用 `status --json`，只能列出状态涉及的工程。接入预览由系统选择框提供主检出目录。渲染进程不能提交命令或路径。配置保存和正文读取暂不可用。
 
 [工程走查](test/workspace.cjs) 使用同源回放入口核对 W01 至 W06 和 D01。[采样](test/sample.cjs) 在隔离目录启动五次正式入口，记录前台查询、十次切页和进程工作集。Windows 在烟测命令后追加 `--sample`。使用本地模拟平台，数据不代表远端网络耗时。当前窗口内按身份和历史模式保留比较依据，退出即丢弃。只有两次都查全的工程参与比较。工程配置变化目前比较四个登记字段。

@@ -329,7 +329,7 @@ loop pr create --brief <简报key> --title <标题> --json
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
 
-- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
 - 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
 - 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
 - 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。
@@ -337,6 +337,12 @@ loop pr create --brief <简报key> --title <标题> --json
 #### 查看工程与历史
 
 运行 `loop desktop repos --schema desktop.v1 --json`。在工作台选择工程组或单仓，点击圆环、待办和工程分布核对同一批需求。参与工程只影响名额，需求按主仓与编号计一次。待办包含在未结束需求中。未开工只含已规划和待规划。
+
+在**运行与巡检**查看同一轮结果。命令行运行 `loop desktop observe --schema desktop.v1 --json`，需要历史时加 `--include-ended`。查询不执行巡检、不刷新宿主、不写 HTTP 缓存和预筛冷却文件。
+
+- **会话**按台账未停记录列出。点需求看本次宿主状态，点角色看当前配置候选。宿主快照默认超过 300 秒或超前超过 60 秒时，运行状态未知。30 秒停会核验窗口仅供核对，实际停会仍由引擎判断。
+- **调度与排队**看 `observation.main`、`follow`、`group_used` 和 `occupied`。同一需求、单元和尝试在全机只占一次，主线在每个参与组各占一次，跟进走独立池。仅宿主在跑且能关联需求的会话计入占用。无法归属的观测只列数量。看 `status.issues[].pending_actions` 中的开会话候选和 `waiting` 中的排队原因，两者都尚未占用。
+- **巡检与对账**看 `status.summary.patrol_needed` 和 `idle`。调度空闲时仍可能有待答事项。点击待我处理核对。
 
 - `repos` 包含登记列表和单仓配置中出现的全部工程。`binding` 核对主检出和远端。`setup` 为初始化状态。指定自定义登记文件或无法核实目录时，就绪状态可能未知。
 - `coverage` 为 `complete` 才能确认查全。`offline` 表示允许离线而跳过，`denied` 表示授权不足，`incomplete` 表示未查全。`missing_owner` 需单独配置该站点的负责人，`slug_collision` 需核对同名工程的站点和登记。命令成功也可能有缺口。

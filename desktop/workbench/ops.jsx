@@ -239,7 +239,7 @@ function Capacity({ a }) {
                 {label}
               </span>
               <span class="line">
-                占用 <b>{used}</b>
+                占用 <b>{stats.partial && !used ? '—' : used}</b>
               </span>
               <small>{limit === null ? '不限' : '上限 ' + limitText(limit)}</small>
             </div>
@@ -282,33 +282,57 @@ function Capacity({ a }) {
                       </span>
                       <small>
                         · {/^\d/.test(s.unit) ? '阶段 ' : ''}
-                        {s.unit}
+                        {s.unit}{s.host_only && ' · 仅宿主'}
                       </small>
                     </button>
                   ))}
-                  {row.jobs.length === 0 && <small>{row.partial ? '暂未查到' : '无主线占用'}</small>}
+                  {row.used === 0 && <small>{row.partial ? '暂未查到' : '无主线占用'}</small>}
                 </div>
                 <div class="quota-amount">
                   {stats.groupLimit > 0 && !row.partial && (
                     <i aria-hidden="true">
-                      <u style={{ width: Math.min(100, (100 * row.jobs.length) / stats.groupLimit) + '%' }} />
+                      <u style={{ width: Math.min(100, (100 * row.used) / stats.groupLimit) + '%' }} />
                     </i>
                   )}
                   <span>
                     <small>占用 </small>
-                    <b>{row.partial && !row.jobs.length ? '—' : row.jobs.length}</b> / <small>上限 </small>
+                    <b>{row.partial && !row.used ? '—' : row.used}</b> / <small>上限 </small>
                     {limitText(stats.groupLimit)}
                   </span>
                 </div>
               </div>
             ))}
-            {stats.rows.reduce((n, row) => n + row.jobs.length, 0) > stats.main && (
+            {stats.rows.reduce((n, row) => n + row.used, 0) > stats.main && (
               <p class="small">跨组主线按参与组分别计算，全机计一次。</p>
             )}
           </div>
         )}
       </div>
     </section>
+  )
+}
+function HostEvidence({ a }) {
+  const obs = a.data.observation
+  if (!obs) return __REPLAY__ ? null : <Note>引擎未提供同轮观测，仅列台账未停会话。</Note>
+  const { host } = obs
+  if (!host.trusted) {
+    return <Note tone="amber">{host.expired ? '宿主快照已过期' : '宿主观测不可用'}，运行状态未知。名额仅计台账未停会话。</Note>
+  }
+  const extra = obs.occupied.filter(s => s.host_only)
+  const issues = new Map(a.data.status.issues.map(i => [i.issue, i]))
+  return (
+    <div class="box rows">
+      <Row name="全机宿主观测" sub={host.updated_at && new Date(host.updated_at).toLocaleString()}>
+        {host.fresh_for_stop ? '在停会核验窗口内' : '停会需另行核实'}
+      </Row>
+      {extra.map(s => (
+        <Row key={JSON.stringify([s.issue, s.unit, s.attempt])} name={s.issue} sub={s.unit + ' · 第 ' + s.attempt + ' 次'}>
+          <Pill tone="amber">仅宿主占用</Pill>
+          <IconButton label="核对会话" icon="right" onClick={() => a.open(issues.get(s.issue), 'activity')} />
+        </Row>
+      ))}
+      {host.unassigned > 0 && <Row name="未归属的运行会话" sub="未匹配本轮需求，不计入占用">{host.unassigned}</Row>}
+    </div>
   )
 }
 export function SessionCandidate({ a, s, repo, detail = false }) {
@@ -349,7 +373,7 @@ function SessionList({ a }) {
       <div class="between wrap">
         <div class="line wrap g12">
           <h2>
-            当前会话 <span class="count">{sessions.length}</span>
+            {a.data.observation ? '台账未停' : '当前会话'} <span class="count">{sessions.length}</span>
           </h2>
           {follow > 0 && (
             <Segments
@@ -451,6 +475,7 @@ export function Run({ a }) {
       {tab === '会话' && (
         <>
           <SessionList a={a} />
+          <HostEvidence a={a} />
           <Button icon="book" cl="ghost" onClick={() => a.go('tools', { category: '调度与交付' })}>
             认领、简报、回执与停会
           </Button>
@@ -459,6 +484,7 @@ export function Run({ a }) {
       {tab === '调度与排队' && (
         <>
           <Capacity a={a} />
+          <HostEvidence a={a} />
           <h2>
             待执行动作 <span class="count">{pending.length}</span>
           </h2>
@@ -469,7 +495,8 @@ export function Run({ a }) {
             <div class="box rows">
               {pending.map((w, k) => (
                 <Row key={k} name={w.i.title} sub={titleFor(w.i)}>
-                  <span>{actions[w.type || w.kind] || w.type || w.kind || '查看动作'}</span>
+                  <span>{w.type === '开会话' ? '本轮候选 · ' + w.unit + ' · 尚未启动'
+                    : actions[w.type || w.kind] || w.type || w.kind || '查看动作'}</span>
                   <IconButton label="查看待办" icon="right" onClick={() => a.open(w.i, 'deal')} />
                 </Row>
               ))}
@@ -482,7 +509,9 @@ export function Run({ a }) {
             <div class="box rows">
               {waits.map((w, k) => (
                 <Row key={k} name={w.i.title} sub={titleFor(w.i) + (w.why ? ' · ' + w.why : '')}>
-                  <Pill tone={w.on === '用户' ? 'amber' : 'muted'}>等{w.on}</Pill>
+                  <Pill tone={w.on === '用户' ? 'amber' : 'muted'}>
+                    {w.why?.startsWith('等名额') ? w.unit + ' · 排队' : '等' + w.on}
+                  </Pill>
                   <IconButton label={'查看 ' + w.i.title} icon="right" onClick={() => a.open(w.i, 'deal')} />
                 </Row>
               ))}
@@ -508,7 +537,7 @@ export function Run({ a }) {
               {displaySource(a.data.status.summary, 'patrol_needed', '需要巡检', '当前无需巡检')}
             </Row>
             <Row name="全局调度">{displaySource(a.data.status.summary, 'idle', '当前空闲', '尚有活动')}</Row>
-            <Row name="巡检间隔">
+            <Row name={a.data.observation ? '本次查询的巡检间隔' : '巡检间隔'}>
               <button
                 class="link"
                 onClick={() =>
@@ -519,7 +548,7 @@ export function Run({ a }) {
                   })
                 }
               >
-                {interval} <I n="right" size={15} />
+                {a.data.observation ? a.data.observation.patrol_interval_minutes + ' 分钟' : interval} <I n="right" size={15} />
               </button>
             </Row>
             <Row name="本范围阻塞与待对账">
@@ -528,8 +557,18 @@ export function Run({ a }) {
                 核对待办
               </Button>
             </Row>
-            <Row name="最近巡检">未采集</Row>
+            {a.data.observation ? (
+              <Row name="本范围待我处理">
+                <Button cl="sm" onClick={() => a.go('inbox', { filter: '全部' })}>{a.view.todo.length} 条需求</Button>
+              </Row>
+            ) : <Row name="最近巡检">未采集</Row>}
           </div>
+          <HostEvidence a={a} />
+          {waits.filter(w => w.on === '巡检').map((w, k) => (
+            <Row key={k} name={w.i.title} sub={w.why}>
+              <Button cl="sm" onClick={() => a.open(w.i, 'activity')}>核对会话</Button>
+            </Row>
+          ))}
           <ScopeCode a={a} caption="预览巡检" cmd="loop patrol --dry-run --json" />
           <Code caption="全局只读对账 · 写日志、正文、会话、基线和工作树" text="loop reconcile --json" />
           <Button cl="outline" onClick={() => a.go('tools', { category: '巡检与恢复' })}>

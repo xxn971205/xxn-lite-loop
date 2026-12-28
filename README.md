@@ -156,6 +156,7 @@ loop next --json
 - **入单前分流与三档流程控制**：极小改动（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义）命中**免走 Loop（搭档直改）**可免建单，仍须独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 按精确提交合入（同中「免走 Loop」与「直行」归「直行」；直改中途范围扩大、触高危面或需留账则立刻停手转入标准 Loop 按三档判据建单）；其余需求走**直行**、**定型**、**实证**三档，结合五条不可关闭底线、防漂移原子合入、双向对账与防会话跑偏守门 Hook（`loop guard --print-hook-paths`，按宿主协议选 `--protocol exit-code` 或 `--protocol decision-json`）。
 - **桌面工具与帮助**。`loop desktop capabilities --schema desktop.v1 --json` 离线列出字段、工具和权限。示例只供查阅和复制。旧引擎仍可读取状态。见[目录用法](docs/try-it.md#桌面工具与帮助)。
 - **工程与历史**。用 `loop desktop repos --schema desktop.v1 --json` 核对登记、主检出绑定、就绪和查询覆盖。需要历史时加 `--include-ended`。在主检出运行 `loop desktop init-preview --repo-dir . --schema desktop.v1 --json` 只检查接入缺项。
+- **运行与巡检**。用 `loop desktop observe --schema desktop.v1 --json` 同轮查看未停会话、宿主观测、并发占用和排队原因。跨组主线全机计一次，跟进独立计数。查询不启动巡检。
 - **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
 - 用 `loop help --method delivery --bundle` 查看随包方法论。提示词依次加载团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 和个人全局 `<loop_home>/hints.md`。把分仓文件加入主检出的 `.git/info/exclude`，避免提交个人提醒。

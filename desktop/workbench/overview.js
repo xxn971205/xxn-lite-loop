@@ -59,7 +59,7 @@ export function groupRows(data, view) {
         partial: row.partial,
         count: value(group.live.length),
         todo: value(group.todo.length),
-        sessions: value(row.jobs.length),
+        sessions: value(row.used),
         limit: limits.groupLimit,
       }
     })

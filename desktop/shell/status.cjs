@@ -11,6 +11,23 @@ const filename = windows ? 'loop.exe' : 'loop'
 const flags = ['--schema', 'desktop.v1', '--json']
 const text = value => typeof value === 'string' && value.length > 0
 
+function validateObservation(obs, issues) {
+  const count = n => Number.isSafeInteger(n) && n >= 0
+  const { host, main, follow, occupied, limits, models, patrol_interval_minutes } = obs
+  if (!text(obs.personal_path) || !host || ![host.trusted, host.expired, host.fresh_for_stop].every(v => typeof v === 'boolean') ||
+      !(host.trusted ? count(host.unassigned) : host.unassigned === null) ||
+      !(host.updated_at === null || text(host.updated_at)) || !count(patrol_interval_minutes) ||
+      !Object.values(obs.group_used).every(count) || !count(main) || !count(follow) || !Array.isArray(occupied) || occupied.length !== main + follow ||
+      !occupied.every(s => issues.has(s.issue) && text(s.unit) && count(s.attempt) &&
+        typeof s.host_only === 'boolean' && Array.isArray(s.buckets) && s.buckets.every(text)) ||
+      !['max_mainline_sessions', 'max_group_mainline_sessions', 'max_follow_sessions'].every(
+        k => limits[k] === null || (count(limits[k]) && limits[k] > 0)) ||
+      !Object.values(models).every(m => text(m.source) && Array.isArray(m.candidates) &&
+        m.count === m.candidates.length && m.candidates.every(c => text(c.model) && (!c.use || text(c.use))))) {
+    throw Error('Invalid desktop observation')
+  }
+}
+
 function toWorkbench(status, version, registry, history = false) {
   const { issues, incomplete_repos: missing, offline_skipped_repos: offline = [] } = status
   if (status.schema_version !== 1 || !text(status.owner) || !status.summary ||
@@ -62,9 +79,11 @@ function toWorkbench(status, version, registry, history = false) {
         ['missing_owner', 'slug_collision', 'offline'].includes(p.coverage)) throw Error('Invalid issue')
     unique.set(issue, { ...i, repo: p.id, issue })
   }
+  if (registry?.observation) validateObservation(registry.observation, unique)
   const canonical = list => list.map(id => byId.get(id.toLowerCase()).id)
   const inState = (...states) => repos.filter(p => states.includes(p.coverage)).map(p => p.id)
   return {
+    observation: registry?.observation, personalPath: registry?.observation?.personal_path,
     version, identity: registry?.identity, capturedAt: new Date().toISOString(), groups, warnings: [], repos,
     uncoveredRepos: inState('missing_owner'),
     status: { ...status, issues: [...unique.values()],
@@ -113,7 +132,7 @@ async function readStatus(selected, history = false, signal) {
       const probe = await run(file, ['--version'], opts)
       const version = /^xxn-lite-loop (\d+\.\d+\.\d+[\w.+-]*)$/.exec(probe.stdout.trim())?.[1]
       if (!version) continue
-      let catalog = null, supported = false, canPreview = false
+      let catalog = null, supported = null, canPreview = false
       try {
         const { directory } = await import('../workbench/directory.js')
         const reply = await run(file, ['desktop', 'capabilities', ...flags], opts)
@@ -121,12 +140,12 @@ async function readStatus(selected, history = false, signal) {
         catalog = directory(raw, version)
         const has = (verb, effect) => !!catalog && raw.protocol.some(v =>
           v.verb === verb && v.available === true && v.effect === effect)
-        supported = has('repos', 'read')
+        supported = ['observe', 'repos'].find(v => has(v, 'read'))
         canPreview = has('init-preview', 'preview')
       } catch {
         if (signal?.aborted) return null
       }
-      const args = supported ? ['desktop', 'repos', ...flags] : ['status', '--json']
+      const args = supported ? ['desktop', supported, ...flags] : ['status', '--json']
       if (history) args.push('--include-ended')
       reason = '读取状态失败，请核对工程登记、平台登录和网络后重试'
       try {
@@ -135,6 +154,7 @@ async function readStatus(selected, history = false, signal) {
         const raw = JSON.parse(stdout)
         const status = supported ? raw.status : raw
         validate(status, history)
+        if (supported === 'observe' && !raw.observation) throw Error('Missing observation')
         const data = toWorkbench(status, version, supported ? raw : null, history)
         return { state: 'ready', data: { ...data, directory: catalog, canPreview }, previewFile: canPreview && file }
       } catch (error) {
