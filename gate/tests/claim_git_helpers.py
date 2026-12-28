@@ -38,6 +38,13 @@ def run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def rewrite_pointer(path: Path, data: bytes) -> None:
+    # Windows rejects opening Git's hidden .git file in truncate-on-open mode.
+    with path.open("r+b") as pointer:
+        pointer.write(data)
+        pointer.truncate()
+
+
 def disable_auto_maintenance(repo: Path) -> None:
     run_git(repo, "config", "--local", "maintenance.auto", "false")
     run_git(repo, "config", "--local", "gc.auto", "0")

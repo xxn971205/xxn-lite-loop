@@ -157,9 +157,17 @@ loop next --json
 - **结构化状态接口**：`loop status --json` 提供版本化只读 Schema v1 快照。详见 [docs/status-json-schema.md](docs/status-json-schema.md)。
 - 规则优先级（四层）：Loop 规范 > 工程规范 > 随包方法论 > 提示词。随包文件的硬协议属于第一层，不能覆盖。已装本地完整工程方法论或辅助技能时，默认内环实践自动让位，无需重复执行。
 - 用 `loop help --method delivery --bundle` 查看随包方法论。提示词依次加载团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 和个人全局 `<loop_home>/hints.md`。把分仓文件加入主检出的 `.git/info/exclude`，避免提交个人提醒。
-- 独立工作树按文件查找 `.xxn-loop/` 下的提示词、`preferences.yaml` 和模板。当前工作树缺哪个文件，就回退到主检出读取哪个文件，Git 忽略的文件也能生效。复盘脱敏对两边的 `redact.yaml` 取并集，任一侧损坏都会阻止出仓。
+- 独立工作树按文件查找 `.xxn-loop/` 下的提示词、`preferences.yaml` 和模板。当前工作树缺哪个文件，就回退到主检出读取哪个文件，Git 忽略的文件也能生效。日常外发和复盘脱敏都对两边的 `redact.yaml` 取并集，任一侧损坏都会阻止外发。
 - 用 `loop help --skills` 查看 27 项技能（25 项 MIT 改编技能和 2 项原生技能）。
 - **内置方法论与只读向导**：随包提供 13 份纯英文文件名的默认方法论（`common.md`、`intake.md`、`planning.md`、`delivery.md`、`fix.md`、`verification.md`、`release.md`、`retro.md`、`ruling.md`、`follow.md`、`partner.md`、`scheduler.md`、`patrol.md`，正文中文）及两个原生技能。用 `xxn-lite-loop-help` 查询当前状态，用 `xxn-lite-loop-retro` 复盘已结束的需求。
+
+### 写入前拦截敏感词
+
+个人词典放在 `<loop_home>/redact.yaml`，仓库词典放在 `.xxn-loop/redact.yaml`，都以 `v: 1` 开头。没有词典也能用，仍检查本机路径。日常写入的标题、正文或标签命中规则时，远端零写入。按提示的字段、行号和规则序号脱敏后重试。
+
+`.loop-config.json` 的 `repos_config.<repo>.outbound_redact` 覆盖顶层 `outbound_redact`。默认 `public` 检查个人、目标仓和已知本地参与仓的顶层及 `public_only` 规则。内部仓可设为 `internal`，只检查个人和目标仓顶层。`repo_only` 只检查目标仓顶层。复盘出仓仍检查两层。
+
+用 `loop config check --json` 核对生效策略和词典错误，用 `loop doctor --json` 查看配置漂移。详见[多仓配置与词典示例](docs/try-it.md#6-配置外发敏感词)。
 
 ### 仓库、账号和调度范围
 

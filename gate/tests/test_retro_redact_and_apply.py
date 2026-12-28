@@ -729,6 +729,40 @@ class TestRetroApplyAntiEscalation(unittest.TestCase):
                     )
                 self.assertFalse((home / "preferences.yaml").exists())
 
+            update = dict(item_personal, target={"file": "redact.yaml"},
+                          content="v: 1\npublic_only:\n  regex: ['^PRJ-[0-9]+']")
+            loop_item = dict(item_loop_leaking, outbound_body="PRJ-123 正文")
+            eng_item = dict(loop_item, destination="工程", root_cause_category="工程规范与基建",
+                            fix_layer="工程结构/校验/CI", title="工程任务", body="PRJ-123 正文",
+                            target={"forge_kind": "fake", "host": "fake.local", "repo": "acme/store-pay"})
+            for key in ("outbound_body", "outbound_title", "why_not_hardened"):
+                del eng_item[key]
+            repo_rules = repo_a / ".xxn-loop" / "redact.yaml"
+            repo_rules.parent.mkdir(exist_ok=True)
+            for item in (loop_item, eng_item, dict(eng_item, delivery_mode="new_loop_demand")):
+                batch, consent = self._make_plan_and_approval(ref, [update, item], approval["items"])
+                before = (root / "store.json").read_bytes()
+                with self.assertRaises(ValidationError) as error:
+                    apply_retro_plan(batch, consent, forge=forge, config=cfg, cwd=str(partner_root), env=env,
+                                     cli_issues=[ref], repo_dirs={"acme/store-pay": repo_a})
+                if item["destination"] == "Loop":
+                    self.assertIsInstance(error.exception, RedactionBlockedError)
+                    self.assertIn("outbound_body", str(error.exception.violations))
+                else:
+                    self.assertIn("public_only.regex#1", str(error.exception))
+                    repo_rules.write_text("v: 1\nterms: [正文]", encoding="utf-8")
+                    with self.assertRaisesRegex(ValidationError, "<repo>/.xxn-loop/redact.yaml"):
+                        apply_retro_plan(batch, consent, forge=forge, config={**cfg, "outbound_redact": "repo_only"},
+                                         cwd=str(partner_root), env=env, repo_dirs={"acme/store-pay": repo_a})
+                    repo_rules.unlink()
+                    for policy in ("internal", "repo_only"):
+                        preview = apply_retro_plan(batch, consent, forge=forge, config={**cfg, "outbound_redact": policy},
+                                                   cwd=str(partner_root), env=env, dry_run=True)
+                        self.assertTrue(preview["preflight_ok"])
+                self.assertNotIn("PRJ-", str(error.exception))
+                self.assertFalse((home / "redact.yaml").exists())
+                self.assertEqual(before, (root / "store.json").read_bytes())
+
             # 2) `--dry-run` without approval emits fail-closed approval template (all flags default false);
             #    non-dry-run without approval fails closed; tampering plan.json invalidates plan_sha256 with 0 writes
             clean_loop = dict(item_loop_leaking, outbound_body="已脱敏通用改进建议")

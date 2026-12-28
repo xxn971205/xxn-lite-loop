@@ -23,6 +23,7 @@ from .forge import now_iso
 from .telemetry_metrics import parse_iso_dt_tz
 from .paths import active_loop_home, is_delivery_substage, is_fix_batch_unit, is_windows_style_path, unit_to_session_role
 from .record_validate import evaluate_reviews_against_limit, validate_receipt_coverage
+from .redact_vocab import OutboundGuard, offline_guard
 from .remote_path_guard import assert_rendered_records_no_local_path_leaks, normalize_design_origin
 from .retro_report import parse_retro_report_text, validate_retro_report
 from .schema import (
@@ -498,12 +499,19 @@ def preflight_receipt_input(
 def validate_offline_receipt(
     parsed: ReceiptInput,
     *,
+    guard: OutboundGuard | None = None,
     brief_rec: dict[str, Any] | None = None,
     pending_problems: list[dict[str, Any]] | None = None,
     latest_review: dict[str, Any] | None = None,
     review_limit_hit: bool = False,
     review_limit: int | None = None,
 ) -> None:
+    guard = guard or offline_guard()
+    guard.check({"design.origin": parsed.design_origin})
+    assert_rendered_records_no_local_path_leaks(
+        [*parsed.reviews, *parsed.problems, (parsed.receipt, parsed.body)],
+        design_content=parsed.design_content, context="回执", guard=guard,
+    )
     reviews = [r for r, _ in parsed.reviews]
     validate_review_timestamps(
         [r["at"] for r in reviews], parsed.receipt["at"],
@@ -545,6 +553,7 @@ def validate_receipt_markdown(
         )
         validate_offline_receipt(
             parsed, brief_rec=brief_rec, pending_problems=pending_problems, latest_review=latest_review,
+            guard=offline_guard(brief_key if brief_key and ":brief:" in brief_key else "", cwd=cwd),
             review_limit_hit=review_limit_hit, review_limit=review_limit,
         )
     except ValidationError as exc:
@@ -559,6 +568,7 @@ def validate_ruling_markdown(
     ask_options: Sequence[str] | None = None,
     target_pid: str | None = None,
     ruling_unit_id: str = "裁决:demo",
+    guard: OutboundGuard | None = None,
 ) -> list[str]:
     """Validate a ruling markdown file offline reusing schema.py single-source validation."""
     errors = check_no_host_call_table(md_text)
@@ -585,7 +595,7 @@ def validate_ruling_markdown(
     }
     try:
         validate_record(rul_rec, body)
-        assert_rendered_records_no_local_path_leaks([(rul_rec, body)], context="裁决")
+        assert_rendered_records_no_local_path_leaks([(rul_rec, body)], context="裁决", guard=guard or offline_guard())
     except ValidationError as exc:
         errors.append(str(exc))
         return errors

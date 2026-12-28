@@ -165,15 +165,11 @@ def apply_retro_plan(
 
     # Phase 1: All-or-Nothing Preflight (STRICTLY 0 local file writes & 0 Forge writes)
     has_loop_item = any(p_it["destination"] == "Loop" for p_it, _ in approved_pairs)
-    redact_pre = (
-        {
-            idx: _preflight_personal_item(p_it, home_canon)
-            for idx, (p_it, _) in enumerate(approved_pairs)
-            if p_it["destination"] == "个人" and str((p_it.get("target") or {}).get("file") or "") == "redact.yaml"
-        }
-        if has_loop_item
-        else {}
-    )
+    redact_pre = {
+        idx: _preflight_personal_item(p_it, home_canon)
+        for idx, (p_it, _) in enumerate(approved_pairs)
+        if p_it["destination"] == "个人" and str((p_it.get("target") or {}).get("file") or "") == "redact.yaml"
+    }
     in_batch_redacts = [pre["redact_cfg"] for pre in redact_pre.values() if pre["redact_cfg"] is not None]
     loop_vocab = (
         _load_loop_vocab_for_sources(
@@ -195,7 +191,8 @@ def apply_retro_plan(
             prepared.append((p_it, _preflight_engineering_item(
                 p_it, a_it, forge=forge, config=config, write_log=write_log, source_issues=source_issues,
                 caller_role=caller_role, cwd=cwd, env=env, home_canon=home_canon, out_dir=out_dir,
-                plan_id=plan_id, require_confirm_flags=require_confirm_flags,
+                plan_id=plan_id, require_confirm_flags=require_confirm_flags, extra_configs=in_batch_redacts,
+                repo_dirs=repo_dirs if isinstance(repo_dirs, Mapping) else {},
             )))
         elif dest == "Loop":
             prepared.append((p_it, _preflight_loop_item(

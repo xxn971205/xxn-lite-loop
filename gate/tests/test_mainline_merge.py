@@ -794,6 +794,19 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
                 if method != "direct":
                     self.assertEqual(json.loads(out)["pr"], f"{REPO}#99")
 
+    def test_mainline_pr_preflight_uses_destination_policy(self):
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
+            root = Path(td)
+            _, store, cfg, partner, _, ref, _, _ = _seed_stage5_ready_issue(root, title="MAIN_SECRET")
+            before = store.read_bytes(), (root / "write-log.jsonl").read_bytes()
+            for word in ("MAIN_SECRET", "由授权确认"):
+                (root / "redact.yaml").write_text(f"v: 1\nterms: [{word}]", encoding="utf-8")
+                rc, out, err = _run_cli(partner, store, cfg, ["merge", "--mainline", "--issue", ref], env_home=td)
+                self.assertEqual(rc, 1, (out, err))
+                self.assertIn("外发敏感词", err)
+                self.assertNotIn(word, err)
+                self.assertEqual(before, (store.read_bytes(), (root / "write-log.jsonl").read_bytes()))
+
     def test_track_mainline_merge_targets_release_only(self) -> None:
         with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {"XXN_LOOP_HOME": td}):
             release = "release/v1"

@@ -14,19 +14,12 @@ from unittest import mock
 TESTS = Path(__file__).resolve().parent
 sys.path[:0] = [str(TESTS), str(TESTS.parents[1] / "src"), str(TESTS.parents[1])]
 
-from claim_git_helpers import init_main_checkout, run_git
+from claim_git_helpers import init_main_checkout, rewrite_pointer, run_git
 from hermetic_env import isolated_environment
 from xxn_lite_loop import loop
 from xxn_lite_loop.messages import load_template
 from xxn_lite_loop.retro_redact import load_redact_yaml_union
 from xxn_lite_loop.schema import ValidationError
-
-
-def rewrite_pointer(path: Path, data: bytes) -> None:
-    # Windows rejects opening Git's hidden .git file in truncate-on-open mode.
-    with path.open("r+b") as pointer:
-        pointer.write(data)
-        pointer.truncate()
 
 
 class RepoDotLoopTest(unittest.TestCase):

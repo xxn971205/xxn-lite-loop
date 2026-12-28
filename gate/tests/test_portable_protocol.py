@@ -61,6 +61,11 @@ def partner_only(text):
 
 
 class PortableProtocol(unittest.TestCase):
+    def test_free_private_repo_example_is_neutral(self):
+        source = (ROOT / "gate/tests/test_forge_github.py").read_text(encoding="utf-8")
+        examples = re.findall(r"GitHub Free private repo \+ official plan 403 \+ allow_no_ci=True \((.*?)\)", source)
+        self.assertEqual(examples, ["free-private-repo mode"])
+
     def test_product_and_docs(self):
         for base in (PACKAGE, ROOT / "docs"):
             for file in base.rglob("*"):
