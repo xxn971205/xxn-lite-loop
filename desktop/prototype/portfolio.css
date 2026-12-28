@@ -1,0 +1,346 @@
+/* The full-width summary appears in both the home switcher and the repository list. */
+.portfolio {
+  min-width: 0;
+}
+.portfolio table {
+  width: 100%;
+  table-layout: fixed;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+.portfolio th,
+.portfolio td {
+  padding: 0;
+  text-align: center;
+  font-weight: 400;
+}
+.portfolio thead th {
+  background: var(--side);
+  height: 36px;
+  color: var(--sub);
+  font-size: 12px;
+}
+.portfolio thead th:first-child {
+  width: 25%;
+  text-align: left;
+  border-radius: 8px 0 0 8px;
+  padding-left: 14px;
+}
+.portfolio thead th:last-child {
+  width: 88px;
+  border-radius: 0 8px 8px 0;
+}
+.portfolio thead .mix-head {
+  width: 20%;
+  text-align: left;
+}
+.portfolio thead th span {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  white-space: nowrap;
+}
+.portfolio .mix-dot {
+  height: 8px;
+  width: 8px;
+  border-radius: 3px;
+}
+.portfolio tbody tr > * {
+  border-bottom: 1px solid var(--hair);
+  height: 71px;
+}
+.portfolio tbody tr:hover > * {
+  background: var(--pane);
+}
+.portfolio button {
+  min-height: 36px;
+  border-radius: var(--rsm);
+  font-size: 13px;
+}
+.portfolio button:hover {
+  background: var(--fog);
+  color: var(--link);
+}
+.portfolio .repo-identity {
+  justify-content: flex-start;
+  gap: 12px;
+  width: calc(100% - 16px);
+  padding: 7px 12px;
+  text-align: left;
+  font-weight: 400;
+}
+.repo-identity b {
+  font-size: 14px;
+  font-weight: 560;
+}
+.repo-identity small {
+  margin-top: 2px;
+}
+.portfolio .mix-cell {
+  text-align: left;
+}
+.mix-sum {
+  gap: 10px;
+  justify-content: flex-start;
+  width: calc(100% - 18px);
+  padding-right: 8px;
+}
+.mix-sum b {
+  font-size: 14px;
+  min-width: 16px;
+}
+.mini-state {
+  flex: 1;
+  min-width: 0;
+  height: 8px;
+  background: var(--fog);
+  border-radius: 5px;
+  overflow: hidden;
+}
+.mini-state span {
+  display: flex;
+  gap: 2px;
+  height: 100%;
+  border-radius: inherit;
+  overflow: hidden;
+}
+.mini-state i {
+  height: 100%;
+  min-width: 1px;
+}
+.mix-tune button,
+.mix-history {
+  color: var(--sub);
+  gap: 6px;
+  padding: 0 10px;
+}
+.portfolio .stat-label {
+  display: none;
+}
+.portfolio .stat-zero {
+  font-size: 13px;
+  color: var(--weak);
+}
+.portfolio .stat-hit {
+  min-width: 48px;
+  color: var(--body);
+  font-size: 14px;
+  font-weight: 560;
+}
+.portfolio .is-todo .stat-value {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 25px;
+  padding: 0 7px;
+  min-height: 24px;
+  font-size: 13px;
+  border-radius: 7px;
+  background: var(--amberbg);
+  color: var(--amber);
+}
+[data-density='compact'] .portfolio tbody tr > * {
+  height: 58px;
+}
+@media (min-width: 1550px) {
+  [data-density='normal'] .portfolio tbody tr > * {
+    height: 77px;
+  }
+}
+@media (max-width: 1130px) {
+  .portfolio thead th:first-child {
+    width: 24%;
+  }
+  .portfolio thead .mix-head {
+    width: 16%;
+  }
+  .portfolio thead th:last-child {
+    width: 64px;
+  }
+  .portfolio .repo-identity {
+    gap: 8px;
+    padding-inline: 7px;
+    width: calc(100% - 5px);
+  }
+  .mix-tune button {
+    padding: 0 6px;
+  }
+  .portfolio .mix-dot {
+    height: 6px;
+    width: 6px;
+  }
+  .portfolio thead th span {
+    gap: 4px;
+  }
+}
+@media (min-width: 721px) and (max-width: 940px) {
+  .portfolio thead th:last-child {
+    width: 46px;
+  }
+  .portfolio .mix-tune span {
+    display: none;
+  }
+  .portfolio thead .mix-head {
+    width: 16%;
+  }
+  .portfolio .has-external .mix-head {
+    width: 14%;
+  }
+  .portfolio .has-external .mix-dot {
+    display: none;
+  }
+  .mix-sum {
+    width: calc(100% - 8px);
+    gap: 6px;
+  }
+  .mini-state {
+    height: 6px;
+  }
+  .portfolio .repo-identity .mark {
+    display: none;
+  }
+  .portfolio thead th:first-child {
+    padding-left: 7px;
+    width: 23%;
+  }
+}
+@media (max-width: 720px) {
+  .portfolio table,
+  .portfolio tbody {
+    display: block;
+  }
+  .portfolio thead {
+    position: absolute;
+    clip-path: inset(50%);
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+  }
+  .portfolio tbody tr {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    padding: 10px 0 12px;
+    row-gap: 5px;
+    border-top: 1px solid var(--rule);
+    align-items: center;
+  }
+  .portfolio .has-external tbody tr {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+  .portfolio tbody tr > *,
+  [data-density='compact'] .portfolio tbody tr > * {
+    display: block;
+    border: 0;
+    height: auto;
+  }
+  .portfolio tbody tr:hover > * {
+    background: transparent;
+  }
+  .portfolio tbody th {
+    grid-column: 1/-2;
+    grid-row: 1;
+  }
+  .portfolio .mix-tune {
+    grid-column: -2/-1;
+    grid-row: 1;
+    text-align: right;
+  }
+  .portfolio .mix-cell {
+    grid-column: 1/-1;
+    grid-row: 2;
+    padding-inline: 6px;
+  }
+  .portfolio .mix-sum {
+    width: 100%;
+    padding: 0;
+    min-height: 28px;
+  }
+  .portfolio .mix-sum b {
+    white-space: nowrap;
+  }
+  .portfolio .mix-sum:not(.mix-history) b:before {
+    content: '未结束 ';
+    font-size: 12px;
+    color: var(--sub);
+    font-weight: 400;
+  }
+  .portfolio .stat-cell {
+    grid-row: 3;
+  }
+  .portfolio .stat-zero,
+  .portfolio .stat-hit {
+    display: flex;
+    width: 100%;
+    min-width: 0;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 3px;
+    line-height: 24px;
+    min-height: 45px;
+  }
+  .portfolio .stat-label {
+    display: inline-flex;
+    font-size: 12px;
+    line-height: 18px;
+    color: var(--sub);
+    white-space: nowrap;
+  }
+  .portfolio .mix-gap {
+    min-height: 30px;
+  }
+  .portfolio .not-read .stat-cell {
+    display: none;
+  }
+  .portfolio .mix-tune button {
+    padding: 0;
+    min-width: 35px;
+  }
+  .portfolio .mix-tune span {
+    display: none;
+  }
+  .portfolio .repo-identity {
+    padding: 3px 6px;
+  }
+  .progress-block .section-top {
+    flex-wrap: wrap;
+  }
+}
+@media (max-width: 410px) {
+  .portfolio .has-external .stat-label {
+    font-size: 11px;
+  }
+  .progress-block .section-top h2 {
+    font-size: 15px;
+  }
+  .progress-block .section-top .flex {
+    gap: 6px;
+  }
+  .progress-block .section-top .segments button {
+    padding-inline: 6px;
+    font-size: 12px;
+  }
+  .progress-block .section-top > .quiet {
+    font-size: 12px;
+    gap: 2px;
+    padding-inline: 3px;
+  }
+}
+@media (pointer: coarse) {
+  .portfolio button,
+  .portfolio .mix-sum {
+    min-height: 44px;
+  }
+}
+@media (forced-colors: active) {
+  .portfolio button {
+    border: 1px solid ButtonText;
+  }
+  .portfolio .is-todo .stat-value {
+    outline: 1px solid CanvasText;
+  }
+  .mini-state,
+  .mix-dot {
+    display: none;
+  }
+}
