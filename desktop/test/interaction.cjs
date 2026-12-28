@@ -41,9 +41,9 @@ app.whenReady().then(async () => {
   assert.ok(await js("document.body.innerText.includes('我的默认设置')"))
   console.log('P06 planned and daily, configuration overview OK')
   const widths = [336, ...[720, 1020, 1130, 1290, 1550].flatMap(n => [n-1,n,n+1]), 1580]
-  for (const [theme, density] of [['light', 'normal'], ['dark', 'compact']]) {
+  for (const [theme, density] of [['light', 'normal'], ['dark', 'compact'], ['dark', 'normal'], ['light', 'compact']]) {
     await js(`localStorage.setItem('ll-ux-theme','${theme}');localStorage.setItem('ll-ux-density','${density}')`)
-    for (const route of ['settings/roles', 'settings/model-preview', 'inbox']) {
+    for (const route of ['settings/roles', 'settings/model-preview', 'settings/tracks', 'inbox']) {
       await visit(route)
       for (const width of widths) {
         win.setContentSize(width, 820)
@@ -60,7 +60,7 @@ app.whenReady().then(async () => {
       }
     }
   }
-  console.log('P03 P04 17 widths, two appearances, roles, model dialog and inbox OK')
+  console.log('P03 P04 17 widths, four appearances, roles, model dialog, tracks and inbox OK')
   win.setContentSize(1440, 920)
   await visit('retro/friction')
   await js(`(${notes})()`)

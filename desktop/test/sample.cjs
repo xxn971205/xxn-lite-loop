@@ -42,6 +42,11 @@ app.once('browser-window-created', (_, win) => {
       assert.ok(calls.every(c => c.code === 0))
       const size = ['app.js', 'app.css'].reduce((n, f) => n + statSync(resolve('build/app', f)).size, 0)
       console.log(JSON.stringify({ start, pages, rss, processes: metrics.length, size, calls }))
+      const windows = process.platform === 'win32'
+      assert.ok(start <= (windows ? 1800 : 1200), 'cold start')
+      assert.ok(pages.length === 10 && Math.max(...pages) <= 50, 'page change')
+      assert.ok(calls.every(c => !c.verb.startsWith('desktop ') || c.ms <= (windows ? 400 : 250)), 'local CLI')
+      assert.ok(rss <= 650 && size <= 800 * 1024, 'memory or asset size')
       app.exit()
     } catch (e) {
       console.error(e)

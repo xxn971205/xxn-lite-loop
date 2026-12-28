@@ -47,7 +47,7 @@ app.once('browser-window-created', (_, win) => {
       await click('.role-inspector .primary')
       await click('[aria-label="上移候选 2"]')
       await check("document.querySelector('.candidate-input input').value === 'maple'")
-      await click('dialog .primary', '预览')
+      await click('dialog .primary:not(:disabled)', '预览')
       await check("!!document.querySelector('.dirty-bar')")
       await click('dialog [aria-label=关闭]')
       await click('.context-back')

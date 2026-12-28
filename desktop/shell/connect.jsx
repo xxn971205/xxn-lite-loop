@@ -23,7 +23,7 @@ function Connect() {
     const next = await scan(request, method === window.loop.history, reply => {
       if (!dirty) return true
       if (previous.identity && reply.data && !reply.data.identity && reply.data.status.owner === previous.status.owner) {
-        show({ state: 'ready', data: { ...previous, directory: null, canPreview: false },
+        show({ state: 'ready', data: { ...previous, directory: null, canPreview: false, canTrial: false, canApply: false },
           message: '未能核对本机能力，保留上次快照和草稿。' })
         return false
       }

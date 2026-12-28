@@ -127,3 +127,43 @@ models:
         self.assertFalse(status["summary"]["patrol_needed"])
         self.assertEqual(status["summary"]["waiting_user_issues"], 1)
         self.assertEqual(obs["occupied"], [])
+
+    def test_desktop_dispatch_and_wait_counterexamples(self):
+        self.prefs.write_text("""models:
+  stage:
+    - model: first
+      use: primary
+    - model: second
+""", encoding="utf-8")
+        ref = self.ready(REPO)
+        status, obs = self.observe()
+        dispatch = self.env.cli("next", "--json")
+        assert_status_matches_next(status, dispatch)
+        action = next(a for a in dispatch["actions"] if a["issue"] == ref)
+        role = obs["models"]["delivery"]
+
+        def check_order(candidates):
+            self.assertEqual(candidates, action["model_candidates"], "delivery candidate order")
+            self.assertEqual(candidates[0]["model"], action["model"])
+
+        self.assertEqual(role["source"], "沿用 stage")
+        with self.assertRaisesRegex(AssertionError, "delivery candidate order"):
+            check_order(role["candidates"][::-1])
+        check_order(role["candidates"])
+
+        self.prefs.write_text("concurrency:\n  max_mainline_sessions: 1\n", encoding="utf-8")
+        self.env.forge.set_session(f"{ref}:brief:3.1#1", state="running")
+        blocked = self.ready(scope.OTHER)
+        status, _ = self.observe()
+        dispatch = self.env.cli("next", "--json")
+        assert_status_matches_next(status, dispatch)
+        row = next(i for i in status["issues"] if i["issue"] == blocked)
+
+        def check_wait(item):
+            self.assertEqual([(w["unit"], w["why"]) for w in item["waiting"]],
+                             [("3.1", "等名额")], "3.1 waiting rule")
+            self.assertFalse(item["pending_actions"])
+
+        with self.assertRaisesRegex(AssertionError, "3.1 waiting rule"):
+            check_wait(dict(row, waiting=[dict(row["waiting"][0], why="等待用户确认")]))
+        check_wait(row)

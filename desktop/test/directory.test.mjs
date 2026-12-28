@@ -65,3 +65,29 @@ test('one missing or changed entry degrades locally, including same-size replace
     assert.equal(result.tools[key] || result.fields[key] || result.retired[key], undefined)
   }
 })
+
+function checkInventory(data) {
+  for (const [rows, mapped, key] of [
+    [data.tools, commands, 'route'], [data.fields, configItems, 'key'], [data.retired, retired, 'cmd'],
+  ]) {
+    assert.deepEqual(rows.map(r => r[key]).sort(), mapped.map(r => r[key]).sort())
+  }
+  assert.deepEqual(check(data).missing, [])
+}
+
+test('TE-35 unclassified engine entries and deleted routes fail independently', () => {
+  checkInventory(raw)
+  for (const [name, change] of [
+    ['tools/extra', data => data.tools.push({ route: 'tools/extra' })],
+    ['tools/new', data => { data.tools = data.tools.filter(t => t.route !== 'tools/new') }],
+    ['new_field', data => data.fields.push({ key: 'new_field' })],
+    ['models.extra', data => data.fields.push({ key: 'models.extra' })],
+    ['models.delivery', data => data.fields.find(f => f.key === 'models.delivery').layers.push('repo')],
+    ['tools/new', data => { data.tools.find(t => t.route === 'tools/new').executable = true }],
+  ]) {
+    const copy = structuredClone(raw)
+    change(copy)
+    assert.throws(() => checkInventory(copy), e => e instanceof assert.AssertionError && e.message.includes(name), name)
+    checkInventory(raw)
+  }
+})

@@ -258,7 +258,7 @@ function ValueTable({ a, p, kit, mode }) {
     .map((f) => {
       const origin = source(p, f),
         value = get(p, f)
-      const explicitNull = f.kind === 'model' && a.data.personalConfig?.declarations[f.key] === null
+      const explicitNull = f.kind === 'model' && a.data.personalConfig?.declarations?.[f.key] === null
       const personalValue = explicitNull ? { value: null } : fileEntry(p, f, '个人', origin, value)
       const entry = personal ? personalValue : fileEntry(p, f, '工程', origin, value)
       return { f, value, origin, entry, personalValue }
