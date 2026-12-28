@@ -15,6 +15,7 @@ from .desktop_apply import apply_preferences, attach_recovery, preview_preferenc
 from .desktop_config import configuration, role_candidates
 from .desktop_issue import decision_context, issue_read
 from .desktop_protocol import SCHEMA
+from .desktop_retro import inventory, report_library, single_review
 from .doctor import run_doctor
 from .engine.evaluate import SessionUsage
 from .forge import ForgeAuthError, readonly_forge_guard
@@ -253,6 +254,13 @@ def _registry(args, write_repos=()):
     identity = [str(home), str(source), runtime.mode, str(Path(args.store).resolve()) if runtime.mode == "fake" else None,
                 config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]
     stamp = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    if args.verb in {"retro-reports", "retro-report"}:
+        if args.identity and args.identity != stamp:
+            return {"state": "changed"}
+        library = report_library(home, rows, args)
+        if any(path.read_bytes() != before for path, before in loaded.items()):
+            return {"state": "changed"}
+        return {"identity": stamp, **library}
     if args.verb == "issue-read":
         detail = issue_read(args, runtime, rows, stamp)
         if any(path.read_bytes() != before for path, before in loaded.items()):
@@ -274,20 +282,29 @@ def _registry(args, write_repos=()):
         reader = host
     decisions = {}
 
-    def collect_decisions(folded):
+    reviews = {}
+    include_retro = args.verb in {"observe", "retro-inventory"}
+
+    def collect_context(folded):
+        if review := single_review(folded):
+            reviews[folded.ref] = review
+        if usage is None:
+            return
         context = decision_context(folded)
         if context["asks"] or context["conflict_repo"]:
             decisions[folded.ref] = context
 
     with readonly_forge_guard(runtime.forge):
         status = status_payload(args, runtime.forge, config, RepoScope(), faults, runtime.write_log, reader,
-                                usage=usage, on_issue=collect_decisions if usage is not None else None)
+                                usage=usage, on_issue=collect_context if include_retro else None)
     if any(path.read_bytes() != before for path, before in loaded.items()):
         raise ValueError("查询期间工程登记发生变化，请刷新")
     for row in rows:
         row["coverage"] = ("slug_collision" if row["binding"] == "slug_collision"
                            else faults.coverage(row["id"]))
     result = {"identity": stamp, "repos": rows, "groups": groups, "status": status}
+    if include_retro:
+        result.update(inventory=inventory(rows, status), reviews=reviews)
     if usage is not None:
         result.update(decisions=decisions, configuration=settings, observation=_observation(usage, config, host, snap))
     return result

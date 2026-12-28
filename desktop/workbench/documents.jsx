@@ -1,7 +1,7 @@
 import { h, useEffect, useState, useRef } from './ui.jsx'
 import { readingSession, withDocuments } from './issues.js'
 
-export function useDocuments(snapshot, needFiles) {
+export function useDocuments(snapshot, needFiles, search) {
   const current = useRef()
   const [, redraw] = useState(0)
   if (current.current?.snapshot !== snapshot) {
@@ -21,7 +21,21 @@ export function useDocuments(snapshot, needFiles) {
       redraw(n => n + 1)
     })
   }, [session, needFiles])
-  return { data: withDocuments(session.data || snapshot, session.reader), reader: session.reader }
+  function loadRetro() {
+    if (!snapshot.retroId || session.retroRequested) return
+    session.retroRequested = true
+    window.loop.retro(snapshot.retroId).catch(() => null).then(files => {
+      if (current.current !== session) return
+      session.retro = files || { error: '复盘资料读取失败或身份已变化，请刷新后重试。' }
+      redraw(n => n + 1)
+    })
+  }
+  useEffect(() => {
+    if (search) loadRetro()
+  }, [session, search])
+  const base = session.data || snapshot
+  const data = session.retro ? { ...base, retro: session.retro } : base
+  return { data: withDocuments(data, session.reader), reader: session.reader, loadRetro }
 }
 
 export function useDocument(a, i) {

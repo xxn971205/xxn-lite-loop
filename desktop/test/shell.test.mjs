@@ -223,3 +223,24 @@ test('originals are bound to the scanned registry, checkout and preference revis
     { repos: [{ ...reply.repos[0], config: { file: { ...config.file, revision: 'new' } } }] },
   ]) assert.equal(originals(data, { ...reply, ...patch }), null)
 })
+
+test('TE-27/28/29: search and review share candidates, scope and version-bound drafts', async () => {
+  const { reviewSummary, reviewBreakdown, notesIn, allIdeas, draftFor } = await import('../workbench/retrospective.js')
+  const { findDocuments } = await import('../workbench/lookup.js')
+  const { data } = sample('alice', true)
+  const summary = reviewSummary(data)
+  assert.equal(reviewBreakdown(summary), '新增 1 · 补结 1 · 首次 1')
+  const a = { data, view: scoped(data, '*'), scope: '*' }
+  assert.equal(notesIn(a).unbound, 1)
+  const global = notesIn(a).scoped.find(n => !n.refs?.length && !n.repo)
+  const scope = 'r:' + data.repos[0].id
+  const local = { data, scope, view: scoped(data, scope) }
+  assert.ok(!notesIn(local).scoped.includes(global))
+  assert.ok(!findDocuments({ ...local, terms: [global.text] }).some(r => r.options?.note === global.id))
+  const ideas = allIdeas(a)
+  assert.deepEqual(ideas.map(i => i.progress), ['已转单', '已验证', '已采纳', '待核实'])
+  const original = draftFor('idea', ideas[3], data.repos)
+  assert.equal(original.repo, '')
+  ideas[3].report.plan_sha256 = 'f'.repeat(64)
+  assert.notEqual(draftFor('idea', allIdeas(a)[3], data.repos).from, original.from)
+})

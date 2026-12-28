@@ -329,7 +329,7 @@ loop pr create --brief <简报key> --title <标题> --json
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
 
-- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read`、`config-preview`、`config-apply` 和 `init-preview`。其他子动词返回 1，不写入。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read`、`config-preview`、`config-apply`、`init-preview`、`retro-inventory`、`retro-reports` 和 `retro-report`。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
 - 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
 - 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
 - 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。
@@ -361,6 +361,18 @@ loop pr create --brief <简报key> --title <标题> --json
 - 先看 `state`。`ready` 表示已读到记录。`changed` 需刷新来源，`denied` 表示无权读取或不在范围，`missing` 表示未找到，`unavailable` 表示暂不可用。
 - 无设计记录时 `design` 为空，初始正文见 `request_text`。只有正文、设计与测试三个摘要都匹配时才返回 `design.text`。版本不可用、正文缺失或不符分别标为 `unavailable`、`missing`、`different`。无法还原已被覆盖的原文。
 - `timeline` 列出有效评论及验收依据。`asks` 是待答提问，`targets` 是当前合并目标，`conflict_repo` 标识冲突仓库。轻量查询 `observe` 在 `decisions` 中按主仓和单号附提问与目标信息，不返回整篇设计。
+
+#### 核对复盘与改进凭据
+
+1. 在**复盘中心**点**读取历史**。按工程核对新增、低号补结、首次和仍在途的保留项。也可运行 `loop desktop retro-inventory --schema desktop.v1 --json`。在 `inventory` 中，`newly_ended`、`late_closed`、`first_inventory` 分别列出三类候选编号。`null` 表示未知。覆盖不全或上次保留的编号本轮未查到时，`suggested_watermark` 为空。未查到的编号见 `unobserved_pending`。单项复盘回执见 `reviews`，在**交付记录**打开证据核对原文。
+2. 打开**摩擦记录**或全局搜索，核对关联需求与原记录。未绑定记录和整份便签原文仅在**全部工程**查看。记录摩擦、拟转单与起草改进只保留在本窗口。浏览不写入便签或水位。
+3. 运行 `loop desktop retro-reports --schema desktop.v1 --json` 获取本机报告索引。加 `--include-content` 读取便签、报告原文与改进凭据。只读一份时，复制索引的完整 `plan_sha256`，运行 `loop desktop retro-report --plan-sha256 <摘要> --schema desktop.v1 --json`。两条命令都可加 `--identity` 和上次查询的身份摘要。身份变化时刷新，版本不匹配时不返回原文。不要外发这些内容。
+
+工作台只读当前 `<loop_home>/state/` 下本人留存的普通文件，不接受自选路径。报告名匹配 `retro*report*.json` 或 `retro*report*.md`，内容须为可校验的 `retro:v1`，至少一条来源关联已登记工程。跨仓报告保留全部来源。用以下文件核对**改进跟踪**，它们都需匹配 `plan_id`、引擎计算的 `plan_sha256` 和条目 ID。
+
+- `retro-approval*.json` 为审批单。只看 `items[].approved=true` 的条目。
+- `retro-result*.json` 为本人留存的 `loop retro apply --plan <计划> --approval <审批单> --json` 成功输出。预演不计。按 `results[].id` 核对实际去向、执行方式和结果。已转单或已成包时，效果仍待验证。
+- `retro-evidence*.json` 每份记录一个条目。保留真实交付或独立验收记录，例如 `{"v":1,"plan_id":"round","plan_sha256":"<完整摘要>","item_id":"R2","outcome":"verified","independent":true,"reviewer":"<验收人>","evidence":"<实际复测结果与出处>"}`。仅交付时用 `outcome="delivered"`，无需验收人和独立验收标记。工作台只展示留存凭据，不替你执行验证。没有凭据时保持待核实。
 
 #### 查看配置来源
 

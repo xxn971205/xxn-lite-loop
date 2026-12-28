@@ -702,6 +702,8 @@ function Search({ a, scopeOnly, close, trigger, initial, settingsOnly, resume })
       )}
       {!scopeOnly && a.data.configId && !a.data.library && !a.data.configError && <small>正在读取配置原文…</small>}
       {!scopeOnly && a.data.configError && <small>{a.data.configError}</small>}
+      {!scopeOnly && !settingsOnly && a.data.retroId && !a.data.retro && <small>正在读取复盘资料…</small>}
+      {!scopeOnly && !settingsOnly && a.data.retro?.error && <small>{a.data.retro.error}</small>}
       {searching && <BodySearch key={key} reader={a.reader} view={context.view} term={term} />}
       <div ref={r} id="search-results" role="listbox" aria-label="搜索结果" class="search-results">
         {hits.map((hit, k) => (
@@ -934,7 +936,7 @@ function Data({ a, close }) {
       set(id)
     else apply(id)
   }
-  const { library } = a.data
+  const library = a.data.retro || a.data.library
   const designs = status.issues.filter((i) => i.design)
   const requests = status.issues.filter((i) => i.requestText).length
   const gaps = new Set([...skipped, ...missing, ...uncovered]).size
@@ -988,7 +990,7 @@ function Data({ a, close }) {
               new Date(a.data.capturedAt).toLocaleString('zh-CN') +
               '。仅含当前负责人的 Loop 需求，' +
               (status.filter.include_ended ? '包含已结束的记录。' : '未读取已结束的记录。') +
-              (library ? '包含个人设置及工程原文，请仅保留在本机。' : '只含进度及配置摘要，请仅保留在本机。')}
+              '资料可能含有个人内容，请仅保留在本机。'}
         </p>
         {library && (
           <div class="line wrap g8">
@@ -999,7 +1001,7 @@ function Data({ a, close }) {
               </Pill>
             )}
             {!!requests && <Pill>需求原文 {requests} 份</Pill>}
-            {library.notes && <Pill>摩擦 {library.notes.rows.length} 条</Pill>}
+            {library.notes && library.notes.file?.state !== '不可读' && <Pill>摩擦 {library.notes.rows.length} 条</Pill>}
             {library.reports && <Pill>报告 {library.reports.length} 份</Pill>}
           </div>
         )}

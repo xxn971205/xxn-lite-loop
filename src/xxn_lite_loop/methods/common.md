@@ -13,8 +13,9 @@
   仅高危（安全/权限/守门/数据一致性/状态迁移/并发）、争议边界或项目要求时按需追加独立评审；第 2 轮仅复核缺陷修复与回归，阻塞归零方可交回。
 - **真跑实证**：逐条跑真命令真用例留真实输出；同一 `HEAD` 已有全量本地基础门禁真实通过输出且代码未变时，非作者聚焦改动域探针与真入口黑盒验证，不重复重型测试，另报基线抖动与新增缺陷。
 - `loop desktop capabilities --schema desktop.v1 --json` 查示例和后果，不替代角色、认领或授权。旧版保留状态与草稿。
-- 沿用上述命令和参数，将 capabilities 换成以下动词。repos 查覆盖，缺口不计零，历史加 `--include-ended`。observe 分看台账未停、宿主在跑、排队和候选，空闲仍查待答。
+- 同参数换动词。repos 查覆盖，缺口不计零，历史加 `--include-ended`。observe 分看台账未停、宿主在跑、排队和候选，空闲仍查待答。
 - issue-read 加 `--issue "team/app#12"` 核摘要与记录，提问或目标变更重核，草稿未发。init-preview 加 `--repo-dir .` 仅预览主检出，不登记。
+- retro-inventory 查低号，retro-reports 查索引，retro-report 按 --plan-sha256 本机读。
 - config-read 查来源，原文与用途不外发。config-preview 读标准输入试算各仓与新路线，未知单列。
 - `loop desktop config-apply --schema desktop.v1 --json` 由搭档或独立桌面确认后传原 edits 和 preview_id。非搭档工作会话禁写，部分成功先回读。
 - 登记用 layer=registration 和 repo 按单仓单独确认，不混入偏好或路线。代合仍要核实有效授权、目标和检查。

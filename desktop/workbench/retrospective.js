@@ -8,8 +8,9 @@ const idOf = (ref) => String(ref).split('#')[0]?.toLowerCase()
 const inScope = (refs, set) => refs?.some((ref) => set.has(idOf(ref)))
 const same = (a, b) => a.toLowerCase() === b.toLowerCase()
 export const lookupRef = (data, ref) => data.status.issues.find((i) => same(i.issue, ref))
+export const retroFiles = data => data.retro || data.library
 export const reportsFor = (data, i) =>
-  !i ? [] : (data.library?.reports || []).filter((r) => r.refs.some((ref) => same(ref, i.issue)))
+  !i ? [] : (retroFiles(data)?.reports || []).filter((r) => r.refs.some((ref) => same(ref, i.issue)))
 export function reportScope(a, report) {
   const repos = new Set(a.view.repos.map((p) => p.id.toLowerCase()))
   const here = [],
@@ -32,7 +33,7 @@ export function historyView(a) {
   return { mode, ended, complete }
 }
 export function reportsIn(a) {
-  const all = a.data.library?.reports || []
+  const all = retroFiles(a.data)?.reports || []
   if (a.scope === '*') return all
   const repos = new Set(a.view.repos.map((r) => r.id.toLowerCase()))
   return all.filter((row) => inScope(row.refs, repos))
@@ -40,6 +41,10 @@ export function reportsIn(a) {
 export const progressFor = (item) =>
   item.verified
     ? '已验证'
+    : item.delivered
+    ? '已交付'
+    : item.bundle
+    ? '已成包'
     : item.targetRef
     ? '已转单'
     : item.confirmed
@@ -47,18 +52,19 @@ export const progressFor = (item) =>
     : item.method === 'none'
     ? '建议不改'
     : '待核实'
+export const ideaKey = (report, item) => (report.plan_sha256 || report.plan) + '|' + item.id
 export function allIdeas(a) {
   return reportsIn(a).flatMap((report) =>
     report.items.map((item) => ({
       ...item,
-      key: report.plan + '|' + item.id,
+      key: ideaKey(report, item),
       report,
       progress: progressFor(item),
     }))
   )
 }
 export function notesIn(a) {
-  const rows = a.data.library?.notes?.rows || []
+  const rows = retroFiles(a.data)?.notes?.rows || []
   const extras = a.notes || []
   const edits = extras.filter((e) => e.patch)
   const all = extras
@@ -75,17 +81,18 @@ export function notesIn(a) {
   return {
     all,
     scoped,
-    available: !!a.data.library?.notes,
+    available: !!retroFiles(a.data)?.notes && retroFiles(a.data).notes.file?.state !== '不可读',
     unbound: all.filter((row) => !row.refs?.length && !row.repo).length,
   }
 }
 export function waterRows(data, repos = data.repos) {
-  const known = data.library?.marksKnown === true
   const skip = new Set(data.status.offline_skipped_repos)
   const missing = new Set([...(data.uncoveredRepos || []), ...data.status.incomplete_repos])
   const history = withHistory(data)
   return repos
     .map((repo) => {
+      const facts = repo.inventory
+      const known = facts ? facts.known : data.library?.marksKnown === true
       const at = repo.mark,
         low = at?.pending || [],
         high = at?.high ?? 0
@@ -102,13 +109,16 @@ export function waterRows(data, repos = data.repos) {
         : ''
       const records = data.status.issues.filter((i) => i.repo === repo.id)
       const ended = records.filter(later).sort(byNumber)
-      const late = ended.filter((i) => low.includes(i.number))
-      const after = ended.filter((i) => i.number > high)
+      const late = ended.filter(i => (facts ? facts.late_closed : low)?.includes(i.number))
+      const after = ended.filter(i => facts
+        ? (at ? facts.newly_ended : facts.first_inventory)?.includes(i.number)
+        : i.number > high)
       const outstanding = low.filter((n) => records.some((i) => i.number === n && !later(i)))
-      const unknown = low.filter((n) => !records.some((i) => i.number === n))
+      const unknown = facts?.unobserved_pending || low.filter((n) => !records.some((i) => i.number === n))
       const selected = reason ? [] : [...late, ...after]
-      const proposal = !reason && ended.length ? Math.max(high, ended[0].number) : null
-      const leave = proposal
+      const proposal = facts ? facts.suggested_watermark?.high_water_issue ?? null
+        : !reason && ended.length ? Math.max(high, ended[0].number) : null
+      const leave = facts ? facts.suggested_watermark?.pending_issues || [] : proposal
         ? records
             .filter((i) => !later(i) && i.number < proposal)
             .map((i) => i.number)
@@ -189,7 +199,7 @@ export const reviewOf = (data, i) => {
   const r = waterRows(data, [p])[0]
   if (r.reason) return r.reason
   if (!later(i)) return r.low.includes(i.number) ? '已保留的在途低号' : '在途'
-  if (r.late.includes(i)) return '低号补结'
+  if (r.late.some(row => row.issue === i.issue)) return '低号补结'
   if (!r.at) return '首次盘点'
   return i.number > r.high ? '水位后结单' : '水位范围内'
 }
@@ -216,6 +226,7 @@ export function reviewOutline(a, summary) {
     lines.push('', '## ' + r.repo.id)
     if (r.reason) {
       lines.push('待核实 · ' + r.reason)
+      if (r.unknown.length) lines.push('未查到上次保留的低号　' + r.unknown.map(n => '#' + n).join('、'))
       continue
     }
     lines.push(

@@ -2,7 +2,7 @@ const { app, dialog, ipcMain, Menu } = require('electron')
 const { basename, join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createWindow } = require('./window.cjs')
-const { applyConfig, previewConfig, readConfig, readIssue, readStatus, filename, preview } = require('./status.cjs')
+const { applyConfig, previewConfig, readConfig, readRetro, readIssue, readStatus, filename, preview } = require('./status.cjs')
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -35,7 +35,7 @@ app.whenReady().then(() => {
     const current = scan = new AbortController()
     const result = await readStatus(file, history, current.signal)
     if (!result || current !== scan) return null
-    const { previewFile: executable, issueFile, configFile, ...reply } = result
+    const { previewFile: executable, issueFile, configFile, canRead, ...reply } = result
     const scanId = ++generation
     candidate = { scanId, executable }
     if (configFile) {
@@ -46,7 +46,8 @@ app.whenReady().then(() => {
       const { data } = reply
       const allowed = new Set(data.repos.filter(p => p.coverage === 'complete').map(p => p.id))
       const issues = data.status.issues.filter(i => allowed.has(i.repo))
-      data.readerId = scanId
+      if (canRead) data.readerId = scanId
+      if (data.canRetro) data.retroId = scanId
       candidate.reader = { file: issueFile, data, rows: new Map(issues.map(i => [i.issue, i])) }
     }
     return { ...reply, scanId, canPreview: !!executable }
@@ -76,19 +77,23 @@ app.whenReady().then(() => {
       return null
     }
   }, 2)
-  handle('loop:config', async id => {
-    if (!configReader || id !== configReader.data.configId || pending.has('config')) return null
+  async function readLocal(key, current, read) {
+    if (pending.has(key)) return null
     const job = new AbortController()
-    pending.set('config', job)
+    pending.set(key, job)
     try {
-      const result = await readConfig(configReader.file, configReader.data, job.signal)
+      const result = await read(current.file, current.data, job.signal)
       return job.signal.aborted ? null : result
     } catch {
       return null
     } finally {
-      if (pending.get('config') === job) pending.delete('config')
+      if (pending.get(key) === job) pending.delete(key)
     }
-  }, 1)
+  }
+  handle('loop:config', id => configReader && id === configReader.data.configId
+    ? readLocal('config', configReader, readConfig) : null, 1)
+  handle('loop:retro', id => reader && Number.isInteger(id) && id === reader.data.retroId
+    ? readLocal('retro', reader, readRetro) : null, 1)
   handle('loop:configPreview', async (id, edits) => {
     if (!configReader?.data.canTrial || id !== configReader.data.configId || !Array.isArray(edits)) return null
     const current = configReader
@@ -108,7 +113,7 @@ app.whenReady().then(() => {
     }
   }, 2)
   handle('loop:issue', async (id, ref) => {
-    const row = reader && id === reader.data.readerId && reader.rows.get(ref)
+    const row = reader && Number.isInteger(id) && id === reader.data.readerId && reader.rows.get(ref)
     if (!row || pending.has(ref)) return null
     const job = new AbortController()
     pending.set(ref, job)

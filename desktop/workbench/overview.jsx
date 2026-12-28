@@ -17,7 +17,7 @@ import { limitText } from './capacity.js'
 import { changesIn } from './brief.js'
 import { personalContext, modelParts } from './scope.js'
 import { configItems } from './capabilities.js'
-import { notesIn, reviewSummary, allIdeas, reportsIn } from './retrospective.js'
+import { notesIn, reviewSummary, allIdeas, reportsIn, retroFiles } from './retrospective.js'
 import { hasText } from './reading.js'
 
 export function ModelShortcut({ a }) {
@@ -84,9 +84,9 @@ function summaryItems(a) {
     {
       icon: 'file',
       name: '复盘报告',
-      count: compact(reports.length, !reports.length && !a.data.library?.reports),
+      count: compact(reports.length, !reports.length && !retroFiles(a.data)?.reports),
       tab: '复盘报告',
-      tip: reports.length ? '打开复盘报告' : a.data.library?.reports ? '当前范围未找到报告' : '未采集报告',
+      tip: reports.length ? '打开复盘报告' : retroFiles(a.data)?.reports ? '当前范围未找到报告' : '未采集报告',
     },
   ]
 }

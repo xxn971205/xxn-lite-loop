@@ -19,12 +19,15 @@ import {
   useState,
   usePageValue,
   useLayoutEffect,
+  useEffect,
   moveRow,
 } from './ui.jsx'
 import { later, uniqueRepo, short, includes, titleFor, findIssue, displayPath } from '../prototype/model.js'
 import {
   reviewTabs,
   reportScope,
+  retroFiles,
+  ideaKey,
   historyView,
   noteDimensions,
   noteStates,
@@ -124,7 +127,7 @@ function WatermarkHelp({ a }) {
         条。没有水位的工程，先列出首次盘点候选。
       </p>
       <p>水位只表示盘点边界。单项复盘结果、建议是否落实，要分别查看证据。</p>
-      {a.data.library?.waterPath && <code>{displayPath(a.data.library.waterPath, a)}</code>}
+      {retroFiles(a.data)?.waterPath && <code>{displayPath(retroFiles(a.data).waterPath, a)}</code>}
     </details>
   )
 }
@@ -224,6 +227,9 @@ function Intake({ a }) {
               />
             ) : null}
           </div>
+          {current.reason && current.unknown.length > 0 && (
+            <Note tone="amber">上次保留的 {current.unknown.map(n => '#' + n).join('、')} 本次未查到</Note>
+          )}
           {current.reason && !current.ended.length ? (
             <Empty icon="cloud" title={current.reason}>
               <Button cl="outline" onClick={() => a.modal('data')}>
@@ -542,7 +548,7 @@ function DraftAction({ a, source, item }) {
 }
 function Friction({ a }) {
   const { all, scoped, available, unbound } = notesIn(a),
-    file = a.data.library?.notes?.file
+    file = retroFiles(a.data)?.notes?.file
   const [q, search] = usePageValue(a, 'note-search', a.opts.search || '')
   const [dim, filter] = usePageValue(a, 'note-dim', '全部'),
     [flag, mark] = usePageValue(a, 'note-flag', '全部')
@@ -619,13 +625,14 @@ function Friction({ a }) {
           )}
         </div>
         <div class="wrap g8">
-          {hasText(file) && (
+          {a.scope === '*' && hasText(file) && (
             <Button cl="ghost" icon="file" onClick={() => inspect(true)}>
               全局便签原文
             </Button>
           )}
         </div>
       </div>
+      {file?.state === '不可读' && <Note tone="amber">本机便签不可读，记录数量未知。</Note>}
       <div class="wrap review-filter">
         <Filter label="查找摩擦" placeholder="查现象、环节、编号或工程" value={q} onChange={search} />
         <ButtonSelect
@@ -648,6 +655,9 @@ function Friction({ a }) {
         <Empty
           icon="note"
           title={
+            file?.state === '不可读' ? '请核对便签文件和读取权限' :
+            file?.state === '不存在' ? '本机便签文件不存在' :
+            file?.state === '空文件' ? '本机便签为空文件' :
             !available && !scoped.length
               ? '本次没有采集便签正文'
               : !scoped.length
@@ -774,7 +784,7 @@ function Friction({ a }) {
         </div>
       )}
       {editor && <NoteDraft a={a} row={editor.id ? editor : null} save={change} close={() => edit(null)} />}
-      {source && <FullFile a={a} file={file} close={() => inspect(false)} label="全部工程 · 便签原文" />}
+      {source && a.scope === '*' && hasText(file) && <FullFile a={a} file={file} close={() => inspect(false)} label="全部工程 · 便签原文" />}
     </div>
   )
 }
@@ -801,7 +811,7 @@ function SelectionList({ caption, children, now }) {
   )
 }
 function reportSkips(data) {
-  const stats = data.library?.reportInventory
+  const stats = retroFiles(data)?.reportInventory
   if (!stats) return ''
   return [
     ['未识别', stats.unparsed],
@@ -815,7 +825,7 @@ function reportSkips(data) {
     .join(' · ')
 }
 const emptyReport = (a, suggestions = false) => {
-  const all = a.data.library?.reports,
+  const all = retroFiles(a.data)?.reports,
     matching = reportsIn(a).length
   const omitted = reportSkips(a.data)
   const title =
@@ -956,7 +966,7 @@ function Reports({ a }) {
               <h3>改进建议</h3>
             </div>
             {report.items.map((item) => {
-              const id = report.plan + '|' + item.id,
+              const id = ideaKey(report, item),
                 entry = items.find((x) => x.key === id)
               return (
                 <button class="proposal" key={id} onClick={() => tabLink(a, '改进跟踪', { idea: id })}>
@@ -995,6 +1005,9 @@ function Improvements({ a }) {
       includes([item.title, item.proposal, item.dest, item.layer, item.cause, ...item.evidence].join(' '), q)
   )
   const row = items.find((item) => item.key === id) || items[0]
+  const target = row?.targetRef && lookupRef(a.data, row.targetRef)
+  const repo = target && a.data.repos.find(p => p.id === target.repo)
+  const sameSite = !row?.targetHost || (repo?.host === row.targetHost && repo.forge === row.targetForge)
   if (!all.length) return emptyReport(a, true)
   const methods = { issue: '需求单', update_personal_config: '个人设置', hint: '提示词', none: '不调整' }
   return (
@@ -1075,20 +1088,23 @@ function Improvements({ a }) {
             )}
             <AuditField label="落实情况">
               {row.confirmed && <p>{row.confirmed}</p>}
+              {row.bundle && <p>已成包 · {row.bundle}</p>}
+              {row.delivered && <p>已交付 · {row.delivered}</p>}
               {row.targetRef && (
                 <p class="line wrap">
-                  已关联 <Ref a={a} link={row.targetRef} /> {lookupRef(a.data, row.targetRef)?.title}
+                  已关联 {sameSite ? <Ref a={a} link={row.targetRef} /> : row.targetHost + ' · ' + row.targetRef}
+                  {sameSite && target?.title} {row.resultSource}
                 </p>
               )}
               {row.verified ? (
                 <p>{row.verified}</p>
-              ) : row.confirmed || row.targetRef ? (
+              ) : row.confirmed || row.targetRef || row.bundle || row.delivered ? (
                 <p class="sub">效果未验证</p>
               ) : (
                 <p class="sub">未读取落实记录</p>
               )}
             </AuditField>
-            {row.method === 'issue' && !row.targetRef && !row.verified && (
+            {['issue', 'new_loop_demand'].includes(row.method) && !row.targetRef && !row.verified && !row.delivered && (
               <DraftAction a={a} source="idea" item={row} />
             )}
             {row.method === 'update_personal_config' && (
@@ -1206,7 +1222,13 @@ function Results({ a }) {
                 <Pill tone="muted">{issueReview(a.data, chosen)}</Pill>
                 <span class="sub f13">跨需求 · {reviewOf(a.data, chosen)}</span>
               </div>
-              {chosen.review ? (
+              {chosen.review?.key ? (
+                <AuditField label="单项复盘回执">
+                  <button class="link" onClick={() => a.open(chosen, 'evidence')}>
+                    {chosen.review.result} · {chosen.review.key} · 查看依据
+                  </button>
+                </AuditField>
+              ) : chosen.review ? (
                 <>
                   <AuditField label="单项结论">{chosen.review.result}</AuditField>
                   <AuditField label="问题依据">{chosen.review.evidence}</AuditField>
@@ -1247,7 +1269,7 @@ function Results({ a }) {
 }
 function Method({ a }) {
   const s = reviewSummary(a.data, a.view.repos)
-  const path = a.data.library?.waterPath && displayPath(a.data.library.waterPath, a)
+  const path = retroFiles(a.data)?.waterPath && displayPath(retroFiles(a.data).waterPath, a)
   return (
     <div class="stack g20">
       <div class="between wrap">
@@ -1296,7 +1318,7 @@ function Method({ a }) {
           <I n="down" size={14} />
         </summary>
         <p>覆盖所有来源仓，工作树与主检出的脱敏规则取并集。零命中后仍须逐字核对草案。</p>
-        <p>转单、外发与推进水位分别确认。原型仅供核对。</p>
+        <p>转单、外发与推进水位分别确认。浏览不会执行这些操作。</p>
       </details>
       <Button cl="outline" onClick={() => a.go('tools', { category: '复盘与笔记' })}>
         打开复盘工具
@@ -1310,6 +1332,10 @@ export function Retro({ a }) {
     'tab',
     reviewTabs.includes(a.opts.tab) ? a.opts.tab : a.opts.result ? '交付记录' : '待盘点'
   )
+  const needsText = ['摩擦记录', '复盘报告', '改进跟踪', '交付记录'].includes(tab)
+  useEffect(() => {
+    if (needsText) a.loadRetro()
+  }, [needsText, a.data.retroId])
   const Panel = [Intake, Friction, Reports, Improvements, Results, Method][reviewTabs.indexOf(tab)] || Intake
   return (
     <div class="stack g20 review-page">
@@ -1322,7 +1348,10 @@ export function Retro({ a }) {
           ))}
         </TabStrip>
       </div>
-      <Panel key={tab} a={a} />
+      {needsText && a.data.retro?.error && <Note tone="amber">{a.data.retro.error}</Note>}
+      {needsText && a.data.retroId && !a.data.retro
+        ? <span role="status">正在读取复盘资料…</span>
+        : <Panel key={tab} a={a} />}
     </div>
   )
 }

@@ -13,6 +13,9 @@ AVAILABLE = {
     "repos": "一次查询全部登记工程的绑定、就绪、覆盖与需求状态。默认不含已结束。",
     "observe": "同轮查询工程、台账未停、宿主观测、名额、排队和巡检信号。不刷新宿主，不执行巡检。",
     "issue-read": "按主仓和单号只读正文、有效提问与证据。仅返回摘要匹配的设计。",
+    "retro-inventory": "只读查询各仓历史、水位、低号补结与未观测保留项。缺口不建议推进。",
+    "retro-reports": "列出本机 state 内与登记仓关联的复盘报告。加 --include-content 读取报告、改进凭据和摩擦原文，仅供本人查阅。",
+    "retro-report": "按 retro-reports 返回的 plan_sha256 读取本机单份报告与改进凭据，不接收路径。",
     "config-read": "本机读取全部登记工程的偏好来源、路线默认值、模型候选与提示原文。输出仅供本人查阅。",
     "config-preview": ('从标准输入读取 JSON，如 {"edits":[{"layer":"personal","key":"review_limit","op":"set","value":4}]}。'
                        '工程层用 layer=repo 并指定 repo，可附 plan 显式路线字段。登记用 layer=registration 和 repo 单仓单独试算，不带 plan。remove 不带 value。仅本机试算，不写文件。无 plan 时返回用于确认保存的 preview_id。'),
@@ -25,7 +28,7 @@ AVAILABLE = {
 
 def register_commands(sub):
     desktop = sub.add_parser("desktop", help="桌面能力目录与协议诊断", allow_abbrev=False,
-                             description="开放 capabilities、repos、observe、issue-read、config-read、config-preview、config-apply 和 init-preview。其余协议保留。")
+                             description="开放 capabilities、repos、observe、issue-read、config-read、config-preview、config-apply、init-preview、retro-inventory、retro-reports 和 retro-report。")
     verbs = desktop.add_subparsers(dest="verb", required=True)
     for verb in VERBS:
         summary = AVAILABLE.get(verb, "保留协议，当前不可用。")
@@ -38,5 +41,13 @@ def register_commands(sub):
             parser.add_argument("--issue", required=True, help="登记的主仓#单号")
             parser.add_argument("--version", type=int, help="指定设计版本号，默认当前版")
             parser.add_argument("--identity", help="限定为先前工程查询返回的身份摘要")
+        if verb == "retro-inventory":
+            parser.set_defaults(include_ended=True)
+        if verb in {"retro-reports", "retro-report"}:
+            parser.add_argument("--identity", help="限定为先前工程查询返回的身份摘要")
+        if verb == "retro-reports":
+            parser.add_argument("--include-content", action="store_true", help="包含本机敏感正文与便签，勿外发")
+        if verb == "retro-report":
+            parser.add_argument("--plan-sha256", required=True, help="索引中的完整计划摘要")
         if verb == "init-preview":
             parser.add_argument("--repo-dir", required=True, help="选定的本地主检出目录")

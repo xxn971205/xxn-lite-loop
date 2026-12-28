@@ -63,6 +63,12 @@ function toWorkbench(status, version, registry, history = false) {
       id, host, forge, owner, path, bound, binding, setup, registration, coverage, groups: [], tracks: {},
       config: { ok: false, effective: {}, sources: {}, models: {}, files: {}, overrides: {} },
     }
+    const inventory = registry?.inventory?.[id]
+    if (inventory) {
+      p.inventory = inventory
+      const mark = inventory.mark
+      if (mark) p.mark = { high: mark.high_water_issue, pending: mark.pending_issues, at: mark.updated_at }
+    }
     byId.set(id.toLowerCase(), p)
     return p
   })
@@ -80,6 +86,8 @@ function toWorkbench(status, version, registry, history = false) {
         ['missing_owner', 'slug_collision', 'offline'].includes(p.coverage)) throw Error('Invalid issue')
     const context = registry?.decisions?.[i.issue]
     const row = { ...i, repo: p.id, issue }
+    const review = registry?.reviews?.[i.issue]
+    if (review?.result === '完成' && /^receipt:6#[1-9]\d*$/.test(review.key)) row.review = review
     if (context) {
       const questions = new Map(context.asks.map(q => [q.key, q]))
       row.unanswered_asks = i.unanswered_asks.map(q => ({ ...q, ...questions.get(q.key) }))
@@ -105,6 +113,19 @@ function toWorkbench(status, version, registry, history = false) {
       offline_skipped_repos: registry ? inState('offline') : canonical(offline) },
   }
   return registry?.configuration ? attachConfiguration(data, registry.configuration) : data
+}
+
+async function readRetro(file, data, signal) {
+  const args = ['desktop', 'retro-reports', ...flags, '--identity', data.identity, '--include-content']
+  const { stdout } = await run(file, args, { ...options(file, signal), timeout: 60000, maxBuffer: 32 * 1024 * 1024 })
+  const { schema, engine_version, identity, notes, reports, reportInventory } = JSON.parse(stdout)
+  if (schema !== 'desktop.v1' || engine_version !== data.version || identity !== data.identity ||
+      !Array.isArray(notes?.rows) || !notes.file || !Array.isArray(reports) ||
+      !reports.every(r => text(r.plan_id) && /^[a-f0-9]{64}$/.test(r.plan_sha256) &&
+        Array.isArray(r.refs) && r.refs.every(text) && text(r.file?.text) && Array.isArray(r.items))) return null
+  return { notes, reportInventory, reports: reports.map(r => ({
+    ...r, plan: r.plan_sha256, title: r.title + ' · ' + r.plan_sha256.slice(0, 8),
+  })) }
 }
 
 async function readConfig(file, data, signal) {
@@ -175,7 +196,7 @@ async function readStatus(selected, history = false, signal) {
       const probe = await run(file, ['--version'], opts)
       const version = /^xxn-lite-loop (\d+\.\d+\.\d+[\w.+-]*)$/.exec(probe.stdout.trim())?.[1]
       if (!version) continue
-      let catalog = null, supported = null, canPreview = false, canRead = false, canConfig = false, canTrial = false, canApply = false
+      let catalog = null, supported = null, canPreview = false, canRead = false, canRetro = false, canConfig = false, canTrial = false, canApply = false
       try {
         const { directory } = await import('../workbench/directory.js')
         const reply = await run(file, ['desktop', 'capabilities', ...flags], opts)
@@ -187,6 +208,7 @@ async function readStatus(selected, history = false, signal) {
         canConfig = has('config-read', 'read')
         canTrial = canConfig && has('config-preview', 'preview')
         canApply = canTrial && has('config-apply', 'write')
+        canRetro = supported && has('retro-reports', 'read')
         canRead = supported && has('issue-read', 'read')
         canPreview = has('init-preview', 'preview')
       } catch {
@@ -203,7 +225,7 @@ async function readStatus(selected, history = false, signal) {
         validate(status, history)
         if (supported === 'observe' && !raw.observation) throw Error('Missing observation')
         const data = toWorkbench(status, version, supported ? raw : null, history)
-        return { state: 'ready', data: { ...data, directory: catalog, canPreview, canTrial, canApply }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: canRead && file }
+        return { state: 'ready', data: { ...data, directory: catalog, canRetro, canPreview, canTrial, canApply }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: (canRead || canRetro) && file, canRead }
       } catch (error) {
         if (signal?.aborted) return null
         if (canConfig && error.stderr?.includes('models.partner'))
@@ -265,4 +287,4 @@ async function applyConfig(file, data, request) {
   return { code, targets: reply.targets, actual: reply.actual, warning: reply.warning }
 }
 
-module.exports = { applyConfig, readConfig, readIssue, readStatus, toWorkbench, filename, preview, previewConfig }
+module.exports = { readRetro, applyConfig, readConfig, readIssue, readStatus, toWorkbench, filename, preview, previewConfig }
