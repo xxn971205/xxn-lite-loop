@@ -1,17 +1,32 @@
-const { viewport, fail } = require('./harness.cjs')
-const { app, BrowserWindow } = require('electron')
+const { fail } = require('./harness.cjs')
+const { app, BrowserWindow, WebContentsView } = require('electron')
 const assert = require('node:assert/strict')
 const { resolve } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 
 app.setPath('userData', resolve('build/navigation-profile'))
 app.whenReady().then(async () => {
-  const win = new BrowserWindow({ show: false,
-    webPreferences: { partition: 'navigation', backgroundThrottling: false } })
-  const wc = win.webContents
+  const win = new BrowserWindow({ show: false })
+  const view = new WebContentsView({
+    webPreferences: { partition: 'navigation', backgroundThrottling: false },
+  })
+  win.contentView.addChildView(view)
+  const wc = view.webContents
   const js = code => wc.executeJavaScript(code)
-  await win.loadFile(resolve('build/replay/index.html'), { hash: 'home' })
-  await viewport(wc, 600, 800)
+  const expectWidth = async expected => {
+    const deadline = performance.now() + 3000
+    let width = await js('innerWidth')
+    while (width !== expected && performance.now() < deadline) {
+      await delay(25)
+      width = await js('innerWidth')
+    }
+    assert.equal(width, expected, `zoom ${wc.getZoomFactor()}, CSS width ${width}, expected ${expected}`)
+    console.log('Renderer zoom', wc.getZoomFactor(), 'CSS width', width)
+  }
+  view.setBounds({ x: 0, y: 0, width: 600, height: 800 })
+  await wc.loadFile(resolve('build/replay/index.html'), { hash: 'home' })
+  assert.deepEqual(await js('[innerWidth, innerHeight]'), [600, 800])
+  wc.debugger.attach()
   const send = (name, params) => wc.debugger.sendCommand(name, params)
   await send('Emulation.setFocusEmulationEnabled', { enabled: true })
   const focused = () => js('document.activeElement.getAttribute("aria-label") || document.activeElement.tagName')
@@ -42,8 +57,9 @@ app.whenReady().then(async () => {
   await click('.navrow[aria-label=需求池]')
   assert.equal(await focused(), 'H1')
   assert.equal(await js("document.activeElement.textContent"), '需求池')
-  await viewport(wc, 1440, 920)
-  await delay(100)
+  view.setBounds({ x: 0, y: 0, width: 1440, height: 920 })
+  await expectWidth(1440)
+  assert.equal(await js('innerHeight'), 920)
   await click('.collapse-btn')
   assert.equal(await focused(), '展开导航')
   await click('.expand-btn')
@@ -63,8 +79,7 @@ app.whenReady().then(async () => {
   ] })
   for (const factor of [1.25, 1.5]) {
     wc.setZoomFactor(factor)
-    await delay(100)
-    assert.equal(await js('innerWidth'), 1440 / factor)
+    await expectWidth(1440 / factor)
     await click('.finder')
     await press('Tab', 9)
     assert.deepEqual(await js(`[matchMedia('(forced-colors: active)').matches,
