@@ -14,6 +14,7 @@ from .desktop_preview import _drafts, preview_configuration
 from .desktop_yaml import edit_preferences
 from .file_locks import atomic_write_json, atomic_write_text, file_lock
 from .paths import active_loop_home
+from .repo_dot_loop import resolve_repo_dot_loop_files
 from .session_context import require_partner_or_outside_session
 
 
@@ -90,7 +91,7 @@ def _prepare(home, settings, plan, request):
         path = Path(doc["path"])
         if repo is None and path != home / "preferences.yaml":
             raise ValueError("个人偏好目录发生变化")
-        if repo and (path.parent.name != ".xxn-loop" or path.name != "preferences.yaml"):
+        if repo and resolve_repo_dot_loop_files(path.parents[1], "preferences.yaml", loop_home=home) != [path]:
             raise ValueError("工程偏好目录发生变化")
         raw = _document([path], project=True)
         if raw["state"] not in ("有内容", "空文件", "未配置") or raw["revision"] != doc["revision"]:
