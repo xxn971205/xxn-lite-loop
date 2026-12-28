@@ -200,6 +200,82 @@ class TestOutboundRedact(unittest.TestCase):
                     self.assertEqual(self.spy.write_calls, [])
                     self.assertEqual(before, self.log_path.read_bytes())
 
+    def test_offline_receipt_checks_design_origin(self):
+        from xxn_lite_loop.messages import validate_receipt_markdown
+
+        self.dictionary.write_text("v: 1\nterms: [SECRET_ORIGIN]", encoding="utf-8")
+        draft = self.root / "receipt.md"
+        content = ("---\nstatus: 完成\nchecks: [{id: C1, ok: true, evidence: 已核验}]\n"
+                   "design: {origin: SECRET_ORIGIN, body: 干净设计}\n---\n说明")
+        draft.write_text(content, encoding="utf-8")
+        rc, out, err = self.cli("template", "receipt", "--validate", "--unit", "1", "--file", str(draft))
+        self.assertEqual(rc, 1, (out, err))
+        for report in (out + err, str(validate_receipt_markdown(content, unit_id="1"))):
+            self.assertIn("外发敏感词", report)
+            self.assertNotIn("SECRET_ORIGIN", report)
+
+    def test_runtime_repo_paths_survive_policy_selection(self):
+        partner = self.roles["搭档"]
+        repo = self.root / "app"
+        (repo / ".xxn-loop").mkdir(parents=True)
+        (repo / ".xxn-loop/redact.yaml").write_text("v: 1\nterms: [LOCAL_RULE]", encoding="utf-8")
+        local = {"owner": "alice", "repos": ["team/app"],
+                 "repos_config": {"Team/App": {"local_path": str(repo), "outbound_redact": "internal"}}}
+        (partner / ".loop-config.json").write_text(json.dumps(local), encoding="utf-8")
+        (self.home / ".loop-config.json").write_text('{"repos":["team/other"],"owner":"alice"}', encoding="utf-8")
+        self.dictionary.write_text("v: 1\npublic_only: {terms: [PUBLIC_RULE]}", encoding="utf-8")
+        draft = partner / "input.md"
+        store = self.root / "test-store.json"
+        with _chdir(partner):
+            for word in ("LOCAL_RULE", "PUBLIC_RULE"):
+                draft.write_text(word, encoding="utf-8")
+                with self.subTest(word=word):
+                    rc, out, err = self.cli("--store", str(store), "new", "--repo", "team/app",
+                                            "--title", "测试", "--file", str(draft))
+                    self.assertEqual(rc, 1, out + err)
+                    self.assertIn("外发敏感词", err)
+                    self.assertNotIn(word, err)
+                    self.assertFalse(store.exists())
+                    self.assertFalse(self.log_path.exists())
+
+    def test_empty_batches_validate_the_dictionary(self):
+        from xxn_lite_loop.commands_query import cmd_sync
+        from xxn_lite_loop.loop import build_parser
+        from xxn_lite_loop.patrol import cmd_patrol
+
+        self.dictionary.write_text("v: 1\nregex: ['a*']", encoding="utf-8")
+        for command, name, role in ((cmd_sync, "sync", "搭档"), (cmd_patrol, "patrol", "巡检")):
+            with self.subTest(command=name), _chdir(self.roles[role]), self.assertRaisesRegex(ValidationError, "零宽"):
+                command(build_parser().parse_args([name]), self.spy, self.config, write_log=self.log)
+            self.assertEqual(self.spy.write_calls, [])
+            self.assertFalse(self.log_path.exists())
+
+    def test_patrol_records_blocked_refresh_and_continues(self):
+        from xxn_lite_loop.loop import build_parser
+        from xxn_lite_loop.patrol import cmd_patrol
+        from xxn_lite_loop.write_ops import record_entry
+
+        first = self.new("首单")["issue"]
+        second = self.new("次单")["issue"]
+        record_entry(
+            self.spy, self.config, first, "plan",
+            {"key": "plan:v1", "version": 1, "tier": "直行", "gates": {}, "refs": [],
+             "confirm": {"合并进基线": "关", "合并主分支": "开"},
+             "stages": [{"id": "1", "name": "需求整理", "task": "整理", "done_when": ["完成"], "repo": "team/app"}]},
+            "路线", cwd=str(self.roles["搭档"]), write_log=self.log, skip_sync=True, management_command=("plan", None),
+        )
+        self.dictionary.write_text("v: 1\nterms: [示例标题]", encoding="utf-8")
+        self.spy.write_calls.clear()
+        out = io.StringIO()
+        with _chdir(self.roles["巡检"]), redirect_stdout(out):
+            rc = cmd_patrol(build_parser().parse_args(["patrol", "--json"]), self.spy, self.config, write_log=self.log)
+        self.assertEqual(rc, 0)
+        views = {v["issue"]: v for v in json.loads(out.getvalue())["view_sync"]}
+        self.assertIn("外发敏感词", views[first]["refresh_error"])
+        self.assertNotIn("示例标题", views[first]["refresh_error"])
+        self.assertEqual(views[second]["status"], "in_sync")
+        self.assertEqual(self.spy.write_calls, [])
+
     def test_new_intake_matches_preview_without_generated_issue_number(self):
         self.dictionary.write_text("v: 1\nregex: ['team/app#[1-9][0-9]*']", encoding="utf-8")
         ref = self.new("正常需求")["issue"]

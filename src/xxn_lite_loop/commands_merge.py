@@ -7,6 +7,7 @@ import json
 import os
 import sys
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any
 
 from .action_recheck import _recheck_action, _resolve_action_or_issue_ref
@@ -297,6 +298,7 @@ def cmd_merge(
         detail: str,
         *,
         clear_pending: bool = False,
+        pending_duplicates: list[dict[str, Any]] | None = None,
     ) -> int:
         detail = sanitize_outbound_sensitive_text(sanitize_local_machine_paths(detail), guard)
         fields = {
@@ -308,8 +310,8 @@ def cmd_merge(
             "reason": reason,
             "refs": [f"brief:{target_ua_key}"],
         }
-        res = record_entry(
-            forge,
+        record_failure = partial(
+            record_entry, forge,
             config,
             target_issue_ref,
             "merge",
@@ -321,6 +323,10 @@ def cmd_merge(
             write_log=wl_store,
             management_command=("merge", None),
         )
+        if pending_duplicates:
+            record_failure(dry_run=True)
+            commit_pending_duplicates(wl_store, pending_duplicates, issue_ref=target_issue_ref)
+        res = record_failure()
         if clear_pending:
             pending_store.clear(target_issue_ref, target_ua_key)
         sync_warn = _try_nonfatal_sync(forge, target_issue_ref, owner, config=config, write_log=wl_store)
@@ -919,10 +925,9 @@ def cmd_merge(
             )
 
         if fail_reason is not None:
-            if report.pending_duplicates:
-                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
             return _write_merge_failure_for(
-                issue_ref, unit_id, attempt, ua_key, pr_id, fail_reason, fail_detail
+                issue_ref, unit_id, attempt, ua_key, pr_id, fail_reason, fail_detail,
+                pending_duplicates=report.pending_duplicates,
             )
 
         # Record immutable baseline start anchor ONLY before the first merge into `target_repo`

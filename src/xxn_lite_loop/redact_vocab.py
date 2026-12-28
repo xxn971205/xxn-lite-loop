@@ -288,31 +288,38 @@ def outbound_guard(
 ) -> OutboundGuard:
     repo = repo.partition("#")[0]
     home = Path(loop_home or active_loop_home())
+    policy_config = config
     if cli_uses_default_config():
         path = cli_outbound_path(home, Path(cwd or Path.cwd()))
         if path:
-            config = read_outbound_config(path)
-    entries = config.get("repos_config", {})
+            policy_config = read_outbound_config(path)
+    entries = policy_config.get("repos_config", {})
     if not isinstance(entries, Mapping):
         raise ValidationError("repos_config 必须是仓库配置对象")
-    validate_outbound_policy(config)
+    validate_outbound_policy(policy_config)
     entry = repo_value(entries, repo) or {}
     validate_outbound_policy(entry)
-    policy = entry.get("outbound_redact", config.get("outbound_redact", "public"))
+    policy = entry.get("outbound_redact", policy_config.get("outbound_redact", "public"))
     roots = []
     try:
         current = discover_repo_dir(cwd or Path.cwd(), home)
-        mapped = lookup_repo_dir_in_config(config, repo)
+        mappings = (config,) if policy_config is config else (config, policy_config)
+        targets = {Path(repo_dir)} if repo_dir else set()
+        for name in dict.fromkeys([repo, *(participants if policy == "public" else ())]):
+            for mapping in mappings:
+                root = lookup_repo_dir_in_config(mapping, name)
+                if not root:
+                    continue
+                if name == repo:
+                    targets.add(root)
+                if root.exists() or root.is_symlink():
+                    roots.append(root)
         if repo_dir:
             roots.append(Path(repo_dir))
-        target = Path(repo_dir) if repo_dir else mapped
-        if current and (not target or _norm_path(current) == _norm_path(target)
-                        or resolve_main_checkout_dir(current, loop_home=home) == _norm_path(target)):
-            roots.append(current)
-        for name in [repo, *(participants if policy == "public" else ())]:
-            root = lookup_repo_dir_in_config(config, name)
-            if root and (root.exists() or root.is_symlink()):
-                roots.append(root)
+        target_paths = {_norm_path(target) for target in targets}
+        if current and (not targets or _norm_path(current) in target_paths
+                        or resolve_main_checkout_dir(current, loop_home=home) in target_paths):
+            roots.insert(0, current)
     except (OSError, ValueError, RuntimeError):
         raise ValidationError("无法确认工作树归属，拒绝加载仓库 redact.yaml") from None
     cfg = load_redact_yaml_union(

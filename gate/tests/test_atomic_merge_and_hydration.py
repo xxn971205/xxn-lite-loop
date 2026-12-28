@@ -1500,6 +1500,7 @@ class TestPhase3SameSecondWitnessAndCiWait(unittest.TestCase):
         from xxn_lite_loop.write_log import comment_semantic_hash
 
         for mode, pr_kw, now_ts in (
+            ("blocked_conflict", {"conflict": True}, None),
             ("ci_running", {"required_ci": {"fast": "pending"}}, datetime(2026, 1, 1, 0, 10, 0, tzinfo=timezone.utc)),
             ("grace_wait", {"required_ci": {"fast": None}}, datetime(2026, 1, 1, 0, 6, 0, tzinfo=timezone.utc)),
         ):
@@ -1533,10 +1534,17 @@ class TestPhase3SameSecondWitnessAndCiWait(unittest.TestCase):
                 self.assertTrue(rec_rep.pending_duplicates)
                 wl_before_d = wl_path.read_text(encoding="utf-8")
                 comments_before_d = len(fd.get_issue(refd)["comments"])
-                with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=now_ts):
-                    rcd, outd, _ = self._run_merge(actd)
-                self.assertEqual(rcd, 3, outd)
-                self.assertEqual(outd["status"], "等待CI")
+                if mode == "blocked_conflict":
+                    from xxn_lite_loop.schema import ValidationError
+
+                    (hd / "redact.yaml").write_text("v: 1\nterms: ['o/r#31']", encoding="utf-8")
+                    with self.assertRaisesRegex(ValidationError, "外发敏感词"):
+                        self._run_merge(actd)
+                else:
+                    with mock.patch("xxn_lite_loop.commands_merge._now_utc", return_value=now_ts):
+                        rcd, outd, _ = self._run_merge(actd)
+                    self.assertEqual(rcd, 3, outd)
+                    self.assertEqual(outd["status"], "等待CI")
                 fd.reload()
                 self.assertEqual(len(fd.get_issue(refd)["comments"]), comments_before_d)
                 self.assertEqual(wl_path.read_text(encoding="utf-8"), wl_before_d)

@@ -506,9 +506,11 @@ def validate_offline_receipt(
     review_limit_hit: bool = False,
     review_limit: int | None = None,
 ) -> None:
+    guard = guard or offline_guard()
+    guard.check({"design.origin": parsed.design_origin})
     assert_rendered_records_no_local_path_leaks(
         [*parsed.reviews, *parsed.problems, (parsed.receipt, parsed.body)],
-        design_content=parsed.design_content, context="回执", guard=guard or offline_guard(),
+        design_content=parsed.design_content, context="回执", guard=guard,
     )
     reviews = [r for r, _ in parsed.reviews]
     validate_review_timestamps(

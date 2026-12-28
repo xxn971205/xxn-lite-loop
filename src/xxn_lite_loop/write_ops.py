@@ -75,7 +75,6 @@ from .redact_vocab import (
 from .remote_path_guard import (
     assert_no_remote_local_path_leaks,
     assert_rendered_records_no_local_path_leaks,
-    prepare_record_for_leak_check,
     sanitize_local_machine_paths,
 )
 from .schema import (
@@ -1012,11 +1011,8 @@ def record_entry(
     if kind in ("intake", "plan", "brief"):
         participants.extend(rec.get("repos") or [])
     preview_allowed_repos = resolve_brief_repos(owner_folded) if rec.get("kind") == "brief" else None
-    preview_check_rec = prepare_record_for_leak_check(
-        canonical_issue_ref, rec, allowed_repos=preview_allowed_repos
-    )
     assert_rendered_records_no_local_path_leaks(
-        [(preview_check_rec, body)], render_title=issue["title"],
+        [(rec, body)], render_title=issue["title"], issue_ref=canonical_issue_ref, allowed_repos=preview_allowed_repos,
         guard=outbound_guard(config, canonical_issue_ref, participants=participants),
         context=f"写入记录 {canonical_issue_ref}:{rec['key']}",
     )
@@ -1103,11 +1099,8 @@ def record_entry(
             return fresh_voided
         fresh_ref = str(fresh_issue.get("ref") or issue_ref)
         fresh_allowed_repos = resolve_brief_repos(fresh_folded) if rec.get("kind") == "brief" else None
-        fresh_check_rec = prepare_record_for_leak_check(
-            fresh_ref, rec, allowed_repos=fresh_allowed_repos
-        )
         assert_rendered_records_no_local_path_leaks(
-            [(fresh_check_rec, body)], render_title=fresh_issue["title"],
+            [(rec, body)], render_title=fresh_issue["title"], issue_ref=fresh_ref, allowed_repos=fresh_allowed_repos,
             guard=outbound_guard(config, fresh_ref, participants=[*participants, *resolve_issue_participating_repos(fresh_folded)]),
             context=f"写入记录 {fresh_ref}:{rec['key']}",
         )

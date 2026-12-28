@@ -10,6 +10,7 @@ from functools import partial
 from typing import Any
 
 from .config_schema import _unique_config_repos, resolve_issue_owner
+from .redact_vocab import outbound_guard
 from .repo_scope import resolve_repo_scope
 from .action_recheck import RepoReadFaults, _bound_owner_forge, collect_eval_inputs_with_faults, query_trusted_host_snapshot
 from .commit_errors import format_takeover_recovery_guidance
@@ -530,6 +531,9 @@ def cmd_sync(
         ]
 
     if not cleanup_obsolete:
+        repos = [args.issue] if args.issue else _unique_config_repos(config)
+        for repo in repos or [""]:
+            outbound_guard(config, repo)
         wl_store = _resolve_write_log(write_log, forge=forge)
         for ref in target_refs:
             owner = require_issue_owner(config, ref, forge)

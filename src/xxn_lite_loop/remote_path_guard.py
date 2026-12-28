@@ -222,18 +222,22 @@ def assert_no_remote_local_path_leaks(
 def assert_rendered_records_no_local_path_leaks(
     comments: Sequence[tuple[dict[str, Any], str]], *,
     render_title: str = "", design_content: str | None = None, context: str = "", guard: OutboundGuard | None = None,
+    issue_ref: str = "", allowed_repos: Sequence[str] | None = None,
 ) -> None:
-    payloads = [
-        (str(record["key"]), render_record_comment(render_title, record, body))
-        for record, body in comments
-    ]
-    if design_content is not None:
-        payloads.append(("design_content", design_content))
-    if guard:
-        for index, (record, body) in enumerate(comments, 1):
-            guard.check({f"comment#{index}.body": body.strip(), f"comment#{index}": payloads[index - 1][1],
+    payloads = []
+    for index, (record, body) in enumerate(comments, 1):
+        rendered = render_record_comment(render_title, record, body)
+        if guard:
+            guard.check({f"comment#{index}.body": body.strip(), f"comment#{index}": rendered,
                          f"comment#{index}.fields": record})
-        guard.check({"design_content": design_content})
+        if record.get("kind") == "brief" and record.get("workdir") is not None:
+            path_record = prepare_record_for_leak_check(issue_ref, record, allowed_repos=allowed_repos)
+            rendered = render_record_comment(render_title, path_record, body)
+        payloads.append((str(record["key"]), rendered))
+    if design_content is not None:
+        if guard:
+            guard.check({"design_content": design_content})
+        payloads.append(("design_content", design_content))
     assert_no_remote_local_path_leaks(payloads, context=context)
 
 

@@ -252,7 +252,6 @@ def _run_step2_record_finding(
 
     def _verify_and_maybe_write() -> dict[str, Any]:
         raw_evidence_obj, _ = _normalize_step2_evidence(raw_ev, obs_id, observed_at_raw)
-        outbound_guard(config, issue_ref).check({"evidence": [raw_ev, obs_id, json.dumps(raw_evidence_obj, ensure_ascii=False)]})
         sanitized_evidence = sanitize_local_paths_in_value(raw_evidence_obj)
         ev_sig = _canonical_step2_sig(sanitized_evidence)
         forge.refresh()
@@ -278,6 +277,8 @@ def _run_step2_record_finding(
             forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
         )
         folded = fold_issue(iss, owner, exclude_comment_ids=(dup_cids | untrusted_voids) or None)
+        guard = outbound_guard(config, issue_ref, participants=resolve_issue_participating_repos(folded))
+        guard.check({"evidence": [raw_ev, obs_id, raw_evidence_obj, json.dumps(raw_evidence_obj, ensure_ascii=False)]})
         att = (folded.unit_attempts.get(unit_id) or {}).get(att_num)
         if att is None or att.brief is None:
             return {"status": "已失效", "recorded": False, "reason": f"未找到目标简报 {target}"}
@@ -602,7 +603,8 @@ def _cmd_patrol_scan(
             scope = "group" if selection.group else "repo"
 
     if not dry_run:
-        for repo in {ref.partition("#")[0] for ref in target_refs}:
+        repos = [args.issue] if args.issue else list(selection.repos) or _unique_config_repos(config)
+        for repo in repos or [""]:
             outbound_guard(config, repo)
     if prescreen and not target_refs:
         wl_store.load_all_entries()

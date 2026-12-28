@@ -30,7 +30,7 @@ from .repo_scope import RepoScope
 from .engine.state import _extract_comment_human_body, resolve_brief_repos
 from .forge import ForgeError
 from .pr_hydration import hydrate_issue_prs
-from .schema import is_valid_mainline_targets, parse_comment_record
+from .schema import ValidationError, is_valid_mainline_targets, parse_comment_record
 from .patrol_store import (
     PATROL_RUNTIME_FILENAME,
     PatrolRuntimeStore,
@@ -476,7 +476,7 @@ def _evaluate_view_sync_for_issue(
     refresh_error = ""
     try:
         sync_res = _sync_labels_and_ledger(forge, folded.ref, owner, config=config, write_log=wl_store)
-    except (ForgeError, CommitStageError) as exc:
+    except (ForgeError, CommitStageError, ValidationError) as exc:
         sync_res = {"synced": False}
         refresh_error = str(exc)
 

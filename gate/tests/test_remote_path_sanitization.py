@@ -532,7 +532,7 @@ class TestSourceEliminations(unittest.TestCase):
             forge, wl, cfg, roles, env = _make_loop_env(root)
             with _EnvGuard(env):
                 created = create_demand_issue_with_intake(
-                    forge, cfg, repo="team/app", title="巡检脱敏测试", raw_markdown="需求正文", cwd=str(roles["搭档"]), write_log=wl
+                    forge, cfg, repo="team/app", title="巡检脱敏测试", raw_markdown="---\nrepos: [team/app, team/lib]\n---\n需求正文", cwd=str(roles["搭档"]), write_log=wl
                 )
                 ref = created["issue"]
                 record_entry(
@@ -580,6 +580,15 @@ class TestSourceEliminations(unittest.TestCase):
                     json=True,
                 )
                 spy = _WriteSpyForge(forge)
+                participant = root / "lib"
+                (participant / ".xxn-loop").mkdir(parents=True)
+                (participant / ".xxn-loop/redact.yaml").write_text("v: 1\nterms: [PART_SECRET]", encoding="utf-8")
+                cfg["repo_dirs"] = {"team/lib": str(participant)}
+                for preview in (True, False):
+                    args = argparse.Namespace(**{**vars(args_pr), "dry_run": preview, "evidence": '{"note":"PART_SECRET"}'})
+                    with self.subTest(preview=preview), _chdir(roles["巡检"]), self.assertRaisesRegex(ValidationError, "外发敏感词"):
+                        cmd_patrol(args, spy, cfg, write_log=wl)
+                    self.assertEqual(spy.write_calls, [])
                 with _chdir(roles["巡检"]), _blocked_by_dictionary(self, env, spy):
                     cmd_patrol(argparse.Namespace(**{**vars(args_pr), "evidence": "SENSITIVE_TOKEN"}), spy, cfg, write_log=wl)
                 (Path(env["XXN_LOOP_HOME"]) / "redact.yaml").write_text("v: 1\nterms: [SENSITIVE_TOKEN]", encoding="utf-8")
@@ -1133,6 +1142,10 @@ class TestAllSevenEntrypointsZeroRemoteWrites(unittest.TestCase):
                     repos=None,
                     json=True,
                 )
+                legacy = loop_home / "work/team+app-1/3.1#1/team+app"
+                args_legacy = argparse.Namespace(**{**vars(args_brief_clean), "workdir": str(legacy)})
+                with _chdir(roles["调度"]), _blocked_by_dictionary(self, env, spy, "loop-home"):
+                    cmd_brief(args_legacy, spy, cfg, write_log=wl)
                 out_clean = io.StringIO()
                 with _chdir(roles["调度"]), redirect_stdout(out_clean):
                     rc_clean = cmd_brief(args_brief_clean, spy, cfg, write_log=wl)
