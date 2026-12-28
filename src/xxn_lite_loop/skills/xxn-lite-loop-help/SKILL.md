@@ -47,12 +47,13 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 运行 `loop help --topic config --json`。先说明不写个人偏好也能使用，再根据 `config_summary` 解释用户关心的字段。
 
-真实平台默认读 Loop 主目录的 `.loop-config.json`。离线测试默认读当前目录同名文件。指定 `--config` 或 `LOOP_CONFIG` 时以指定文件为准。
+外发策略优先读 `--config`，其次读 `LOOP_CONFIG`。真实平台默认读 Loop 主目录的 `.loop-config.json`，缺失再读当前目录同名文件。显式 `--forge fake` 默认读当前目录。
 
 | 基础设施字段 | 告诉用户什么 |
 | --- | --- |
 | `forge`、`host`、`owner` | 顶层指定平台、主机和登录账号。按仓可覆盖。跨平台或跨主机时必须填 `repos_config.<repo>.owner`（B7），缺失会阻止写入，同平台同主机才可沿用顶层账号。 |
 | `repos`、`repos_config`、`local_path` | 已登记仓库、各仓设置和本地主检出路径。用 `loop doctor --json` 核对 `repo_owners`。 |
+| `outbound_redact` | `repos_config.<repo>.outbound_redact` 覆盖顶层。默认 `public` 检查个人和目标仓及已知本地参与仓的顶层与 `public_only` 规则。`internal` 只查个人和目标仓顶层，`repo_only` 只查目标仓顶层。 |
 | `groups` | 顶层组名映射到非空的已登记仓库列表。同一仓可入多组。 |
 | `tracks`、`default_track` | 按仓列出可用轨道并指定默认轨道。单轨自动选用，多轨无默认时在路线 `repo_tracks` 中按仓填 `track`。 |
 | `required_ci`、`allow_no_ci` | 合并前要通过哪些检查。只有分支无保护、无必需检查且确实没有检查结果时，后者才允许放行。 |
@@ -60,7 +61,9 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 用 `loop config template --scope json` 解释轨道。`base` 限定起点，必填。`test` 可选，`release` 省略则沿用起点规则。分支可写精确名或规则列表。`*`、`?` 只匹配单段内的任意串、单字符，禁 `**`、`[]` 和可匹配 `loop/`、`loopwork/` 的首段。`default_base`、`default_test`、`default_release` 必须是匹配各自规则的确定分支。路线的 `base_branch`、`test_branch`、`release_branch` 可指定具体选择。只配测试规则不会启用联调，需指定测试分支或其默认值。
 
-独立工作树逐个读取 `.xxn-loop/` 下的提示词、`preferences.yaml` 和模板。缺文件时自动回退到主检出，包括被 Git 忽略的文件。复盘脱敏对两边的 `redact.yaml` 取并集，任一侧异常都会阻止出仓。
+独立工作树逐个读取 `.xxn-loop/` 下的提示词、`preferences.yaml` 和模板。缺文件时自动回退到主检出，包括被 Git 忽略的文件。日常外发和复盘脱敏都对两边的 `redact.yaml` 取并集，任一侧异常都会阻止外发。
+
+外发敏感词拦截时，运行 `loop config check --json` 看 `outbound_redact.default`、`outbound_redact.repos` 和 `config_errors`。用 `loop doctor --json` 查 `drift_warnings`。个人 `<loop_home>/redact.yaml` 和仓库 `.xxn-loop/redact.yaml` 均可选，存在时须含 `v: 1`。损坏时提示先修复。日常输入命中时说明远端零写入，指明字段、行号和规则序号，提醒脱敏后重试，不复述原词和正则。
 
 用 `loop help --method delivery --bundle` 依次查看团队 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 和个人全局 `<loop_home>/hints.md`。把分仓文件加入主检出的 `.git/info/exclude`，避免提交。用 `loop config check --json` 查看可选的 `hints_summary.repo_local`，答复里不复述私密正文。
 

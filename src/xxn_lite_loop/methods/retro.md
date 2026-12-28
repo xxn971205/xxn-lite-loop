@@ -16,6 +16,7 @@
 5. **下一轮对照试验判据（`next_experiment`）**：写明下一轮验证指标（`metric`）、基线锚点（`baseline_anchor`）、成功判据（`success_criteria`）与回退判据（`rollback_criteria`），自动衔接下次复盘第 2 步。
 
 - **提交前强校验与脱敏**：每条建议写清「指标证据 → 根因归属 → 建议改什么 → 落地方式（个人 / 工程 / Loop）」，提交前必跑 `loop retro validate --file <复盘报告.json|.md> --json` 校验 4 大科学复盘段、合法枚举、四路归因与结构优先。
+  出仓合并个人与来源仓 `redact.yaml` 顶层及 `public_only`，不因日常 `outbound_redact` 放宽。用 `loop config check --json` 查词典，命中先脱敏再复查。
   拟出仓至 Loop 的草案须传入全部来源需求与本地仓路径，
   跑 `loop retro redact --file <草案.md> --issue <仓#号> [--issue ...] --repo-dir <本地仓路径> [--repo-dir ...] --check --json`（0 命中并经用户逐字过目后，
   方由搭档或终端执行 `loop retro apply --plan <计划> --approval <批准文件>`）。

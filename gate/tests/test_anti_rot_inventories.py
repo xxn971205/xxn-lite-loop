@@ -367,6 +367,15 @@ class TestCliSubcommandInventory(unittest.TestCase):
         "retro": (["retro", "validate", "--file", "r.json"], "xxn_lite_loop.commands_retro.cmd_retro"),
     }
 
+    def test_outbound_redact_help_inventory(self) -> None:
+        parser = loop.build_parser()
+        commands = next(action.choices for action in parser._actions if action.dest == "cmd")
+        for name in ("config", "doctor"):
+            with self.subTest(command=name):
+                help_text = commands[name].format_help()
+                for key in ("outbound_redact", "redact.yaml", "public_only", "internal", "repo_only"):
+                    self.assertIn(key, help_text)
+
     def test_every_parser_subcommand_is_accounted_for_in_guard_matrix(self) -> None:
         parser_subcmds = _extract_parser_subcommands()
         self.assertGreaterEqual(len(parser_subcmds), 28, "parser subcommand extraction unexpectedly shrank")

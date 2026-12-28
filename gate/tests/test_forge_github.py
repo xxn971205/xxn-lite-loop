@@ -1364,7 +1364,7 @@ class TestGitHubForgeCiIsolationAndD1(unittest.TestCase):
                 self.assertNotIn("不可验证", detail)
                 self.assertEqual(_repo_get_count(srv), 1)
 
-        # (3) GitHub Free private repo + official plan 403 + allow_no_ci=True (xxnBot-v2 mode)
+        # (3) GitHub Free private repo + official plan 403 + allow_no_ci=True (free-private-repo mode)
         srv3a, fg3a, pid3a = _make_env(
             private=True, rules_resp=plan_resp, check_runs=[], repos_config={"o/r": {"allow_no_ci": True}},
         )
