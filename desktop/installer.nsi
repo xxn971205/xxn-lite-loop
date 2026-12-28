@@ -1,7 +1,7 @@
 Unicode True
 RequestExecutionLevel user
 Name "Lite Loop"
-OutFile "build/Lite-Loop-x64.exe"
+OutFile "build\Lite-Loop-x64.exe"
 InstallDir "$LOCALAPPDATA\Programs\Lite Loop"
 SetCompressor /SOLID lzma
 Page instfiles
@@ -18,7 +18,7 @@ SectionEnd
 Section "Uninstall"
   Delete "$SMPROGRAMS\Lite Loop.lnk"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\LiteLoop"
-  !include "build/remove.nsh"
+  !include "build\remove.nsh"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"
 SectionEnd

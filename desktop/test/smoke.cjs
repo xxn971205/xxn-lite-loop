@@ -1,3 +1,4 @@
+const { viewport, fail } = require('./harness.cjs')
 const { app, dialog } = require('electron')
 const { join, delimiter } = require('node:path')
 const { readFileSync, writeFileSync, existsSync } = require('node:fs')
@@ -27,6 +28,9 @@ app.once('browser-window-created', (_event, win) => {
     try {
       await check("document.querySelectorAll('.projects-nav button').length === 4")
       console.log('status.v1 rendered four repositories in', process.uptime() * 1000, 'ms')
+      await require('./slices.cjs')(win, '01', '.toolbar', ['刷新本机状态'])
+      await viewport(wc, 1440, 920)
+      assert.ok(await run("document.querySelector('.snapshot time')?.getClientRects().length && document.querySelector('.snapshot time').textContent && document.querySelector('.snapshot').textContent.includes('本机 Loop')"))
       assert.deepEqual(await run('Object.keys(window.loop).sort()'), ['cancelIssue', 'config', 'configApply', 'configPreview', 'finishScan', 'history', 'issue', 'preview', 'retro', 'select', 'status'])
       assert.ok(await run("!window.require && !window.process && Object.isFrozen(window.loop)"))
       for (const title of ['工作台','待我处理','需求池','运行与巡检','复盘中心','配置中心','工程管理','工具与帮助']) {
@@ -110,6 +114,7 @@ app.once('browser-window-created', (_event, win) => {
       await run("document.querySelector('[aria-label=刷新本机状态]').click()")
       await check("document.body.innerText.includes('未找到本机 Loop')")
       assert.ok(await run("!document.body.innerText.includes('隔离标记') && !document.querySelector('.nav')"))
+      await require('./slices.cjs')(win, '02', '.connect .box', ['重新检测', '选择可执行文件…', '已检查的路径'])
       dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [process.env.SMOKE_CLI] })
       await run("document.querySelector('.connect .primary').click()")
       await check("document.querySelectorAll('.projects-nav button').length === 4")
@@ -121,13 +126,13 @@ app.once('browser-window-created', (_event, win) => {
         await check("document.body.innerText.includes('未能核对本机能力')")
         assert.ok(await run("document.body.innerText.includes('降级前的窗口草稿')"))
         assert.equal(await run("document.querySelectorAll('.projects-nav button').length"), 4)
+        await require('./slices.cjs')(win, '01-old', '.coverage-line', ['当前连接不支持保存'])
         console.log('Old engine: status and draft retained on downgrade')
       }
       console.log('8 areas, sandbox, external content, missing CLI and native picker result OK')
       app.exit()
     } catch (error) {
-      console.error(error)
-      app.exit(1)
+      fail(error)
     }
   })
 })

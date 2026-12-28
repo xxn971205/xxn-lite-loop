@@ -17,16 +17,16 @@ def app_pids(bundle):
             if command.startswith(binary + " ")]
 
 
-def launch(root):
-    env = fixture(root)
+def launch(root, env, *, previous=False):
     bundle = root / "Lite Loop.app"
-    subprocess.run(["ditto", "-xk", "build/Lite-Loop-arm64.zip", root], check=True)
     shim = root / ".local/bin/loop"
-    shim.parent.mkdir(parents=True)
+    shim.parent.mkdir(parents=True, exist_ok=True)
+    for name in ("seen", "result"):
+        (root / name).unlink(missing_ok=True)
     shim.write_text("""#!/bin/sh
 [ -z "$ELECTRON_RUN_AS_NODE" ] || exit 6
 printf '%s\\n' "$*" >> "$HOME/seen"
-if [ "$2" = observe ]; then
+if [ "$2" = observe ] || [ "$1" = status ]; then
   "$CLI" "$@" > "$HOME/result" || exit 7
   /bin/cat "$HOME/result"
 else
@@ -46,10 +46,12 @@ fi
         while time.monotonic() - start < 15 and not (result.exists() and result.stat().st_size):
             time.sleep(0.025)
         time.sleep(0.5)
-        assert (root / "seen").read_text().splitlines() == [
+        expected = ["--version", "status --json"] if previous else [
             "--version", "desktop capabilities --schema desktop.v1 --json", "desktop observe --schema desktop.v1 --json",
         ]
-        assert len(json.loads(result.read_text(encoding="utf-8"))["status"]["issues"]) == 16
+        assert (root / "seen").read_text().splitlines() == expected
+        reply = json.loads(result.read_text(encoding="utf-8"))
+        assert len(reply.get("status", reply)["issues"]) == 16
         assert app_pids(bundle)
         print("LaunchServices, non-PATH discovery, RunAsNode disabled, 16 live issues OK")
     finally:
@@ -60,4 +62,6 @@ fi
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="工作台 启动 ") as directory:
-        launch(Path(directory).resolve())
+        root = Path(directory).resolve()
+        subprocess.run(["ditto", "-xk", "build/Lite-Loop-arm64.zip", root], check=True)
+        launch(root, fixture(root))

@@ -118,7 +118,7 @@ app.once('browser-window-created', (_, win) => {
         return
       }
       if (process.argv[3] === 'save') {
-        await require('./save.cjs')({ root, click, input, check, js, contains })
+        await require('./save.cjs')({ win, root, click, input, check, js, contains })
         app.exit()
         return
       }

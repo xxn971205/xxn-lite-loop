@@ -915,7 +915,9 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
 
     def test_desktop_required_step_outcomes(self) -> None:
         action = (REPO_ROOT / "desktop/ci/action.yml").read_text(encoding="utf-8")
-        required = ("isolation", "node", "pnpm", "install", "build", "test")
+        required = ("isolation", "node", "pnpm", "install", "build", "test", "native")
+        self.assertIn("id: native\n      if: runner.os == 'Windows'", action)
+        self.assertIn("python test/windows.py", action)
         self.assertIn("value: ${{ steps.verify.outputs.result }}", action)
         self.assertIn("id: verify\n      if: always()", action)
         self.assertIn("pnpm install --frozen-lockfile", action)
@@ -929,6 +931,11 @@ class TestExhaustiveBoundaryAndRunnerList(unittest.TestCase):
             output = Path(temp) / "verified"
             env = {s.upper(): "success" for s in required}
             env["GITHUB_OUTPUT"] = str(output)
+            env.update(RUNNER_OS="Linux", NATIVE="skipped")
+            subprocess.run(["bash", "-c", script], env=env, check=True)
+            self.assertEqual(output.read_text().strip(), "result=success")
+            output.unlink()
+            env.update(RUNNER_OS="Windows", NATIVE="success")
             subprocess.run(["bash", "-c", script], env=env, check=True)
             self.assertEqual(output.read_text().strip(), "result=success")
             output.unlink()

@@ -106,7 +106,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
   const modal = (type, props = {}) => {
       setMobile(false)
       const origin = pop?.origin || captureFocus(main.current.querySelector('.canvas'))
-      popup({ type, origin, trigger: pop?.trigger || document.activeElement, ...props })
+      popup({ type, origin, trigger: pop?.trigger || (mobile ? main.current.querySelector('.expand-btn') : document.activeElement), ...props })
     },
     close = () => popup(null)
   function notify(s) {
@@ -329,7 +329,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
         m = e.ctrlKey || e.metaKey
       if (pop || drawer || document.querySelector('dialog[open]')) return
       if (e.key === 'Escape') {
-        if (mobile) setMobile(false)
+        if (mobile) switchNav()
         else if (previous && !e.repeat && !e.target.matches('textarea,input,select,[contenteditable]')) {
           e.preventDefault()
           back()
@@ -421,9 +421,18 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     [view.missing, '未查全'],
     [view.uncovered, '未配置账号'],
   ].filter(([ids]) => ids.length)
+  const focusToggle = useRef(null)
+  useLayoutEffect(() => {
+    if (!focusToggle.current) return
+    main.current.closest('.layout').querySelector(focusToggle.current).focus({ preventScroll: true })
+    focusToggle.current = null
+  }, [mobile, compact])
   const switchNav = () => {
-    if (matchMedia('(max-width:720px)').matches) setMobile((v) => !v)
-    else fold((v) => !v)
+    const narrow = matchMedia('(max-width:720px)').matches
+    const opening = narrow ? !mobile : compact
+    focusToggle.current = opening ? '.collapse-btn' : '.expand-btn'
+    if (narrow) setMobile(opening)
+    else fold(!opening)
   }
   const pathTitle =
     scope === '*'
@@ -433,7 +442,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
       : uniqueRepo(data, scope.slice(2))
   return (
     <div class={'layout ' + (compact ? 'fold ' : '') + (mobile ? 'mobile-nav' : '')}>
-      {mobile && <button class="underlay" aria-label="收起菜单" onClick={() => setMobile(false)} />}
+      {mobile && <button class="underlay" aria-label="收起菜单" onClick={switchNav} />}
       <aside class="side" aria-label="主导航">
         <div class="brand">
           <button
@@ -527,7 +536,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
       <main ref={main} class="main" inert={mobile || undefined} aria-label={heading}>
         <header class="toolbar">
           <div class="top-inner">
-            <IconButton icon="panel" label="展开导航" onClick={switchNav} cl="expand-btn" />
+            <IconButton icon="panel" label="展开导航" aria-expanded={mobile} onClick={switchNav} cl="expand-btn" />
             {previous && (
               <IconButton
                 icon="back"
@@ -624,6 +633,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
               {!data.directory ? (scanMessage ? '' : '未能核对本机能力，工具仅供查阅。') :
                 data.directory.missing.length ? '部分工具或字段未核实。' : ''}
               {!data.identity && '旧版仅列出状态涉及的仓库。'}
+              {!data.canApply && '当前连接不支持保存，仍可查阅。'}
               {data.recovery && <button class="link" onClick={() => config()}>上次保存待核实</button>}
               {scanMessage || (data.status.filter.include_ended ? '含已结束需求' : '仅含未结束需求')}
               <button class="link" onClick={() => refresh(dirty, !data.status.filter.include_ended)}>

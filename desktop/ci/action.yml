@@ -40,6 +40,13 @@ runs:
       shell: bash
       run: pnpm test
 
+    - name: Build and exercise the Windows trial installer
+      id: native
+      if: runner.os == 'Windows'
+      working-directory: desktop
+      shell: bash
+      run: uv run --locked python test/windows.py
+
     - name: Verify all required desktop steps
       id: verify
       if: always()
@@ -51,9 +58,12 @@ runs:
         INSTALL: ${{ steps.install.outcome }}
         BUILD: ${{ steps.build.outcome }}
         TEST: ${{ steps.test.outcome }}
+        NATIVE: ${{ steps.native.outcome }}
       run: |
         set -euo pipefail
-        for step in ISOLATION NODE PNPM INSTALL BUILD TEST; do
+        required=(ISOLATION NODE PNPM INSTALL BUILD TEST)
+        if [ "$RUNNER_OS" = Windows ]; then required+=(NATIVE); fi
+        for step in "${required[@]}"; do
           if [ "${!step}" != success ]; then
             echo "ERROR: desktop ${step} outcome=${!step}" >&2
             exit 1
