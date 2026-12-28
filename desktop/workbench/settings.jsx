@@ -62,6 +62,7 @@ import {
   serial,
 } from '../prototype/preferences.js'
 import {
+  commands,
   configItems,
   flow,
   models,
@@ -140,8 +141,8 @@ function cardEdit(a, p, item, layer, tier = '') {
   if (item.kind === 'track' && !Object.keys(p.tracks).length) {
     a.modal('tool', {
       c: {
+        ...commands.find(c => c.cmd === 'loop config template --scope json'),
         name: '配置分支轨道',
-        cmd: 'loop config template --scope json',
         desc: '在该工程的登记项中增加 tracks。每轨起点 base 必填，测试分支 test 可选，release 省略时沿用起点规则。',
       },
     })
@@ -553,8 +554,8 @@ function ConfigSummary({ a, p, select }) {
           onClick={() =>
             a.modal('tool', {
               c: {
+                ...commands.find(c => c.cmd === 'loop config check --repo-dir . --json'),
                 name: '校验配置',
-                cmd: 'loop config check --repo-dir . --json',
                 desc: '在目标仓的主检出执行，确认该仓的生效值与冲突。',
               },
             })

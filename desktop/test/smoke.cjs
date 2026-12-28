@@ -31,6 +31,13 @@ app.once('browser-window-created', (_event, win) => {
       for (const title of ['工作台','待我处理','需求池','运行与巡检','复盘中心','配置中心','工程管理','工具与帮助']) {
         await run(`document.querySelector('.navrow[aria-label="${title}"]').click()`)
         await check(`document.querySelector('h1')?.textContent === '${title}'`)
+        if (title === '配置中心') {
+          assert.deepEqual(await run(`(${settingsTools})()`), [
+            ['loop config check --repo-dir . --json', true],
+            ['loop config template --scope json', true],
+          ])
+          console.log('R05: both configuration shortcuts show verified tool details')
+        }
         if (title === '需求池') {
           await check("document.body.innerText.includes('隔离标记 <img')")
           assert.equal(await run("document.querySelectorAll('img, script:not([src])').length"), 0)
@@ -85,6 +92,30 @@ app.once('browser-window-created', (_event, win) => {
   })
 })
 require('../build/app/main.cjs')
+
+async function settingsTools() {
+  const step = () => new Promise(resolve => setTimeout(resolve, 0))
+  async function click(selector, label = '') {
+    const button = [...document.querySelectorAll(selector)].find(b => b.textContent.includes(label))
+    if (!button) throw Error(selector + ' ' + label)
+    button.click()
+    await step()
+  }
+  async function inspect(label) {
+    await click('.settings button', label)
+    const dialog = document.querySelector('dialog[open]')
+    const verified = dialog.innerText.includes('恢复建议') && !dialog.innerText.includes('尚未核实')
+    const cmd = dialog.querySelector('pre').textContent
+    await click('dialog [aria-label=关闭]')
+    return [cmd, verified]
+  }
+  const check = await inspect('校验命令')
+  await click('.config-head button', '工程与轨道')
+  await click('.project-register button')
+  const track = await inspect('默认轨道')
+  await click('.projects-nav [aria-pressed=true]')
+  return [check, track]
+}
 
 async function toolWalk() {
   const find = selector => document.querySelector(selector)
