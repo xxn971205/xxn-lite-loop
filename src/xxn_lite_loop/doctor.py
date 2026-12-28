@@ -133,7 +133,7 @@ def format_doctor_text(report: Mapping[str, Any]) -> str:
 def run_doctor(
     *,
     config_path: str | Path = ".loop-config.json",
-    config_explicit: bool = False,
+    config_explicit: bool | None = None,
     fake: bool = False,
     tool_probe: Callable[[str], str | bool | None] | None = None,
     cwd: str | None = None,
@@ -181,7 +181,8 @@ def run_doctor(
     )
 
     cfg_path = Path(config_path)
-    config_explicit = config_explicit or cfg_path != Path(".loop-config.json")
+    if config_explicit is None:
+        config_explicit = cfg_path != Path(".loop-config.json")
     if not cfg_path.is_absolute():
         cfg_path = Path(eff_cwd) / cfg_path
     local_home = (
