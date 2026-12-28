@@ -35,6 +35,8 @@ def run(root, electron):
     forge.update_comment(ref, comment["id"], render_record_comment("标题", ask, "请核对调整后的方案"))
     replacement = store.read_bytes()
     (root / "replacement.json").write_bytes(replacement)
+    forge.inject_fault("list_loop_issues", match_key=b, error="auth")
+    (root / "partial.json").write_bytes(store.read_bytes())
     store.write_bytes(original)
     subprocess.run([electron, "test/issues.cjs", root], env=env, check=True, timeout=60)
     assert replacement == store.read_bytes()

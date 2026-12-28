@@ -13,7 +13,7 @@ app.whenReady().then(() => {
   const page = join(__dirname, 'index.html')
   let selected
   let scan, previewFile, picking = false
-  let generation = 0, reader
+  let generation = 0, reader, candidate
   const pending = new Map()
   function cancelReads() {
     reader = null
@@ -30,28 +30,37 @@ app.whenReady().then(() => {
     })
   }
   async function load(file, history = false) {
-    cancelReads()
     scan?.abort()
     const current = scan = new AbortController()
     const result = await readStatus(file, history, current.signal)
     if (!result || current !== scan) return null
     const { previewFile: executable, issueFile, ...reply } = result
+    const scanId = ++generation
+    candidate = { scanId, executable }
     if (issueFile && reply.data?.identity) {
       const { data } = reply
       const allowed = new Set(data.repos.filter(p => p.coverage === 'complete').map(p => p.id))
       const issues = data.status.issues.filter(i => allowed.has(i.repo))
-      data.readerId = ++generation
-      reader = { file: issueFile, data, rows: new Map(issues.map(i => [i.issue, i])) }
+      data.readerId = scanId
+      candidate.reader = { file: issueFile, data, rows: new Map(issues.map(i => [i.issue, i])) }
     }
-    previewFile = executable
-    return { ...reply, canPreview: !!executable }
+    return { ...reply, scanId, canPreview: !!executable }
   }
+  handle('loop:finishScan', (id, accepted) => {
+    if (!candidate || candidate.scanId !== id) return
+    if (accepted === true) {
+      cancelReads()
+      reader = candidate.reader
+      previewFile = candidate.executable
+    }
+    candidate = null
+  }, 2)
   win.on('closed', () => {
     cancelReads()
     scan?.abort()
   })
   handle('loop:issue', async (id, ref) => {
-    const row = reader && id === generation && reader.rows.get(ref)
+    const row = reader && id === reader.data.readerId && reader.rows.get(ref)
     if (!row || pending.has(ref)) return null
     const job = new AbortController()
     pending.set(ref, job)
@@ -59,13 +68,13 @@ app.whenReady().then(() => {
       const result = await readIssue(reader.file, reader.data, row, job.signal)
       return job.signal.aborted ? null : result
     } catch {
-      return { state: 'unavailable' }
+      return job.signal.aborted ? null : { state: 'unavailable' }
     } finally {
       if (pending.get(ref) === job) pending.delete(ref)
     }
   }, 2)
   handle('loop:cancelIssue', (id, ref) => {
-    if (id !== generation) return
+    if (id !== reader?.data.readerId) return
     pending.get(ref)?.abort()
     pending.delete(ref)
   }, 2)

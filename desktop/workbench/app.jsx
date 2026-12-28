@@ -199,7 +199,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     setDrawer(null)
     if (drawer?.search) {
       if (drawer.crossScope && previous) back()
-      returnFocus.current = null
+      returnFocus.current = drawer.search.origin
       popup(drawer.search)
     } else if (drawer?.digest) {
       returnFocus.current = null
@@ -231,11 +231,11 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     } else if (!drawer && !pop) main.current.querySelector('h1')?.focus({ preventScroll: true })
   }, [frame.serial])
   useLayoutEffect(() => {
-    if (!drawer && returnFocus.current) {
+    if (!drawer && !pop && returnFocus.current) {
       restoreFocus(main.current.querySelector('.canvas'), returnFocus.current)
       returnFocus.current = null
     }
-  }, [drawer])
+  }, [drawer, pop])
   const drill = (k, opt) => {
     if (k === page && !opt) {
       close()
