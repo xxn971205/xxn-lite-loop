@@ -14,13 +14,59 @@ pnpm test
 
 隔离检查构建 wheel 和 sdist，分别在空环境离线安装。安装和运行时 PATH 只含该环境的程序目录。两次安装都要通过帮助、运行依赖和 `status.v1` 校验。CI 按平台独立核对[必跑步骤](ci/action.yml)，取消、跳过或缺结果都会阻断放行。
 
-`pnpm build` 重建 `dist/`，产出 Preact 模块 `runtime.js`、样式 `runtime.css` 和设计变量 `tokens.json`。这一步供桌面外壳复用，尚不生成安装包。
+`pnpm build` 重建 `dist/`，产出 Preact 模块 `runtime.js`、样式 `runtime.css` 和设计变量 `tokens.json`。同时生成正式入口 `build/app`，以及独立的 `build/replay` 和 `build/spec` 两个验收入口。
 
 ## 核对原型来源
 
-基准为「Lite-Loop-桌面接入」公开原型 2.0。[来源清单](prototype/sources.json) 记录原包内 `校验/原型清单.json` 的 SHA-256 和各文件摘要。源路径为 `Lite-Loop/source/` 加清单相对路径，验收文件去掉 `fixtures/` 前缀。要复核原包，在同版干净交接目录执行 `python3 -I -B -X utf8 核验.py --unit 3.1`，再核对原型清单摘要。日常构建仅用仓内文件。
+基准为「Lite-Loop-桌面接入」公开原型 2.0。[来源清单](prototype/sources.json) 记录原包内 `校验/原型清单.json` 的 SHA-256 和各文件摘要。源路径为 `Lite-Loop/source/` 加清单相对路径，验收文件去掉 `fixtures/` 前缀。要复核原包，在同版干净交接目录执行 `python3 -I -B -X utf8 核验.py --unit 3.2`，再核对原型清单摘要。日常构建仅用仓内文件。
 
 - 原型 `base.css`、`panels.css` 与 `design.mjs` 生成变量。构建对照冻结的 `prototype/tokens.json`，差异定位到字段，生成物不会覆盖基准。
 - Preact 11.2.0 和 hooks 随源保留 [MIT 许可证](prototype/vendor/PREACT-LICENSE.txt)，构建将原文写入模块。原型版本依据为原包 `source/README.md` 和 `source/build.mjs`。
-- [合成输入](prototype/fixtures/demo.js) 提供 daily、single、partial、planned、idle 五种场景。[43 条走查](prototype/fixtures/scenarios.js) 以编号关联路线、步骤和预期。P05 对应图 37。测试核对合成数量、路径清单和产物隔离，不代表已执行界面走查。
+- [合成输入](prototype/fixtures/demo.js) 提供 daily、single、partial、planned、idle 五种场景。[43 条走查](prototype/fixtures/scenarios.js) 以编号关联路线、步骤和预期。P05 对应图 37。单测核对合成数量、路径清单和产物隔离。下方另列界面实测范围。
 - `prototype/fixtures/` 只供验收。运行入口不导入该目录。无需本机快照、个人草稿或原型采集脚本。
+
+## 运行桌面定向检查
+
+先执行上方构建步骤。以下命令在 `desktop/` 执行。首次运行需要 curl 下载 Electron 45.0.0。也可预置官方 `electron-v45.0.0-darwin-arm64.zip` 或 `electron-v45.0.0-win32-x64.zip` 到 `build/`。[打包脚本](package.py) 在解压前核对固定 SHA-256。验收运行时独立解压到 `build/runner/`。
+
+macOS arm64 使用以下命令。`PACK` 指向通过核验的交接包根目录。只有逐屏对照需要它。
+
+```sh
+python3 package.py runner
+RUNNER=build/runner/Electron.app/Contents/MacOS/Electron
+../.venv/bin/python test/smoke.py "$RUNNER"
+env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/interaction.cjs
+env -u ELECTRON_RUN_AS_NODE "$RUNNER" test/replay.cjs "$PACK"
+```
+
+Windows x64 在 PowerShell 中运行下列命令。固定渲染的逐像素对照以 macOS 为基准。
+
+```powershell
+py -3 package.py runner
+..\.venv\Scripts\python.exe test\smoke.py build\runner\electron.exe
+```
+
+- [正式入口烟测](test/smoke.py) 启动构建后的主进程和预加载层。真实 CLI 在临时主目录查询本地模拟平台的 4 仓 20 单，随后切换到空账本。测试核对八区、输入内容按文字显示、外联阻断、缺失 CLI 和手选结果。测试替代系统选择框的返回值。未操作用户工程、登录账号或原生选择框。
+- [交互检查](test/interaction.cjs) 走查 P01、P02、P03、P04、P06 的定向步骤。检查组词事件、焦点返回、正文检索、字号和原文切换，核对日常与准备开工场景。角色、模型弹窗与待办覆盖 336 到 1580 的 17 个宽度、浅色舒适和深色紧凑两组外观。原生输入法、实际剪贴板、系统缩放和读屏留给环境验证。
+- [逐屏回放](test/replay.cjs) 按[画面清单](test/screens.json)校验参考 PNG 摘要，清空独立内存会话的演示偏好，逐屏新开窗口，执行附加操作并核对页面或搜索词。可在包目录参数后加图号，如 `06 17 34`。全跑生成 `build/screens/01.png` 至 `48.png` 和 `diff.csv`。不要把个人快照放进回放目录。
+- [首次差异记录](test/first-diff.csv) 来自 macOS arm64、Electron 45、中文系统、1440 × 920 内容区和 2 倍像素比。每图比较 5,299,200 个像素，未过滤任何区域。图 36、37、45 是规范页，34、35 是 Windows 外观预览。图 06、09、13、14、21、26、27、35、42、44、46、48 的弹层有大面积低幅色差，单通道最大差 3 到 10。其余 36 张各有 500 到 1,576 个不同像素。首次排查发现隐藏窗口缺焦点框，回放已开启焦点模拟并用鼠标事件进入相应弹窗。差异记录供后续复查，未据像素比例判定通过。完整 43 条业务路径和双端整体验收尚未完成。
+
+## 打出早期试装包
+
+先运行 `pnpm build` 和 `pnpm test`。打包只复制 `build/app`。macOS 使用系统打包工具，Windows 安装器需要可用的 NSIS 3 编译器 `makensis`，也可用环境变量 `MAKENSIS` 指定其位置。
+
+```sh
+python3 package.py mac
+../.venv/bin/python test/launch.py
+python3 package.py win
+```
+
+在装有 NSIS 的 Mac 上也可一次执行 `python3 package.py both`。Windows 本机用 `py -3 package.py win`。脚本输出大小和 SHA-256。安装包均无发行签名或公证。macOS 仅做本机运行所需的临时签名。
+
+| 文件 | 操作 |
+| --- | --- |
+| `build/Lite-Loop-arm64.dmg` | 打开磁盘映像，将 Lite Loop 拖入应用程序 |
+| `build/Lite-Loop-arm64.zip` | 解压后打开 Lite Loop.app。上方 launch.py 用系统入口在中文带空格的临时目录启动此包，验证 PATH 外探测与父环境干扰 |
+| `build/Lite-Loop-x64.exe` | 安装至当前用户的 Programs 目录，从开始菜单打开 Lite Loop。通过系统应用管理卸载 |
+
+启动时只查找本机已有的 `loop` 或 `loop.exe`。在 PATH 和用户的 `.local/bin` 查找，macOS 也检查常见安装目录。若未找到，选择可信的 Loop 可执行文件或重新检测。主进程只调用 `--version` 和 `status --json`。渲染进程只能请求状态或打开系统选择框，不能提交命令或路径。正式入口不读演示数据。当前只显示状态查询涉及的仓库，未接入完整登记清单、配置保存和正文读取。窗口内草稿不落盘。
