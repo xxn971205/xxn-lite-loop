@@ -1,3 +1,4 @@
+require('./harness.cjs')
 const { app } = require('electron')
 const { resolve } = require('node:path')
 const { statSync } = require('node:fs')

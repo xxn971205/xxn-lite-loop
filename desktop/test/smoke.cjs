@@ -1,3 +1,4 @@
+require('./harness.cjs')
 const { app, dialog } = require('electron')
 const { join, delimiter } = require('node:path')
 const { readFileSync, writeFileSync, existsSync } = require('node:fs')

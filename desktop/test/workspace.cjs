@@ -1,3 +1,4 @@
+require('./harness.cjs')
 const { app, BrowserWindow } = require('electron')
 const assert = require('node:assert/strict')
 const { resolve } = require('node:path')
