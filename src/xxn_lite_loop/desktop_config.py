@@ -103,10 +103,9 @@ def explain_preferences(layer, personal, personal_patch, repo_patch, plan=None):
     )
 
 
-def _registration(target):
-    entry = target.repo_config
-    tracks = parse_repo_tracks(entry, repo=target.repo)
-    effective = {k: resolve_repo_bool_flag(entry, k, repo=target.repo) for k in REPO_BOOL_FLAGS}
+def registration(entry, repo):
+    tracks = parse_repo_tracks(entry, repo=repo)
+    effective = {k: resolve_repo_bool_flag(entry, k, repo=repo) for k in REPO_BOOL_FLAGS}
     effective["default_track"] = tracks.default_track
     sources = {k: "登记" if k in entry else "内置" for k in effective}
     if "default_track" not in entry:
@@ -135,7 +134,7 @@ def configuration(home, source, revision, targets, roots, *, originals):
         layer, local = _preferences(files("preferences.yaml"), "repo", originals)
         explain_preferences(layer, personal, patch, local)
         row = {"id": repo, "forge": target.forge, "host": _normalize_host_key(target.host),
-               "registration": _registration(target), "config": layer}
+               "registration": registration(target.repo_config, repo), "config": layer}
         if originals:
             row["hints"] = [_hints(files("hints.md"), "team"), _hints(files("hints.local.md"), "local")]
         repos.append(row)

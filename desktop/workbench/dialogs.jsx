@@ -1247,7 +1247,7 @@ export function Overlay({ a, pop, close }) {
     case 'edit':
       return <ConfigEdit {...p} item={pop.item} repo={pop.repo} layer={pop.layer} tier={pop.tier} />
     case 'preview':
-      return <Preview {...p} />
+      return <Preview {...p} registration={pop.registration} />
     case 'tool':
       return (
         <Dialog label={pop.c.name} close={close}>

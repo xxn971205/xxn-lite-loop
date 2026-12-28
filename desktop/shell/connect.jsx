@@ -31,12 +31,14 @@ function Connect() {
           reply.data.identity === previous.identity) return true
       return confirm('连接中断或工程身份已改变。继续会丢弃本窗口草稿和便签，取消则保留原窗口。')
     })
-    if (scanId) window.loop.finishScan(scanId, next?.scanId === scanId)
+    const accepted = !!scanId && next?.scanId === scanId
+    if (scanId) window.loop.finishScan(scanId, accepted)
     if (next) show(next)
     if (pending.current === method) {
       pending.current = null
       setBusy(false)
     }
+    return accepted
   }
   useEffect(() => { load(window.loop.status) }, [])
   if (result?.state === 'ready') {

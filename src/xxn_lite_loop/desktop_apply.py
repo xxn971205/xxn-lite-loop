@@ -1,4 +1,4 @@
-"""Confirmed preference writes and disk-based reconciliation for desktop.v1."""
+"""Confirmed configuration writes and disk-based reconciliation for desktop.v1."""
 from __future__ import annotations
 
 import hashlib
@@ -11,6 +11,7 @@ from . import __version__
 from .config_layers import _flatten_patch
 from .desktop_config import _document
 from .desktop_preview import _drafts, preview_configuration
+from .desktop_registration import registration_change
 from .desktop_yaml import edit_preferences
 from .file_locks import atomic_write_json, atomic_write_text, file_lock
 from .paths import active_loop_home
@@ -41,8 +42,11 @@ def _states(settings, targets):
     for t in targets:
         layer = layers.get(t["repo"])
         state = "unknown"
-        if layer and layer["ok"] and layer["file"]["path"] == t["path"]:
-            revision = layer["file"]["revision"]
+        doc = layer["file"] if layer and layer["ok"] else None
+        if t.get("registration"):
+            doc = settings["registry"] if settings and t["repo"] in settings["checkouts"] else None
+        if doc and doc["path"] == t["path"]:
+            revision = doc["revision"]
             if revision == t["after"]:
                 state = "verified"
             elif revision == t["before"]:
@@ -84,6 +88,13 @@ def write_order(drafts):
 def _prepare(home, settings, plan, request):
     repos = {r["id"]: r for r in settings["repos"]}
     drafts = _drafts(request, repos)
+    if "registration_repo" in plan:
+        repo = plan["registration_repo"]
+        doc = settings["registry"]
+        _, content = registration_change(settings, repo, drafts[repo])
+        target = dict(repo=repo, registration=True, path=doc["path"], before=doc["revision"],
+                      after=plan["registration_revision"], keys=list(drafts[repo]))
+        return [target], {Path(doc["path"]): content}
     saved, expected = _layers(settings), _layers(plan)
     targets, contents = [], {}
     for repo in write_order(drafts):
@@ -113,13 +124,15 @@ def _prepare(home, settings, plan, request):
 
 def _actual(plan, current):
     actual = []
-    layers = _layers(current) if current else {}
+    registration = plan.get("registration_repo")
+    field = "registration" if registration else "config"
+    layers = {row["id"]: row[field] for row in current["repos"]} if current else {}
     for row in plan["repos"]:
         repo = row["id"]
         layer = layers.get(repo)
-        known = layer and layer["ok"]
+        known = layer and layer.get("ok", True)
         values = _flatten_patch(layer["effective"]) if known else {}
-        for key, impact in row["config"].get("impact", {}).items():
+        for key, impact in row[field].get("impact", {}).items():
             actual.append(dict(repo=repo, key=key, expected=impact["after"], origin=impact["origin"],
                                value=values.get(key), source=layer["sources"][key] if known else "未核实"))
     return actual
@@ -127,7 +140,7 @@ def _actual(plan, current):
 
 def _same_inputs(settings, targets, written):
     source = settings["registry"]
-    if hashlib.sha256(Path(source["path"]).read_bytes()).hexdigest() != source["revision"]:
+    if _document([Path(source["path"])], project=True)["revision"] != source["revision"]:
         return False
     updated = {t["repo"]: t["after"] for t in targets[:written]}
     for repo, layer in _layers(settings).items():
@@ -164,7 +177,10 @@ def _commit(home, read, settings, plan, request):
             break
     try:
         current = read()
-        if any(current[k] != settings[k] for k in ("scope", "registry", "checkouts")):
+        registry = settings["registry"]
+        if "registration_repo" in plan and written:
+            registry = dict(registry, revision=plan["registration_revision"])
+        if current["registry"] != registry or any(current[k] != settings[k] for k in ("scope", "checkouts")):
             current = None
     except (OSError, ValueError, KeyError):
         current = None
@@ -179,7 +195,7 @@ def _commit(home, read, settings, plan, request):
     try:
         atomic_write_json(journal, dict(record, completed=targets))
     except OSError:
-        result["warning"] = "偏好已核实，保存记录未清理，请刷新核对"
+        result["warning"] = "配置已核实，保存记录未清理，请刷新核对"
         print("WARNING:", result["warning"], file=sys.stderr)
     return 0, result
 

@@ -406,6 +406,25 @@ loop pr create --brief <简报key> --title <标题> --json
 - 返回 3 时核对写入条件再试。返回 4 或保存中断时，先刷新**配置中心**或用 `loop desktop config-read --schema desktop.v1 --json` 查看 `recovery.targets`。对照声明和当前值。未写入的工程也可能已经继承了新的个人值。不要覆盖后来修改的文件。
 - 多文件逐个替换。窗口只清除已核实目标的草稿，重新试算未完成项后再确认。重启后按文件摘要核实结果，未保存的输入需要重填。要撤销已保存内容，按当前版本重新预览反向调整。
 
+#### 单独保存本机登记
+
+在**配置中心**选择一个工程，打开**工程与轨道**。修改后进入**预览变更**。有多组草稿时，在**本次保存范围**选择登记仓。核对站点、账号、主检出、文件版本和生效值，再点**确认保存本机登记**。其他仓与偏好草稿仍保留。
+
+命令行沿用上面的 `config-preview` 和 `config-apply`。一次只传同一仓的 `registration`，不带 `plan`。例如，先向试算命令传入以下 JSON。
+
+```json
+{"edits":[{"layer":"registration","repo":"team/app","key":"default_track","op":"remove"}]}
+```
+
+核对 `registration_repo` 和该仓的 `registration.impact`，再提交相同的 `edits` 与返回的 `preview_id`。只有主检出绑定已核实的仓可写。只改本机 Loop 主目录下的 `.loop-config.json` 中对应的 `repos_config` 登记。保存后按上面的步骤核实结果。
+
+- `default_track` 只能设为该仓已声明的轨道。移除后，无轨沿用平台默认，单轨自动选择，多轨须在新路线中指定。
+- `allow_offline` 开启时，全局查询可跳过离线仓。显式查询该仓仍会报错。
+- `allow_no_ci` 仅在分支无保护、无必需检查且确实没有检查结果时允许按无检查处理。
+- `allow_mainline_merge` 控制是否允许代合。保存不提交、不推送、不合并，也不生成、撤销或改写单次授权。关闭再开启后，实际代合仍要核实有效授权、目标快照和检查结果。目标已变须重新确认。
+
+三个开关用 `set` 和布尔值 `true` 或 `false`。用 `remove` 时省略 `value`，恢复关闭。
+
 ### 4. 按组查看进度和巡检
 
 `status`、`next`、`patrol`、`retro metrics` 都能指定 `--group` 或 `--repo`，两者互斥。`--repo` 可重复、用逗号分隔，或在已登记主检出或已认领工作目录写 `.` 指当前仓。

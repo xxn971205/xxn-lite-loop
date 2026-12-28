@@ -121,6 +121,13 @@ async function previewConfig(file, data, edits, signal) {
   try {
     const reply = JSON.parse((await task).stdout)
     if (!sameSnapshot(data, reply)) return { error: '配置已变化，请刷新后重新试算。' }
+    if (edits[0]?.layer === 'registration') {
+      const repo = edits[0].repo
+      const impact = reply.repos.find(row => row.id === repo)?.registration.impact
+      if (reply.registration_repo !== repo || !edits.every(e => e.repo === repo && impact?.[e.key]))
+        return { error: '无法核实登记目标与变更，请刷新后重试。' }
+      return { token: reply.preview_id, impact }
+    }
     return { token: reply.preview_id, models: reply.personal.models, repos: reply.repos.map(row => row.config) }
   } catch (err) {
     if (err.code === 1 && err.stderr?.startsWith('ERROR: ')) return { error: err.stderr.slice(7).trim() }

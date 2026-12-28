@@ -15,10 +15,10 @@ AVAILABLE = {
     "issue-read": "按主仓和单号只读正文、有效提问与证据。仅返回摘要匹配的设计。",
     "config-read": "本机读取全部登记工程的偏好来源、路线默认值、模型候选与提示原文。输出仅供本人查阅。",
     "config-preview": ('从标准输入读取 JSON，如 {"edits":[{"layer":"personal","key":"review_limit","op":"set","value":4}]}。'
-                       '工程层用 layer=repo 并指定 repo，remove 不带 value。可附 plan 显式路线字段。仅本机试算，不写文件。无 plan 时返回用于确认保存的 preview_id。'),
-    WRITE_VERB: ('仅搭档、登记主检出或独立终端可保存偏好。标准输入传入 config-preview 的原 edits 与 preview_id，'
+                       '工程层用 layer=repo 并指定 repo，可附 plan 显式路线字段。登记用 layer=registration 和 repo 单仓单独试算，不带 plan。remove 不带 value。仅本机试算，不写文件。无 plan 时返回用于确认保存的 preview_id。'),
+    WRITE_VERB: ('仅搭档、登记主检出或独立终端可保存偏好或单仓本机登记。标准输入传入 config-preview 的原 edits 与 preview_id，'
                  '如 {"edits":[{"layer":"personal","key":"review_limit","op":"set","value":4}],"preview_id":"…"}。'
-                 '冲突先刷新，部分写入用 config-read 核实后只重算未完成项。不写登记。'),
+                 '冲突先刷新，部分写入用 config-read 核实后只重算未完成项。登记仅支持 allow_offline、allow_no_ci、allow_mainline_merge 和 default_track，不改变单次授权，不执行合并。'),
     "init-preview": "仅预览所选主检出的接入缺项和体检结果。不登记、不写文件。",
 }
 

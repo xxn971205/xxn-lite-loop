@@ -92,7 +92,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 将 `{"edits":[{"layer":"personal","key":"review_limit","op":"set","value":4}]}` 从标准输入传给 `loop desktop config-preview --schema desktop.v1 --json`。工程层用 `layer=repo` 并带 `repo`。显式空值与空列表用 `set`，恢复继承用不含 `value` 的 `remove`。核对筛选外工程的 `impact`、待核实项和三档 `routes`。试算不落盘。
 
-搭档或独立桌面确认后将原 `edits` 与 `preview_id` 从标准输入传给 `loop desktop config-apply --schema desktop.v1 --json`。仅写个人默认及登记主检出中的工程偏好。文件变化后刷新再确认，部分写入或中断先查 `config-read` 的 `recovery.targets` 和实际来源，仅重算未完成项。
+搭档或独立桌面确认后将原 `edits` 与 `preview_id` 从标准输入传给 `loop desktop config-apply --schema desktop.v1 --json`。个人默认和工程偏好可以一起确认。本机登记须单独传 `layer=registration` 和同一个 `repo`，只改 `allow_offline`、`allow_no_ci`、`allow_mainline_merge` 或 `default_track`。保存不改变单次授权，不执行合并。文件变化后刷新再确认，部分写入或中断先查 `config-read` 的 `recovery.targets` 和实际来源，仅重算未完成项。
 
 ### 查不到需求、停在等待或合并受阻
 

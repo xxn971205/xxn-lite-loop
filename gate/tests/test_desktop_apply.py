@@ -242,3 +242,143 @@ class SavePreferences(unittest.TestCase):
         self.assertEqual(self.read()[0]["personal"]["models"]["delivery"]["candidates"],
                          [{"model": "birch"}, {"model": "oak"}])
         self.assertIn("  fix: fir", self.me.read_text(encoding="utf-8"))
+
+
+class SaveRegistration(unittest.TestCase):
+    setUp = config.DesktopConfig.setUp
+    preview = config.DesktopConfig.preview
+    desktop = config.DesktopConfig.desktop
+    apply = SavePreferences.apply
+    flag = dict(layer="registration", repo=REPO, key="allow_mainline_merge", op="set", value=True)
+    track = dict(flag, key="default_track", value="daily")
+
+    @property
+    def path(self):
+        return self.env.home / ".loop-config.json"
+
+    def test_single_registry_roundtrip_and_track_removal(self):
+        self.entry["tracks"]["stable"] = {"base": "release"}
+        self.env.config["repos_config"][config.scope.OTHER] = {"allow_offline": True}
+        edits = [self.flag, self.track, dict(self.flag, key="allow_offline"), dict(self.flag, key="allow_no_ci")]
+        plan = self.preview(*edits)
+        self.assertNotIn("PRIVATE-COMMAND", json.dumps(plan))
+        self.assertNotIn("default_track", self.entry)
+        expected = {e["key"]: e["value"] for e in edits}
+        self.assertEqual(plan["repos"][0]["registration"]["declarations"], expected)
+        before = self.me.read_bytes()
+        result = self.apply(plan, *edits)
+        self.assertEqual(len(result["actual"]), 4)
+        self.assertEqual(result["targets"][0]["state"], "verified")
+        self.entry.update(expected)
+        self.assertEqual(json.loads(self.path.read_bytes()), self.env.config)
+        read = self.desktop("config-read")
+        self.assertEqual(read["last_save"], result["targets"])
+        self.assertEqual(read["repos"][0]["registration"]["effective"], expected)
+        self.assertEqual(self.me.read_bytes(), before)
+        self.assertFalse(self.project.exists())
+        remove = dict(layer="registration", repo=REPO, key="default_track", op="remove")
+        for source in ("需指定轨道", "单轨自动选择", "平台默认"):
+            plan = self.preview(remove)
+            self.apply(plan, remove)
+            current = self.desktop("config-read")["repos"][0]["registration"]
+            self.assertEqual(current["sources"]["default_track"], source)
+            self.assertNotIn("default_track", current["declarations"])
+            if source == "需指定轨道":
+                del self.entry["tracks"]["stable"]
+            elif source == "单轨自动选择":
+                del self.entry["tracks"], self.entry["default_track"]
+        self.preview(self.track, rc=1)
+
+    def test_reject_mixed_invalid_stale_and_unauthorized(self):
+        for edits in ([dict(self.flag, value=1)], [dict(self.track, value="missing")],
+                      [dict(self.flag, key="owner")], [dict(self.flag, repo="no/such")],
+                      [self.flag, MINE], [PIN, self.flag], [self.flag, self.flag],
+                      [self.flag, dict(self.track, repo=config.scope.OTHER)]):
+            self.preview(*edits, rc=1)
+        plan = self.preview(self.flag)
+        self.apply(plan, self.flag, cwd=self.env.patrol, rc=2)
+        self.apply(plan, dict(self.flag, repo=config.scope.OTHER), rc=1)
+        self.project.write_bytes(b"review_limit: 7")
+        self.apply(plan, self.flag, rc=1)
+        plan = self.preview(self.flag)
+        self.entry["owner"] = "another"
+        self.apply(plan, self.flag, rc=1)
+        plan = self.preview(self.flag)
+        run_git(self.main, "remote", "set-url", "origin", "https://github.com/other/svc.git")
+        self.apply(plan, self.flag, rc=1)
+        self.assertEqual(json.loads(self.path.read_bytes()), self.env.config)
+
+    def test_registration_recovery_and_replay(self):
+        from xxn_lite_loop import desktop_repos
+        read = desktop_repos._registry
+        plan = self.preview(self.flag)
+        with patch("xxn_lite_loop.desktop_apply.atomic_write_text", side_effect=OSError):
+            self.apply(plan, self.flag, rc=3)
+        self.assertEqual(self.desktop("config-read")["recovery"]["targets"][0]["state"], "unchanged")
+
+        def interrupt_read(*args):
+            if "allow_mainline_merge" in self.path.read_text(encoding="utf-8"):
+                raise OSError("readback")
+            return read(*args)
+
+        plan = self.preview(self.flag)
+        with patch.object(desktop_repos, "_registry", interrupt_read):
+            result = self.apply(plan, self.flag, rc=4)
+        self.assertEqual(result["targets"][0]["state"], "unknown")
+        self.assertEqual(self.desktop("config-read")["recovery"]["targets"][0]["state"], "verified")
+        self.entry.update(allow_mainline_merge=True)
+        self.apply(plan, self.flag, rc=1)
+        self.assertTrue(json.loads(self.path.read_bytes())["repos_config"][REPO]["allow_mainline_merge"])
+
+    def test_toggle_does_not_grant_or_refresh_delegation(self):
+        from gate.tests import test_mainline_merge as merge
+
+        checkout = config.init_main_checkout(self.env.root / "app", "app", f"https://github.com/{merge.REPO}.git")
+        for case in ("valid", "drift", "no delegation"):
+            with self.subTest(case=case):
+                home = self.env.root / case
+                _, store, cfg, partner, _, ref, _, _ = merge._seed_stage5_ready_issue(
+                    home, repos_config={merge.REPO: {"local_path": str(checkout)}},
+                    delegate_merge=case != "no delegation", mainline_pr_required_ci={"build": "pass"},
+                    ask_targets={merge.REPO: {"base_branch": "main", "head": merge.ANCHOR}} if case == "drift" else None)
+                path = cfg.rename(home / ".loop-config.json")
+                log = home / "write-log.jsonl"
+                before = store.read_bytes(), log.read_bytes()
+                head = run_git(checkout, "rev-parse", "HEAD").stdout
+
+                def invoke(*args, rc=0, payload=None):
+                    with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+                        code, out, err = merge._run_cli(partner, store, path, list(args), env_home=str(home))
+                    self.assertEqual(code, rc, (out, err))
+                    return out
+
+                for enabled in (False, True):
+                    edits = [dict(self.flag, repo=merge.REPO, value=enabled)]
+                    plan = json.loads(invoke("desktop", "config-preview", *config.FLAGS, payload={"edits": edits}))
+                    invoke("desktop", "config-apply", *config.FLAGS,
+                           payload={"edits": edits, "preview_id": plan["preview_id"]})
+                    self.assertEqual((store.read_bytes(), log.read_bytes()), before)
+                    self.assertEqual(run_git(checkout, "rev-parse", "HEAD").stdout, head)
+                    allowed = enabled and case == "valid"
+                    invoke("merge", "--mainline", "--issue", ref, "--repo", merge.REPO, rc=0 if allowed else 1)
+                    if not allowed:
+                        self.assertEqual(store.read_bytes(), before[0])
+
+    def test_preserves_private_values_and_rejects_alternate_registry(self):
+        self.entry["private"] = "PRIVATE-COMMAND"
+        raw = json.dumps(self.env.config, indent=2).replace('"private": ', '"private":   ')
+        self.path.write_bytes(raw.replace("\n", "\r\n").encode())
+        payload = {"edits": [dict(self.flag, key="allow_no_ci")]}
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            plan = self.desktop("config-preview")
+        self.assertNotIn("PRIVATE-COMMAND", json.dumps(plan))
+        payload["preview_id"] = plan["preview_id"]
+        original = self.path.read_bytes()
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            self.desktop("config-apply")
+        self.assertEqual(self.path.read_bytes(), original.replace(b'"allow_no_ci": false', b'"allow_no_ci": true'))
+        other = self.env.root / ".loop-config.json"
+        other.write_bytes(original)
+        with patch("sys.stdin", io.StringIO(json.dumps(payload))):
+            self.env.cli("--config", str(other), "desktop", "config-apply", *config.FLAGS, cwd=self.env.root, rc=1)
+        self.assertEqual(other.read_bytes(), original)
