@@ -227,6 +227,7 @@ models:
             root = init_main_checkout(self.env.root / f"repo{n}", "repo", f"https://github.com/{repo}.git")
             self.env.config["repos_config"][repo] = {"local_path": str(root)}
         self.project.write_text("review_limit: 3\n", encoding="utf-8")
+        original = self.project.read_bytes()
         personal = dict(layer="personal", key="review_limit", op="set", value=4)
         pin = dict(layer="repo", repo=scope.OTHER, key="review_limit", op="set", value=2)
         for edits, expected in [([pin, personal], [3, 2, 4, 4]), ([personal], [3, 4, 4, 4]), ([pin], [3, 2, 2, 2])]:
@@ -241,7 +242,7 @@ models:
             self.assertFalse(rows[4]["ok"])
             self.assertIsNone(rows[4]["effective"])
             self.assertNotIn("PRIVATE-COMMAND", json.dumps(result))
-        self.assertEqual(self.project.read_bytes(), b"review_limit: 3\n")
+        self.assertEqual(self.project.read_bytes(), original)
         self.assertEqual(self.read()[0]["personal"]["effective"]["review_limit"], 2)
         self.assertFalse((self.env.root / "repo0/.xxn-loop").exists())
 
