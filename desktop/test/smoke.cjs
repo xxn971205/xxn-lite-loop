@@ -24,6 +24,11 @@ app.once('browser-window-created', (_event, win) => {
     }
     throw Error(code + ' ' + JSON.stringify(errors) + ' ' + await run('document.body.innerText.slice(0,100)'))
   }
+  async function checkLiveTotal() {
+    wc.sendInputEvent({ type: 'mouseMove', x: 0, y: 0 })
+    await check(`document.querySelector('.donut-label small')?.textContent === '未结束' &&
+      document.querySelector('.donut-label b')?.textContent === '16'`)
+  }
   wc.once('did-finish-load', async () => {
     try {
       await check("document.querySelectorAll('.projects-nav button').length === 4")
@@ -50,7 +55,7 @@ app.once('browser-window-created', (_event, win) => {
       }
       assert.deepEqual(await run(`(${toolWalk})()`), [84, 45])
       await run("document.querySelector('.navrow[aria-label=工作台]').click()")
-      await check("document.querySelector('.donut-label b')?.textContent === '16'")
+      await checkLiveTotal()
       await run("document.querySelector('.coverage-line .link').click()")
       await check("document.querySelector('.history-jump')?.textContent.includes('4')")
       assert.equal(await run("document.querySelector('.distribution-switch b').textContent"), '20')
@@ -59,7 +64,7 @@ app.once('browser-window-created', (_event, win) => {
       await run("document.querySelector('.coverage-line .link').click()")
       await check("document.body.innerText.includes('仅含未结束需求')")
       await run("document.querySelector('.navrow[aria-label=工作台]').click()")
-      await check("document.querySelector('.donut-label b')?.textContent === '16'")
+      await checkLiveTotal()
       console.log('On demand: 16 live, 20 total, 4 ended, back to live OK')
       console.log('R05: 84 dialogs and simulated copies, 45 fields and 2 redirects OK')
       const config = process.env.LOOP_CONFIG
@@ -87,7 +92,7 @@ app.once('browser-window-created', (_event, win) => {
       }
       writeFileSync(config, original)
       await run("document.querySelector('[aria-label=刷新本机状态]').click()")
-      await check("document.querySelector('.donut-label b')?.textContent === '16'")
+      await checkLiveTotal()
       console.log('Native preview result, no registration writes, site and owner changes OK')
       assert.deepEqual(errors, [])
       await run(`window.blocks = []
