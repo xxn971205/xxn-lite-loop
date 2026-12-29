@@ -323,6 +323,23 @@ class _MockGitHubEtagServer:
 
 
 class TestEtagDiskLimits(unittest.TestCase):
+    def test_read_only_corruption_and_denied_replace_warn(self):
+        from gate.tests.fs_fixtures import assert_bytes_unchanged, write_bytes_exact
+        from xxn_lite_loop.http_etag_cache import CachedHttpEntry
+
+        with tempfile.TemporaryDirectory() as home, redirect_stderr(io.StringIO()) as err:
+            key = "e" * 64
+            with readonly_etag_cache_scope(loop_home=home, persist_writes=False) as scope:
+                path = scope.cache_dir / f"{key}.json"
+                path.parent.mkdir(parents=True)
+                write_bytes_exact(path, b"{")
+                self.assertIsNone(scope.get(key))
+                assert_bytes_unchanged(path, b"{")
+            with readonly_etag_cache_scope(loop_home=home) as scope, mock.patch("os.replace", side_effect=PermissionError):
+                scope.put(key, CachedHttpEntry("new", b"ok", {}))
+                assert_bytes_unchanged(path, b"{")
+            self.assertEqual(err.getvalue().count("WARNING:"), 2)
+
     def test_te6_size_and_interruption(self):
         from xxn_lite_loop.http_etag_cache import CachedHttpEntry
 
@@ -1131,7 +1148,7 @@ class TestHttpEtagCache(unittest.TestCase):
                 prev_cwd = os.getcwd()
                 os.chdir(home / "roles" / "巡检")
                 try:
-                    with redirect_stdout(io.StringIO()):
+                    with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
                         rc_p = cmd_patrol(
                             argparse.Namespace(issue=f"{repo}#1", dry_run=True, ignore_grace=False, record_finding=None, host_sessions=None),
                             forge, config, write_log=wl,
@@ -1139,6 +1156,7 @@ class TestHttpEtagCache(unittest.TestCase):
                 finally:
                     os.chdir(prev_cwd)
                 self.assertEqual(rc_p, 0)
+                self.assertIn("WARNING:", err.getvalue())
                 self.assertGreaterEqual(len(server.calls), 2)
                 for cf in cache_files:
                     self.assertIsInstance(json.loads(cf.read_bytes()), dict)

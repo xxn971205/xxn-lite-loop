@@ -171,6 +171,19 @@ class TestFollowPollPreFilter(unittest.TestCase):
         self.assertEqual(follow_lark.parse_follow_cursor("2026-12-07T08:00:00Z").time_ms, 1796630400000)
         self.assertEqual(follow_lark.parse_follow_cursor("om_001").message_id, "om_001")
 
+    def test_agent_flags_and_mixed_page(self):
+        flags = [{"is_agent": v} for v in (True, False, "true", "false", 1, 0, None)]
+        flags.extend([{}, {"is_agent": False, "sender": {"is_agent": True}},
+                      {"sender": {"is_agent": False}}, {"is_agent": False, "is_bot": True}])
+        page = [{"message_id": f"om_{i}", "create_time": "1765094401000",
+                 "sender_id": "ou_human", "sender_type": "user", **flag} for i, flag in enumerate(flags)]
+        result = follow_lark.filter_follow_poll_messages(page)
+        self.assertEqual(result["skipped"]["bot"], 3)
+        self.assertEqual([m["message_id"] for m in result["messages"]], [f"om_{i}" for i in (*range(1, 8), 9)])
+        self.assertEqual([m.get("is_agent", "-") for m in result["messages"]], [False, *(["-"] * 6), False])
+        self.assertEqual(result["latest_cursor"], "1765094401000:om_10")
+        self.assertFalse(follow_lark.filter_follow_poll_messages([page[0], page[8]])["has_new"])
+
     def test_poll_cli_quiet_empty_save_cursor_i5_isolation_and_rc3_network_error(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -260,7 +273,7 @@ class TestFollowPollPreFilter(unittest.TestCase):
                 json.dumps({
                     "data": {
                         "items": [
-                            {"message_id": "om_bot_1", "create_time": "1765094401000", "msg_type": "text", "sender": {"id": "cli_bot", "sender_type": "app"}, "body": {"content": "hi"}},
+                            {"message_id": "om_bot_1", "create_time": "1765094401000", "msg_type": "text", "sender": {"id": "ou_agent", "sender_type": "user", "is_agent": True}, "body": {"content": "hi"}},
                         ]
                     }
                 }),

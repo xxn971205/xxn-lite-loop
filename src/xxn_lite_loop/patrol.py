@@ -7,11 +7,17 @@ import contextlib
 import hashlib
 import json
 import os
+import sys
 from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import Any
 
 from .action_recheck import RepoReadFaults, _bound_owner_forge, _untrusted_void_cids_if_logged, collect_eval_inputs_with_faults
+from .baseline_integrity import collect_issue_anchors, extract_trusted_remote_anchors
+from .claim_store import list_unreleased_claim_issue_refs
+from .ledger_sync import ended_view_digest
+from .patrol_store import build_ended_anchor
+from .patrol_watermark import ClosedScan, repo_key, residual_refs, settled_anchor
 from .repo_scope import RepoScope, resolve_repo_scope
 from .config_layers import resolve_patrol_grace_seconds_map
 from .config_schema import _unique_config_repos, normalize_repo_groups, resolve_issue_owner
@@ -58,6 +64,7 @@ from .forge import is_owned_loop_issue, issue_visible_to_owner
 from .write_log import (
     WriteLogCorruptedError,
     WriteLogStore,
+    analyze_issue_write_log,
     canonicalize_issue_ref,
     find_verified_duplicate_cids,
     has_non_takeover_void_issue_log,
@@ -470,47 +477,52 @@ def _prescreen(
     cooling_keys = _prescreen_keys({"reminders": cooling_reminders}) if cooling_reminders else []
     minimum = PRESCREEN_ACTIVE_COOLDOWN_SECONDS if active else PRESCREEN_STATIC_COOLDOWN_SECONDS
     cooldown = max(minimum, report["interval_minutes"] * 60)
-    with file_lock(path.with_name(f".{path.name}.lock")):
-        now = now or datetime.now(timezone.utc)
-        try:
-            state = json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            state = {"v": 2, "scopes": {}}
-        invalid = "巡检预筛冷却状态损坏，请检查 patrol-prescreen-state.json"
-        if not isinstance(state, dict):
-            raise ValidationError(invalid)
-        migrate = state.get("v") == 1
-        if migrate:
-            scopes = {"global": {k: state.get(k) for k in ("keys", "last_wake_at")}}
-        elif state.get("v") == 2 and isinstance(state.get("scopes"), dict):
-            scopes = state["scopes"]
-        else:
-            raise ValidationError(invalid)
-        scope_key = report.get("scope_key", "global")
-        wake = bool(keys)
-        shrunk = False
-        for name, bucket in scopes.items():
-            last = _parse_iso_dt(bucket.get("last_wake_at")) if isinstance(bucket, dict) else None
-            if (last is None or last > now or not isinstance(bucket.get("keys"), list)
-                    or any(not isinstance(k, dict) or not k.get("group") for k in bucket["keys"])):
+    try:
+        with file_lock(path.with_name(f".{path.name}.lock")):
+            now = now or datetime.now(timezone.utc)
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                state = {"v": 2, "scopes": {}}
+            invalid = "巡检预筛冷却状态损坏，请检查 patrol-prescreen-state.json"
+            if not isinstance(state, dict):
                 raise ValidationError(invalid)
-            if name == scope_key:
-                previous = {json.dumps(k, sort_keys=True) for k in bucket["keys"]}
-                current = {json.dumps(k, sort_keys=True) for k in keys}
-                wake = bool(keys) and ((now - last).total_seconds() >= cooldown or bool(current - previous))
-                for key in cooling_keys:
-                    encoded = json.dumps(key, sort_keys=True)
-                    if encoded in previous and encoded not in current:
-                        keys.append(key)
-                        current.add(encoded)
-                shrunk = current < previous
-        wake = force or wake
-        if wake:
-            scopes[scope_key] = {"last_wake_at": now.isoformat(), "keys": keys}
-        elif shrunk:
-            scopes[scope_key]["keys"] = keys
-        if wake or shrunk or migrate:
-            atomic_write_json(path, {"v": 2, "scopes": scopes})
+            migrate = state.get("v") == 1
+            if migrate:
+                scopes = {"global": {k: state.get(k) for k in ("keys", "last_wake_at")}}
+            elif state.get("v") == 2 and isinstance(state.get("scopes"), dict):
+                scopes = state["scopes"]
+            else:
+                raise ValidationError(invalid)
+            scope_key = report.get("scope_key", "global")
+            wake = bool(keys)
+            shrunk = False
+            for name, bucket in scopes.items():
+                last = _parse_iso_dt(bucket.get("last_wake_at")) if isinstance(bucket, dict) else None
+                if (last is None or last > now or not isinstance(bucket.get("keys"), list)
+                        or any(not isinstance(k, dict) or not k.get("group") for k in bucket["keys"])):
+                    raise ValidationError(invalid)
+                if name == scope_key:
+                    previous = {json.dumps(k, sort_keys=True) for k in bucket["keys"]}
+                    current = {json.dumps(k, sort_keys=True) for k in keys}
+                    wake = bool(keys) and ((now - last).total_seconds() >= cooldown or bool(current - previous))
+                    for key in cooling_keys:
+                        encoded = json.dumps(key, sort_keys=True)
+                        if encoded in previous and encoded not in current:
+                            keys.append(key)
+                            current.add(encoded)
+                    shrunk = current < previous
+            wake = force or wake
+            if wake:
+                scopes[scope_key] = {"last_wake_at": now.isoformat(), "keys": keys}
+            elif shrunk:
+                scopes[scope_key]["keys"] = keys
+            if wake or shrunk or migrate:
+                atomic_write_json(path, {"v": 2, "scopes": scopes})
+    except (ValueError, OSError, ValidationError) as exc:
+        print(f"WARNING: {path} 冷却状态不可用：{exc}", file=sys.stderr)
+        keys = _prescreen_keys(report)
+        wake = force or bool(keys)
     report["prescreen"] = {"wake": wake, "keys": keys, "cooldown_seconds": cooldown}
     return 0 if wake else 10
 
@@ -569,13 +581,23 @@ def _cmd_patrol_scan(
     fb_dir = _resolve_fallback_dir(wl_store, forge=forge)
     runtime_store = PatrolRuntimeStore(fallback_dir=fb_dir)
     prescreen = bool(getattr(args, "prescreen", False))
-    rt_all = runtime_store.load_all(strict=prescreen)
+    rt_all = runtime_store.load_all()
     thresholds = _patrol_thresholds(config)
     now_dt = datetime.now(timezone.utc)
 
     owner_forge = _bound_owner_forge(forge)
     faults = RepoReadFaults(config)
     explicit_issue = bool(args.issue)
+    registered = _unique_config_repos(config)
+    repos = [repo_key(args.issue)] if explicit_issue else list(selection.repos) or registered
+    started = now_dt.replace(microsecond=0)
+    initial_wl_entries = wl_store.load_all_entries()
+    claims, claims_bad = list_unreleased_claim_issue_refs(repos, write_log=wl_store)
+    intents, intents_bad = residual_refs(wl_store)
+    degraded = runtime_store.degraded or claims_bad or intents_bad or bool(getattr(wl_store, "last_warnings", None))
+    scans = {repo.casefold(): ClosedScan.capture(repo.casefold(), started, initial_wl_entries,
+                                               rt_all["repos"].get(repo.casefold())) for repo in repos}
+    active = claims | intents
     screened_by_ref: dict[str, dict[str, Any]] = {}
     if args.issue:
         iss = forge.get_issue(args.issue)
@@ -585,15 +607,15 @@ def _cmd_patrol_scan(
             target_refs.append(str(iss.get("ref") or f"{iss['repo']}#{iss['number']}"))
         scope = "single_issue"
     else:
-        registered = _unique_config_repos(config)
+        since = {r: scan.since.isoformat() for r, scan in scans.items() if scan.since and not degraded}
         screened_list = faults.list_issues(
             forge, config, list(selection.repos) or registered,
-            strict={r.casefold() for r in selection.repos}, include_ended=True, screen=True,
+            strict={r.casefold() for r in selection.repos}, include_ended=True, screen=True, closed_since=since,
         )
         faults.check_global()
         target_refs = []
         for iss in screened_list:
-            ref_str = str(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
+            ref_str = canonicalize_issue_ref(iss.get("ref") or f"{iss['repo']}#{iss['number']}")
             target_refs.append(ref_str)
             screened_by_ref[ref_str] = iss
         repos_source = str(config.get("_repos_source") or ("explicit" if registered else "empty"))
@@ -606,12 +628,6 @@ def _cmd_patrol_scan(
         repos = [args.issue] if args.issue else list(selection.repos) or _unique_config_repos(config)
         for repo in repos or [""]:
             outbound_guard(config, repo)
-    if prescreen and not target_refs:
-        wl_store.load_all_entries()
-    grace_by_issue = resolve_patrol_grace_seconds_map(
-        config, target_refs, ignore_grace=bool(getattr(args, "ignore_grace", False))
-    )
-
     findings: list[dict[str, Any]] = []
     would_record: list[dict[str, Any]] = []
     suspects: list[dict[str, Any]] = []
@@ -670,14 +686,25 @@ def _cmd_patrol_scan(
         return dry_run_captured
 
     deep_scan_refs: list[str] = list(target_refs)
-    if not explicit_issue and target_refs:
-        initial_wl_entries = wl_store.load_all_entries()
+    if not explicit_issue:
         if dry_run:
             _, initial_host_sessions, _, _ = _get_dry_run_snapshot()
         else:
             latest_snapshot, initial_host_sessions, _, _ = _capture_host_snapshot_for_patrol(hstore)
             latest_host_sessions = initial_host_sessions
             host_sessions_queried = True
+        for key, session in (initial_host_sessions or {}).items():
+            if isinstance(session, Mapping) and session.get("state") == "running" and ":brief:" in key:
+                active.add(canonicalize_issue_ref(key.partition(":brief:")[0]))
+        complete = faults.complete_repos & scans.keys()
+        extra = {ref for ref in active if repo_key(ref) in complete}
+        other_registered = {r.casefold() for r in registered} - scans.keys()
+        extra.update(ref for ref in claims if repo_key(ref) in other_registered)
+        for repo in complete:
+            extra.update(scans[repo].appended_refs())
+        extra.update(ref for ref, entry in rt_all["issues"].items()
+                     if repo_key(ref) in complete and not settled_anchor(entry))
+        target_refs.extend(sorted(extra - screened_by_ref.keys()))
         deep_scan_refs = []
         for ref_str in target_refs:
             meta = screened_by_ref.get(ref_str)
@@ -685,13 +712,15 @@ def _cmd_patrol_scan(
                 deep_scan_refs.append(ref_str)
                 continue
             rt_issue = rt_all["issues"].get(canonicalize_issue_ref(ref_str)) or {}
+            blocked = (degraded or scans[repo_key(ref_str)].degraded or ref_str in active
+                       or bool(rt_issue.get("unsettled_closed")) or bool(rt_issue.get("pending_view_lag_rounds")))
             fp = _build_issue_cache_fingerprint(meta, ref_str, initial_wl_entries, comments_loaded=False)
-            if _ended_anchor_matches(
+            if settled_anchor(rt_issue) and _ended_anchor_matches(
                 rt_issue.get("ended_anchor"),
                 fp,
                 issue_ref=ref_str,
                 host_sessions=initial_host_sessions,
-                now_dt=now_dt,
+                blocked=blocked,
             ):
                 continue
             tfp = rt_issue.get("takeover_fingerprint")
@@ -702,6 +731,7 @@ def _cmd_patrol_scan(
                 wl_entries=initial_wl_entries,
                 host_sessions=initial_host_sessions,
                 now_dt=now_dt,
+                blocked=blocked,
             ):
                 takeover_item: dict[str, Any] = {
                     "issue": ref_str,
@@ -717,6 +747,13 @@ def _cmd_patrol_scan(
                     has_running_cached_session = True
                 continue
             deep_scan_refs.append(ref_str)
+
+    grace_by_issue = resolve_patrol_grace_seconds_map(
+        config, target_refs, ignore_grace=bool(getattr(args, "ignore_grace", False))
+    )
+
+    unresolved_closed: set[str] = set()
+    corrupted_ledger = False
 
     def _format_committed_summary() -> str:
         return "、".join(f"{e['issue']}#{e['comment_id']}({e['key']})" for e in committed_entries)
@@ -782,7 +819,7 @@ def _cmd_patrol_scan(
 
     def _scan_single_issue(issue_ref: str) -> None:
         nonlocal latest_snapshot, latest_host_sessions, host_sessions_queried, refresh_attempted
-        nonlocal has_running_cached_session, has_transient_grace_session
+        nonlocal has_running_cached_session, has_transient_grace_session, corrupted_ledger
         forge.refresh()
         if dry_run:
             raw_snap, host_sessions, snap_error, snap_updated_at = _get_dry_run_snapshot()
@@ -806,10 +843,11 @@ def _cmd_patrol_scan(
         untrusted_voids = _untrusted_void_cids_if_logged(iss, owner, wl_entries)
         if hstore is forge and snap_updated_at is None:
             snap_updated_at = now_dt.isoformat()
+        preview, _ = _resolve_hydration_fold(
+            iss, owner, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
+        )
+        corrupted_ledger |= bool(preview.corrupted)
         if not dry_run and not refresh_attempted and getattr(hstore, "supports_refresh", False):
-            preview, _ = _resolve_hydration_fold(
-                iss, owner, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
-            )
             if host_sessions is None or _needs_host_refresh(preview, host_sessions, snap_updated_at):
                 refresh_attempted = True
                 ok, error = hstore.try_refresh_external_snapshot()
@@ -825,24 +863,44 @@ def _cmd_patrol_scan(
         reconcile_hstore = _FrozenHostSessionStore(raw_snap) if raw_snap is not None else hstore
 
         rt_issue = rt_all["issues"].get(canonicalize_issue_ref(issue_ref)) or {}
-        if is_issue_takeover_pending(iss, owner, wl_entries):
-            # Takeover-pending: read comments once to confirm platform owner non-ledger records,
-            # fold corrupted records / check body & host anomalies, and skip PR hydration & baseline compare 404.
-            report, folded, exclude_cids = reconcile_issue_with_state(
-                iss,
-                owner,
-                write_log=wl_store,
-                forge=forge,
-                config=config,
-                host_sessions=host_sessions,
-                host_store=reconcile_hstore,
-                check_body=True,
-                check_host=(host_sessions is not None),
-                check_baseline=False,
-                write_log_entries=wl_entries,
-                verified_dup_cids=dup_cids,
+        closed = iss.get("state") == "closed"
+        ended_label = "loop:已结束" in (iss.get("labels") or [])
+        missing_label = closed and not ended_label
+        claimed = issue_ref in claims
+        local_errors = []
+        if missing_label:
+            local_errors.append({"category": "closed_without_ended_label", "target": "issue",
+                                 "reason": "需求已关闭但缺少 loop:已结束 标签"})
+        if claimed and (closed or ended_label):
+            local_errors.append({"category": "unreleased_local_claim", "target": "issue",
+                                 "reason": "已结束需求仍有未释放的本机认领"})
+        if repo_key(issue_ref) not in scans:
+            if local_errors:
+                report_readonly(local_errors)
+            return
+        patch = rt_issue_updates.setdefault(issue_ref, {})
+        if closed:
+            patch.update(ended_anchor=None, takeover_fingerprint=None, unsettled_closed=True)
+        elif rt_issue.get("ended_anchor") or rt_issue.get("unsettled_closed"):
+            patch.update(ended_anchor=None, unsettled_closed=None)
+
+        def reconcile(issue, baseline):
+            return reconcile_issue_with_state(
+                issue, owner, write_log=wl_store, forge=forge, config=config, host_sessions=host_sessions,
+                host_store=reconcile_hstore, check_body=True, check_host=host_sessions is not None,
+                check_baseline=baseline, write_log_entries=wl_entries, verified_dup_cids=dup_cids,
             )
-            takeover_anomalies = list(sanitize_local_paths_in_value(report.mismatches))
+
+        def report_readonly(errors):
+            evidence = sanitize_local_paths_in_value(errors)
+            (would_record if dry_run else findings).append({
+                "issue": issue_ref, "finding": "对账不符", "target": "issue", "evidence": evidence,
+                "recorded": False,
+            })
+
+        if is_issue_takeover_pending(iss, owner, wl_entries):
+            report, folded, exclude_cids = reconcile(iss, False)
+            takeover_anomalies = list(sanitize_local_paths_in_value(report.mismatches)) + local_errors
             for bad in folded.corrupted:
                 takeover_anomalies.append(
                     {
@@ -861,7 +919,10 @@ def _cmd_patrol_scan(
             has_unstopped = bool(all_unstopped_briefs(folded))
             if _has_host_running_session_for_issue(folded.ref, host_sessions) or has_unstopped:
                 has_running_cached_session = True
-            if not dry_run:
+            if missing_label:
+                unresolved_closed.add(issue_ref)
+                report_readonly(takeover_anomalies)
+            elif not dry_run:
                 has_host_anomaly = any(
                     isinstance(m, Mapping) and m.get("category") == "host_contradiction"
                     for m in report.mismatches
@@ -887,141 +948,82 @@ def _cmd_patrol_scan(
             hydrated_issues.append(iss)
             return
 
-        if not dry_run and rt_issue.get("takeover_fingerprint") is not None:
-            rt_issue_updates.setdefault(issue_ref, {})["takeover_fingerprint"] = None
+        if rt_issue.get("takeover_fingerprint"):
+            patch["takeover_fingerprint"] = None
+        historical = closed and not has_non_takeover_void_issue_log(issue_ref, wl_entries)
+        legitimate = _is_genuinely_ended_issue(iss, preview, host_sessions)
+        trusted = host_sessions is not None or isinstance(hstore, UnavailableHostSessionStore)
+        scan = scans.get(repo_key(issue_ref))
+        close_at = _parse_iso_dt((preview.close or {}).get("at"))
+        protected = bool(scan and scan.since and close_at and close_at < scan.since)
+        if closed and ended_label:
+            local = collect_issue_anchors(iss, preview, fallback_dir=fb_dir)
+            remote = extract_trusted_remote_anchors(iss, preview)
+            protected |= any(remote.get(repo) != sha for repo, sha in local.items())
+
+        def mismatches(report):
+            if not historical or not legitimate or not trusted or not isinstance(iss.get("comments"), list):
+                return list(report.mismatches)
+            missing = analyze_issue_write_log(iss, owner, logged_entries=wl_entries).unlogged_cids
+            return [m for m in report.mismatches
+                    if not (m["category"] == "write_log" and m.get("comment_id") in missing)]
+
+        def cache_verified(folded, digest):
+            patch.update(last_synced_view_digest=digest, pending_view_lag_rounds=0,
+                         pending_view_lag_expected_digest="", unsettled_closed=None,
+                         ended_anchor=build_ended_anchor(iss, folded.ref, wl_entries, verified_at=now_dt.isoformat()))
 
         try:
-            needs_pr_or_baseline = _issue_needs_pr_or_baseline_probe(iss, owner)
-            if needs_pr_or_baseline:
+            if (not explicit_issue and legitimate and trusted and not claimed and issue_ref not in intents
+                    and not claims_bad and not intents_bad and not issue_anomaly_view_freeze_reason(preview)):
+                report, folded, exclude_cids = reconcile(iss, False)
+                if not mismatches(report) and _is_genuinely_ended_issue(iss, folded, host_sessions):
+                    digest = ended_view_digest(iss, folded, fb_dir)
+                    if digest:
+                        if not dry_run and report.pending_duplicates:
+                            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+                        cache_verified(folded, digest)
+                        view_sync_results.append({"issue": folded.ref, "status": "in_sync", "digest": digest})
+                        return
+            needs_probe = closed or ended_label or _issue_needs_pr_or_baseline_probe(iss, owner)
+            if needs_probe:
                 iss = hydrate_issue_prs(
                     forge, iss, owner, write_log=wl_store, verified_dup_cids=dup_cids, untrusted_void_cids=untrusted_voids
                 )
-            report, folded, exclude_cids = reconcile_issue_with_state(
-                iss,
-                owner,
-                write_log=wl_store,
-                forge=forge,
-                config=config,
-                host_sessions=host_sessions,
-                host_store=reconcile_hstore,
-                check_body=True,
-                check_host=(host_sessions is not None),
-                check_baseline=(None if needs_pr_or_baseline else False),
-                write_log_entries=wl_entries,
-                verified_dup_cids=dup_cids,
-            )
+            report, folded, exclude_cids = reconcile(iss, needs_probe)
         except (ForgeError, ValidationError) as exc:
             _handle_read_failure(issue_ref, exc)
             return
-        rt_issue = rt_all["issues"].get(canonicalize_issue_ref(folded.ref)) or {}
-        if _is_genuinely_ended_issue(iss, folded, host_sessions):
-            if not has_non_takeover_void_issue_log(issue_ref, wl_entries):
-                return
-            if report.ok:
-                if not dry_run and report.pending_duplicates:
-                    commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
-                has_existing_anomaly = issue_anomaly_view_freeze_reason(folded) is not None
-                vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
-                    config=config,
-                    forge=forge,
-                    owner=owner,
-                    wl_store=wl_store,
-                    iss=iss,
-                    folded=folded,
-                    exclude_cids=exclude_cids,
-                    dup_cids=dup_cids,
-                    has_existing_anomaly=has_existing_anomaly,
-                    rt_issue=rt_issue,
-                    dry_run=dry_run,
-                    fallback_dir=fb_dir,
-                    host_sessions=host_sessions,
-                )
-                view_sync_results.append(vs_entry)
-                if rt_patch:
-                    rt_issue_updates.setdefault(folded.ref, {}).update(rt_patch)
-                if not vs_mismatches:
-                    if not dry_run and vs_entry.get("status") in {"in_sync", "refreshed_round1"}:
-                        fp_full = _build_issue_cache_fingerprint(iss, folded.ref, wl_entries, comments_loaded=True)
-                        rt_issue_updates.setdefault(folded.ref, {})["ended_anchor"] = {
-                            **fp_full,
-                            "verified_at": now_dt.isoformat(),
-                        }
-                    return
-                if not dry_run and rt_issue.get("ended_anchor") is not None:
-                    rt_issue_updates.setdefault(folded.ref, {})["ended_anchor"] = None
-                reconcile_issues = list(vs_mismatches)
-            else:
-                if not dry_run and rt_issue.get("ended_anchor") is not None:
-                    rt_issue_updates.setdefault(folded.ref, {})["ended_anchor"] = None
-                if not explicit_issue:
-                    return
-                reconcile_issues = list(report.mismatches)
-                has_existing_anomaly = True
-                vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
-                    config=config,
-                    forge=forge,
-                    owner=owner,
-                    wl_store=wl_store,
-                    iss=iss,
-                    folded=folded,
-                    exclude_cids=exclude_cids,
-                    dup_cids=dup_cids,
-                    has_existing_anomaly=has_existing_anomaly,
-                    rt_issue=rt_issue,
-                    dry_run=dry_run,
-                    fallback_dir=fb_dir,
-                    host_sessions=host_sessions,
-                )
-                view_sync_results.append(vs_entry)
-                if rt_patch:
-                    rt_issue_updates.setdefault(folded.ref, {}).update(rt_patch)
-                reconcile_issues.extend(vs_mismatches)
-            inflight_by_issue[folded.ref] = {
-                "owner": owner,
-                "exclude_cids": exclude_cids,
-                "inflight_briefs": set(),
-                "tampered_cids": set(),
-                "takeover_pending": False,
-            }
-            folded_before_patrol_write = folded
-        else:
-            if not dry_run and rt_issue.get("ended_anchor") is not None:
-                rt_issue_updates.setdefault(folded.ref, {})["ended_anchor"] = None
-            if folded.intake is None:
-                return
-            inflight_by_issue[folded.ref] = {
-                "owner": owner,
-                "exclude_cids": exclude_cids,
-                "inflight_briefs": set(),
-                "tampered_cids": set(),
-                "takeover_pending": False,
-            }
-            if not dry_run and report.ok and report.pending_duplicates:
-                commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
 
-            reconcile_issues = list(report.mismatches)
-            has_existing_anomaly = bool(reconcile_issues) or issue_anomaly_view_freeze_reason(folded) is not None
-            folded_before_patrol_write = folded
-            vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
-                config=config,
-                forge=forge,
-                owner=owner,
-                wl_store=wl_store,
-                iss=iss,
-                folded=folded,
-                exclude_cids=exclude_cids,
-                dup_cids=dup_cids,
-                has_existing_anomaly=has_existing_anomaly,
-                rt_issue=rt_issue,
-                dry_run=dry_run,
-                fallback_dir=fb_dir,
-                host_sessions=host_sessions,
-            )
-            view_sync_results.append(vs_entry)
-            if rt_patch:
-                rt_issue_updates.setdefault(folded.ref, {}).update(rt_patch)
-            reconcile_issues.extend(vs_mismatches)
-
+        if folded.intake is None and not closed and not ended_label:
+            return
+        if not dry_run and report.ok and report.pending_duplicates:
+            commit_pending_duplicates(wl_store, report.pending_duplicates, issue_ref=issue_ref)
+        reconcile_issues = mismatches(report) + local_errors
+        frozen = issue_anomaly_view_freeze_reason(folded) is not None
+        folded_before_patrol_write = folded
+        vs_entry, vs_mismatches, rt_patch, iss, folded = _evaluate_view_sync_for_issue(
+            config=config, forge=forge, owner=owner, wl_store=wl_store, iss=iss, folded=folded,
+            exclude_cids=exclude_cids, dup_cids=dup_cids, has_existing_anomaly=bool(reconcile_issues) or frozen,
+            rt_issue=rt_issue, dry_run=dry_run or historical, fallback_dir=fb_dir,
+            host_sessions=host_sessions, protect_view=protected,
+        )
+        view_sync_results.append(vs_entry)
+        patch.update(rt_patch)
+        reconcile_issues.extend(vs_mismatches)
+        if closed:
+            if (not reconcile_issues and not frozen and trusted and not claims_bad and not intents_bad
+                    and _is_genuinely_ended_issue(iss, folded, host_sessions)
+                    and vs_entry["status"] in {"in_sync", "refreshed_round1"}):
+                digest = ended_view_digest(iss, folded, fb_dir)
+                if digest:
+                    cache_verified(folded, digest)
+                    return
+            unresolved_closed.add(issue_ref)
+        inflight_by_issue[folded.ref] = {
+            "owner": owner, "exclude_cids": exclude_cids, "inflight_briefs": set(),
+            "tampered_cids": set(), "takeover_pending": False,
+        }
         guard = outbound_guard(config, folded.ref, participants=resolve_issue_participating_repos(folded))
         if reconcile_issues:
             sanitized_reconcile_issues = sanitize_outbound_sensitive_in_value(
@@ -1032,7 +1034,9 @@ def _cmd_patrol_scan(
                 _canonical_reconcile_evidence_sig(sanitize_local_paths_in_value(p.get("evidence"))) == ev_sig
                 for p in folded.reconcile_patrols
             )
-            if not already_reported:
+            if historical or (closed and already_reported):
+                report_readonly(sanitized_reconcile_issues)
+            elif not already_reported:
                 fields = {
                     "stage": "",
                     "refs": [],
@@ -1369,7 +1373,7 @@ def _cmd_patrol_scan(
         and not _is_ended_label_legitimate(f.issue, f, latest_host_sessions)
         for f in folded_by_ref.values()
     )
-    has_active_work = bool(findings or would_record or suspects) or has_running_patrolled_session or has_spoofed_ended
+    has_active_work = bool(unresolved_closed or findings or would_record or suspects) or has_running_patrolled_session or has_spoofed_ended
     time_reminders, new_bells, new_waits, patrol_should_stop, handoff_waits = (
         _collect_time_based_reminders_and_handoff(
             hydrated_issues=hydrated_issues + quota_issues,
@@ -1395,12 +1399,29 @@ def _cmd_patrol_scan(
     reminders.extend(time_reminders)
     all_new_bells = {**new_mgmt_bells, **new_unverified_stale_bells, **new_bells}
 
-    if not dry_run and (rt_issue_updates or all_new_bells or new_waits):
-        runtime_store.update(
-            issue_updates=rt_issue_updates or None,
-            reminded_bells=all_new_bells or None,
-            reminded_user_waits=new_waits or None,
-        )
+    repo_updates = {}
+    prune = set()
+    if not dry_run and not explicit_issue and not degraded:
+        active.update(m["issue"] for m in findings + suspects if m.get("issue"))
+        for repo in faults.complete_repos & scans.keys():
+            dates = [_parse_iso_dt(meta.get("updated_at")) for ref, meta in screened_by_ref.items()
+                     if repo_key(ref) == repo and meta.get("state") == "closed"]
+            if scans[repo].degraded:
+                continue
+            update, removed = scans[repo].advance(repo, rt_all["issues"], rt_issue_updates, active, dates)
+            if update:
+                repo_updates[repo] = update
+                prune.update(removed)
+    if not dry_run:
+        rt_issue_updates = {
+            ref: patch for ref, patch in rt_issue_updates.items()
+            if any(rt_all["issues"].get(ref, {}).get(key) != value for key, value in patch.items())
+        }
+        if rt_issue_updates or all_new_bells or new_waits or repo_updates or prune:
+            runtime_store.update(
+                issue_updates=rt_issue_updates, reminded_bells=all_new_bells, reminded_user_waits=new_waits,
+                repo_updates=repo_updates, prune_issues=prune, prune_reminder_issue_refs=prune,
+            )
 
     out_patrol: dict[str, Any] = {
         "dry_run": dry_run,
@@ -1444,7 +1465,7 @@ def _cmd_patrol_scan(
         out_patrol["sync_warnings"] = sync_warnings
     rc = 0
     if prescreen:
-        if any(folded.corrupted for folded in folded_by_ref.values()) or getattr(wl_store, "last_warnings", None):
+        if corrupted_ledger or any(folded.corrupted for folded in folded_by_ref.values()) or getattr(wl_store, "last_warnings", None):
             raise ValidationError("巡检台账损坏，请降级常规巡检")
         if not eff_captured.trusted and not isinstance(hstore, UnavailableHostSessionStore):
             raise ValidationError(eff_captured.error or "会话快照不可用，请降级常规巡检")

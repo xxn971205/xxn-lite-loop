@@ -3,7 +3,7 @@
 ## Loop 硬协议与冲突红线（不可覆盖）
 
 Loop 规范 > 工程规范 > 随包方法论 > 提示词。个人规则冲突时让位。交付和修复不盯远端 PR CI、不私合 PR。内部升级不代独立裁决。保留模板结构标题，工作树不留未提交临时清单。
-本地完整工程方法论或辅助技能优先，无需重复默认内环实践。未配时按默认步骤，见 `loop help --skill <技能名>`。
+本地完整工程方法论或辅助技能优先，无需重复默认内环实践。未配见 `loop help --skill <技能名>`。
 
 - 主会话全责，亲自完成核心设计或编码，不整包外包。压缩或换新后先重读简报、目标、AC/TE 与 Git 台账。
 - 仅主会话经 `loop` 写台账。子代理禁改工作仓及远端 Git、写平台或台账、对外发言。仅可在系统临时目录（`tempfile.TemporaryDirectory`）建一次性 `git init` 夹具，退出前清理。
@@ -21,9 +21,9 @@ Loop 规范 > 工程规范 > 随包方法论 > 提示词。个人规则冲突时
   - 登记按 layer=registration 和 repo 逐仓确认，不混偏好或路线。代合核有效授权、目标、检查。
 - 各仓按 `repo_tracks` 从 `base_branch` 切基线，按需合 `test_branch`，上线合 `release_branch`。未配从默认分支起步发布。
   解冲突用 `fix-merge-conflicts`、`why`、`blast-radius` 核双方意图和存量不回归。共享测试分支仅经 `loop merge --to-test` 单向合入，严禁反向合入 `loop/<单号>` 或 `loopwork/*`。冲突留痕通知复测。
-- 搭档遵循 `methods/partner.md`，调度 `methods/scheduler.md`，巡检 `methods/patrol.md`。用 `loop help --method <名称>` 只读查阅。
+- 搭档、调度、巡检分别遵循 `methods/partner.md`、`methods/scheduler.md`、`methods/patrol.md`。用 `loop help --method <名称>` 只读查阅。
 - 日常外发按目标仓 `outbound_redact` 查 `redact.yaml`。默认 public 查个人、目标仓、已知本地参与仓顶层及 `public_only`。internal 仅查个人与目标仓顶层，repo_only 仅查目标仓顶层。
-  命中则 Stage A 远端零写入。按字段、行号和规则序号脱敏重试，不转述原词。`loop config check --json` 查词典与策略，`loop doctor --json` 查漂移。
+  命中时 Stage A 远端零写入。按字段、行号和规则序号脱敏重试，不转述原词。`loop config check --json` 查词典与策略，`loop doctor --json` 查漂移。
 
 ### 入单分流（同中「免走 Loop」与「直行」一律归「直行」，定型与实证同中归实证）
 

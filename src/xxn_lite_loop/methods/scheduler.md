@@ -3,7 +3,7 @@
 ## 1. 三层异步非阻塞编排
 
 - 调度只对接 Git 台账、单元与搭档，不直接回复用户。收到搭档唤醒（`<仓#号>:<记录键>`）或单元门铃后查 `loop next --json`，按序串联执行已知即时动作。
-  全局仅在轮末或动作失败需重判时复核一次全仓 `loop next --json`；有动作继续，空闲见第 3 节。指定 `--group` 或 `--repo` 时同节奏在范围内查、复核与执行。
+  全局仅在轮末或动作失败需重判时复核一次全仓 `loop next --json`；有动作继续，空闲见第 3 节。指定 `--group` 或 `--repo` 时同范围查、复核，执行单需求动作去掉 `--group`。
 - `allow_offline: true` 的仓在线照常计数，离线列 `offline_skipped_repos`，只调度其余仓。
 - 个人 concurrency 限全机和各组主线，跟进另计，满额排队。启用限额且有 `incomplete_repos` 时暂停开会话，通知搭档排查，继续其他动作。
 - 按动作类型执行：`loop brief --action <动作key> --json`、`loop record <ask|confirm|bell|follow> --action <动作key> --json`、

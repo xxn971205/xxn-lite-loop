@@ -92,7 +92,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 ### 按仓设置账号、范围和轨道
 
 - 用 `loop config template --scope json` 查看 `.loop-config.json`。顶层 `repos` 列出仓库，`groups` 把组名映射到非空仓库列表。`repos_config.<repo>.local_path` 指向本地主检出。按仓 `forge`、`host`、`owner` 指定平台、站点和登录账号。同平台同主机可沿用顶层 `owner`，跨平台或跨主机必填 `repos_config.<repo>.owner`，缺失时阻断写入。
-- `status`、`next`、`patrol`、`retro metrics` 选用 `--group <组>` 或 `--repo <仓>`，两者互斥。仓可重复、逗号分隔或用 `.` 指已登记主检出或已认领工作目录对应的当前仓。按 `--issue` 过滤不得退场，过滤结果不能用于全仓退场或影响其他组；专职分组/分仓调度与巡检按同范围确认空闲后自行退场，不动全局或其他组定时器。
+- `status`、`next`、`patrol`、`retro metrics` 选用 `--group <组>` 或 `--repo <仓>`，两者互斥。单需求动作去掉 `--group`，`follow` 的 `--group` 指跟进群名或别名。仓可重复、逗号分隔或用 `.` 指已登记主检出或已认领工作目录对应的当前仓。按 `--issue` 过滤不得退场，过滤结果不能用于全仓退场或影响其他组；专职分组/分仓调度与巡检按同范围确认空闲后自行退场，不动全局或其他组定时器。
 - 外发前按目标仓检查敏感词。`.loop-config.json` 的 `repos_config.<repo>.outbound_redact` 优先于顶层 `outbound_redact`。默认 `public` 合并个人 `<loop_home>/redact.yaml`、目标仓和已知本地参与仓 `.xxn-loop/redact.yaml` 的顶层与 `public_only` 规则。`internal` 只查个人和目标仓顶层，`repo_only` 只查目标仓顶层。复盘出仓仍查两层。
 - 词典可选，存在时须有 `v: 1`。日常输入命中时 Stage A 返回 `rc=1`，远端零写入。按字段、行号和规则序号脱敏后重试，不转述原词。用 `loop config check --json` 核对生效策略和词典错误，用 `loop doctor --json` 查配置漂移。
 - 全局查询遇到部分仓不可达时，先看 `incomplete_repos`。内网仓可在 `.loop-config.json` 设 `repos_config.<repo>.allow_offline` 为布尔值 `true`（默认 `false`）。该仓在线时照常计数，离线时列入 `offline_skipped_repos`，其他仓可继续开会话。显式查询离线目标仍报错。

@@ -307,8 +307,12 @@ class TestPatrolV3AndD2A(unittest.TestCase):
         run(patrol, 0)
         self.assertIn("issue_finding", state.read_text(encoding="utf-8"))
         run(self.root, 10)
-        state.write_text("{", encoding="utf-8")
-        run(self.root, 1)
+        from gate.tests.fs_fixtures import write_bytes_exact, assert_bytes_unchanged
+        for raw in (b"{", b"\xff", b'{"v":2,"scopes":[]}'):
+            write_bytes_exact(state, raw)
+            run(self.root, 0)
+            run(self.root, 0, "--force")
+            assert_bytes_unchanged(state, raw)
 
     def test_persistent_view_lag_round1_no_stop_round2_upgrades_before_stop(self) -> None:
         """DaBiaoshi Condition 2: Round 1 refresh failure does NOT declare 对账不符 or stop session; Round 2 upgrades to 对账不符."""

@@ -224,7 +224,7 @@ def _build_role_signal(
         first_message = (
             f"你是 Loop 调度会话{focus}。开工先运行 `loop help --method scheduler --bundle` 加载生效方法论与提示词"
             "（只读随包方法论，自动并入存在的仓库 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 与个人 `<loop_home>/hints.md`；"
-            "单查可用 `loop help --method scheduler`），再运行全仓 `loop next --json` 排干全部即时可做动作；"
+            "单查可用 `loop help --method scheduler`），再运行 `loop next --json` 排干即时动作，专职组/仓查询带原范围，执行单需求动作去掉 `--group`；"
             "开新单元会话时按动作中的标题、仓库、简报与模型规则开顶层会话：无候选池时应用动作返回的 `model`（非空选用、空值沿用当前默认）；"
             "提供候选池 `model_candidates` 时，若有带用途说明（use）且与当前卡点/阶段/任务语义明显匹配的候选则优先选用，否则按列表顺位取首选（即 `model`）；"
             "所选不可用或额度耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档；"
@@ -240,7 +240,7 @@ def _build_role_signal(
             f"你是 Loop 巡检会话{focus}。开工先运行 `loop help --method patrol --bundle` 加载生效方法论与提示词"
             "（只读随包方法论，自动并入存在的仓库 `.xxn-loop/hints.md`、本机分仓 `.xxn-loop/hints.local.md` 与个人 `<loop_home>/hints.md`；"
             f"单查可用 `loop help --method patrol`），按每 {interval_minutes} 分钟周期"
-            f"（patrol.interval_minutes={interval_minutes}）对全部已登记仓库做分层只读筛查与异常复核"
+            f"（patrol.interval_minutes={interval_minutes}）对指定范围（默认全部已登记仓库）做分层只读筛查与异常复核"
             "（优先 0-token 预筛，有脚本跑脚本、有数据源读数据源、有会话读会话生成标准快照，无数据源则直接跑 `loop patrol` 兜底）；"
             f"{PRIORITY_DECLARATION}"
             "全仓扫描返回 `patrol_should_stop=true` 且复查一次仍无活跃会话与待办时，移交剩余等待项、卸载全局预筛并停用自身定时唤醒后退场；"

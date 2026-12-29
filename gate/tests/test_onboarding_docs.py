@@ -387,6 +387,48 @@ class TestOnboardingDocsContract(unittest.TestCase):
             if label != "xxn-lite-loop-retro/SKILL.md":
                 self.assertIn("loop-install", doc_programs, label)
 
+    def test_group_scope_and_action_errors(self):
+        parser = loop_mod.build_parser()
+        scoped = set()
+
+        def visit(node, path):
+            for action in node._actions:
+                if isinstance(action, argparse._SubParsersAction):
+                    for name, child in action.choices.items():
+                        visit(child, [*path, name])
+            options = node._option_string_actions
+            if "--group" in options and path[:1] == ["follow"]:
+                self.assertIn("跟进群名或别名（非工程组范围过滤）", options["--group"].help or "")
+            elif "--group" in options:
+                scoped.add(" ".join(path))
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+                    parser.parse_args([*path, "--group", "shop", "--repo", "o/r"])
+                self.assertEqual(exc.exception.code, 2)
+            elif {"--action", "--issue", "--brief"} & options.keys():
+                for flags in (["--group", "shop"], ["--group=shop"]):
+                    with self.subTest(path=path), redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as exc:
+                        parser.parse_args([*path, *flags])
+                    self.assertEqual(exc.exception.code, 2)
+                    self.assertIn("loop next --group", err.getvalue())
+        visit(parser, [])
+        self.assertEqual(scoped, {"status", "next", "patrol", "retro metrics"})
+
+    def test_all_public_command_fragments_match_parser(self):
+        package = SRC_DIR / "xxn_lite_loop"
+        parser = loop_mod.build_parser()
+        paths = [README_PATH, SKILL_PATH, *REPO_ROOT.glob("docs/*.md"), REPO_ROOT / "desktop/README.md",
+                 *package.glob("methods/*.md"), *package.glob("templates/*.md"),
+                 *package.glob("skills/*/SKILL.md"), package / "wakeup.py"]
+        for path in paths:
+            text = path.read_text(encoding="utf-8")
+            for cmd in _INLINE_CLI_CMD_RE.findall(text) + extract_fenced_bash_cli_commands(text):
+                if cmd.startswith("loop "):
+                    with self.subTest(path=path, cmd=cmd):
+                        for tokens in expand_doc_loop_commands(cmd.replace("[--", "--").replace("]", "")):
+                            check_public_cli_tokens(parser, tokens[1:])
+        with self.assertRaisesRegex(AssertionError, "unknown option --group"):
+            check_public_cli_tokens(parser, ["merge", "--action", "k", "--group", "shop"])
+
     def test_te4_fenced_commands_include_isolated_runs_and_continuations(self) -> None:
         commands = extract_fenced_bash_cli_commands(
             '```bash\nXXN_LOOP_HOME="$(mktemp -d)" uv run loop doctor --format text\n'
