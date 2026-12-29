@@ -43,18 +43,17 @@ def _assess_failure(att: UnitAttempt, prior: UnitAttempt | None, instructions: s
             repeated = True
         seen.update(i["anchor"] for i in items)
     receipt = att.receipt or {}
-    fixed = "修好" in (receipt.get("fixes") or {}).values()
+    fixed = {pid for pid, result in (receipt.get("fixes") or {}).items() if result == "修好"}
     passed = {c["id"] for c in receipt.get("checks") or [] if c["ok"]}
     common = "疑似同一未验证前提回归，优先核验共同前提"
     if repeated or "共同前提" in instructions:
         return common
-    if failed.pids and fixed:
+    if failed.pids - old.pids and fixed & old.pids:
         return "独立新故障"
     if failed.checks & old.checks:
         return common
-    if (passed or fixed or any(r["pass"] for r in att.reviews)) and (
-        failed.anchors - old.anchors or failed.pids - old.pids or (passed & old.checks and failed.checks)
-    ):
+    resolved = bool(passed & old.checks or fixed & old.pids or (old.anchors and any(r["pass"] for r in att.reviews)))
+    if resolved and (failed.anchors - old.anchors or failed.pids - old.pids or failed.checks - old.checks):
         return "独立新故障"
     return "证据不足待复现，缺少可核对的跨轮归因证据"
 

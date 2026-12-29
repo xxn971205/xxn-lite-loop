@@ -474,6 +474,7 @@ def render_brief_body(
                 repro_part = f"，repro={prob.repro}" if prob.repro else ""
             prob_lines.append(f"  - {pid}（baseline={prob.baseline}{repro_part}）")
         if rework:
+            task = _historical_text(task)
             prob_lines = [_historical_text(line) for line in prob_lines]
         dw_lines += "\n  冻结待修问题清单：\n" + "\n".join(prob_lines)
 
