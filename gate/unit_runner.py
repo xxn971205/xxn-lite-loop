@@ -86,6 +86,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_mainline_pending_recovery_and_stoploss_close": 2.520,
     "test_external_first_order": 1.393,
     "test_scaffold_and_boundary": 2.348,
+    "test_pre_merge_combo_probe": 2.190,
     "test_installer_and_update_check": 1.944,
     "test_per_repo_owner_e2e": 1.934,
     "test_packaging_and_installers": 1.923,
@@ -163,6 +164,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_onboarding_entry": 0.011,
     "test_gitlab_probe": 0.009,
     "test_hooks_powershell_e2e": 0.004,
+    "test_fs_fixtures": 0.003,
 }
 
 WINDOWS_REMAINING_MODULE_SCALE = 5.47

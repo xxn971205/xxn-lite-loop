@@ -21,6 +21,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.tests.fs_fixtures import assert_bytes_unchanged, read_bytes_exact, snapshot_bytes, write_bytes_exact
 from xxn_lite_loop import loop  # noqa: E402
 from xxn_lite_loop.paths import classify_loop_workdir  # noqa: E402
 from xxn_lite_loop.patrol_probe import format_patrol_prescreen_contract_text  # noqa: E402
@@ -203,11 +204,11 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertEqual(preview["by_dimension"]["工程/引擎"], 1)
             self.assertEqual(len({n["id"] for n in preview["open_notes"]}), 3)
             self.assertEqual(json.loads(notes("--dimension", "配置", "--dimension", "流程")[1])["open_count"], 2)
-            before = path.read_bytes()
+            before = snapshot_bytes(path)
             for args in (("--add", "[维度: 个人] a", "--dimension", "工程"),
                          ("--dimension", "bad"), ("--dimension", "流程", "--apply")):
                 self.assertEqual(notes(*args)[0], 1)
-                self.assertEqual(path.read_bytes(), before)
+                assert_bytes_unchanged(path, before)
             self.assertEqual(notes("--apply")[0], 0)
             self.assertFalse(json.loads(notes()[1])["changed"])
 
@@ -294,7 +295,7 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
                 "- [2026-12-11] `team/api#4` | 环节：收尾 | 现象：缺单号裸标记必须保守保留 [已转单]\n"
             )
             raw_bom_crlf = b"\xef\xbb\xbf" + sample_lf.replace("\n", "\r\n").encode("utf-8")
-            notes_path.write_bytes(raw_bom_crlf)
+            write_bytes_exact(notes_path, raw_bom_crlf)
 
             rc_p, out_p, err_p = _run_loop_inproc(["retro", "notes", "--json"], cwd=outside, env=env)
             self.assertEqual(rc_p, 0, err_p)
@@ -302,7 +303,7 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertTrue(prev["exists"])
             self.assertTrue(prev["changed"])
             self.assertFalse(prev["written"])
-            self.assertEqual(notes_path.read_bytes(), raw_bom_crlf)
+            assert_bytes_unchanged(notes_path, raw_bom_crlf)
             self.assertEqual(prev["removed_count"], 4)
             self.assertEqual(prev["deduplicated_count"], 1)
             self.assertEqual(prev["total_open_count"], 5)
@@ -340,7 +341,7 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
                 with self.subTest(bad_argv=bad_argv):
                     rc_bad, _, _ = _run_loop_inproc(bad_argv, cwd=outside, env=env)
                     self.assertEqual(rc_bad, 1)
-                    self.assertEqual(notes_path.read_bytes(), raw_bom_crlf)
+                    assert_bytes_unchanged(notes_path, raw_bom_crlf)
 
             rc_a, out_a, err_a = _run_loop_inproc(
                 [
@@ -366,7 +367,7 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             self.assertEqual(res_a["deduplicated_count"], 1)
             self.assertEqual(res_a["open_count"], 2)
 
-            after_bytes = notes_path.read_bytes()
+            after_bytes = read_bytes_exact(notes_path)
             self.assertFalse(after_bytes.startswith(b"\xef\xbb\xbf"), "BOM must be stripped on write")
             self.assertNotIn(b"\r", after_bytes, "CRLF must be normalized to LF on write")
             after_text = after_bytes.decode("utf-8")
@@ -403,7 +404,7 @@ class TestTE5RetroNotesCleanupDedupIdempotency(unittest.TestCase):
             res_a2 = json.loads(out_a2)
             self.assertFalse(res_a2["changed"])
             self.assertFalse(res_a2["written"])
-            self.assertEqual(notes_path.read_bytes(), after_bytes)
+            assert_bytes_unchanged(notes_path, after_bytes)
             self.assertFalse(lock_p.exists(), "No-op --apply must not acquire or recreate lock file")
             self.assertIn(id_dedup, {n["id"] for n in res_a2["open_notes"]})
 

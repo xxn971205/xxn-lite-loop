@@ -16,6 +16,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.tests.fs_fixtures import read_only_path
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop import paths as paths_mod  # noqa: E402
 from xxn_lite_loop import schema as schema_mod  # noqa: E402
@@ -907,8 +908,7 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
                 self.assertTrue(os.path.samefile(loop_home, alias_home))
                 real_loop_home = paths_mod.canonicalize_posix_path(str(loop_home))
 
-                os.chmod(loop_home, 0o111)
-                try:
+                with read_only_path(loop_home, 0o111):
                     self.assertEqual(paths_mod.canonicalize_posix_path(str(alias_home)), real_loop_home)
                     env_111 = {
                         **os.environ,
@@ -928,16 +928,11 @@ class TestCmdSyncI5PermissionClosure(unittest.TestCase):
                             env=env_111,
                             error_cls=ValidationError,
                         )
-                finally:
-                    os.chmod(loop_home, 0o700)
 
-                os.chmod(loop_home, 0o000)
-                try:
+                with read_only_path(loop_home, 0o000):
                     with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(alias_home)}, clear=False):
                         cls_zero = classify_loop_workdir(str(loop_home))
                     self.assertEqual(cls_zero.state, "in_loop_home_invalid_role")
-                finally:
-                    os.chmod(loop_home, 0o700)
 
 
 if __name__ == "__main__":
