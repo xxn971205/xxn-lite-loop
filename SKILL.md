@@ -39,7 +39,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
    - 巡检在全仓扫描返回 `patrol_should_stop=true` 后复查一次，确认无活跃会话和待办才移交 `partner_handoff_user_waits`、卸载全局预筛并停用自身定时唤醒后退场；专职 `--group`/`--repo` 巡检同范围确认无活跃会话、待办与 `incomplete_repos` 后仅卸载本范围预筛并停删绑定自身窗口的定时唤醒后自行退场（不动全局或其他组定时器）。换窗交接须先卸载旧窗预筛并停删旧窗定时，新窗须新建自身定时（严禁复用旧窗定时或 Webhook）；已冻结或已退场的旧窗若再被唤醒，必须当场主动停删自身定时并确认卸载对应预筛彻底下线，严禁仅口头回复后继续空转。
    - 搭档、调度、巡检遇上下文或轮数阈值提醒时，核实台账，交接在途摘要、范围和待办。新窗口从台账续接，关闭原窗口。停会、合入基线或关单时按条件自动回收已释放的干净工作树及闲置本地工作分支。有未提交文件或无法核实的本地提交时保留现场，查看 `worktree_warning`。
 5. **随手记录与增量复盘**。搭档用 `loop retro notes --add "<环节与现象>" --dimension 流程/方法论 --issue <仓#号>` 追加到本机 `<loop_home>/state/retro-notes.md`。维度可选 `工程/引擎`、`流程/方法论`、`个人/配置`。不中断工作，不写需求单。阶段 6 用 `loop retro notes --issue <仓#号> --json` 盘点。
-   - 批量运行 `loop retro metrics --all-ended --since-watermark --json`。成本三分账为有效交付、审稿返工、控制面。四段耗时为有效施工、审稿返工、控制面调度（区分活跃与静默空窗）、外部 CI 与人工等待。无数据标未提供。
+   - 批量运行 `loop retro metrics --all-ended --since-watermark --json`。成本三分账为有效交付、审稿返工、控制面。四段耗时为有效施工、审稿返工、控制面调度（区分活跃与静默空窗）、外部 CI 与人工等待。无数据标未提供。按首次检出区分基线后、主干前、主干后和未知。仅主干后计线上逃逸。列有效数/总数、缺失原因与已知小计。
    - 用户逐项确认后由搭档或终端落地。用 `loop retro notes` 预览，按 `--resolve-id`、`--track-id <id>=<ref>`、`--wontfix-id` 或行内 `[x]`、`[已处理]`、`[已转单: <ref>]`、`[不处理]` 标记，以同一选择加 `--apply` 清理闭环项并去重。单独用 `loop retro notes --set-watermark <仓#号> --pending-issue <在途仓#号>` 保存每仓上限，逐个保留在途低号，再回读增量。
    - 拟出仓草案用 `loop retro redact --check --file <草案> --issue <仓#号> --repo-dir <仓路径>` 覆盖所有来源，零命中且用户逐字过目后，按 `loop retro apply --plan <计划> --dry-run` 的审批模板逐项授权，再用 `loop retro apply --plan <计划> --approval <审批单>` 执行。
 

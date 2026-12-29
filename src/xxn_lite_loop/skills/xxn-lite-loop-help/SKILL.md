@@ -112,7 +112,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 - 守门未触发时，检查客户端是否直接读配置，或已启用 Hook 桥接插件并指向该文件。核对 `matcher` 大小写和 `tool_input` 是否完整透传。按退出码判断的 `PreToolUse` 用 `--protocol exit-code`，误用 `decision-json` 可能静默放行。请用户在已认领工作树中通过客户端预演 `git push --dry-run --force . HEAD:refs/heads/loopwork/guard-check`，确认强推被守门拦截。
 - 分别解读 `wakeup.scheduler`、`wakeup.patrol` 的 `needed` 和 `reason`。请搭档核实是否接单，向导不启动会话。守门拦截时核对命令目录 `Cwd`、`cwd`、`workdir`、`working_directory` 是否冲突，顶层 `cwd` 是会话目录。
 - 联调由搭档或调度用 `loop merge --to-test --issue <仓#号>` 单向合入测试分支，禁止反向合回。GitHub 主干仅落后可按授权加 `--update-branch` 正向同步，复核 CI 后请搭档重确认新提交。GitLab 落后转修复。主干纯冲突直修按冲突提问选择「转入3.修解冲突」，保留双亲合回、复测再确认。以上操作会写入。
-- 复盘用 `loop help --topic retro --json`，用 `loop retro notes --json` 看便签。`工程/引擎`、`流程/方法论`、`个人/配置` 是便签维度。
+- 复盘用 `loop help --topic retro --json`，用 `loop retro notes --json` 看便签。`工程/引擎`、`流程/方法论`、`个人/配置` 是便签维度。用 `loop retro metrics --issue <仓#号> --json` 看首次检出节点、费用样本和调度活跃时间。仅主干合入后检出计线上逃逸。
 
 ### 搭档能否代拍板或代裁决
 

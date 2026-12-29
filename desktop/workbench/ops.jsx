@@ -614,7 +614,13 @@ export function MetricRows({ i }) {
     d = i?.duration_breakdown
   const costKeys = ['有效交付', '审稿返工', '控制面'],
     timeKeys = ['有效施工', '审稿返工', '控制面调度', '外部 CI 与人工等待']
-  const max = Math.max(0, ...timeKeys.map((k) => Number(d?.[k]?.seconds) || 0))
+  const control = d?.控制面调度
+  const windowLabel = typeof control?.window_seconds === 'number' ? '窗口 ' + duration(control.window_seconds) + ' · ' : ''
+  const times = timeKeys.map((name) => ({
+    name,
+    seconds: name === '控制面调度' ? control?.active_seconds ?? control?.seconds : d?.[name]?.seconds,
+  }))
+  const max = Math.max(0, ...times.map(({ seconds }) => Number(seconds) || 0))
   return (
     <div class="stack g12">
       <div class="box rows">
@@ -635,14 +641,14 @@ export function MetricRows({ i }) {
         </Row>
       </div>
       <div class="box rows">
-        {timeKeys.map((k) => (
-          <Row name={k} sub={k === '控制面调度' ? '静默空窗 ' + duration(d?.[k]?.silent_idle_seconds) : null}>
-            {max > 0 && typeof d?.[k]?.seconds === 'number' && (
+        {times.map(({ name, seconds }) => (
+          <Row name={name} sub={name === '控制面调度' ? windowLabel + '静默空窗 ' + duration(control?.silent_idle_seconds) : null}>
+            {max > 0 && typeof seconds === 'number' && (
               <span class="bar">
-                <i style={{ width: Math.round((d[k].seconds / max) * 100) + '%' }} />
+                <i style={{ width: Math.round((seconds / max) * 100) + '%' }} />
               </span>
             )}
-            {duration(d?.[k]?.seconds)}
+            {duration(seconds)}
           </Row>
         ))}
       </div>
