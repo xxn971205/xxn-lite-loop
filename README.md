@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/images/logo.png" width="120" alt="Lite Loop Logo" />
+
 # xxn-lite-loop
 
 **用 GitHub / GitLab 需求单驱动多会话协同开发——零配置开跑、跨平台桌面工作台与安全治理一体化的轻量工程闭环**

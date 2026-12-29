@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 BUILD = Path("build").resolve()
+ASSETS = Path("assets").resolve()
 VERSION = "45.0.0"
 SHA256 = {
     "darwin-arm64": "896c3a50b148e89a158dca08a6996a022ddf39b23aac871e107f5b4087f8caa9",
@@ -65,10 +66,16 @@ def mac():
     contents = bundle / "Contents"
     frameworks = contents / "Frameworks"
     configure(frameworks / "Electron Framework.framework/Versions/A/Electron Framework", contents / "Resources")
+    icon_icns = ASSETS / "icon.icns"
+    if icon_icns.is_file():
+        shutil.copy2(icon_icns, contents / "Resources/icon.icns")
+        (contents / "Resources/electron.icns").unlink(missing_ok=True)
     plist = contents / "Info.plist"
     info = plistlib.loads(plist.read_bytes())
     info.update(CFBundleName="Lite Loop", CFBundleDisplayName="Lite Loop",
                 CFBundleIdentifier="com.xxn971205.lite-loop", CFBundleShortVersionString="2.0.0")
+    if icon_icns.is_file():
+        info["CFBundleIconFile"] = "icon.icns"
     plist.write_bytes(plistlib.dumps(info))
     for license_file in root.glob("LICENSE*"):
         shutil.copy2(license_file, contents / "Resources")
@@ -87,6 +94,10 @@ def windows():
     root = unpack("win32-x64")
     binary = (root / "electron.exe").rename(root / "Lite Loop.exe")
     configure(binary, root / "resources")
+    for src_name, dst_rel in (("icon.ico", "icon.ico"), ("icon.png", "resources/icon.png")):
+        asset = ASSETS / src_name
+        if asset.is_file():
+            shutil.copy2(asset, root / dst_rel)
     with (BUILD / "remove.nsh").open("w", encoding="utf-8") as script:
         for path in sorted(root.rglob("*"), reverse=True):
             rel = path.relative_to(root).as_posix().replace("/", "\\")
