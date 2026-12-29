@@ -150,6 +150,29 @@ class ReplanAndRework(unittest.TestCase):
             assert_bytes_unchanged(log, log_before)
         h.check_final(issue)
 
+    def test_merge_failure_after_passing_review_preserves_both_results(self):
+        h = self.harness()
+        issue, first = _open_stage31(h, "复核通过后合入失败", review_limit=2)
+        item = dict(anchor="AC-1", trigger_surface="public_cli_or_api", scope_origin="r1_initial")
+        reviews = [
+            {"round": 1, "pass": False, "blocking": 1, "blocking_items": [item], "summary": "空表导出异常"},
+            {"round": 2, "pass": True, "blocking": 0, "summary": "空表导出复测通过"},
+        ]
+        h.submit_receipt(first["fq_key"], _receipt_done_md(reviews=reviews), workdir=first["workdir"])
+        h.drain_merge_auto_confirm(issue, "3.1", 1, do_merge=False, ensure_pr=False)
+        h.set_pr_state(issue, "3.1#1", ci="fail", detail="切页超时，日志：loop receipt --brief brief:3.1#1 '截断")
+        h.execute_action(h.next(issue)["actions"][0])
+        second = h.drain_auto_open(issue)
+        self.assertEqual(second["branch"], first["branch"])
+        evidence = second["brief"].split("4. 依据：")[1].split("5. 做法")[0]
+        self.assertIn("证据不足待复现", evidence)
+        self.assertRegex(evidence, r"前次最小反例：.*review:3\.1#1-r1.*空表导出异常")
+        self.assertRegex(evidence, r"已试修法与验证结果：.*receipt:3\.1#1.*review:3\.1#1-r2.*空表导出复测通过")
+        self.assertIn("本次新暴露首错点：（merge:3.1#1:失败）CI 不过 切页超时", evidence)
+        self.assertIn("loop_cmd receipt", evidence)
+        self.assertNotIn("loop receipt", evidence)
+        h.check_final(issue)
+
     def test_independent_fix_failure(self):
         h = self.harness()
         issue, verify = _open_stage4(h, "独立故障")
