@@ -134,6 +134,30 @@ loop status --json --include-ended
 - **`cost_breakdown`（三分账成本）**：与 `loop retro metrics` 共用 `telemetry_metrics.py` 纯核算逻辑。`有效交付` 覆盖阶段 1/2/4/5 首通及交付单元首通有效会话；`审稿返工` 覆盖 `attempt >= 2` 重开会话、`3.修-B*` 修复批次、`裁决:*` 会话及 `round >= 2` 返工归属；`控制面` 汇总 `issue_scope` 归属该需求的 `partner | scheduler | patrol` 管理会话（含 `by_role` 明细）。任一快照字段缺失或非法被剥离时返回 `"未提供"`，绝不阻断状态查询。
 - **`duration_breakdown`（四段耗时拆账）**：`有效施工` 与 `审稿返工` 优先使用去重后的 `active_spans`（`active_seconds`）并保留台账窗口（`ledger_seconds`）；`控制面调度` 对管理会话 `active_spans` 求并集去重得到 `active_seconds`，并与台账调度窗口 `window_seconds` 差集拆出 `silent_idle_seconds` 静默空窗；`外部 CI 与人工等待` 合并人工确认等待与外部 CI 等待区间。
 
+### 复盘样本与检出节点
+
+`loop retro metrics --issue <仓#号> --json` 与 `loop status --issue <仓#号> --json` 保持 `schema_version=1`。同一台账和快照下，两者的 `cost_breakdown`、`duration_breakdown` 内容与字段顺序一致。复盘把它们分别放在 `cost_efficiency` 和 `duration_bottlenecks` 内。覆盖率放在这两个节的 `telemetry_coverage`，不进入状态对象。
+
+每项列出有效数 `valid_count`、总数 `total_count`、按原因计数的 `missing_reasons` 和已知小计 `known_subtotal`。没有有效样本时小计为「未提供」。数值 0 是有效样本。
+
+| 复盘字段 | 分母与小计 |
+| --- | --- |
+| `cost_efficiency.telemetry_coverage` | `turns`、`tokens`、`cost_usd` 分别以有简报的会话为分母。3 个会话只有 2 个报费用 0 和 1 美元时，费用覆盖 2/3，`missing_cost_usd` 为 1，已知小计 1 美元。缺快照、快照不可信、缺会话分别记录。 |
+| `duration_bottlenecks.telemetry_coverage` | 按需求逐项计数，列端到端、有效施工、审稿返工、人工等待、调度窗口、活跃和静默秒数。跨单小计相加各单已知值，跨单管理会话去重后的活跃时间看 `duration_breakdown`。 |
+| `quality_defects.ci_first_pass` | 分母为有首次尝试的交付或修复单元。小计为首过数。原 `rate` 仍按有证据单元计算。多单的 `unevidenced_units` 和 `units` 用「仓#号:单元」区分同名单元。 |
+| `quality_defects.stage_evaluability` | 分母为首次有效登记的问题编号（PID）数，小计为能确定检出节点的 PID 数。 |
+
+控制面调度的 `seconds` 等于 `active_seconds`。例如窗口 4800 秒，窗口内仅活跃 300 秒，静默空窗为 4500 秒。缺管理会话的 `active_spans` 时，只保留可确认的窗口，活跃和静默均为「未提供」。提问未答或等待时间无法解析时，复盘的 `duration_bottlenecks.human_wait_unknown` 为真，人工等待、调度窗口和静默空窗均为「未提供」。
+
+在 `review_containment_balance.over_containment_signals` 中，`detection_stage_pids` 按首次检出节点列 PID，`detection_stage_counts` 列数量。多单给 PID 加「仓#号:」前缀。先核实是否在主干落盘之后，再看阶段与基线证据。
+
+- `after_baseline_merge` 包括阶段 4 验证检出及其余仅有需求基线合入顺序证据的问题。
+- `pre_mainline_merge` 表示阶段 5 上线准备期间检出。无 PID 的阶段 4/5 主干冲突只计入 `pre_mainline_conflict_event_count`。
+- `post_mainline_escape` 要求首次检出晚于已核实的主干落盘，或晚于要求主干落盘且无证据错误的完成关单。单单 `mainline_anchor_status` 为 `verified`、`not_applicable` 或 `missing`，多单按需求列出。无需主干落盘的完成关单不能证明上线。
+- `unknown_stage` 表示缺少节点证据。它不计入漏网总数。
+
+`post_merge_escape_count` 只计主干后逃逸。`pre_mainline_defect_count` 合计前两组中未计入阶段 4 的问题。`total_escaped_defects` 为阶段 4、其余主干前和主干后三项之和。`quality_defects.stage5_escape_count` 沿用阶段 5 开始以来的检出口径，不能当作线上逃逸数。
+
 ### H6 会话快照的词元口径
 
 每个会话优先采用顶层非负整数 `tokens`。缺少有效总数时，按 `total_tokens = input_tokens + output_tokens` 计算。

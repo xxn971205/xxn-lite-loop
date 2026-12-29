@@ -244,3 +244,28 @@ test('TE-27/28/29: search and review share candidates, scope and version-bound d
   ideas[3].report.plan_sha256 = 'f'.repeat(64)
   assert.notEqual(draftFor('idea', allIdeas(a)[3], data.repos).from, original.from)
 })
+
+test('MetricRows renders legacy values and separates active time from the scheduling window', async () => {
+  const { build } = await import('esbuild')
+  const { outputFiles } = await build({
+    entryPoints: ['workbench/ops.jsx'], bundle: true, write: false, format: 'esm',
+    jsxFactory: 'h', jsxFragment: 'Fragment', define: { __REPLAY__: 'false' },
+  })
+  const { MetricRows } = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'))
+  function text(node) {
+    if (Array.isArray(node)) return node.map(text).join('')
+    if (node == null || typeof node === 'boolean') return ''
+    if (typeof node !== 'object') return String(node)
+    return text(typeof node.type === 'function' ? node.type(node.props) : node.props.children)
+  }
+  const rows = control => text(MetricRows({ i: {
+    cost_breakdown: { total: { cost_usd: 0 } }, duration_breakdown: { 控制面调度: control },
+  } }))
+  assert.match(rows({ seconds: 0 }), /总成本\$0\.00.*控制面调度静默空窗 未提供0 秒/)
+  assert.match(rows({ seconds: 4800, active_seconds: '未提供', window_seconds: 4800 }),
+    /控制面调度窗口 1 小时 20 分 · 静默空窗 未提供未提供/)
+  assert.match(rows({ seconds: '未提供', window_seconds: 4800, silent_idle_seconds: '未提供' }),
+    /控制面调度窗口 1 小时 20 分 · 静默空窗 未提供未提供/)
+  assert.match(rows({ seconds: 300, window_seconds: 4800, silent_idle_seconds: 4500 }),
+    /控制面调度窗口 1 小时 20 分 · 静默空窗 1 小时 15 分5 分钟/)
+})

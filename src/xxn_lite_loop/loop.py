@@ -641,7 +641,11 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_ret = _add_sub(sub, "retro")
     ret_sub = p_ret.add_subparsers(dest="retro_action", required=True)
 
-    p_rmet = _add_sub(ret_sub, "metrics")
+    p_rmet = _add_sub(
+        ret_sub, "metrics",
+        description="按首次检出节点统计缺陷，只有主干合入后检出才计线上逃逸。调度窗口与活跃、静默时间分列。"
+                    "用 --json 查看有效样本数、总数、缺失原因和已知小计。",
+    )
     for command in (p_st, p_nx, p_pat, p_rmet):
         selection = command.add_mutually_exclusive_group()
         selection.add_argument("--repo", dest="scope_repos", action="append", metavar="OWNER/REPO",

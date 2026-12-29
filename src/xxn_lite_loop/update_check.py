@@ -8,9 +8,6 @@ import re
 import shlex
 import subprocess
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -529,6 +526,10 @@ def fetch_github_releases(
     eff_env = os.environ if env is None else env
     if (eff_env.get(ENV_NO_UPDATE_CHECK) or "").strip().lower() in _DISABLED_ENV_VALUES:
         return (), f"已通过 {ENV_NO_UPDATE_CHECK} 禁用联网检查"
+
+    import urllib.error
+    import urllib.parse
+    import urllib.request
 
     api_url = (eff_env.get(ENV_UPDATE_API_URL) or "").strip() or f"https://api.github.com/repos/{repo}/releases?per_page=20"
     parsed_url = urllib.parse.urlparse(api_url)

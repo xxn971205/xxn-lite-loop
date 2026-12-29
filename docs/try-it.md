@@ -513,7 +513,7 @@ loop retro metrics --all-ended --repo acme/api --json
 搭档用 `loop retro notes --add "确认后等了很久才启动" --dimension 流程/方法论 --issue acme/api#42` 记录本机便签。可选维度为 `工程/引擎`、`流程/方法论`、`个人/配置`。跨单复盘由 `models.retro` 指定的独立顶层会话先只读汇报，不在搭档窗口派子任务代跑。
 
 1. 用 `loop retro notes --json` 看便签，`loop retro metrics --all-ended --since-watermark --group shop --json` 看各仓新增和低号补结单。指定起点可改用 `loop retro metrics --all-ended --since-issue acme/api#40 --json`。
-2. 成本三分账看有效交付、审稿返工、控制面。四段耗时看有效施工、审稿返工、控制面调度、外部 CI 与人工等待。把调度活跃和静默空窗分开，缺数据写「未提供」。
+2. 成本三分账看有效交付、审稿返工、控制面。四段耗时看有效施工、审稿返工、控制面调度、外部 CI 与人工等待。把调度活跃和静默空窗分开，缺数据写「未提供」。例如只有调度窗口 4800 秒时，活跃和静默都未知。用 `telemetry_coverage` 核对费用样本和已知小计，用 `detection_stage_counts` 区分基线后、主干前、主干后、未知。仅主干后计线上逃逸。
 3. 等用户逐项确认。搭档或终端先用 `loop retro notes --resolve-id <编号>` 预览，再按同一选择加 `--apply` 清理。水位单独提交。例如已盘到 48 号，42 号仍在途，用 `loop retro notes --set-watermark acme/api#48 --pending-issue acme/api#42`。每个在途低号都要附上，再查增量，42 号结束时会补入。
 
 ### 7. 版本检查、发布说明与原地升级

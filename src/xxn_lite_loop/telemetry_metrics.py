@@ -1010,7 +1010,6 @@ def compute_issue_telemetry(
         ctrl_silent_s: float | str = merge_intervals_seconds(silent_iv)
     else:
         ctrl_silent_s = NOT_PROVIDED
-    ctrl_seconds: float | str = ctrl_active_s if ctrl_active_s != NOT_PROVIDED else window_s
 
     if human_wait_unknown:
         human_wait_s: float | str = NOT_PROVIDED
@@ -1073,6 +1072,8 @@ def compute_issue_telemetry(
             "total": total_bucket,
         },
         "unit_cost_total": unit_total_bucket,
+        "human_wait_unknown": human_wait_unknown,
+        "control_time_gap": "shared_scope" if mgmt_has_shared_overflow else "missing_active_spans",
         "duration_breakdown": {
             "有效施工": {
                 "seconds": eff_seconds,
@@ -1085,7 +1086,7 @@ def compute_issue_telemetry(
                 "ledger_seconds": rew_ledger_s,
             },
             "控制面调度": {
-                "seconds": ctrl_seconds,
+                "seconds": ctrl_active_s,
                 "active_seconds": ctrl_active_s,
                 "silent_idle_seconds": ctrl_silent_s,
                 "window_seconds": window_s,
@@ -1268,11 +1269,9 @@ def aggregate_duration_breakdowns(
             if has_any_multi_issue_mgmt
             else _sum_strict_floats([x.get("silent_idle_seconds") for x in ctrl_list], digits=3)
         )
-        ctrl_seconds: float | str = ctrl_active_s if ctrl_active_s != NOT_PROVIDED else ctrl_window_s
     else:
         ctrl_active_s = _sum_strict_floats([x.get("active_seconds") for x in ctrl_list], digits=3)
         ctrl_silent_s = _sum_strict_floats([x.get("silent_idle_seconds") for x in ctrl_list], digits=3)
-        ctrl_seconds = _sum_strict_floats([x.get("seconds") for x in ctrl_list], digits=3)
 
     return {
         "有效施工": {
@@ -1286,7 +1285,7 @@ def aggregate_duration_breakdowns(
             "ledger_seconds": _sum_strict_floats([x.get("ledger_seconds") for x in rew_list], digits=3),
         },
         "控制面调度": {
-            "seconds": ctrl_seconds,
+            "seconds": ctrl_active_s,
             "active_seconds": ctrl_active_s,
             "silent_idle_seconds": ctrl_silent_s,
             "window_seconds": ctrl_window_s,
