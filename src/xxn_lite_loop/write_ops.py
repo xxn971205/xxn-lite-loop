@@ -37,8 +37,9 @@ from .engine import (
     review_limit_exceeded,
     ruling_policy_for_unit,
 )
+from .engine.evaluate import active_pending_ruling_replan_asks
 from .engine.policies import validate_live_mainline_targets_match
-from .engine.state import FoldedIssue, resolve_brief_repos
+from .engine.state import FoldedIssue, _is_plan_effective, resolve_brief_repos
 from .follow import find_voided_follow_commitment_dedup
 from .follow_state import resolve_follow_owner
 from .forge import (
@@ -519,6 +520,23 @@ def _remote_baseline_exists(forge: Any, repo: str, branch: str) -> bool:
         raise ValidationError(f"无法核验 {repo} 远端基线 {branch}，拒绝修改 base_branch：{exc}") from exc
 
 
+def _check_ruling_replan(folded: FoldedIssue, plan: dict[str, Any]) -> None:
+    required = active_pending_ruling_replan_asks(folded)
+    if not required:
+        return
+    missing = [key for key in required if key not in plan.get("refs", [])]
+    if missing:
+        raise ValidationError(f"裁决改计划须用 --refs 引用本地提问键 {','.join(missing)}")
+    effective, reasons, _ = _is_plan_effective(
+        plan, len(folded.records), folded.asks, folded.confirms_by_ask, folded.record_index,
+        folded.plan, folded.effective_plan_tier,
+    )
+    if not effective:
+        raise ValidationError(
+            f"裁决改计划（{','.join(required)}）须立即生效，请检查未获同意的提问或路线条件：{', '.join(reasons)}"
+        )
+
+
 def _check_plan_starts(
     forge: Any, folded: FoldedIssue, plan: dict[str, Any], write_log: WriteLogStore,
 ) -> None:
@@ -967,6 +985,7 @@ def record_entry(
 
     elif kind == "plan":
         if rec["key"] not in owner_folded.by_key:
+            _check_ruling_replan(owner_folded, rec)
             tracks = resolve_plan_tracks(rec, owner_folded.plan_repos(rec), config.get("repos_config", {}))
             if tracks:
                 rec["repo_tracks"] = tracks
@@ -1079,8 +1098,10 @@ def record_entry(
                 "record": fresh_folded.by_key[rec["key"]],
                 "comment_id": fresh_folded.comment_id_by_key.get(rec["key"]),
             }
-        if kind == "plan" and fresh_folded.records != owner_folded.records:
-            _check_plan_starts(forge, fresh_folded, rec, wl_store)
+        if kind == "plan":
+            _check_ruling_replan(fresh_folded, rec)
+            if fresh_folded.records != owner_folded.records:
+                _check_plan_starts(forge, fresh_folded, rec, wl_store)
         if kind == "confirm" and rec.get("delegate_merge") is True:
             fresh_issue, fresh_folded = hydrate_and_fold_issue(
                 forge,

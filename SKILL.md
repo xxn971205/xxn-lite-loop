@@ -106,6 +106,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 1. **建单（搭档）**：`loop new --repo <owner/repo> --title <标题> --file <设计或说明.md>`（6 节设计模板见 `loop template design`）。
 2. **记推进路线（搭档）**：`loop record plan --issue <仓#号> --file <plan.md> --json`（`--file` 同时支持 YAML frontmatter 与纯 JSON；必填 `version`、`stages` 每项含 `id`/`name`/`task`/`done_when`，有 `tier` 且零个人偏好时自动套用档位预设，无 `tier` 时必填 `gates`；离线校验 `loop template plan --validate --file <plan.md>`）。
+   - 用户在“待您裁决”选改计划或回需求规划后，按等待提示加 `--refs <ask:待您裁决:…>`，用本地提问键。新路线须立即生效。回需求规划时 `redo` 至少含 "2" 和 "4"，`stages` 先排 "2" 再排 "4"。
 3. **更新需求设计（搭档）**：`loop design --issue <仓#号> --file <design.md>`（离线校验 `loop design-check --file <design.md>`；阶段 1 在回执正文交回可行性、范围与风险，阶段 2 单元会话通过 `loop receipt --brief <简报key> --file <回执.md> --design-file <design.md>` 随回执提交）。
 4. **需求开工与暂停（搭档）**：`loop record run --issue <仓#号> --file <run.json> --json`（可选追加 `--body <说明>` 覆盖正文，但必填字段 `state` 须通过 `--file` 传入，仅支持 `on` / `off`）：
    - 开工纯 JSON：`{"state": "on", "body": "确认路线，开始推进"}`（或 YAML frontmatter `---` 块内写 `state: on`）；
