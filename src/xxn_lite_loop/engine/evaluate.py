@@ -94,16 +94,17 @@ def _stop_all_unstopped_first(
 
 
 def active_pending_ruling_replan_asks(folded: FoldedIssue) -> list[str]:
+    derived = derive_issue_state(folded)
     candidates = {
         ask_key: format_fq_key(folded.ref, answer["key"])
-        for ask_key, answer in folded.confirms_by_ask.items()
+        for ask_key, answer in derived.confirmations.answers_by_ask.items()
         if ask_key.startswith("ask:待您裁决:")
         and answer.get("choice") in {"改计划", "回需求规划"}
         and folded.plan_referencing_ask(ask_key) is None
     }
     if not candidates:
         return []
-    _, waiting = evaluate_issue(folded, {})
+    _, waiting = evaluate_issue(folded, {}, derived=derived)
     partner_refs = {item.get("ref") for item in waiting if item.get("on") == "搭档"}
     return [ask for ask, confirm_ref in candidates.items() if confirm_ref in partner_refs]
 

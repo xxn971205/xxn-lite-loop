@@ -101,7 +101,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 ### 查不到需求、停在等待或合并受阻
 
-- “待您裁决”已答改计划或回需求规划，仍等搭档记路线时，核对 `loop record plan --refs` 是否包含等待提示中的本地 `ask:待您裁决:…` 键。排除未答提问。回需求规划要求 `redo` 至少含 "2" 和 "4"，且阶段 2 在 4 前。
+- “待您裁决”已答改计划或回需求规划，仍等搭档记路线时，核对 `loop record plan` 的 `--refs` 是否包含等待提示中的本地 `ask:待您裁决:…` 键。排除未答提问。回需求规划要求 `redo` 至少含 "2" 和 "4"，且阶段 2 在 4 前。
 - 交付或修复重开时查简报第 4 节。按来源键核对反例和验证结果，迟到回执不作有效证据。
 - 全局查询只返回查到的需求。若内网仓设置了 `repos_config.<repo>.allow_offline`（布尔值，默认 `false`），值为 `true` 时离线只列入 `offline_skipped_repos`，不冻结其他仓。要核实该仓，请接通网络后显式指定 `--repo` 查询，仍离线会报错。
 - 单需求动作去掉 `--group`，`follow` 的 `--group` 指跟进群名或别名。先查作用域。`status`、`next`、`patrol`、`retro metrics` 可按 `--repo` 或 `--group` 过滤，二者互斥。`--repo` 可重复、逗号分隔或写 `.`。对比 `loop status --group <组> --json` 和 `loop next --repo <仓> --json` 时先说清范围。启用限流且 `incomplete_repos` 非空时先排查查询失败的仓库。按 `--issue` 过滤不得退场，过滤结果不能触发全仓退场或影响其他组；专职 `--group`/`--repo` 调度或巡检仅按同范围确认空闲并复查一次后自行退场（巡检仅卸载本范围预筛并停删自身窗口定时器，不动全局或其他组）。换窗交接禁复用旧窗定时或 Webhook，已冻结或已退场旧巡检窗再被唤醒须当场停删自身定时并卸载预筛。
