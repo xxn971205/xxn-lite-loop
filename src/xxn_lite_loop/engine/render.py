@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from pathlib import Path
+import re
 from typing import Any
 
 from ..design_validate import ValidationError, compute_design_hashes, extract_test_expectations
@@ -26,6 +27,7 @@ from .state import (
     stage_to_label,
 )
 from .policies import ruling_policy_for_unit
+from .rework import ReworkEvidence, derive_rework_evidence
 from .actions import mainline_routes, _batch_problems_for_unit, _batch_target_repo, _format_bell_text, _unit_task_and_done_when
 
 def compute_labels(folded: FoldedIssue, *, derived: DerivedIssueState | None = None) -> list[str]:
@@ -311,6 +313,25 @@ _SUBMISSION_RETRY = (
 )
 
 
+def _historical_text(value: str) -> str:
+    text = value.replace("<!--", "&lt;!--")
+    return re.sub(r"(?<![\w-])loop(?=\s)", "loop_cmd", text)
+
+
+def _rework_lines(evidence: ReworkEvidence) -> list[str]:
+    lines = []
+    for label, value in (
+        ("重开判断", evidence.assessment),
+        ("前次最小反例", evidence.counterexample),
+        ("已试修法与验证结果", evidence.verification),
+        ("本次新暴露首错点", evidence.first_error),
+    ):
+        if value:
+            text = _historical_text(" ".join(value.split()))
+            lines.append(f"  - {label}：{text[:297] + '...' if len(text) > 300 else text}")
+    return lines
+
+
 def render_brief_body(
     folded: FoldedIssue,
     session: str,
@@ -435,6 +456,7 @@ def render_brief_body(
                     "\n  测试期望（TE，当前路线不含阶段 4，done_when 须逐条对应以下 TE 实测并附真实证据）：\n"
                     f"{te_block}"
                 )
+    rework = derive_rework_evidence(folded, unit_id, attempt)
     ref_notes: list[str] = []
     deferred: dict[str, str] = {}
     if batch_problems:
@@ -451,6 +473,9 @@ def render_brief_body(
             else:
                 repro_part = f"，repro={prob.repro}" if prob.repro else ""
             prob_lines.append(f"  - {pid}（baseline={prob.baseline}{repro_part}）")
+        if rework:
+            task = _historical_text(task)
+            prob_lines = [_historical_text(line) for line in prob_lines]
         dw_lines += "\n  冻结待修问题清单：\n" + "\n".join(prob_lines)
 
     if deferred:
@@ -508,6 +533,8 @@ def render_brief_body(
                 f"合进基线失败（{rk}）：pr={rec.get('pr', '')} reason={rec.get('reason', '')}"
                 + (f" 详情={detail}" if detail else "")
             )
+    if rework:
+        ref_notes = [_historical_text(note) for note in ref_notes]
     commitments = [f for f in folded.follows if f.get("action") == "新承诺"]
     if commitments:
         ref_notes.append(f"群新承诺：{len(commitments)} 条")
@@ -586,6 +613,7 @@ def render_brief_body(
             f"2. 任务：{task}",
             f"3. 完成判定：\n{dw_lines}",
             f"4. 依据：设计版本 {design_info}；关联记录 refs={refs}{ref_detail}",
+            *(_rework_lines(rework) if rework else []),
             f"5. 做法与方法论：\n{methods_block}",
             f"{boundary_prefix}{unit_protocol}{multi_repo_extra}",
             (

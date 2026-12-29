@@ -31,7 +31,7 @@ from .engine import (
     is_merge_unit, render_brief_body, resolve_issue_participating_repos,
 )
 from .engine.actions import _batch_target_repo
-from .engine.state import is_valid_issue_baseline_branch, resolve_brief_repos
+from .engine.state import FoldedIssue, is_valid_issue_baseline_branch, resolve_brief_repos
 from .forge import BaselineBranchResult, ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
 from .host_sessions import ENV_HOST_REFRESH_CMD, FileHostSessionStore, _parse_iso_utc
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
@@ -128,6 +128,39 @@ def _baseline_fields(
     }
 
 
+def _replay_brief(forge: Any, folded: FoldedIssue, info: dict[str, Any]) -> int:
+    issue_ref = folded.ref
+    rec = info["record"]
+    fq_brief = f"{issue_ref}:{info['key']}"
+    unit = str(rec.get("stage") or "")
+    output: dict[str, Any] = {
+        "status": "已存在",
+        "url": info["url"],
+        "key": info["key"],
+        "fq_key": fq_brief,
+        "dedup": True,
+        "title": rec.get("title", ""),
+        "repos": resolve_brief_repos(folded, rec),
+        "workspace_mode": "worktree" if is_merge_unit(unit) else "light",
+        "claim_command": f"loop claim --brief {fq_brief}",
+        "done_when": rec.get("done_when", []),
+        "brief": info.get("body", ""),
+    }
+    if rec.get("workdir") is not None:
+        output["workdir"] = rec["workdir"]
+    if is_merge_unit(unit):
+        repos = _baseline_repos(
+            folded, unit, rec["attempt"], output["repos"], rec.get("repo"),
+        )
+        output.update(_baseline_fields(forge, resolve_expected_base_branch(folded.issue), repos))
+    if rec.get("branch"):
+        output["branch"] = rec["branch"]
+    if rec.get("problems"):
+        output["problems"] = rec["problems"]
+    print(json.dumps(output, ensure_ascii=False))
+    return 0
+
+
 def cmd_brief(
     args: argparse.Namespace,
     forge: Any,
@@ -171,35 +204,7 @@ def cmd_brief(
                 print(json.dumps({"status": "已失效", "action": args.action}, ensure_ascii=False))
                 return 0
             if st == "已存在":
-                rec = info["record"]
-                fq_brief_exist = f"{issue_ref}:{info['key']}"
-                unit_id_exist = str(rec.get("stage") or "")
-                out_exist: dict[str, Any] = {
-                    "status": "已存在",
-                    "url": info["url"],
-                    "key": info["key"],
-                    "fq_key": fq_brief_exist,
-                    "dedup": True,
-                    "title": rec.get("title", ""),
-                    "repos": resolve_brief_repos(pre_brief_folded, rec),
-                    "workspace_mode": "worktree" if is_merge_unit(unit_id_exist) else "light",
-                    "claim_command": f"loop claim --brief {fq_brief_exist}",
-                    "done_when": rec.get("done_when", []),
-                    "brief": info.get("body", ""),
-                }
-                if rec.get("workdir") is not None:
-                    out_exist["workdir"] = rec["workdir"]
-                if is_merge_unit(unit_id_exist):
-                    repos = _baseline_repos(
-                        pre_brief_folded, unit_id_exist, rec["attempt"], out_exist["repos"], rec.get("repo"),
-                    )
-                    out_exist.update(_baseline_fields(forge, resolve_expected_base_branch(pre_brief_raw), repos))
-                if rec.get("branch"):
-                    out_exist["branch"] = rec["branch"]
-                if rec.get("problems"):
-                    out_exist["problems"] = rec["problems"]
-                print(json.dumps(out_exist, ensure_ascii=False))
-                return 0
+                return _replay_brief(forge, pre_brief_folded, info)
             assert info is not None
             unit_id = info["unit"]
             attempt = info["attempt"]
@@ -221,6 +226,12 @@ def cmd_brief(
             workdir = args.workdir or ""
             key = args.key or f"brief:{unit_id}#{attempt}"
             title_override = args.title
+            if not workdir and key == f"brief:{unit_id}#{attempt}" and key in pre_brief_folded.by_key:
+                return _replay_brief(forge, pre_brief_folded, {
+                    "key": key, "record": pre_brief_folded.by_key[key],
+                    "url": pre_brief_folded.comment_url_by_key[key],
+                    "body": pre_brief_folded.comment_body_by_key.get(key, ""),
+                })
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         require_issue_has_intake(issue_ref, folded, action_label="创建简报")

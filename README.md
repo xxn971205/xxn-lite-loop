@@ -272,6 +272,8 @@ flowchart LR
 | --- | --- |
 | **混管多个账号** | `repos_config.<repo>` 按仓填 `forge`、`host`、登录账号 `owner`、主检出 `local_path`。同平台同主机可沿用顶层账号，跨平台或跨主机必须填 `repos_config.<repo>.owner`。 |
 | **按项目看进度** | 顶层 `groups` 将组名映射到已登记仓库列表；`status`、`next`、`patrol`、`retro metrics` 任选 `--group` 或 `--repo`（如 `loop status --group shop --json`）。单需求动作去掉 `--group`，`follow` 的 `--group` 指跟进群名或别名。按 `--issue` 过滤不得退场，局部结果不能判定全仓空闲或影响其他组；专职分组/分仓调度与巡检按同范围复查空闲后自行退场（巡检仅卸本范围预筛并停删自身定时器），冻结旧窗再被唤醒须当场停删下线。 |
+| **裁决后改路线** | “待您裁决”已答改计划或回需求规划时，搭档在 `loop record plan` 加 `--refs`，照抄等待提示的本地提问键。新路线须立即生效。 |
+| **交付或修复重开** | 看简报第 4 节。失败返工带上次反例、修法、验证结果和首错点。失联换新标明证据缺口，改设计重做只注明来源。 |
 | **暂停后续跑** | 暂停期间巡检保留挂起的在途简报；搭档用 `loop record run` 恢复开工时，按返回的 `resumable_briefs` 优先唤醒原会话。 |
 | **公网仓与内网仓混用** | 全局查询保留可达仓结果；普通故障仓列入 `incomplete_repos`（启用并发限额时暂停开新会话）。仅在内网可用的仓可设 `repos_config.<repo>.allow_offline` 为 `true`（默认 `false`），离线时只列入 `offline_skipped_repos`，其他仓继续调度；显式查询离线目标仍报错。 |
 | **限制同时开工数** | 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，`max_follow_sessions` 单限全机跟进（默认 `null` 不限）；共享仓同时占用所属各组名额。 |

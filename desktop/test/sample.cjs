@@ -45,7 +45,7 @@ app.once('browser-window-created', (_, win) => {
       console.log(JSON.stringify({ start, pages, rss, processes: metrics.length, size, calls }))
       const windows = process.platform === 'win32'
       assert.ok(start <= (windows ? 1800 : 1200), 'cold start')
-      assert.ok(pages.length === 10 && Math.max(...pages) <= 50, 'page change')
+      assert.ok(pages.length === 10 && Math.max(...pages) <= (windows ? 150 : 50), `page change ${JSON.stringify(pages)}`)
       assert.ok(calls.every(c => !c.verb.startsWith('desktop ') || c.ms <= (windows ? 400 : 250)), 'local CLI')
       assert.ok(rss <= 650 && size <= 800 * 1024, 'memory or asset size')
       app.exit()

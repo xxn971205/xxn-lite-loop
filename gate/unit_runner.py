@@ -64,6 +64,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_record_schema_hardening": 8.872,
     "test_init_and_config_template": 17.703,
     "test_cold_machine_takeover": 8.323,
+    "test_replan_and_rework": 2.447,
     "test_delivery_handoff": 8.452,
     "test_claim_and_unit_auth": 7.206,
     "test_status_json": 0.761,

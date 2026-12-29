@@ -16,6 +16,7 @@
   核对 `base_branch`/`test_branch`/`release_branch` 记路线 `loop record plan --issue <仓#号> --file <文件> --json`；
   更新设计 `loop design --issue <仓#号> --file <文件>`；确认 `loop record confirm --issue <仓#号> --file <文件> --json`；
   联调 `loop merge --to-test --issue <仓#号> --json`（单仓加 `--repo <参与仓>`）；合主干 `loop merge --mainline --issue <仓#号> --json`（按需加 `--repo`/`--pr`/`--merge-method`）。
+- “待您裁决”已答改计划或回需求规划时，记路线加 `--refs` 指向提示中的本地 `ask:待您裁决:…` 键，须立即生效。回需求规划还须 `plan.redo` 含 "2"、"4"，阶段 2 在 4 前。
 - **开停工**：`loop record run --issue <仓#号> --file <文件> --json`（JSON `{"state":"on"|"off"}` 或 YAML frontmatter；格式见 `loop record --help`）。
   恢复按 `resumable_briefs` 全限定简报键优先唤原会话；无法唤醒时等巡检核实、调度换新。
 - 摩擦记入 `<loop_home>/state/retro-notes.md`，阶段 6 后清已处理/转单/不处理项并去重。
