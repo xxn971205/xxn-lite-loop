@@ -1511,17 +1511,15 @@ def _resolve_github_forward_sync(
         effective_tip_sha = _clean_sha(target_ref)
     else:
         try:
-            br_obj = client.get_json(f"repos/{repo}/branches/{_encode_ref(baseline_branch)}")
-            c_obj = br_obj.get("commit") if isinstance(br_obj, Mapping) else None
-            br_sha = _clean_sha(c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
-            if _is_full_sha40(br_sha):
+            br_sha = read_branch_head(client, f"repos/{repo}/branches/{_encode_ref(baseline_branch)}", "sha")
+            if br_sha is not None:
                 if br_sha.lower() not in compare_sha_lower:
                     return [], False, {}, default_branch, f"GitHub 基线 {baseline_branch} 在检查期间发生并发变更（tip={br_sha[:12]}）"
                 effective_tip_sha = br_sha
-        except ForgeNotFoundError:
-            parent_refs = {p.lower() for plist in parents_by_sha.values() if plist for p in plist}
-            if compare_shas and compare_shas[-1].lower() not in parent_refs:
-                effective_tip_sha = compare_shas[-1]
+            else:
+                parent_refs = {p.lower() for plist in parents_by_sha.values() if plist for p in plist}
+                if compare_shas and compare_shas[-1].lower() not in parent_refs:
+                    effective_tip_sha = compare_shas[-1]
         except ForgeError as exc:
             return [], False, {}, default_branch, f"GitHub 查询基线分支 {baseline_branch} 顶点失败：{exc}"
 
@@ -2148,17 +2146,15 @@ def _resolve_gitlab_forward_sync(
             effective_tip_sha = cmp_tip
         else:
             try:
-                br_obj = client.get_json(f"projects/{enc}/repository/branches/{_encode_ref(baseline_branch)}")
-                c_obj = br_obj.get("commit") if isinstance(br_obj, Mapping) else None
-                br_sha = _clean_sha(c_obj.get("id") or c_obj.get("sha")) if isinstance(c_obj, Mapping) else ""
-                if _is_full_sha40(br_sha):
+                br_sha = read_branch_head(client, f"projects/{enc}/repository/branches/{_encode_ref(baseline_branch)}", "id")
+                if br_sha is not None:
                     if br_sha.lower() not in compare_sha_lower:
                         return [], False, {}, default_branch, f"GitLab 基线 {baseline_branch} 在检查期间发生并发变更（tip={br_sha[:12]}）"
                     effective_tip_sha = br_sha
-            except ForgeNotFoundError:
-                parent_refs = {p.lower() for plist in parents_by_sha.values() if plist for p in plist}
-                if compare_shas and compare_shas[-1].lower() not in parent_refs:
-                    effective_tip_sha = compare_shas[-1]
+                else:
+                    parent_refs = {p.lower() for plist in parents_by_sha.values() if plist for p in plist}
+                    if compare_shas and compare_shas[-1].lower() not in parent_refs:
+                        effective_tip_sha = compare_shas[-1]
             except ForgeError as exc:
                 return [], False, {}, default_branch, f"GitLab 查询基线分支 {baseline_branch} 顶点失败：{exc}"
 
@@ -4676,7 +4672,7 @@ def inspect_github_mainline_landing(
             expected_baseline_tip=clean_expected_tip, required_stage_commits=req_shas,
             latest_stage_merged_at=clean_latest_at, baseline_covers_required=False,
             prs=[], direct_ancestry=None, verified=False,
-            error=f"GitHub 读取仓库 {repo} 默认分支失败：{exc}",
+            error=f"remote_query_failed: GitHub 读取仓库 {repo} 默认分支失败：{exc}",
         )
     platform_default = str(repo_meta.get("default_branch") or "").strip() if isinstance(repo_meta, Mapping) else ""
     default_branch = target_branch if target_branch is not None else platform_default
@@ -4690,25 +4686,9 @@ def inspect_github_mainline_landing(
             error=f"GitHub 仓库 {repo} 返回非法默认分支：{default_branch!r}",
         )
 
-    baseline_deleted = False
-    baseline_tip: str | None = None
     try:
-        br_data = client.get_json(f"repos/{repo}/branches/{_encode_ref(baseline_branch)}")
-        commit_obj = br_data.get("commit") if isinstance(br_data, Mapping) else None
-        raw_tip = _clean_sha(commit_obj.get("sha")) if isinstance(commit_obj, Mapping) else ""
-        if not _is_full_sha40(raw_tip):
-            return _make_mainline_result(
-                repo=repo, default_branch=default_branch, baseline_branch=baseline_branch,
-                baseline_deleted=False, baseline_tip=None, anchor_sha=clean_anchor,
-                expected_baseline_tip=clean_expected_tip, required_stage_commits=req_shas,
-                latest_stage_merged_at=clean_latest_at, baseline_covers_required=False,
-                prs=[], direct_ancestry=None, verified=False,
-                error=f"GitHub 基线分支 {repo}:{baseline_branch} 返回无效提交号",
-            )
-        baseline_tip = raw_tip
-    except ForgeNotFoundError:
-        baseline_deleted = True
-        baseline_tip = None
+        baseline_tip = read_branch_head(client, f"repos/{repo}/branches/{_encode_ref(baseline_branch)}", "sha")
+        baseline_deleted = baseline_tip is None
     except ForgeError as exc:
         return _make_mainline_result(
             repo=repo, default_branch=default_branch, baseline_branch=baseline_branch,
@@ -4912,7 +4892,7 @@ def inspect_gitlab_mainline_landing(
             expected_baseline_tip=clean_expected_tip, required_stage_commits=req_shas,
             latest_stage_merged_at=clean_latest_at, baseline_covers_required=False,
             prs=[], direct_ancestry=None, verified=False,
-            error=f"GitLab 读取项目 {repo} 默认分支失败：{exc}",
+            error=f"remote_query_failed: GitLab 读取项目 {repo} 默认分支失败：{exc}",
         )
     platform_default = str(proj_meta.get("default_branch") or "").strip() if isinstance(proj_meta, Mapping) else ""
     default_branch = target_branch if target_branch is not None else platform_default
@@ -4927,25 +4907,9 @@ def inspect_gitlab_mainline_landing(
             error=f"GitLab 项目 {repo} 返回非法默认分支：{default_branch!r}",
         )
 
-    baseline_deleted = False
-    baseline_tip: str | None = None
     try:
-        br_data = client.get_json(f"projects/{enc}/repository/branches/{_encode_ref(baseline_branch)}")
-        commit_obj = br_data.get("commit") if isinstance(br_data, Mapping) else None
-        raw_tip = _clean_sha(commit_obj.get("id") or commit_obj.get("sha")) if isinstance(commit_obj, Mapping) else ""
-        if not _is_full_sha40(raw_tip):
-            return _make_mainline_result(
-                repo=repo, default_branch=default_branch, baseline_branch=baseline_branch,
-                baseline_deleted=False, baseline_tip=None, anchor_sha=clean_anchor,
-                expected_baseline_tip=clean_expected_tip, required_stage_commits=req_shas,
-                latest_stage_merged_at=clean_latest_at, baseline_covers_required=False,
-                prs=[], direct_ancestry=None, verified=False,
-                error=f"GitLab 基线分支 {repo}:{baseline_branch} 返回无效提交号",
-            )
-        baseline_tip = raw_tip
-    except ForgeNotFoundError:
-        baseline_deleted = True
-        baseline_tip = None
+        baseline_tip = read_branch_head(client, f"projects/{enc}/repository/branches/{_encode_ref(baseline_branch)}", "id")
+        baseline_deleted = baseline_tip is None
     except ForgeError as exc:
         return _make_mainline_result(
             repo=repo, default_branch=default_branch, baseline_branch=baseline_branch,
@@ -5254,20 +5218,17 @@ def inspect_fake_mainline_landing(
         (isinstance(ml_cfg, Mapping) and ml_cfg.get("baseline_deleted") is True)
         or bl_entry.get("deleted") is True
     )
-    raw_tip = _clean_sha(
-        (ml_cfg.get("baseline_tip") if isinstance(ml_cfg, Mapping) else None)
-        or branch_heads.get(baseline_branch)
-        or bl_entry.get("tip")
-    )
-    if explicit_deleted:
-        baseline_deleted = True
-        baseline_tip = None
-    elif _is_full_sha40(raw_tip):
-        baseline_deleted = False
-        baseline_tip = raw_tip
-    else:
-        baseline_deleted = True
-        baseline_tip = None
+    raw_tip = (ml_cfg or {}).get("baseline_tip", branch_heads.get(baseline_branch, bl_entry.get("tip")))
+    baseline_deleted = explicit_deleted or raw_tip is None
+    baseline_tip = None if baseline_deleted else raw_tip
+    if not baseline_deleted and (not is_full_commit_sha(raw_tip) or raw_tip != raw_tip.lower()):
+        return _make_mainline_result(
+            repo=repo, default_branch=default_branch, baseline_branch=baseline_branch,
+            baseline_deleted=False, baseline_tip=None, anchor_sha=clean_anchor,
+            expected_baseline_tip=clean_expected_tip, required_stage_commits=req_shas,
+            latest_stage_merged_at=clean_latest_at, baseline_covers_required=False,
+            prs=[], direct_ancestry=None, verified=False, error="remote_query_failed: 基线提交号无效",
+        )
 
     ancestry_map: dict[str, Any] = {}
     if isinstance(repo_obj.get("ancestry"), Mapping):

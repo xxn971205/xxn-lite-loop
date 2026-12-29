@@ -378,6 +378,110 @@ class ClosePrResult:
     detail: str = ""
 
 
+def utc_timestamp(value: Any) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        return dt.astimezone(timezone.utc) if dt.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def issue_since(state: str, updated_since: str | None) -> str | None:
+    if state not in ("open", "closed", "all"):
+        raise ValueError("state 必须为 open、closed 或 all")
+    if updated_since is None:
+        return None
+    dt = utc_timestamp(updated_since)
+    if dt is None:
+        raise ValueError("updated_since 必须为带时区的 ISO-8601 时间")
+    return dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+@dataclass(frozen=True)
+class BaselineBranchResult:
+    ref: str
+    sha: str
+    created: bool
+
+    def __post_init__(self) -> None:
+        if not is_full_commit_sha(self.sha) or self.sha != self.sha.lower():
+            raise ForgeNetworkError(f"remote_query_failed: {self.ref} 返回无效提交号")
+
+
+CiDisposition = Literal[
+    "protected_no_pipeline_forbidden", "running_or_queued", "awaiting_first_report",
+    "status_unverifiable", "deterministic_non_pass", "passed_or_exempt",
+]
+
+
+@dataclass(frozen=True)
+class PrCiVerdict:
+    ok: bool
+    reason: str | None
+    detail: str
+    disposition: CiDisposition
+    head: str = ""
+    branch_protected: bool | None = None
+    has_required_ci_policy: bool = False
+    head_event_at: str | None = None
+    manual_merge_guidance: str = ""
+
+
+def ci_verdict(
+    pr: dict[str, Any], result: tuple[bool, str | None, str], *,
+    protected: bool | None, required: bool, no_pipeline: bool = False, unverifiable: bool = False,
+) -> PrCiVerdict:
+    ok, reason, detail = result
+    head = str(pr.get("head") or "")
+    event = pr.get("head_event_at") if pr.get("head_event_sha") == head else None
+    guidance = ""
+    disposition: CiDisposition
+    if unverifiable:
+        disposition = "status_unverifiable"
+    elif ok:
+        disposition = "passed_or_exempt"
+    elif reason == CI_PENDING_REASON:
+        disposition = "running_or_queued"
+    elif no_pipeline and required:
+        disposition = "awaiting_first_report"
+    elif no_pipeline and protected:
+        disposition = "protected_no_pipeline_forbidden"
+    else:
+        disposition = "deterministic_non_pass"
+    if protected and disposition in {"protected_no_pipeline_forbidden", "awaiting_first_report"}:
+        guidance = f"{pr.get('pr')} 目标分支受保护，当前提交无流水线，禁止自动合并。请触发 CI 或按仓库规则人工合入。"
+    return PrCiVerdict(ok, reason, detail, disposition, head, protected, required, event, guidance)
+
+
+class ForgeCompatibility:
+    def list_loop_issues(
+        self: Forge, repos: Sequence[str], owner: str, *, include_ended: bool = False, include_comments: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self.list_loop_issues_by_state(
+            repos, owner, include_ended=include_ended, include_comments=include_comments,
+        )
+
+    def ensure_baseline_branch(self: Forge, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+        return self.ensure_baseline_branch_result(repo, branch, base_branch=base_branch).created
+
+    def check_pr_required_ci(
+        self: Forge,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        pr_id: str | None = None,
+        allow_no_ci: bool | None = None,
+    ) -> tuple[bool, str | None, str]:
+        verdict = self.check_pr_required_ci_verdict(
+            issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id, allow_no_ci=allow_no_ci,
+        )
+        return verdict.ok, verdict.reason, verdict.detail
+
+
 @runtime_checkable
 class Forge(Protocol):
     """Platform-agnostic Git issue / comment / PR contract shared by FakeForge, gh, and glab."""
@@ -398,6 +502,11 @@ class Forge(Protocol):
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         """Fetch issue metadata AND all paginated comments in ascending chronological order."""
         ...
+
+    def list_loop_issues_by_state(
+        self, repos: Sequence[str], owner: str, *, state: str = "all", updated_since: str | None = None,
+        include_ended: bool = False, include_comments: bool = True,
+    ) -> list[dict[str, Any]]: ...
 
     def list_loop_issues(
         self,
@@ -461,6 +570,10 @@ class Forge(Protocol):
     def get_branch_head(self, repo: str, branch: str) -> str | None:
         ...
 
+    def ensure_baseline_branch_result(
+        self, repo: str, branch: str, *, base_branch: str | None = None,
+    ) -> BaselineBranchResult: ...
+
     def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
         """Create a missing Loop branch from the selected or default branch tip. Report whether a write landed."""
         ...
@@ -485,6 +598,17 @@ class Forge(Protocol):
         base_branch: str | None = None,
         pr_id: str | None = None,
     ) -> dict[str, Any] | None: ...
+
+    def check_pr_required_ci_verdict(
+        self,
+        issue_ref: str,
+        unit_attempt_key: str,
+        *,
+        repo: str | None = None,
+        branch: str | None = None,
+        pr_id: str | None = None,
+        allow_no_ci: bool | None = None,
+    ) -> PrCiVerdict: ...
 
     def check_pr_required_ci(
         self,

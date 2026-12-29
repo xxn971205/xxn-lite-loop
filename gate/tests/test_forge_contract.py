@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from xxn_lite_loop.engine import UnitAttempt, _merged_pr_order, default_baseline_branch, fold_issue
 from xxn_lite_loop.forge import (
@@ -56,6 +57,47 @@ __all__ = [
     "TestFakeForgeContract",
     "TestForgeContract",
 ]
+
+
+class TestIncrementalIssues(unittest.TestCase):
+    def test_wire_filters_and_legacy_request(self):
+        from gate.tests.test_forge_github import _http_bytes
+        from xxn_lite_loop.forge_github import GitHubForge
+        from xxn_lite_loop.forge_gitlab import GitLabForge
+
+        for adapter, opened, since in ((GitHubForge, "open", "since"), (GitLabForge, "opened", "updated_after")):
+            queries = []
+
+            def runner(cmd, **kwargs):
+                queries.append(parse_qs(urlsplit(cmd[-1]).query))
+                return subprocess.CompletedProcess(cmd, 0, _http_bytes(200, "OK", []), b"")
+
+            forge = adapter(owner="alice", pinned_token="mock", runner=runner)
+            args = (["team/api"], "alice")
+            forge.list_loop_issues(*args)
+            forge.list_loop_issues_by_state(*args, state="open")
+            forge.list_loop_issues_by_state(*args, state="closed", updated_since="2026-01-01T08:00:00.2+08:00")
+            self.assertEqual([q["state"][0] for q in queries], ["all", opened, "closed"])
+            self.assertNotIn(since, queries[0])
+            self.assertNotIn(since, queries[1])
+            self.assertEqual(queries[2][since], ["2026-01-01T00:00:00Z"])
+
+    def test_fake_inclusive_utc_and_backdated_comment(self):
+        with tempfile.TemporaryDirectory() as td:
+            forge = FakeForge(Path(td) / "fake.json", default_author="alice")
+            repo = "team/api"
+            issues = [forge.create_issue(repo, str(i), "", "alice", labels=["loop"]) for i in range(5)]
+            for issue, ts in zip(issues, ("2026-01-01T00:00:00Z", "2025-12-31T23:59:59Z", None, "invalid")):
+                forge.update_issue(issue["ref"], state="closed")
+                forge.get_issue(issue["ref"])["updated_at"] = ts
+            forge.add_comment(issues[0]["ref"], "old", created_at="2026-01-01T07:59:59+08:00")
+            self.assertEqual(forge.get_issue(issues[0]["ref"])["updated_at"], "2026-01-01T00:00:00Z")
+            listed = forge.list_loop_issues_by_state(
+                [repo], "alice", state="closed", updated_since="2026-01-01T08:00:00+08:00", include_comments=False,
+            )
+            self.assertEqual([i["title"] for i in listed], ["0", "2", "3"])
+            self.assertEqual(listed[0]["comments"], [])
+            self.assertEqual([i["title"] for i in forge.list_loop_issues_by_state([repo], "alice", state="open")], ["4"])
 
 
 class TestFakeForgeContract(ForgeContractMixin, unittest.TestCase):

@@ -802,6 +802,8 @@ class TestGitLab14EmbeddedFixtures(unittest.TestCase):
                 )
             if method == "GET" and ep == "projects/g%2Fr/pipelines/200/bridges?per_page=100":
                 return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+            if method == "GET" and ep == "projects/g%2Fr/protected_branches?per_page=100":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
             raise AssertionError(f"unexpected {method} {ep}")
 
         forge = GitLabForge(host="gitlab.example.com", pinned_token="tok", runner=runner, base_env={})
@@ -1172,6 +1174,8 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     list(cmd), 1, stdout=_http_bytes("HTTP/1.1 404 Not Found", {"message": "404 Not Found"}), stderr=b""
                 )
+            if method == "GET" and ep == "projects/g%2Fr/protected_branches?per_page=100":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
             raise AssertionError(f"unexpected: {method} {ep}")
 
         forge = GitLabForge(host="gitlab.example.com", pinned_token="tok", runner=pending_runner, base_env={})
@@ -1230,6 +1234,8 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
                 return subprocess.CompletedProcess(
                     list(cmd), 1, stdout=_http_bytes("HTTP/1.1 403 Forbidden", {"message": "Forbidden"}), stderr=b""
                 )
+            if method == "GET" and ep == "projects/g%2Fr/protected_branches?per_page=100":
+                return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
             raise AssertionError(f"unexpected: {method} {ep}")
 
         forge = GitLabForge(host="gitlab.example.com", pinned_token="tok", runner=runner, base_env={})
@@ -1287,6 +1293,8 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
                         list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", [{"id": 1, "name": "test", "status": "success"}]), stderr=b""
                     )
                 if ep == "projects/acme%2Fdemo-repo/pipelines/701/bridges?per_page=100":
+                    return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+                if method == "GET" and ep == "projects/acme%2Fdemo-repo/protected_branches?per_page=100":
                     return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
                 raise AssertionError(f"unexpected: {method} {ep}")
             return runner

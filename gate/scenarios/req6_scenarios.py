@@ -636,7 +636,7 @@ def scenario_req6_s4_split_hash_reconfirm_and_unmerged_invalidation(h: Harness) 
     # 3.1#1 completes and MERGES into baseline
     b31 = h.drain_auto_open(iss)
     assert b31["key"] == "brief:3.1#1"
-    h.ensure_pr(iss, "3.1#1", pr="PR #11", head="1111aaaa2222bbbb")
+    h.ensure_pr(iss, "3.1#1", pr="PR #11", head="1111aaaa" * 5)
     h.submit_receipt(b31["fq_key"], _receipt_done_md(), workdir=b31["workdir"])
     ak_m31 = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
     h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak_m31], cwd_role=ROLE_PARTNER)

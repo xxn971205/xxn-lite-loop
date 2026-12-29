@@ -13,6 +13,7 @@ from .config_schema import (
     CONFIG_LOCATION_HINT, _normalize_host_key, _unique_config_repos, resolve_issue_owner, validate_repos_config_flags,
 )
 from .forge import (
+    BaselineBranchResult, ForgeCompatibility, PrCiVerdict, issue_since,
     TestMerge,
     ClosePrResult,
     ForgeAuthError,
@@ -128,7 +129,7 @@ def _normalize_real_forge_kind(raw: Any, *, field_desc: str) -> RealForgeKind:
     return val  # type: ignore[return-value]
 
 
-class MultiRepoForge:
+class MultiRepoForge(ForgeCompatibility):
     """Route issues and critical comments by issue repository, and PR/MR writes by code repository."""
 
     self_hydrated_prs: bool = False
@@ -258,14 +259,12 @@ class MultiRepoForge:
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         return self._adapter_for_issue(issue_ref).get_issue(issue_ref)
 
-    def list_loop_issues(
-        self,
-        repos: Sequence[str],
-        owner: str,
-        *,
-        include_ended: bool = False,
-        include_comments: bool = True,
+    def list_loop_issues_by_state(
+        self, repos: Sequence[str], owner: str, *, state: str = "all", updated_since: str | None = None,
+        include_ended: bool = False, include_comments: bool = True,
     ) -> list[dict[str, Any]]:
+        since = issue_since(state, updated_since)
+
         def scan(repo: str) -> list[dict[str, Any]]:
             name = self._canonical.get(repo.strip().casefold(), repo)
             if name.casefold() in self._unowned_cross_repos:
@@ -273,8 +272,9 @@ class MultiRepoForge:
             target_owner = self.repo_owner_for(name) if self._repo_targets else owner
             if not target_owner:
                 return []
-            return self.adapter_for_repo(name).list_loop_issues(
-                [name], target_owner, include_ended=include_ended, include_comments=include_comments
+            return self.adapter_for_repo(name).list_loop_issues_by_state(
+                [name], target_owner, state=state, updated_since=since,
+                include_ended=include_ended, include_comments=include_comments
             )
 
         chunks = run_readonly_bounded(
@@ -347,9 +347,11 @@ class MultiRepoForge:
     def get_branch_head(self, repo: str, branch: str) -> str | None:
         return self.adapter_for_repo(repo).get_branch_head(repo, branch)
 
-    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+    def ensure_baseline_branch_result(
+        self, repo: str, branch: str, *, base_branch: str | None = None,
+    ) -> BaselineBranchResult:
         canonical_repo = self.assert_configured_write_repo(repo, "ensure_baseline_branch")
-        return self._repo_adapters[canonical_repo].ensure_baseline_branch(canonical_repo, branch, base_branch=base_branch)
+        return self._repo_adapters[canonical_repo].ensure_baseline_branch_result(canonical_repo, branch, base_branch=base_branch)
 
     def create_pr(
         self,
@@ -383,7 +385,7 @@ class MultiRepoForge:
             issue_ref, unit_attempt_key, repo=repo, branch=branch, base_branch=base_branch, pr_id=pr_id
         )
 
-    def check_pr_required_ci(
+    def check_pr_required_ci_verdict(
         self,
         issue_ref: str,
         unit_attempt_key: str,
@@ -392,8 +394,8 @@ class MultiRepoForge:
         branch: str | None = None,
         pr_id: str | None = None,
         allow_no_ci: bool | None = None,
-    ) -> tuple[bool, str | None, str]:
-        return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).check_pr_required_ci(
+    ) -> PrCiVerdict:
+        return self._adapter_for_pr_call(issue_ref, repo=repo, pr_id=pr_id).check_pr_required_ci_verdict(
             issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id, allow_no_ci=allow_no_ci
         )
 

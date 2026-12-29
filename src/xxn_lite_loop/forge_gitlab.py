@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from .http_etag_cache import current_etag_cache_scope
 from .forge import (
+    BaselineBranchResult, ForgeCompatibility, PrCiVerdict, ci_verdict, issue_since,
     TestMerge,
     is_valid_git_branch_name, resolve_mainline_branch,
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ClosePrStatus, ForgeAuthError,
@@ -21,7 +22,7 @@ from .forge import (
 from .forge_http import (
     DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, CliHttpClient, SubprocessRunner,
     assert_authenticated_owner, classify_http_error, compute_loop_label_delta,
-    create_baseline_ref, parse_server_date_second, read_branch_head, read_default_branch_head,
+    bind_head_time, create_baseline_ref, parse_server_date_second, read_branch_head, read_default_branch_head,
     redact_secrets, run_readonly_bounded, validate_repo_slug,
 )
 from .forge_merge import (
@@ -249,6 +250,9 @@ def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
         "body": "" if raw_mr.get("description") is None else str(raw_mr["description"]),
         "_gitlab_raw_state": raw_state, "_gitlab_detailed_merge_status": dms, "_gitlab_merge_status": ms,
     }
+    out["created_at"] = raw_mr.get("created_at")
+    out["head_event_sha"] = out["head"]
+    out["head_event_at"] = out["created_at"] if raw_mr.get("commits_count") == 1 else None
     raw_cf = raw_mr.get("conflict_files")
     if isinstance(raw_cf, list):
         out["conflict_files"] = [str(f) for f in raw_cf if isinstance(f, str) and f.strip()]
@@ -386,7 +390,7 @@ def evaluate_gitlab_ci(
     return True, None, ""
 
 
-class GitLabForge:
+class GitLabForge(ForgeCompatibility):
     """GitLab REST API v4 Forge implementation (full 14-member contract including atomic merge_pr)."""
 
     self_hydrated_prs: bool = False
@@ -639,19 +643,18 @@ class GitLabForge:
         comments = self._fetch_notes(repo, iid, issue_web_url=str(raw.get("web_url") or ""))
         return _normalize_gitlab_issue(repo, raw, comments=comments)
 
-    def list_loop_issues(
-        self,
-        repos: Sequence[str],
-        owner: str,
-        *,
-        include_ended: bool = False,
-        include_comments: bool = True,
+    def list_loop_issues_by_state(
+        self, repos: Sequence[str], owner: str, *, state: str = "all", updated_since: str | None = None,
+        include_ended: bool = False, include_comments: bool = True,
     ) -> list[dict[str, Any]]:
+        since = issue_since(state, updated_since)
+        state = _GL_STATE_MAP[state]
+        after = f"&updated_after={quote(since, safe='')}" if since else ""
         enc_owner = quote(owner, safe="")
         concurrent = not getattr(self, "self_hydrated_prs", False)
 
         def _list_repo(repo: str) -> list[dict[str, Any]]:
-            endpoint = f"projects/{_encode_project(repo)}/issues?state=all&labels=loop&assignee_username={enc_owner}&per_page=100"
+            endpoint = f"projects/{_encode_project(repo)}/issues?state={state}&labels=loop&assignee_username={enc_owner}&per_page=100{after}"
             raw_items = self._client.paginate_list(endpoint, max_pages=self._max_pages)
             matched: list[tuple[dict[str, Any], str]] = []
             parse_error: Exception | None = None
@@ -897,13 +900,16 @@ class GitLabForge:
         validate_repo_slug("gitlab", repo)
         return read_branch_head(self._client, f"projects/{_encode_project(repo)}/repository/branches/{quote(branch, safe='')}", "id")
 
-    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+    def ensure_baseline_branch_result(
+        self, repo: str, branch: str, *, base_branch: str | None = None,
+    ) -> BaselineBranchResult:
         validate_baseline_branch(branch)
         project = f"projects/{_encode_project(repo)}"
         branches = f"{project}/repository/branches"
         lookup = f"{branches}/{quote(branch, safe='')}"
-        if read_branch_head(self._client, lookup, "id") is not None:
-            return False
+        existing = read_branch_head(self._client, lookup, "id")
+        if existing is not None:
+            return BaselineBranchResult(f"refs/heads/{branch}", existing, False)
         if base_branch is None:
             sha = read_default_branch_head(self._client, project, branches, "id")
         else:
@@ -1041,43 +1047,60 @@ class GitLabForge:
         valid = [dict(p) for p in mr_pipes if isinstance(p, Mapping) and _is_strict_int(p.get("id"))]
         return max(valid, key=lambda p: int(p["id"])) if valid else None
 
-    def check_pr_required_ci(
+    def check_pr_required_ci_verdict(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None,
         branch: str | None = None, pr_id: str | None = None, allow_no_ci: bool | None = None,
-    ) -> tuple[bool, str | None, str]:
+    ) -> PrCiVerdict:
         resolved_repo, mr_norm, raw_mr = self._resolve_mr_detail(
             issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id
         )
         if mr_norm is None:
-            return False, "找不到 PR", f"平台上找不到 {unit_attempt_key} 对应的目标 PR"
+            return PrCiVerdict(False, "找不到 PR", f"平台上找不到 {unit_attempt_key} 对应的目标 PR", "deterministic_non_pass")
         if mr_norm.get("error"):
-            return False, "找不到 PR", str(mr_norm["error"])
+            return PrCiVerdict(False, "找不到 PR", str(mr_norm["error"]), "deterministic_non_pass")
         assert raw_mr is not None
 
         resolved_pr_id = str(mr_norm["pr"])
         _, iid = _parse_mr_id(resolved_pr_id)
         enc = _encode_project(resolved_repo)
         head_sha, base_branch = str(mr_norm.get("head") or ""), str(mr_norm.get("base_branch") or "")
+        if not head_sha:
+            return PrCiVerdict(False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少 head SHA", "status_unverifiable")
         repo_cfg = lookup_repo_config(self._repos_config, resolved_repo)
         eff_allow_no_ci = allow_no_ci is not False and repo_cfg.get("allow_no_ci") is True and not repo_cfg.get("required_ci")
         req_ci = required_ci_names(repo_cfg.get("required_ci"))
 
+        dms = mr_norm.get("_gitlab_detailed_merge_status")
+        required = bool(req_ci or dms == "ci_must_pass")
+        protected = self._is_branch_protected(resolved_repo, base_branch)
+        if protected is None:
+            return ci_verdict(
+                mr_norm, (False, "缺必需的 CI 结果", f"{resolved_pr_id} 分支保护策略不可验证"),
+                protected=None, required=required, unverifiable=True,
+            )
         head_pipeline = self._hydrate_pipeline(enc, iid, raw_mr)
         if head_pipeline is None:
-            dms = mr_norm.get("_gitlab_detailed_merge_status")
             if dms == "ci_still_running":
-                return False, CI_PENDING_REASON, f"{resolved_pr_id} CI 运行中（{dms}）"
-            if dms == "ci_must_pass":
-                return False, "缺必需的 CI 结果", f"{resolved_pr_id} 要求流水线通过（{dms}）"
-            base_prot = self._is_branch_protected(resolved_repo, base_branch) if eff_allow_no_ci else None
-            return evaluate_gitlab_ci(
-                pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=None, jobs=(),
-                required_ci=req_ci, allow_no_ci=eff_allow_no_ci, base_branch_protected=base_prot,
-            )
+                result = False, CI_PENDING_REASON, f"{resolved_pr_id} CI 运行中（{dms}）"
+            elif dms == "ci_must_pass":
+                result = False, "缺必需的 CI 结果", f"{resolved_pr_id} 要求流水线通过（{dms}）"
+            else:
+                result = evaluate_gitlab_ci(
+                    pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=None, jobs=(),
+                    required_ci=req_ci, allow_no_ci=eff_allow_no_ci, base_branch_protected=protected,
+                )
+            if required and dms != "ci_still_running" and unit_attempt_key.startswith("mainline:"):
+                bind_head_time(
+                    self._client, mr_norm, f"projects/{enc}/repository/commits/{quote(head_sha, safe='')}", gitlab=True,
+                )
+            return ci_verdict(mr_norm, result, protected=protected, required=required, no_pipeline=True)
 
         pid = head_pipeline.get("id")
         if not _is_strict_int(pid):
-            return False, "缺必需的 CI 结果", f"{resolved_pr_id} 流水线缺少整数 id"
+            return ci_verdict(
+                mr_norm, (False, "缺必需的 CI 结果", f"{resolved_pr_id} 流水线缺少整数 id"),
+                protected=protected, required=required, unverifiable=True,
+            )
         pid_int = int(pid)
         if not str(head_pipeline.get("source") or "").strip():
             detail = self._client.get_json(f"projects/{enc}/pipelines/{pid_int}")
@@ -1107,10 +1130,11 @@ class GitLabForge:
             except ForgeNotFoundError:
                 bridges = []
 
-        return evaluate_gitlab_ci(
+        result = evaluate_gitlab_ci(
             pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=head_pipeline, jobs=jobs, bridges=bridges,
             required_ci=req_ci, allow_no_ci=eff_allow_no_ci, pipeline_commit_parents=commit_parents, mr_iid=iid,
         )
+        return ci_verdict(mr_norm, result, protected=protected, required=required)
 
     def create_mainline_pr(
         self,
