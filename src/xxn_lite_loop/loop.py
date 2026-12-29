@@ -58,7 +58,8 @@ class _LoopParser(argparse.ArgumentParser):
     def parse_known_args(self, args=None, namespace=None):
         tokens = list(sys.argv[1:] if args is None else args)
         if "--group" not in self._option_string_actions and not any(
-            isinstance(action, argparse._SubParsersAction) for action in self._actions
+            isinstance(action, argparse._SubParsersAction) or action.nargs == argparse.REMAINDER
+            for action in self._actions
         ):
             for token in tokens:
                 if token == "--":

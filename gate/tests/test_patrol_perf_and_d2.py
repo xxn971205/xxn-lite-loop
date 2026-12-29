@@ -398,17 +398,28 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
         self.assertEqual(rc, 0, out.getvalue())
         return json.loads(out.getvalue())
 
-    def _seed_ended_issue(self, title: str, *, sync_view: bool = True) -> str:
+    def _seed_ended_issue(
+        self, title: str, *, sync_view: bool = True, plan_refs=None, brief_refs=None,
+    ) -> str:
         ts = datetime.now(timezone.utc).isoformat()
         iss = self.inner.create_issue(REPO, title, VALID_DESIGN, OWNER, labels=["loop"])
         ref = iss["ref"]
         bhash = hashlib.sha256(VALID_DESIGN.encode("utf-8")).hexdigest()[:12]
-        for r in (
+        records = [
             {"v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文"}, "at": ts},
             {"v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "origin": "用户", "hash": bhash, "at": ts},
-            {"v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付", "task": "交付", "done_when": ["C1"]}], "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "retro": False, "at": ts},
+            {"v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": plan_refs or [], "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付", "task": "交付", "done_when": ["C1"]}], "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "retro": False, "at": ts},
             {"v": 1, "kind": "close", "key": "close:1", "by": "搭档", "stage": "", "refs": [], "result": "放弃", "reason": "取消", "at_stage": "", "at": ts},
-        ):
+        ]
+        if brief_refs:
+            records[-1:-1] = [
+                {"v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                 "refs": brief_refs, "title": title, "session": "阶段", "done_when": ["C1"], "at": ts,
+                 "branch": f"loopwork/org+app-{iss['number']}-3.1-r1"},
+                {"v": 1, "kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1",
+                 "attempt": 1, "refs": ["brief:3.1#1"], "brief": "brief:3.1#1", "reason": "取消", "at": ts},
+            ]
+        for r in records:
             c = self.inner.add_comment(ref, render_record_comment(title, r, r["kind"]), author=OWNER, created_at=ts)
             self.wl.append(ref, c, r)
         self.inner.update_issue(ref, state="closed", labels=["loop", "loop:已结束"])
@@ -536,6 +547,56 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
             self.assertTrue(state["unsettled_closed"])
             self.assertNotIn("ended_anchor", state)
             self.assertNotIn("takeover_fingerprint", state)
+
+    def test_participant_claim_reports_out_of_scope_main_readonly(self):
+        ref = self._seed_ended_issue("Outside")
+        self.config.update(repos=[REPO, "org/child"], groups={"child_only": ["org/child"]})
+        path = self.home / "claims" / "child.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"issue_ref": ref, "mode": "light", "repo": "org/child", "released_at": None}))
+        state = PatrolRuntimeStore().get_issue(ref)
+        comments = list(self.inner.get_issue(ref)["comments"])
+        for scope in (["--repo", "org/child"], ["--group", "child_only"]):
+            for flags in (["--dry-run", "--prescreen"], []):
+                out = self._run_patrol(scope + flags)
+                self.assertFalse(out["patrol_should_stop"])
+                finding, = out["would_record" if flags else "findings"]
+                self.assertEqual(finding["issue"], ref)
+                self.assertFalse(finding["recorded"])
+                self.assertIn("unreleased_local_claim", str(finding["evidence"]))
+                self.assertEqual(self.inner.get_issue(ref)["comments"], comments)
+                self.assertEqual(PatrolRuntimeStore().get_issue(ref), state)
+
+    def test_plan_anchor_does_not_mask_tampered_ledger_on_cold_machine(self):
+        self._check_ledger_anchor_conflict(historical=True)
+
+    def test_brief_anchor_does_not_mask_tampered_ledger_after_cache_loss(self):
+        self._check_ledger_anchor_conflict(historical=False)
+
+    def _check_ledger_anchor_conflict(self, historical):
+        from xxn_lite_loop.baseline_integrity import BaselineAnchorStore
+        from xxn_lite_loop.engine import default_baseline_branch
+
+        sha = "a" * 40
+        refs = [f"baseline-anchor:{REPO}:{sha}"]
+        ref = self._seed_ended_issue("Anchor", **({"plan_refs": refs} if historical else {"brief_refs": refs}))
+        issue = self.inner.get_issue(ref)
+        BaselineAnchorStore().record_anchor_immutable(ref, REPO, default_baseline_branch(issue), sha)
+        ledger = next(c for c in issue["comments"] if '"kind":"ledger"' in c["body"])
+        self.assertIn(sha, ledger["body"])
+        edited = ledger["body"].replace(sha, "b" * 40)
+        self.inner.update_comment(ref, ledger["id"], edited)
+        if historical:
+            self.wl.path.unlink()
+        store = PatrolRuntimeStore()
+        store.path.unlink()
+        for flags in (["--dry-run", "--prescreen"], [], []):
+            out = self._run_patrol(flags)
+            self.assertFalse(out["patrol_should_stop"])
+            self.assertIn("view_tamper", str(out["would_record" if flags else "findings"]))
+            self.assertTrue(any(c["body"] == edited for c in self.inner.get_issue(ref)["comments"]))
+        self.assertTrue(store.get_issue(ref)["unsettled_closed"])
+        self.assertNotIn("ended_anchor", store.get_issue(ref))
 
     def test_pruned_issues_still_detect_ledger_edits_local_claims_intents_and_logs(self):
         from xxn_lite_loop.baseline_integrity import BaselineAnchorStore

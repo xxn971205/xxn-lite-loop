@@ -15,7 +15,7 @@ from typing import Any
 from .action_recheck import RepoReadFaults, _bound_owner_forge, _untrusted_void_cids_if_logged, collect_eval_inputs_with_faults
 from .baseline_integrity import collect_issue_anchors, extract_trusted_remote_anchors
 from .claim_store import list_unreleased_claim_issue_refs
-from .ledger_sync import ended_view_digest
+from .ledger_sync import actual_ledger, ended_view_digest, ledger_anchor_refs
 from .patrol_store import build_ended_anchor
 from .patrol_watermark import ClosedScan, repo_key, residual_refs, settled_anchor
 from .repo_scope import RepoScope, resolve_repo_scope
@@ -862,6 +862,13 @@ def _cmd_patrol_scan(
             _record_untrusted_snapshot_diag(issue_ref, snap_error)
         reconcile_hstore = _FrozenHostSessionStore(raw_snap) if raw_snap is not None else hstore
 
+        def report_readonly(errors):
+            evidence = sanitize_local_paths_in_value(errors)
+            (would_record if dry_run else findings).append({
+                "issue": issue_ref, "finding": "对账不符", "target": "issue", "evidence": evidence,
+                "recorded": False,
+            })
+
         rt_issue = rt_all["issues"].get(canonicalize_issue_ref(issue_ref)) or {}
         closed = iss.get("state") == "closed"
         ended_label = "loop:已结束" in (iss.get("labels") or [])
@@ -890,13 +897,6 @@ def _cmd_patrol_scan(
                 host_store=reconcile_hstore, check_body=True, check_host=host_sessions is not None,
                 check_baseline=baseline, write_log_entries=wl_entries, verified_dup_cids=dup_cids,
             )
-
-        def report_readonly(errors):
-            evidence = sanitize_local_paths_in_value(errors)
-            (would_record if dry_run else findings).append({
-                "issue": issue_ref, "finding": "对账不符", "target": "issue", "evidence": evidence,
-                "recorded": False,
-            })
 
         if is_issue_takeover_pending(iss, owner, wl_entries):
             report, folded, exclude_cids = reconcile(iss, False)
@@ -956,10 +956,14 @@ def _cmd_patrol_scan(
         scan = scans.get(repo_key(issue_ref))
         close_at = _parse_iso_dt((preview.close or {}).get("at"))
         protected = bool(scan and scan.since and close_at and close_at < scan.since)
+        anchor_conflict = False
         if closed and ended_label:
             local = collect_issue_anchors(iss, preview, fallback_dir=fb_dir)
             remote = extract_trusted_remote_anchors(iss, preview)
-            protected |= any(remote.get(repo) != sha for repo, sha in local.items())
+            ledger, _ = actual_ledger(iss, preview)
+            anchor_conflict = (any(remote.get(repo) != sha for repo, sha in local.items())
+                               or bool(local and ledger and ledger.get("refs") != ledger_anchor_refs(local)))
+            protected |= anchor_conflict
 
         def mismatches(report):
             if not historical or not legitimate or not trusted or not isinstance(iss.get("comments"), list):
@@ -974,7 +978,7 @@ def _cmd_patrol_scan(
                          ended_anchor=build_ended_anchor(iss, folded.ref, wl_entries, verified_at=now_dt.isoformat()))
 
         try:
-            if (not explicit_issue and legitimate and trusted and not claimed and issue_ref not in intents
+            if (not explicit_issue and legitimate and trusted and not anchor_conflict and not claimed and issue_ref not in intents
                     and not claims_bad and not intents_bad and not issue_anomaly_view_freeze_reason(preview)):
                 report, folded, exclude_cids = reconcile(iss, False)
                 if not mismatches(report) and _is_genuinely_ended_issue(iss, folded, host_sessions):

@@ -387,6 +387,16 @@ class TestOnboardingDocsContract(unittest.TestCase):
             if label != "xxn-lite-loop-retro/SKILL.md":
                 self.assertIn("loop-install", doc_programs, label)
 
+    def test_guard_forwards_group_in_checked_command(self):
+        parser = loop_mod.build_parser()
+        for option in (["--group", "shop"], ["--group=shop"]):
+            command = ["loop", "next", *option, "--json"]
+            args = parser.parse_args(["guard", "--protocol", "decision-json", *command])
+            self.assertEqual(args.command, command)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as exc:
+            parser.parse_args(["guard", "--group", "shop"])
+        self.assertEqual(exc.exception.code, 2)
+
     def test_group_scope_and_action_errors(self):
         parser = loop_mod.build_parser()
         scoped = set()

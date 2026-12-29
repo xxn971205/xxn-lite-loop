@@ -96,6 +96,12 @@ def issue_anomaly_view_freeze_reason(folded: Any) -> str | None:
     return None
 
 
+def ledger_anchor_refs(anchors: dict[str, str]) -> list[str]:
+    from .baseline_integrity import BASELINE_ANCHOR_REF_PREFIX
+
+    return [f"{BASELINE_ANCHOR_REF_PREFIX}{repo}:{sha}" for repo, sha in sorted(anchors.items())]
+
+
 def build_expected_ledger_view(
     issue: dict[str, Any],
     folded: Any,
@@ -106,7 +112,6 @@ def build_expected_ledger_view(
 ) -> tuple[list[str], dict[str, Any], str, str, bool]:
     """Single source of truth for expected derived labels, ledger metadata, body, and canonical digest."""
     from .baseline_integrity import (
-        BASELINE_ANCHOR_REF_PREFIX,
         collect_issue_anchors,
         extract_trusted_remote_anchors,
     )
@@ -125,7 +130,7 @@ def build_expected_ledger_view(
             anchors_for_ledger.update(remote_anchors)
 
     body_hash = issue_body_sha256(issue.get("body"))[:12]
-    ledger_refs = [f"{BASELINE_ANCHOR_REF_PREFIX}{r}:{sha}" for r, sha in sorted(anchors_for_ledger.items())]
+    ledger_refs = ledger_anchor_refs(anchors_for_ledger)
     ledger_record: dict[str, Any] = {
         "v": 1,
         "kind": "ledger",
