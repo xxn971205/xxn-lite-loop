@@ -20,6 +20,7 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
+from gate.tests.fs_fixtures import chmod_lock_enforced, read_only_path
 from xxn_lite_loop import doctor as doctor_mod  # noqa: E402
 from xxn_lite_loop import loop as loop_mod  # noqa: E402
 from xxn_lite_loop.design_validate import check_no_host_call_table  # noqa: E402
@@ -443,7 +444,6 @@ class TestReadonlyDoctor(unittest.TestCase):
             self.assertEqual(rep_win["zero_token_patrol"]["snapshot"]["path"], None)
 
     def test_doctor_degrades_gracefully_on_unreadable_patrol_probe_paths(self) -> None:
-        from contextlib import nullcontext
         from datetime import datetime, timezone
         import stat
 
@@ -475,11 +475,9 @@ class TestReadonlyDoctor(unittest.TestCase):
         locked_prescreen.write_text("#!/bin/sh\nexit 10\n", encoding="utf-8")
         locked_snap.write_text("{}", encoding="utf-8")
 
-        can_chmod_lock = os.name != "nt" and (not hasattr(os, "geteuid") or os.geteuid() != 0)
-        try:
-            if can_chmod_lock:
-                locked_dir.chmod(0o000)
-
+        if chmod_lock_enforced():
+            lock = read_only_path(locked_dir, 0o000)
+        else:
             orig_is_file = Path.is_file
 
             def _is_file_with_locked_error(p: Path) -> bool:
@@ -487,55 +485,48 @@ class TestReadonlyDoctor(unittest.TestCase):
                     raise PermissionError(f"permission denied: {p}")
                 return orig_is_file(p)
 
-            patch_ctx = (
-                nullcontext()
-                if can_chmod_lock
-                else mock.patch.object(Path, "is_file", autospec=True, side_effect=_is_file_with_locked_error)
-            )
-            with patch_ctx:
-                # Case 1: unreadable prescreen path + valid snapshot -> rc=0, ok=True, snapshot_only.
-                env1 = {
-                    "PATH": os.environ.get("PATH", ""),
-                    "XXN_LOOP_HOME": str(self.loop_home),
-                    "XXN_LOOP_PATROL_PRESCREEN_CMD": str(locked_prescreen),
-                }
-                out1 = io.StringIO()
-                err1 = io.StringIO()
-                with mock.patch.dict(os.environ, env1, clear=True), mock.patch.object(
-                    doctor_mod, "_default_tool_probe", side_effect=lambda _n: True
-                ), redirect_stdout(out1), redirect_stderr(err1):
-                    rc1 = loop_mod.main(["--host-sessions", str(valid_snap), "doctor", "--json"])
-                self.assertEqual(rc1, 0, err1.getvalue())
-                p1 = json.loads(out1.getvalue())
-                self.assertTrue(p1["ok"])
-                self.assertEqual(p1["zero_token_patrol"]["mode"], "snapshot_only")
-                self.assertTrue(p1["zero_token_patrol"]["prescreen"]["configured"])
-                self.assertFalse(p1["zero_token_patrol"]["prescreen"]["executable"])
-                self.assertTrue(p1["zero_token_patrol"]["snapshot"]["trusted"])
+            lock = mock.patch.object(Path, "is_file", autospec=True, side_effect=_is_file_with_locked_error)
+        with lock:
+            # Case 1: unreadable prescreen path + valid snapshot -> rc=0, ok=True, snapshot_only.
+            env1 = {
+                "PATH": os.environ.get("PATH", ""),
+                "XXN_LOOP_HOME": str(self.loop_home),
+                "XXN_LOOP_PATROL_PRESCREEN_CMD": str(locked_prescreen),
+            }
+            out1 = io.StringIO()
+            err1 = io.StringIO()
+            with mock.patch.dict(os.environ, env1, clear=True), mock.patch.object(
+                doctor_mod, "_default_tool_probe", side_effect=lambda _n: True
+            ), redirect_stdout(out1), redirect_stderr(err1):
+                rc1 = loop_mod.main(["--host-sessions", str(valid_snap), "doctor", "--json"])
+            self.assertEqual(rc1, 0, err1.getvalue())
+            p1 = json.loads(out1.getvalue())
+            self.assertTrue(p1["ok"])
+            self.assertEqual(p1["zero_token_patrol"]["mode"], "snapshot_only")
+            self.assertTrue(p1["zero_token_patrol"]["prescreen"]["configured"])
+            self.assertFalse(p1["zero_token_patrol"]["prescreen"]["executable"])
+            self.assertTrue(p1["zero_token_patrol"]["snapshot"]["trusted"])
 
-                # Case 2: unreadable snapshot path + valid prescreen -> rc=0, ok=True, standard_fallback.
-                env2 = {
-                    "PATH": os.environ.get("PATH", ""),
-                    "XXN_LOOP_HOME": str(self.loop_home),
-                    "XXN_LOOP_PATROL_PRESCREEN_CMD": str(valid_script),
-                }
-                out2 = io.StringIO()
-                err2 = io.StringIO()
-                with mock.patch.dict(os.environ, env2, clear=True), mock.patch.object(
-                    doctor_mod, "_default_tool_probe", side_effect=lambda _n: True
-                ), redirect_stdout(out2), redirect_stderr(err2):
-                    rc2 = loop_mod.main(["--host-sessions", str(locked_snap), "doctor", "--json"])
-                self.assertEqual(rc2, 0, err2.getvalue())
-                p2 = json.loads(out2.getvalue())
-                self.assertTrue(p2["ok"])
-                self.assertEqual(p2["zero_token_patrol"]["mode"], "standard_fallback")
-                self.assertTrue(p2["zero_token_patrol"]["prescreen"]["executable"])
-                self.assertFalse(p2["zero_token_patrol"]["snapshot"]["exists"])
-                self.assertFalse(p2["zero_token_patrol"]["snapshot"]["trusted"])
-                self.assertTrue(p2["zero_token_patrol"]["snapshot"]["error"])
-        finally:
-            if can_chmod_lock:
-                locked_dir.chmod(0o700)
+            # Case 2: unreadable snapshot path + valid prescreen -> rc=0, ok=True, standard_fallback.
+            env2 = {
+                "PATH": os.environ.get("PATH", ""),
+                "XXN_LOOP_HOME": str(self.loop_home),
+                "XXN_LOOP_PATROL_PRESCREEN_CMD": str(valid_script),
+            }
+            out2 = io.StringIO()
+            err2 = io.StringIO()
+            with mock.patch.dict(os.environ, env2, clear=True), mock.patch.object(
+                doctor_mod, "_default_tool_probe", side_effect=lambda _n: True
+            ), redirect_stdout(out2), redirect_stderr(err2):
+                rc2 = loop_mod.main(["--host-sessions", str(locked_snap), "doctor", "--json"])
+            self.assertEqual(rc2, 0, err2.getvalue())
+            p2 = json.loads(out2.getvalue())
+            self.assertTrue(p2["ok"])
+            self.assertEqual(p2["zero_token_patrol"]["mode"], "standard_fallback")
+            self.assertTrue(p2["zero_token_patrol"]["prescreen"]["executable"])
+            self.assertFalse(p2["zero_token_patrol"]["snapshot"]["exists"])
+            self.assertFalse(p2["zero_token_patrol"]["snapshot"]["trusted"])
+            self.assertTrue(p2["zero_token_patrol"]["snapshot"]["error"])
 
 
 if __name__ == "__main__":

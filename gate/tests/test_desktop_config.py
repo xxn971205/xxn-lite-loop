@@ -6,6 +6,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+from gate.tests.fs_fixtures import assert_bytes_unchanged, snapshot_bytes, write_bytes_exact
 from gate.tests import test_repo_scope_and_patrol_isolation as scope
 from gate.tests.claim_git_helpers import init_main_checkout, run_git
 from gate.tests.test_desktop_repos import FLAGS
@@ -130,10 +131,11 @@ class DesktopConfig(unittest.TestCase):
     def test_null_roles_and_failed_yaml(self):
         self.me.write_text("models:\n  stage: oak\n  delivery: null\n", encoding="utf-8")
         for original in ("review_limit: [\n", "review_limit: [\r\n"):
-            self.project.write_bytes(original.encode("utf-8"))
+            write_bytes_exact(self.project, original.encode("utf-8"))
             data, row = self.read()
             self.assertEqual(row["config"]["file"]["state"], "校验失败")
             self.assertEqual(row["config"]["file"]["text"], original)
+            assert_bytes_unchanged(self.project, original.encode("utf-8"))
             self.check_null_roles(data)
 
     def check_null_roles(self, data):
@@ -227,7 +229,7 @@ models:
             root = init_main_checkout(self.env.root / f"repo{n}", "repo", f"https://github.com/{repo}.git")
             self.env.config["repos_config"][repo] = {"local_path": str(root)}
         self.project.write_text("review_limit: 3\n", encoding="utf-8")
-        original = self.project.read_bytes()
+        original = snapshot_bytes(self.project)
         personal = dict(layer="personal", key="review_limit", op="set", value=4)
         pin = dict(layer="repo", repo=scope.OTHER, key="review_limit", op="set", value=2)
         for edits, expected in [([pin, personal], [3, 2, 4, 4]), ([personal], [3, 4, 4, 4]), ([pin], [3, 2, 2, 2])]:
@@ -242,7 +244,7 @@ models:
             self.assertFalse(rows[4]["ok"])
             self.assertIsNone(rows[4]["effective"])
             self.assertNotIn("PRIVATE-COMMAND", json.dumps(result))
-        self.assertEqual(self.project.read_bytes(), original)
+        assert_bytes_unchanged(self.project, original)
         self.assertEqual(self.read()[0]["personal"]["effective"]["review_limit"], 2)
         self.assertFalse((self.env.root / "repo0/.xxn-loop").exists())
 

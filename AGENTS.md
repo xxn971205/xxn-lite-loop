@@ -26,6 +26,7 @@
 | 手动 CI | `workflow_dispatch`（强制 `tier=full`、`engine=true`、`packaging=true`） | 改动 CI 自身，或需在任意分支复核双平台全量与 macOS 单作业顺序链路时手动触发 |
 
 - **桌面检查**。`desktop/`、引擎 Python 代码、共享契约和 Schema、`pyproject.toml`、关联检查或工作流改动时，以及手动 CI 时，在现有 Fast Gate 作业末尾单独执行 [桌面检查](desktop/README.md)。`loop/**` 使用 Ubuntu 和 Windows，`main` 与手动 CI 使用 macOS 和 Windows。保持 `Run fast gate` 计时独立。必跑子步骤全部成功才回传成功标记，`CI Result` 按平台核对。
+- **合并前组合探针**。首次请求主干合并确认前，核准本地目标与候选提交，在仓根运行 `uv run --locked python gate/probes/pre_merge_combo_probe.py --target <主干SHA> --candidate <候选SHA>`（Git ≥ 2.38）。探针离线合成 Git 树，在临时目录导入全包并核对方法论单篇、行数、行长与总字符预算。成功时记录树 ID、模块数和剩余字符数。遇到冲突、导入失败、预算超限或命令错误时，先排除问题再请求确认。
 - **日常 PR 推进节奏**：本地仅跑 `fast` 与改动定向单测（不与 CI 重复跑全量场景），并在本地独立分支/工作树完成非作者独立验证、修完阻断项后再一次性推送开 PR 触发对应档位的 CI，避免未验先推导致 CI 反复取消重跑。
 - **工程体检与「软途硬关」入口**：唯一规范见 `docs/testing-health-standard.md`，受保护基线见 `policy/health-check.json`，执行脚本见 `gate/health_gate.py`。日常 `gate/run.py fast` 尾部仅离线观测提醒；新业务需求启动前必跑 `uv run --locked python gate/health_gate.py check --target-issue <N> --milestone <vM.m>`，越线或取证不全返回 `2` 阻断；CI `changes` 作业运行受信基线 `verify-policy` 守护受保护文件。
 
@@ -48,6 +49,7 @@
 ## 6. 先场景后代码与防老化纪律
 
 - **先场景后代码**：新增或修改对外行为前，先补齐最小可复现单测或黑盒场景；细节回归优先下沉 `gate/tests/` 与 `gate/checker/`，避免黑盒场景膨胀。
+- **文件夹具**。涉及换行、BOM 或拒写的单测用 `gate/tests/fs_fixtures.py` 的 `write_bytes_exact`、`read_bytes_exact`、`snapshot_bytes`、`assert_bytes_unchanged` 逐字节核对。隐藏项用 `create_hidden_entry` 和 `is_hidden_entry`。用 `read_only_path` 临时限制权限，依赖 POSIX 拒写时通过 `chmod_lock_enforced()` 判断当前进程是否受限。
 - **先硬化后提示词**：发现同类问题反复发生时，优先固化为静态检查、运行时校验或 CI 门禁，确无法静态校验时才补充方法论文字。
 - **4 张防老化清单**：新增 CLI 子命令、动作前缀、记录类型或 Forge/Host 接口方法时，必须同步更新所有消费端与 `gate/tests/test_anti_rot_inventories.py`。
 - **对外表面同变更同步规范**。新增、修改或收紧 CLI 子命令及参数、`.loop-config.json` 或 `preferences.yaml` 配置结构、角色协作边界、守门 Hook 协议、复盘或状态输出契约时，必须在同一变更中更新所有受影响的入口，确保外部用户和角色会话零翻源码即可完成配置和使用。
