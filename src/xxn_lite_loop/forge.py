@@ -444,7 +444,7 @@ def ci_verdict(
         disposition = "passed_or_exempt"
     elif reason == CI_PENDING_REASON:
         disposition = "running_or_queued"
-    elif no_pipeline and required:
+    elif no_pipeline and (required or protected is False):
         disposition = "awaiting_first_report"
     elif no_pipeline and protected:
         disposition = "protected_no_pipeline_forbidden"

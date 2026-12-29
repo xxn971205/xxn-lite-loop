@@ -984,43 +984,68 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
                     self.assertEqual(json.loads(out)["status"], "等待CI")
                     self.assertEqual(json.loads(out).get("ci_grace_wait", False), signal is None)
 
+    def test_unprotected_default_mainline_waits_for_first_report_after_creation(self):
+        with tempfile.TemporaryDirectory() as td:
+            forge, store, cfg, partner, _, ref, _, _ = _seed_stage5_ready_issue(Path(td))
+            forge.data["repos"][REPO]["branch_protected"] = False
+            forge.save()
+            with mock.patch.object(FakeForge, "merge_mainline_pr") as merge:
+                rc, out, err = _run_cli(partner, store, cfg, [
+                    "merge", "--mainline", "--issue", ref, "--repo", REPO, "--json",
+                ], env_home=td)
+            self.assertEqual(rc, 3, (out, err))
+            self.assertTrue(json.loads(out)["ci_grace_wait"])
+            merge.assert_not_called()
+
     def test_mainline_uses_github_and_gitlab_verdicts_at_both_checks(self):
         from datetime import datetime, timezone
 
+        from xxn_lite_loop.forge_github import _normalize_pr
+        from xxn_lite_loop.forge_gitlab import normalize_gitlab_mr
+
         now = datetime(2026, 12, 12, 12, tzinfo=timezone.utc)
         for adapter in (GitHubForge, GitLabForge):
+            fallback_cases = (("branch_pass", 0), ("branch_running", 3), ("branch_protected", 1))
             for state, expected in (
                 ("protected", 1), ("unreadable", 1), ("offline", 3), ("recent", 3), ("new", 3),
                 ("queued", 3), ("stale", 1), ("skipped", 1), ("failed", 1), ("pass", 0), ("exempt", 0),
                 ("final_drift", 1), ("final_unreadable", 1),
+                ("retry", 3), ("edited", 1), ("default", 3), ("default_recent", 3),
+                *(fallback_cases if adapter is GitLabForge else ()),
             ):
                 with self.subTest(adapter=adapter.__name__, state=state), tempfile.TemporaryDirectory() as td:
-                    flags = {"merge_method": "squash", "allow_no_ci": state == "exempt"}
-                    if state not in {"exempt", "protected"}:
+                    unprotected = state in {"exempt", "default", "default_recent"}
+                    flags = {"merge_method": "squash", "allow_no_ci": state in {"exempt", "branch_protected"}}
+                    if not unprotected and state not in {"protected", "branch_protected"}:
                         flags["required_ci"] = ["build"]
                     forge, store, cfg, partner, _, ref, base, _ = _seed_stage5_ready_issue(
                         Path(td), repos_config={REPO: flags}, mainline_pr_required_ci={"build": "pass"},
                     )
-                    if state != "new":
+                    if state not in {"new", "default"}:
                         forge.create_mainline_pr(REPO, head_branch=base, base_branch="main", title="merge")
                     github = adapter is GitHubForge
                     checks = []
                     sha = SRC_SHA if state == "stale" else STAGE_LANDED
-                    status = {"queued": "pending", "failed": "failed", "skipped": "skipped"}.get(state, "success")
-                    empty = state in {"protected", "recent", "new", "exempt"}
+                    status = {
+                        "branch_running": "running", "queued": "pending", "failed": "failed", "skipped": "skipped",
+                    }.get(state, "success")
+                    empty = unprotected or state in {"protected", "branch_protected", "recent", "new", "retry", "edited"}
 
                     def request(method, path, **kwargs):
                         self.assertEqual(method, "GET")
                         if state == "offline":
                             raise ForgeNetworkError("offline")
                         code = 200
-                        if (path.endswith("/branches/main") and "/rules/" not in path) or "/protected_branches?" in path:
+                        if path.endswith("/repository/branches/main"):
+                            code = 200 if state.startswith("branch_") else 403
+                            data = {"name": "main", "protected": True}
+                        elif (path.endswith("/branches/main") and "/rules/" not in path) or "/protected_branches?" in path:
                             checks.append(path)
-                            if state == "unreadable" or (state == "final_unreadable" and len(checks) == 2):
+                            if state.startswith("branch_") or state == "unreadable" or (state == "final_unreadable" and len(checks) == 2):
                                 code = 403
-                            data = {"protected": False} if github else ([] if state == "exempt" else [{"name": "ma*"}])
+                            data = {"protected": False} if github else ([] if unprotected else [{"name": "ma*"}])
                         elif "/rules/branches/" in path:
-                            data = [] if state == "exempt" else [{"type": "deletion"}]
+                            data = [] if unprotected else [{"type": "deletion"}]
                         elif "/check-runs?" in path:
                             data = {"check_runs": [] if empty else [{
                                 "name": "build", "head_sha": sha,
@@ -1030,7 +1055,7 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
                         elif "/statuses?" in path or "/bridges?" in path or "/pipelines?" in path:
                             data = []
                         elif "/commits/" in path:
-                            stamp = "2026-12-12T11:59:40Z" if state == "recent" else "2026-01-01T00:00:00Z"
+                            stamp = "2026-12-12T11:59:40Z" if state in {"recent", "default_recent"} else "2026-01-01T00:00:00Z"
                             data = {"sha": sha, "id": sha, "committed_date": stamp, "commit": {"committer": {"date": stamp}}}
                         elif "/jobs?" in path:
                             data = [{"name": "build", "id": 1, "status": status}]
@@ -1045,6 +1070,16 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
                     def read_pr(*args, **kwargs):
                         head = SRC_SHA if state == "final_drift" and checks else STAGE_LANDED
                         pr = dict(snapshot, head=head)
+                        if state in {"retry", "edited"}:
+                            dates = {
+                                "created_at": "2026-12-12T11:59:40Z" if state == "retry" else "2026-01-01T00:00:00Z",
+                                "updated_at": "2026-12-12T11:59:59Z",
+                            }
+                            if github:
+                                return _normalize_pr(REPO, {
+                                    "number": 11, "head": {"sha": head}, "base": {"ref": "main"}, "commits": 3, **dates,
+                                })
+                            pr = normalize_gitlab_mr(REPO, {"iid": 11, "sha": head, "target_branch": "main", **dates})
                         return pr if github else (REPO, pr, raw)
 
                     with (
@@ -1057,11 +1092,13 @@ class TestControlledMainlineMergeAndRecovery(unittest.TestCase):
                             "merge", "--mainline", "--issue", ref, "--repo", REPO, "--json",
                         ], env_home=td)
                     self.assertEqual(rc, expected, (out, err))
+                    if state == "branch_protected":
+                        self.assertIn("人工合入", out + err)
                     if state.startswith("final_") or expected == 0:
                         self.assertEqual(len(checks), 2)
                     if expected == 3:
                         payload = json.loads(out)
-                        self.assertEqual(payload.get("ci_grace_wait", False), state in {"recent", "new"})
+                        self.assertEqual(payload.get("ci_grace_wait", False), state in {"recent", "new", "retry", "default", "default_recent"})
                         self.assertEqual(payload["status"], "待重试" if state == "offline" else "等待CI")
                     if expected == 0:
                         self.assertTrue(json.loads(out)["merged"])

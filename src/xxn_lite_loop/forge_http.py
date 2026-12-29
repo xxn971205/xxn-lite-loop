@@ -11,14 +11,14 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timezone
 from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar
 from urllib.parse import parse_qsl, quote, urlparse
 
 from .forge import (
     BaselineBranchResult, ForgeAuthError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
-    ForgeRateLimitError, is_valid_git_branch_name, utc_timestamp,
+    ForgeRateLimitError, PrCiVerdict, is_valid_git_branch_name, utc_timestamp,
 )
 from .http_etag_cache import (
     CachedHttpEntry,
@@ -1204,22 +1204,26 @@ class CliHttpClient:
         return validate_write_json_response(self.platform, resp, required_keys=required_keys, allow_empty_204=allow_empty_204, secrets=secrets)
 
 
-def bind_head_time(client: CliHttpClient, pr: dict[str, Any], endpoint: str, *, gitlab: bool) -> None:
+def bind_head_time(client: CliHttpClient, verdict: PrCiVerdict, endpoint: str) -> PrCiVerdict:
+    if verdict.disposition != "awaiting_first_report":
+        return verdict
     try:
         raw = client.get_json(endpoint)
     except ForgeNotFoundError:
-        return
-    if not isinstance(raw, Mapping) or raw.get("id" if gitlab else "sha") != pr["head"]:
-        return
+        return verdict
+    gitlab = client.platform == "gitlab"
+    if not isinstance(raw, Mapping) or raw.get("id" if gitlab else "sha") != verdict.head:
+        return verdict
     if gitlab:
         stamp = raw.get("committed_date")
     else:
         commit = raw.get("commit")
         committer = commit.get("committer") if isinstance(commit, Mapping) else None
         stamp = committer.get("date") if isinstance(committer, Mapping) else None
-    dt, initial = utc_timestamp(stamp), utc_timestamp(pr.get("head_event_at"))
+    dt, initial = utc_timestamp(stamp), utc_timestamp(verdict.head_event_at)
     if dt and (not initial or dt > initial):
-        pr.update(head_event_at=stamp, head_event_sha=pr["head"])
+        return replace(verdict, head_event_at=stamp)
+    return verdict
 
 
 def _branch_or_missing(client: CliHttpClient, endpoint: str, sha_key: str) -> Any:

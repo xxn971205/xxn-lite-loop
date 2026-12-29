@@ -230,7 +230,7 @@ def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     }
     out["created_at"] = raw.get("created_at")
     out["head_event_sha"] = out["head"]
-    out["head_event_at"] = out["created_at"] if raw.get("commits") == 1 else None
+    out["head_event_at"] = out["created_at"]
     raw_cf = raw.get("conflict_files")
     if isinstance(raw_cf, list):
         out["conflict_files"] = [str(f) for f in raw_cf if isinstance(f, str) and f.strip()]
@@ -1259,14 +1259,15 @@ class GitHubForge(ForgeCompatibility):
             "commit statuses",
         )
         empty = not check_runs and not commit_statuses
-        if empty and required_specs and unit_attempt_key.startswith("mainline:"):
-            bind_head_time(self._client, pr, f"repos/{target_repo}/commits/{enc_sha}", gitlab=False)
         result = evaluate_github_ci(
             resolved_pr_id, check_runs, commit_statuses,
             required_checks=required_specs, allow_no_ci=effective_allow_no_ci, head_sha=head_sha,
             require_non_skipped=unit_attempt_key.startswith("mainline:") or allow_no_ci is False,
         )
-        return ci_verdict(pr, result, protected=protected, required=bool(required_specs), no_pipeline=empty)
+        verdict = ci_verdict(pr, result, protected=protected, required=bool(required_specs), no_pipeline=empty)
+        if unit_attempt_key.startswith("mainline:"):
+            return bind_head_time(self._client, verdict, f"repos/{target_repo}/commits/{enc_sha}")
+        return verdict
 
     def create_mainline_pr(
         self,

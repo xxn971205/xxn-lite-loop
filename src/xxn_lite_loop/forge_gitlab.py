@@ -252,7 +252,7 @@ def normalize_gitlab_mr(repo: str, raw_mr: Mapping[str, Any]) -> dict[str, Any]:
     }
     out["created_at"] = raw_mr.get("created_at")
     out["head_event_sha"] = out["head"]
-    out["head_event_at"] = out["created_at"] if raw_mr.get("commits_count") == 1 else None
+    out["head_event_at"] = out["created_at"]
     raw_cf = raw_mr.get("conflict_files")
     if isinstance(raw_cf, list):
         out["conflict_files"] = [str(f) for f in raw_cf if isinstance(f, str) and f.strip()]
@@ -1027,7 +1027,19 @@ class GitLabForge(ForgeCompatibility):
             rules = self._client.paginate_list(
                 f"projects/{_encode_project(repo)}/protected_branches?per_page=100", max_pages=self._max_pages
             )
-        except (ForgeAuthError, ForgeNotFoundError):
+        except ForgeAuthError:
+            try:
+                branch = self._client.get_json(
+                    f"projects/{_encode_project(repo)}/repository/branches/{quote(branch_name, safe='')}",
+                    expected_status=200,
+                )
+            except (ForgeAuthError, ForgeNotFoundError):
+                return None
+            if not isinstance(branch, Mapping) or branch.get("name") != branch_name:
+                return None
+            protected = branch.get("protected")
+            return protected if isinstance(protected, bool) else None
+        except ForgeNotFoundError:
             return None
         for rule in rules:
             if not isinstance(rule, Mapping):
@@ -1089,11 +1101,10 @@ class GitLabForge(ForgeCompatibility):
                     pr_id=resolved_pr_id, head_sha=head_sha, head_pipeline=None, jobs=(),
                     required_ci=req_ci, allow_no_ci=eff_allow_no_ci, base_branch_protected=protected,
                 )
-            if required and dms != "ci_still_running" and unit_attempt_key.startswith("mainline:"):
-                bind_head_time(
-                    self._client, mr_norm, f"projects/{enc}/repository/commits/{quote(head_sha, safe='')}", gitlab=True,
-                )
-            return ci_verdict(mr_norm, result, protected=protected, required=required, no_pipeline=True)
+            verdict = ci_verdict(mr_norm, result, protected=protected, required=required, no_pipeline=True)
+            if unit_attempt_key.startswith("mainline:"):
+                return bind_head_time(self._client, verdict, f"projects/{enc}/repository/commits/{quote(head_sha, safe='')}")
+            return verdict
 
         pid = head_pipeline.get("id")
         if not _is_strict_int(pid):

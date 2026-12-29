@@ -1387,6 +1387,10 @@ class TestGitLabCiThreeLayerB5AndD1(unittest.TestCase):
                         )
                     if ep.startswith("projects/g%2Fr/merge_requests/3/pipelines"):
                         return subprocess.CompletedProcess(list(cmd), 0, stdout=_http_bytes("HTTP/1.1 200 OK", []), stderr=b"")
+                    if ep == "projects/g%2Fr/repository/branches/loop%2Ffeat-1":
+                        return subprocess.CompletedProcess(
+                            list(cmd), 1, stdout=_http_bytes("HTTP/1.1 403 Forbidden", {"message": "Forbidden"}), stderr=b""
+                        )
                     if ep.startswith("projects/g%2Fr/protected_branches"):
                         if prot_status == 403:
                             return subprocess.CompletedProcess(
