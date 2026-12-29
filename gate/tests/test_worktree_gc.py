@@ -164,6 +164,8 @@ class WorktreeTests(SessionFixture, unittest.TestCase):
         dirty.unlink()
         self.action("close")
         self.assertEqual(self.action("close")["step"], "label_done")
+        runtime = json.loads((self.home / "state/patrol-runtime.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(runtime["issues"][self.ref]["ended_anchor"]), 7)
         self.assertFalse(self.wt.exists() or self.index.exists())
 
     def test_unpushed(self):

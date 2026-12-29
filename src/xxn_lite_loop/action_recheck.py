@@ -268,6 +268,10 @@ class RepoReadFaults:
             if self._first_error is None:
                 self._first_error = error
 
+    @property
+    def complete_repos(self) -> set[str]:
+        return {repo.casefold() for repo in self._complete - self.incomplete - self.offline - self.missing_owner}
+
     def check_global(self) -> None:
         if self._first_error is not None and not self._complete:
             raise self._first_error
@@ -275,6 +279,7 @@ class RepoReadFaults:
     def list_issues(
         self, forge: Any, config: dict[str, Any], repos: list[str], *,
         strict: set[str], include_ended: bool, screen: bool = False,
+        closed_since: dict[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         def read(repo: str) -> list[dict[str, Any]] | ForgeError | None:
             selected = repo.casefold() in strict
@@ -284,6 +289,16 @@ class RepoReadFaults:
                     return None
                 ended = include_ended and (not strict or selected)
                 if screen:
+                    since = (closed_since or {}).get(repo.casefold())
+                    by_state = getattr(forge, "list_loop_issues_by_state", None)
+                    if since and callable(by_state):
+                        by_ref = {}
+                        for state, start in (("closed", since), ("open", None)):
+                            for issue in by_state([repo], owner, state=state, updated_since=start,
+                                                  include_ended=ended, include_comments=False):
+                                ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
+                                by_ref[canonicalize_issue_ref(ref).casefold()] = issue
+                        return list(by_ref.values())
                     return list(forge.list_loop_issues([repo], owner, include_ended=ended, include_comments=False))
                 return list(forge.list_loop_issues([repo], owner, include_ended=ended))
             except ForgeError as exc:

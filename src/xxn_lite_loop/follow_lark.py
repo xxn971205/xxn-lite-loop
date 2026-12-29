@@ -40,6 +40,8 @@ __all__ = [
     "decode_stream",
     "filter_follow_poll_messages",
     "is_bot_message",
+    "extract_is_agent",
+    "is_bot_or_agent_message",
     "parse_follow_cursor",
     "resolve_executable_on_path",
     "run_lark_readonly",
@@ -364,6 +366,18 @@ def _extract_sender_fields(msg: Mapping[str, Any]) -> tuple[str, str]:
     return sender_id, sender_type
 
 
+def extract_is_agent(msg: Mapping[str, Any]) -> bool | None:
+    sender = msg.get("sender")
+    values = (msg.get("is_agent"), sender.get("is_agent") if isinstance(sender, Mapping) else None)
+    if any(value is True for value in values):
+        return True
+    return False if any(value is False for value in values) else None
+
+
+def is_bot_or_agent_message(msg: Mapping[str, Any]) -> bool:
+    return is_bot_message(msg) or extract_is_agent(msg) is True
+
+
 def is_bot_message(msg: Mapping[str, Any]) -> bool:
     sender = msg.get("sender") if isinstance(msg.get("sender"), Mapping) else {}
     for container in (msg, sender):
@@ -411,7 +425,7 @@ def _normalize_poll_message(msg: Mapping[str, Any], time_ms: int | None, msg_id:
     sender_id, sender_type = _extract_sender_fields(msg)
     body = msg.get("body")
     content: Any = body.get("content") if isinstance(body, Mapping) and "content" in body else msg.get("content")
-    return {
+    normalized = {
         "message_id": msg_id,
         "create_time_ms": time_ms,
         "msg_type": str(msg.get("msg_type") or "").strip(),
@@ -421,6 +435,10 @@ def _normalize_poll_message(msg: Mapping[str, Any], time_ms: int | None, msg_id:
         "parent_id": msg.get("parent_id"),
         "content": content,
     }
+    is_agent = extract_is_agent(msg)
+    if is_agent is not None:
+        normalized["is_agent"] = is_agent
+    return normalized
 
 
 def filter_follow_poll_messages(
@@ -476,7 +494,7 @@ def filter_follow_poll_messages(
         if msg_type == "system":
             skipped["system"] += 1
             continue
-        if is_bot_message(msg):
+        if is_bot_or_agent_message(msg):
             skipped["bot"] += 1
             continue
         new_messages.append(_normalize_poll_message(msg, tms, mid))

@@ -1,7 +1,7 @@
 """Focused unit tests for Phase 4A:
 - PatrolPreferences.interval_minutes (5..120, positional compat, template)
 - Forge.list_loop_issues(..., include_comments=False) across FakeForge / GitHubForge / GitLabForge / MultiRepoForge
-- patrol.py 2x comment elimination, ended_anchor (reconcile + view_tamper + log sha256 + staggered 7–10 day TTL + live host_sessions + --issue + --dry-run)
+- patrol.py 2x comment elimination, ended_anchor (reconcile + view_tamper + log sha256 + closed watermark + live host_sessions + --issue + --dry-run)
 - patrol.py takeover_pending first-read comment verification + corrupted/body anomalies + takeover_fingerprint 24h TTL + skip PR/baseline 404
 - patrol.py skip PR hydration & baseline probe when no delivery/merge unit exists
 - patrol.py no-H6 fallback `unverified_session_stale` reminder with cooldown (zero unverified 失联) + `interval_minutes` output
@@ -87,6 +87,7 @@ class _CountingRealLikeForge:
     self_hydrated_prs = False
 
     def __init__(self, inner: FakeForge, fallback_dir: Path) -> None:
+        self.queries = []
         self._inner = inner
         self._fallback_dir = fallback_dir
         self.counts: dict[str, int] = {
@@ -119,6 +120,11 @@ class _CountingRealLikeForge:
         return self._inner.list_loop_issues(
             repos, owner, include_ended=include_ended, include_comments=include_comments
         )
+
+    def list_loop_issues_by_state(self, repos, owner, **kwargs):
+        if REPO in repos:
+            self.queries.append((kwargs["state"], kwargs.get("updated_since")))
+        return self._inner.list_loop_issues_by_state(repos, owner, **kwargs)
 
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         self.counts["get_issue"] += 1
@@ -392,17 +398,28 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
         self.assertEqual(rc, 0, out.getvalue())
         return json.loads(out.getvalue())
 
-    def _seed_ended_issue(self, title: str, *, sync_view: bool = True) -> str:
+    def _seed_ended_issue(
+        self, title: str, *, sync_view: bool = True, plan_refs=None, brief_refs=None,
+    ) -> str:
         ts = datetime.now(timezone.utc).isoformat()
         iss = self.inner.create_issue(REPO, title, VALID_DESIGN, OWNER, labels=["loop"])
         ref = iss["ref"]
         bhash = hashlib.sha256(VALID_DESIGN.encode("utf-8")).hexdigest()[:12]
-        for r in (
+        records = [
             {"v": 1, "kind": "intake", "key": "intake", "by": "搭档", "stage": "", "refs": [], "owner": OWNER, "source": "用户", "repos": [REPO], "brought": {"需求说明": "正文"}, "at": ts},
             {"v": 1, "kind": "design", "key": "design:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "origin": "用户", "hash": bhash, "at": ts},
-            {"v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": [], "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付", "task": "交付", "done_when": ["C1"]}], "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "retro": False, "at": ts},
+            {"v": 1, "kind": "plan", "key": "plan:v1", "by": "搭档", "stage": "", "refs": plan_refs or [], "version": 1, "tier": "直行", "stages": [{"id": "3.1", "name": "交付", "task": "交付", "done_when": ["C1"]}], "gates": {"进入阶段交付": "自动"}, "confirm": {"确认开工": "关", "合并进基线": "关"}, "retro": False, "at": ts},
             {"v": 1, "kind": "close", "key": "close:1", "by": "搭档", "stage": "", "refs": [], "result": "放弃", "reason": "取消", "at_stage": "", "at": ts},
-        ):
+        ]
+        if brief_refs:
+            records[-1:-1] = [
+                {"v": 1, "kind": "brief", "key": "brief:3.1#1", "by": "调度", "stage": "3.1", "attempt": 1,
+                 "refs": brief_refs, "title": title, "session": "阶段", "done_when": ["C1"], "at": ts,
+                 "branch": f"loopwork/org+app-{iss['number']}-3.1-r1"},
+                {"v": 1, "kind": "stopped", "key": "stopped:brief:3.1#1", "by": "调度", "stage": "3.1",
+                 "attempt": 1, "refs": ["brief:3.1#1"], "brief": "brief:3.1#1", "reason": "取消", "at": ts},
+            ]
+        for r in records:
             c = self.inner.add_comment(ref, render_record_comment(title, r, r["kind"]), author=OWNER, created_at=ts)
             self.wl.append(ref, c, r)
         self.inner.update_issue(ref, state="closed", labels=["loop", "loop:已结束"])
@@ -427,33 +444,246 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
             self.wl.append(ref, c, r)
         return ref
 
-    def test_ended_anchors_expire_per_issue_after_seven_to_ten_days(self) -> None:
-        from xxn_lite_loop import patrol_runtime
-
-        refs = [self._seed_ended_issue(f"Closed {n}") for n in range(12)]
-        self._run_patrol([])
-        store = PatrolRuntimeStore(path=self.home / "state" / "patrol-runtime.json")
-        anchors = {ref: store.get_issue(ref)["ended_anchor"] for ref in refs}
-        now = datetime.now(timezone.utc)
-
-        def check_ages(ages, expected_reads):
-            store.update(issue_updates={
-                ref: {"ended_anchor": {**anchors[ref], "verified_at": (now - timedelta(seconds=age)).isoformat()}}
-                for ref, age in ages.items()
-            })
-            before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
-            self.forge.reset_counts()
+    def test_closed_watermark_freezes_then_prunes_without_periodic_expiry(self):
+        refs = [self._seed_ended_issue(f"Closed {i}") for i in range(15)]
+        store = PatrolRuntimeStore()
+        self.assertEqual(len(store.get_issue(refs[0])["ended_anchor"]), 7)
+        self._run_patrol(["--dry-run", "--prescreen", "--force"])
+        self.assertEqual(self.forge.counts["get_issue"], 0)
+        store.path.unlink()
+        self._seed_stage1_only_issue("Active")
+        entries = [e for e in self.wl.load_all_entries() if e["issue"] != refs[0]]
+        self.wl.path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        now = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=2)
+        self.config.update(repos=[REPO, "org/other"], owner="", repos_config={REPO: {"owner": OWNER}, "org/other": {"forge": "gitlab"}})
+        with mock.patch("xxn_lite_loop.patrol.datetime", wraps=datetime) as clock:
+            clock.now.return_value = now
             self._run_patrol(["--dry-run"])
-            self.assertEqual(self.forge.counts["get_issue"], expected_reads)
-            self.assertEqual({p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}, before)
+            self.assertFalse(store.path.exists())
+            self.assertEqual(self.forge.counts["get_issue"], 16)
+            self._run_patrol([])
+            self.assertEqual(set(store.load_all()["repos"]), {REPO})
+            self.assertTrue(all(store.get_issue(ref).get("ended_anchor") for ref in refs))
+            for probe in ("get_pr", "find_prs", "inspect_baseline_integrity"):
+                self.assertEqual(self.forge.counts[probe], 0)
+            self.config["repos_config"]["org/other"] = {"owner": OWNER}
+            for offset in (1, 10):
+                self.forge.reset_counts()
+                clock.now.return_value = now + timedelta(seconds=offset)
+                self._run_patrol([])
+                self.assertEqual(self.forge.counts["get_issue"], 1)
+                self.assertIn("org/other", store.load_all()["repos"])
+            self.assertEqual(self.forge.queries[:2], self.forge.queries[2:4])
+            self.assertEqual([q[0] for q in self.forge.queries[:2]], ["closed", "open"])
+            self.assertIsNone(self.forge.queries[1][1])
+            self.assertEqual(datetime.fromisoformat(self.forge.queries[0][1]), now - timedelta(seconds=600))
+            store.update(reminded_bells={f"action:{refs[0]}:k": "old"})
+            clock.now.return_value = now + timedelta(minutes=11)
+            self._run_patrol([])
+            self.assertFalse(set(refs) & store.load_all()["issues"].keys())
+            self.assertNotIn(f"action:{refs[0]}:k", store.load_all()["reminded_bells"])
+            clock.now.return_value = now + timedelta(days=16)
+            self.forge.reset_counts()
+            self._run_patrol(["--dry-run", "--prescreen", "--force"])
+            self._run_patrol([])
+            self.assertEqual(self.forge.counts["get_issue"], 2)
+            for ref in refs:
+                self.inner.add_comment(ref, body="新评论", author="guest", created_at=(now + timedelta(days=16)).isoformat())
+            for edit in ("comment", "reopen"):
+                if edit == "reopen":
+                    for ref in refs:
+                        self.inner.update_issue(ref, state="open")
+                self.forge.reset_counts()
+                result = self._run_patrol(["--dry-run"])
+                self.assertEqual(self.forge.counts["list_loop_issues_meta_only"], 0)
+                self.assertEqual(self.forge.counts["get_issue"], 16)
+            self.assertEqual({m["issue"] for m in result["would_record"]}, set(refs))
 
-        check_ages(dict.fromkeys(refs, 25 * 3600), 0)
-        ttls = {ref: patrol_runtime.ended_anchor_ttl_seconds(ref) for ref in refs}
-        self.assertTrue(all(604800 <= ttl < 864000 for ttl in ttls.values()))
-        self.assertGreater(len({ttl // 3600 for ttl in ttls.values()}), 1)
-        self.assertEqual(patrol_runtime.ended_anchor_ttl_seconds("org/app#01"), ttls["org/app#1"])
-        check_ages({ref: ttl - 60 for ref, ttl in ttls.items()}, 0)
-        check_ages({ref: ttl + 60 for ref, ttl in ttls.items()}, len(refs))
+    def test_incremental_open_wins_and_missing_or_inaccurate_counts_force_reads(self):
+        ref = self._seed_ended_issue("Counts")
+        self._run_patrol([])
+        query = self.forge.list_loop_issues_by_state
+        for count in (None, True, 999, "open"):
+            def changed(repos, owner, **options):
+                rows = query(repos, owner, **options)
+                if count == "open" and options["state"] == "open":
+                    self.inner.update_issue(ref, state="open")
+                    return query(repos, owner, **options)
+                if count != "open" and rows:
+                    rows[0]["comments_count"] = count
+                return rows
+
+            self.forge.reset_counts()
+            with mock.patch.object(self.forge, "list_loop_issues_by_state", changed):
+                result = self._run_patrol(["--dry-run"])
+            self.assertEqual(self.forge.counts["get_issue"], 1)
+        self.assertIn("view_tamper", str(result["would_record"]))
+
+    def test_claims_intents_and_manual_close_wake_prescreen(self):
+        refs = [self._seed_ended_issue(name) for name in ("Claim", "Light", "Intent", "Manual", "Foreign")]
+        entries = [e for e in self.wl.load_all_entries() if e["issue"] != refs[-1]]
+        self.wl.path.write_text("".join(json.dumps(e) + "\n" for e in entries), encoding="utf-8")
+        self._run_patrol([])
+        for i, mode in enumerate(("worktree", "light")):
+            path = self.home / "claims" / f"{i}.json"
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps({"issue_ref": refs[i], "mode": mode, "repo": "org/child" if i else REPO}))
+        intent = self.home / "receipt-intents" / "pending.json"
+        intent.parent.mkdir()
+        intent.write_text(json.dumps({"issue": refs[2]}))
+        for ref in refs[3:]:
+            self.inner.update_issue(ref, labels=["loop"])
+        before = self.inner.get_issue(refs[-1])["comments"][:]
+        for flags in (["--dry-run", "--prescreen"], []):
+            result = self._run_patrol(flags)
+            self.assertFalse(result["patrol_should_stop"])
+            findings = result["would_record" if flags else "findings"]
+            self.assertEqual({m["issue"] for m in findings}, set(refs))
+            for category in ("unreleased_local_claim", "residual_receipt_intent", "closed_without_ended_label"):
+                self.assertIn(category, str(findings))
+        self.assertEqual(self.inner.get_issue(refs[-1])["comments"], before)
+        for ref in refs:
+            state = PatrolRuntimeStore().get_issue(ref)
+            self.assertTrue(state["unsettled_closed"])
+            self.assertNotIn("ended_anchor", state)
+            self.assertNotIn("takeover_fingerprint", state)
+
+    def test_participant_claim_reports_out_of_scope_main_readonly(self):
+        ref = self._seed_ended_issue("Outside")
+        self.config.update(repos=[REPO, "org/child"], groups={"child_only": ["org/child"]})
+        path = self.home / "claims" / "child.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({"issue_ref": ref, "mode": "light", "repo": "org/child", "released_at": None}))
+        state = PatrolRuntimeStore().get_issue(ref)
+        comments = list(self.inner.get_issue(ref)["comments"])
+        for scope in (["--repo", "org/child"], ["--group", "child_only"]):
+            for flags in (["--dry-run", "--prescreen"], []):
+                out = self._run_patrol(scope + flags)
+                self.assertFalse(out["patrol_should_stop"])
+                finding, = out["would_record" if flags else "findings"]
+                self.assertEqual(finding["issue"], ref)
+                self.assertFalse(finding["recorded"])
+                self.assertIn("unreleased_local_claim", str(finding["evidence"]))
+                self.assertEqual(self.inner.get_issue(ref)["comments"], comments)
+                self.assertEqual(PatrolRuntimeStore().get_issue(ref), state)
+
+    def test_plan_anchor_does_not_mask_tampered_ledger_on_cold_machine(self):
+        self._check_ledger_anchor_conflict(historical=True)
+
+    def test_brief_anchor_does_not_mask_tampered_ledger_after_cache_loss(self):
+        self._check_ledger_anchor_conflict(historical=False)
+
+    def _check_ledger_anchor_conflict(self, historical):
+        from xxn_lite_loop.baseline_integrity import BaselineAnchorStore
+        from xxn_lite_loop.engine import default_baseline_branch
+
+        sha = "a" * 40
+        refs = [f"baseline-anchor:{REPO}:{sha}"]
+        ref = self._seed_ended_issue("Anchor", **({"plan_refs": refs} if historical else {"brief_refs": refs}))
+        issue = self.inner.get_issue(ref)
+        BaselineAnchorStore().record_anchor_immutable(ref, REPO, default_baseline_branch(issue), sha)
+        ledger = next(c for c in issue["comments"] if '"kind":"ledger"' in c["body"])
+        self.assertIn(sha, ledger["body"])
+        edited = ledger["body"].replace(sha, "b" * 40)
+        self.inner.update_comment(ref, ledger["id"], edited)
+        if historical:
+            self.wl.path.unlink()
+        store = PatrolRuntimeStore()
+        store.path.unlink()
+        for flags in (["--dry-run", "--prescreen"], [], []):
+            out = self._run_patrol(flags)
+            self.assertFalse(out["patrol_should_stop"])
+            self.assertIn("view_tamper", str(out["would_record" if flags else "findings"]))
+            self.assertTrue(any(c["body"] == edited for c in self.inner.get_issue(ref)["comments"]))
+        self.assertTrue(store.get_issue(ref)["unsettled_closed"])
+        self.assertNotIn("ended_anchor", store.get_issue(ref))
+
+    def test_pruned_issues_still_detect_ledger_edits_local_claims_intents_and_logs(self):
+        from xxn_lite_loop.baseline_integrity import BaselineAnchorStore
+        from xxn_lite_loop.engine import default_baseline_branch
+
+        refs = [self._seed_ended_issue(f"Historical {n}") for n in range(7)]
+        anchor_ref = refs[2]
+        branch = default_baseline_branch(self.inner.get_issue(anchor_ref))
+        BaselineAnchorStore().record_anchor_immutable(anchor_ref, REPO, branch, "a" * 40)
+        _sync_labels_and_ledger(self.inner, anchor_ref, OWNER, write_log=self.wl)
+        with mock.patch("xxn_lite_loop.patrol.datetime", wraps=datetime) as clock:
+            now = datetime.now(timezone.utc) + timedelta(minutes=12)
+            clock.now.return_value = now
+            self._run_patrol([])
+            self.assertFalse(PatrolRuntimeStore().load_all()["issues"])
+            changes = [("开关：已停", "开关：开工"), ("当前阶段：", "当前阶段：未知"), ("a" * 40, "b" * 40)]
+            bodies = {}
+            for ref, (old, new) in zip(refs, changes):
+                ledger = next(c for c in self.inner.get_issue(ref)["comments"] if '"kind":"ledger"' in c["body"])
+                self.assertIn(old, ledger["body"])
+                bodies[ref] = ledger["body"].replace(old, new)
+                self.inner.update_comment(ref, ledger["id"], bodies[ref])
+                self.inner.add_comment(ref, author="guest", body="changed", created_at=now.isoformat())
+            for directory, payload in (("claims", {"issue_ref": refs[3], "repo": REPO, "mode": "light"}),
+                                       ("receipt-intents", {"issue": refs[4]})):
+                path = self.home / directory / "old.json"
+                path.parent.mkdir(exist_ok=True)
+                path.write_text(json.dumps(payload), encoding="utf-8")
+            self.wl.append(refs[5], {"id": 99999, "body": "missing"},
+                           {"key": "void:99999", "kind": "void", "takeover_void": True})
+            self.inner.set_session(f"{refs[6]}:brief:3.1#1", state="running")
+            for flags in (["--dry-run", "--prescreen"], []):
+                out = self._run_patrol(flags)
+                self.assertFalse(out["patrol_should_stop"])
+                evidence = {f["issue"]: f["evidence"] for f in out["would_record" if flags else "findings"]}
+                self.assertEqual(set(evidence), set(refs))
+                for ref in refs[:3]:
+                    self.assertIn("view_tamper", str(evidence[ref]))
+                    self.assertTrue(any(c["body"] == bodies[ref] for c in self.inner.get_issue(ref)["comments"]))
+            self.assertTrue(all(PatrolRuntimeStore().get_issue(ref)["unsettled_closed"] for ref in refs))
+
+    def test_cache_failure_does_not_replace_state_or_mask_work(self):
+        from gate.tests.fs_fixtures import assert_bytes_unchanged, snapshot_bytes, write_bytes_exact
+        from xxn_lite_loop.patrol import _prescreen
+
+        self._seed_ended_issue("Read errors")
+        store = PatrolRuntimeStore()
+        self._run_patrol([])
+        before = snapshot_bytes(store.path)
+        for target, error in (("file_lock", TimeoutError()), ("atomic_write_json", PermissionError())):
+            with mock.patch("xxn_lite_loop.patrol_store." + target, side_effect=error), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                store.update(reminded_bells={"new": "now"})
+            self.assertIn("WARNING:", err.getvalue())
+            assert_bytes_unchanged(store.path, before)
+            store = PatrolRuntimeStore()
+        cooldown = store.path.with_name("patrol-prescreen-state.json")
+        write_bytes_exact(cooldown, b"{")
+        report = {"interval_minutes": 15}
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(_prescreen(report, store, force=False), 10)
+            self.assertEqual(_prescreen(report, store, force=True), 0)
+        self.assertIn("WARNING:", err.getvalue())
+        assert_bytes_unchanged(cooldown, b"{")
+        bad = self.home / "claims" / "bad.json"
+        bad.parent.mkdir(exist_ok=True)
+        write_bytes_exact(bad, b"\xff")
+        self.forge.reset_counts()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self._run_patrol(["--dry-run"])
+        self.assertIn("WARNING:", err.getvalue())
+        self.assertEqual(self.forge.counts["get_issue"], 1)
+        assert_bytes_unchanged(bad, b"\xff")
+
+    def test_damaged_runtime_is_never_replaced(self):
+        from gate.tests.fs_fixtures import write_bytes_exact, assert_bytes_unchanged
+        self._seed_ended_issue("Damaged")
+        path = PatrolRuntimeStore().path
+        for raw in (b"{", b"\xff", b'{}', b'{"v":true,"issues":{}}', b'{"v":1,"issues":{},"repos":{"org/app":{}}}'):
+            write_bytes_exact(path, raw)
+            for flags in (["--dry-run"], ["--dry-run", "--prescreen", "--force"], []):
+                self.forge.reset_counts()
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self._run_patrol(flags)
+                self.assertIn("WARNING:", err.getvalue())
+                self.assertEqual(self.forge.counts["get_issue"], 1)
+                assert_bytes_unchanged(path, raw)
 
     def test_ended_anchor_cache_hit_invalidations_dry_run_and_view_tamper_guard(self) -> None:
         ref = self._seed_ended_issue("EndedAnchorTest", sync_view=True)
@@ -485,7 +715,7 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
         # 2) Round 2 global patrol: cache hit -> 0 get_issue calls!
         self.forge.reset_counts()
         p2 = self._run_patrol([])
-        self.assertEqual(self.forge.counts["list_loop_issues_meta_only"], 1)
+        self.assertEqual(self.forge.counts["list_loop_issues_meta_only"], 0)
         self.assertEqual(self.forge.counts["get_issue"], 0, "Ended anchor cache hit must skip get_issue")
         self.assertIs(p2["patrol_should_stop"], True)
 
@@ -502,8 +732,7 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
         self.assertTrue(any(f["finding"] == "对账不符" for f in p_orphan["findings"]), p_orphan)
         self.assertIsNone(rt_store.get_issue(ref).get("ended_anchor"))
 
-        # Clear orphan session & patrol finding by seeding a fresh ended issue to test TTL & takeover_void hash invalidation
-        ref2 = self._seed_ended_issue("EndedAnchorTTLAndLogHash", sync_view=True)
+        ref2 = self._seed_ended_issue("EndedAnchorLogHash", sync_view=True)
         self.inner.delete_session(f"{ref}:brief:3.1#1")
         self._run_patrol(["--issue", ref2])
         self.assertIsInstance(rt_store.get_issue(ref2).get("ended_anchor"), dict)
@@ -648,6 +877,7 @@ class TestPatrolPerfAnchorsTakeoverAndNoH6(unittest.TestCase):
         ref = self._seed_ended_issue("EndedNoH6", sync_view=True)
         rt_store = PatrolRuntimeStore(path=self.home / "state" / "patrol-runtime.json")
 
+        rt_store.path.unlink()
         # Round 1 without H6 snapshot: deep scans and writes ended_anchor
         self.forge.reset_counts()
         p1 = self._run_patrol([], host_store=unavail_host)

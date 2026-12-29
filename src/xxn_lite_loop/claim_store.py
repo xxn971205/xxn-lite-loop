@@ -7,6 +7,7 @@ import errno
 import hashlib
 import json
 import os
+import sys
 import tempfile
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -32,6 +33,7 @@ __all__ = [
     "build_claim_marker_payload",
     "claim_index_path",
     "claims_dir",
+    "list_unreleased_claim_issue_refs",
     "compute_claim_high_water_seq",
     "find_claim_indices_for_brief",
     "find_brief_snapshot",
@@ -340,6 +342,39 @@ def load_claim_index(
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def list_unreleased_claim_issue_refs(
+    repos: Iterable[str], *, write_log: WriteLogStore, fallback_dir: Path | None = None,
+) -> tuple[set[str], bool]:
+    """Read both light and worktree claims, even when the brief has already stopped."""
+    scope = {repo.casefold() for repo in repos}
+    refs: set[str] = set()
+    directory = claims_dir(write_log=write_log, fallback_dir=fallback_dir)
+    try:
+        paths = list(directory.iterdir())
+    except FileNotFoundError:
+        return refs, False
+    except OSError as exc:
+        print(f"WARNING: 认领目录读取失败 {directory}: {exc}", file=sys.stderr)
+        return refs, True
+    degraded = False
+    for path in paths:
+        if path.suffix != ".json":
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            ref = data.get("issue_ref") if isinstance(data, dict) else None
+            if not isinstance(ref, str) or not ref.rpartition("#")[2].isdecimal():
+                raise ValueError("缺少有效 issue_ref")
+            if not data.get("released_at") and (
+                ref.rpartition("#")[0].casefold() in scope or str(data.get("repo")).casefold() in scope
+            ):
+                refs.add(canonicalize_issue_ref(ref))
+        except (OSError, ValueError) as exc:
+            print(f"WARNING: 认领索引损坏 {path}: {exc}", file=sys.stderr)
+            degraded = True
+    return refs, degraded
 
 
 def find_claim_indices_for_issue(

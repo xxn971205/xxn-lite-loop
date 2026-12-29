@@ -98,6 +98,7 @@ class RepoScopeTest(unittest.TestCase):
         all_status = self.cli("status", "--json")
         self.assertEqual(all_status["filter"], {"issue": None, "include_ended": False})
         self.assertEqual(len(all_status["issues"]), 3)
+        self.cli("retro", "metrics", "--group", "apps", "--issue", f"{THIRD}#1", "--json", rc=1)
         self.cli("next", "--group", "missing", rc=1)
         self.cli("patrol", "--repo", REPO, "--issue", other, rc=1)
         self.cli("status", "--repo", ".", cwd=self.root, rc=1)
