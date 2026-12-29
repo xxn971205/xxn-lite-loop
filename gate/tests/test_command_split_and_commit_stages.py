@@ -58,6 +58,15 @@ class _NoAttrForgeWrapper:
     def get_issue(self, issue_ref: str) -> dict[str, Any]:
         return self._inner.get_issue(issue_ref)
 
+    def ensure_baseline_branch_result(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.ensure_baseline_branch_result(*args, **kwargs)
+
+    def check_pr_required_ci_verdict(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.check_pr_required_ci_verdict(*args, **kwargs)
+
+    def list_loop_issues_by_state(self, *args: Any, **kwargs: Any) -> Any:
+        return self._inner.list_loop_issues_by_state(*args, **kwargs)
+
     def list_loop_issues(
         self, repos: Any, owner: str, *, include_ended: bool = False, include_comments: bool = True
     ) -> list[dict[str, Any]]:

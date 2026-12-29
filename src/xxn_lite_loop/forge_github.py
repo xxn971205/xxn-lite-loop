@@ -11,6 +11,7 @@ from urllib.parse import quote
 
 from .http_etag_cache import current_etag_cache_scope
 from .forge import (
+    BaselineBranchResult, ForgeCompatibility, PrCiVerdict, ci_verdict, issue_since,
     TestMerge,
     is_valid_git_branch_name, resolve_mainline_branch,
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError,
@@ -23,7 +24,7 @@ from .forge_http import (
     CliHttpClient, DEFAULT_HTTP_TIMEOUT_SECONDS, DEFAULT_MAX_PAGES, HttpApiResponse,
     SubprocessRunner, assert_authenticated_owner, classify_http_error,
     compute_loop_label_delta, extract_next_page_path, parse_server_date_second,
-    create_baseline_ref, read_branch_head, read_default_branch_head, redact_secrets,
+    bind_head_time, create_baseline_ref, read_branch_head, read_default_branch_head, redact_secrets,
     run_readonly_bounded, validate_cached_pagination_step, validate_repo_slug,
 )
 from .forge_merge import (
@@ -227,6 +228,9 @@ def _normalize_pr(repo: str, raw: Mapping[str, Any]) -> dict[str, Any]:
         "title": str(raw.get("title") or ""),
         "body": "" if raw.get("body") is None else str(raw["body"]),
     }
+    out["created_at"] = raw.get("created_at")
+    out["head_event_sha"] = out["head"]
+    out["head_event_at"] = out["created_at"]
     raw_cf = raw.get("conflict_files")
     if isinstance(raw_cf, list):
         out["conflict_files"] = [str(f) for f in raw_cf if isinstance(f, str) and f.strip()]
@@ -431,7 +435,7 @@ def evaluate_github_ci(
     return True, None, ""
 
 
-class GitHubForge:
+class GitHubForge(ForgeCompatibility):
     """Real GitHub Forge adapter via `gh api -i` (full 14-member Forge contract including atomic merge_pr)."""
 
     self_hydrated_prs: bool = False
@@ -589,14 +593,12 @@ class GitHubForge:
         raw = self._fetch_issue_raw(repo, number, issue_ref)
         return _normalize_issue(repo, raw, comments=self._fetch_issue_comments(repo, number))
 
-    def list_loop_issues(
-        self,
-        repos: Sequence[str],
-        owner: str,
-        *,
-        include_ended: bool = False,
-        include_comments: bool = True,
+    def list_loop_issues_by_state(
+        self, repos: Sequence[str], owner: str, *, state: str = "all", updated_since: str | None = None,
+        include_ended: bool = False, include_comments: bool = True,
     ) -> list[dict[str, Any]]:
+        since = issue_since(state, updated_since)
+        after = f"&since={quote(since, safe='')}" if since else ""
         enc_owner = quote(owner, safe="")
         concurrent = not getattr(self, "self_hydrated_prs", False)
 
@@ -604,7 +606,7 @@ class GitHubForge:
             validate_repo_slug("github", repo)
             raw_list = _require_dicts(
                 self._client.paginate_list(
-                    f"repos/{repo}/issues?state=all&labels=loop&assignee={enc_owner}&per_page=100",
+                    f"repos/{repo}/issues?state={state}&labels=loop&assignee={enc_owner}&per_page=100{after}",
                     max_pages=self._max_pages,
                 ),
                 "list_loop_issues",
@@ -957,14 +959,17 @@ class GitHubForge:
         validate_repo_slug("github", repo)
         return read_branch_head(self._client, f"repos/{repo}/branches/{quote(branch, safe='')}", "sha")
 
-    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+    def ensure_baseline_branch_result(
+        self, repo: str, branch: str, *, base_branch: str | None = None,
+    ) -> BaselineBranchResult:
         validate_repo_slug("github", repo)
         validate_baseline_branch(branch)
         project = f"repos/{repo}"
         branches = f"{project}/branches"
         lookup = f"{branches}/{quote(branch, safe='')}"
-        if read_branch_head(self._client, lookup, "sha") is not None:
-            return False
+        existing = read_branch_head(self._client, lookup, "sha")
+        if existing is not None:
+            return BaselineBranchResult(f"refs/heads/{branch}", existing, False)
         if base_branch is None:
             sha = read_default_branch_head(self._client, project, branches, "sha")
         else:
@@ -1172,7 +1177,7 @@ class GitHubForge:
             return None, True
         raise err
 
-    def _query_branch_ci_policy(self, repo: str, base_branch: str) -> tuple[list[RequiredCheckSpec], bool, bool]:
+    def _query_branch_ci_policy(self, repo: str, base_branch: str) -> tuple[list[RequiredCheckSpec], bool, bool | None, bool]:
         repo_cfg = lookup_repo_config(self._repos_config, repo)
         required_specs: list[RequiredCheckSpec] = []
         branch_protected: bool | None = None
@@ -1207,6 +1212,8 @@ class GitHubForge:
                     protection_unverifiable = True
             else:
                 rules_empty = len(rules_list) == 0
+                if not rules_empty:
+                    branch_protected = True
                 required_specs.extend(_parse_required_specs_from_rules(rules_list))
 
         required_specs.extend(_parse_required_specs_from_config(repo_cfg))
@@ -1215,26 +1222,31 @@ class GitHubForge:
             repo_cfg.get("allow_no_ci") is True and branch_protected is False and rules_empty
             and not repo_cfg.get("required_ci") and not dedup_specs and not protection_unverifiable
         )
-        return dedup_specs, effective_allow_no_ci, protection_unverifiable
+        return dedup_specs, effective_allow_no_ci, branch_protected, protection_unverifiable
 
-    def check_pr_required_ci(
+    def check_pr_required_ci_verdict(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None, branch: str | None = None, pr_id: str | None = None,
         allow_no_ci: bool | None = None,
-    ) -> tuple[bool, str | None, str]:
+    ) -> PrCiVerdict:
         pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
         if pr is None:
-            return False, "找不到 PR", f"平台上找不到 {unit_attempt_key} 对应的目标 PR"
+            return PrCiVerdict(False, "找不到 PR", f"平台上找不到 {unit_attempt_key} 对应的目标 PR", "deterministic_non_pass")
         if pr.get("error"):
-            return False, "找不到 PR", str(pr["error"])
+            return PrCiVerdict(False, "找不到 PR", str(pr["error"]), "deterministic_non_pass")
         target_repo, resolved_pr_id = str(pr.get("repo") or repo or ""), str(pr.get("pr") or f"PR #{unit_attempt_key}")
         head_sha = str(pr.get("head") or "")
         if not head_sha:
-            return False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少 head SHA"
-        required_specs, effective_allow_no_ci, protection_unverifiable = self._query_branch_ci_policy(target_repo, str(pr.get("base_branch") or ""))
+            return PrCiVerdict(False, "缺必需的 CI 结果", f"{resolved_pr_id} 缺少 head SHA", "status_unverifiable")
+        required_specs, effective_allow_no_ci, protected, protection_unverifiable = self._query_branch_ci_policy(
+            target_repo, str(pr.get("base_branch") or ""),
+        )
         if allow_no_ci is False:
             effective_allow_no_ci = False
         if protection_unverifiable:
-            return False, "缺必需的 CI 结果", f"{resolved_pr_id} 分支保护/规则集策略不可验证，无法确认必需 CI"
+            return ci_verdict(
+                pr, (False, "缺必需的 CI 结果", f"{resolved_pr_id} 分支保护/规则集策略不可验证，无法确认必需 CI"),
+                protected=protected, required=bool(required_specs), unverifiable=True,
+            )
         enc_sha = quote(head_sha, safe="")
         raw_runs, _ = self._paginate_pages(
             f"repos/{target_repo}/commits/{enc_sha}/check-runs?per_page=100",
@@ -1246,11 +1258,16 @@ class GitHubForge:
             self._client.paginate_list(f"repos/{target_repo}/commits/{enc_sha}/statuses?per_page=100", max_pages=self._max_pages),
             "commit statuses",
         )
-        return evaluate_github_ci(
+        empty = not check_runs and not commit_statuses
+        result = evaluate_github_ci(
             resolved_pr_id, check_runs, commit_statuses,
             required_checks=required_specs, allow_no_ci=effective_allow_no_ci, head_sha=head_sha,
             require_non_skipped=unit_attempt_key.startswith("mainline:") or allow_no_ci is False,
         )
+        verdict = ci_verdict(pr, result, protected=protected, required=bool(required_specs), no_pipeline=empty)
+        if unit_attempt_key.startswith("mainline:"):
+            return bind_head_time(self._client, verdict, f"repos/{target_repo}/commits/{enc_sha}")
+        return verdict
 
     def create_mainline_pr(
         self,

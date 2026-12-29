@@ -52,7 +52,8 @@ class TestBaselineBranchCreation(unittest.TestCase):
             a, b, c, test, work = (ch * 40 for ch in "abcde")
             h.forge.reload()
             h.forge._ensure_repo(api).update(branch_heads={"dev/api": a, "qa": test, "stable": c})
-            h.forge._ensure_repo(plain).update(branch_heads={"main": c})
+            history = {f"old/{i}": c for i in range(225)}
+            h.forge._ensure_repo(plain).update(branch_heads={"main": c, **history})
             h.forge.save()
             result = h.cli("brief", "--action", action["key"], cwd_role=ROLE_SCHED, expect_ok=False)
             self.assertEqual(result.returncode, 1, result.stderr)
@@ -65,6 +66,9 @@ class TestBaselineBranchCreation(unittest.TestCase):
             h.forge.reload()
             for repo, sha in [(api, a), (web, b), (plain, c)]:
                 self.assertEqual(h.forge.data["repos"][repo]["branch_heads"][baseline], sha)
+            self.assertEqual(brief["baseline_sha"], {api: a, web: b, plain: c})
+            self.assertEqual(brief["baseline_ref"], dict.fromkeys((api, web, plain), "refs/heads/" + baseline))
+            self.assertEqual(len(h.forge.data["repos"][plain]["branch_heads"]), len(history) + 2)
             project = h.forge.data["repos"][api]
             project["branch_heads"][brief["branch"]] = work
             project["ancestry"] = {work: [test], test: [a], c: [a]}
@@ -171,10 +175,11 @@ class TestBaselineBranchCreation(unittest.TestCase):
                 create = f"{prefix}/git/refs" if github else branches
                 expected = {"ref": f"refs/heads/{branch}", "sha": sha} if github else {"branch": branch, "ref": sha}
                 posted = []
+                conflict = False
 
                 def runner(cmd, *, input, **kwargs):
                     method, endpoint = cmd[cmd.index("-X") + 1], cmd[-1]
-                    commit = {"sha" if github else "id": sha}
+                    commit = {"sha" if github else "id": "b" * 64 if posted and conflict else sha}
                     if (method, endpoint) == ("GET", lookup):
                         status, body = (200, {"commit": commit}) if posted else (404, {})
                     elif (method, endpoint) == ("GET", prefix):
@@ -188,14 +193,64 @@ class TestBaselineBranchCreation(unittest.TestCase):
                         self.assertEqual(payload, expected)
                         posted.append(payload)
                         status, body = 201, {"ref": f"refs/heads/{branch}"} if github else {"name": branch}
+                        if conflict:
+                            status, body = 409, {}
                     else:
                         self.fail(f"Unexpected request {method} {endpoint}")
                     return CompletedProcess(cmd, int(status >= 400), _http_bytes(status, "test", body), b"")
 
                 forge = adapter(owner="alice", pinned_token="mock", runner=runner)
-                self.assertTrue(forge.ensure_baseline_branch(repo, branch))
+                result = forge.ensure_baseline_branch_result(repo, branch)
+                self.assertEqual((result.ref, result.sha, result.created), ("refs/heads/" + branch, sha, True))
                 self.assertFalse(forge.ensure_baseline_branch(repo, branch))
                 self.assertEqual(posted, [expected])
                 posted.clear()
                 self.assertTrue(forge.ensure_baseline_branch(repo, branch, base_branch="release/stable"))
                 self.assertEqual(posted, [expected])
+
+                posted.clear()
+                conflict = True
+                result = forge.ensure_baseline_branch_result(repo, branch)
+                self.assertEqual((result.ref, result.sha, result.created), ("refs/heads/" + branch, "b" * 64, False))
+
+    def test_remote_missing_requires_readable_project(self):
+        from xxn_lite_loop.forge import ForgeAuthError, ForgeNetworkError
+
+        for adapter in (GitHubForge, GitLabForge):
+            for branch_status, project_status, error in (
+                (404, 200, None), (404, 404, ForgeAuthError), (404, 403, ForgeAuthError),
+                (404, 503, ForgeNetworkError), (404, 202, ForgeNetworkError), (401, None, ForgeAuthError),
+                (502, None, ForgeNetworkError), (200, None, ForgeNetworkError),
+            ):
+                with self.subTest(adapter=adapter, branch=branch_status, project=project_status):
+                    def runner(cmd, **kwargs):
+                        branch = "/branches/" in cmd[-1]
+                        status = branch_status if branch else project_status
+                        self.assertIsNotNone(status)
+                        body = {"commit": {"sha": "bad", "id": "bad"}} if branch else {"default_branch": "main"}
+                        return CompletedProcess(cmd, int(status >= 400), _http_bytes(status, "test", body), b"")
+
+                    forge = adapter(owner="alice", pinned_token="mock", runner=runner)
+                    if error:
+                        with self.assertRaisesRegex(error, "remote_query_failed"):
+                            forge.get_branch_head("team/api", "loop/team+api-1-main")
+                    else:
+                        self.assertIsNone(forge.get_branch_head("team/api", "loop/team+api-1-main"))
+
+    def test_landing_never_marks_deleted_after_project_access_is_lost(self):
+        for adapter in (GitHubForge, GitLabForge):
+            for failure in (403, 404, 503):
+                requests = []
+
+                def runner(cmd, **kwargs):
+                    requests.append(cmd[-1])
+                    status = 200 if len(requests) == 1 else (404 if "/branches/" in cmd[-1] else failure)
+                    return CompletedProcess(cmd, int(status >= 400), _http_bytes(status, "test", {"default_branch": "main"}), b"")
+
+                forge = adapter(owner="alice", pinned_token="mock", runner=runner)
+                result = forge.inspect_mainline_landing(
+                    "team/api", "loop/team+api-1-main", required_stage_commits=("a" * 40,),
+                )
+                self.assertFalse(result["verified"])
+                self.assertFalse(result["baseline_deleted"])
+                self.assertIn("remote_query_failed", result["error"])

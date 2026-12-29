@@ -1372,7 +1372,7 @@ def scenario_r5_patch_p1b_design_invalidation(h: Harness) -> None:
         confirm={"确认开工": "关", "合并进基线": "关", "需求设计": "开", "测试期望": "开"},
         retro=False,
     )
-    h.ensure_pr(iss5, "3.1#1", pr="PR #20", head="5555aaaa1111bbbb")
+    h.ensure_pr(iss5, "3.1#1", pr="PR #20")
     h.submit_receipt(b5_31["fq_key"], _receipt_done_md(), workdir=b5_31["workdir"])
     h.execute_action(h.next(iss5)["actions"][0])  # auto-confirm merge 3.1#1
     stale_merge_act = h.next(iss5)["actions"][0]

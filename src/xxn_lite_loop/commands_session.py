@@ -32,7 +32,7 @@ from .engine import (
 )
 from .engine.actions import _batch_target_repo
 from .engine.state import is_valid_issue_baseline_branch, resolve_brief_repos
-from .forge import ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
+from .forge import BaselineBranchResult, ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
 from .host_sessions import ENV_HOST_REFRESH_CMD, FileHostSessionStore, _parse_iso_utc
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
@@ -98,6 +98,36 @@ def _brief_retry_command(args: argparse.Namespace) -> str:
     return shlex.join(command)
 
 
+def _baseline_repos(folded: Any, unit: str, attempt: int, repos: list[str], batch_repo: str | None) -> list[str]:
+    if batch_repo:
+        return [batch_repo]
+    att = folded.unit_attempts.get(unit, {}).get(attempt)
+    plan = folded.plan_effective_at(att.first_idx) if att else folded.plan
+    if plan and plan.get("repo_tracks"):
+        return list(folded.plan_repos(plan).values())
+    return list(dict.fromkeys([*repos, resolve_target_repo(folded, unit, att)]))
+
+
+def _baseline_fields(
+    forge: Any, branch: str, repos: list[str], results: dict[str, BaselineBranchResult] | None = None,
+) -> dict[str, Any]:
+    if not results:
+        results = {}
+        for repo in repos:
+            sha = forge.get_branch_head(repo, branch)
+            if sha is None:
+                raise ValidationError(f"remote_missing: 仓库 {repo} 不存在基线分支 {branch!r}")
+            results[repo] = BaselineBranchResult(f"refs/heads/{branch}", sha, False)
+    if len(results) == 1:
+        result = next(iter(results.values()))
+        return {"baseline_branch": branch, "baseline_ref": result.ref, "baseline_sha": result.sha}
+    return {
+        "baseline_branch": branch,
+        "baseline_ref": {repo: result.ref for repo, result in results.items()},
+        "baseline_sha": {repo: result.sha for repo, result in results.items()},
+    }
+
+
 def cmd_brief(
     args: argparse.Namespace,
     forge: Any,
@@ -160,7 +190,10 @@ def cmd_brief(
                 if rec.get("workdir") is not None:
                     out_exist["workdir"] = rec["workdir"]
                 if is_merge_unit(unit_id_exist):
-                    out_exist["baseline_branch"] = resolve_expected_base_branch(pre_brief_raw)
+                    repos = _baseline_repos(
+                        pre_brief_folded, unit_id_exist, rec["attempt"], out_exist["repos"], rec.get("repo"),
+                    )
+                    out_exist.update(_baseline_fields(forge, resolve_expected_base_branch(pre_brief_raw), repos))
                 if rec.get("branch"):
                     out_exist["branch"] = rec["branch"]
                 if rec.get("problems"):
@@ -242,11 +275,7 @@ def cmd_brief(
         baseline_repos: list[str] = []
         if is_merge_unit(unit_id) and key not in folded.by_key:
             baseline = resolve_expected_base_branch(issue)
-            planned_repo = batch_repo or resolve_target_repo(folded, unit_id, None)
-            if not batch_repo and (folded.plan or {}).get("repo_tracks"):
-                baseline_repos = list(folded.plan_repos(folded.plan).values())
-            else:
-                baseline_repos = list(dict.fromkeys([*brief_repos, planned_repo]))
+            baseline_repos = _baseline_repos(folded, unit_id, attempt, brief_repos, batch_repo)
             if hasattr(forge, "assert_configured_write_repo"):
                 for repo in baseline_repos:
                     forge.assert_configured_write_repo(repo, "ensure_baseline_branch", case_insensitive=ctx.is_windows)
@@ -303,13 +332,16 @@ def cmd_brief(
         for name, anchor in pending_anchors.items():
             a_store.record_anchor_immutable(issue_ref, name, bl_branch, anchor)
 
+        results: dict[str, BaselineBranchResult] = {}
         created_repos: list[str] = []
         current_repo = ""
         try:
             for current_repo in baseline_repos:
-                if forge.ensure_baseline_branch(
+                result = forge.ensure_baseline_branch_result(
                     current_repo, baseline, base_branch=folded.repo_track(current_repo).get("base_branch"),
-                ):
+                )
+                results[current_repo] = result
+                if result.created:
                     created_repos.append(current_repo)
             res = record_entry(
                 forge, config, issue_ref, "brief", fields, brief_body, cwd=cwd,
@@ -411,8 +443,12 @@ def cmd_brief(
                 out_new["workdir"] = existing_rec["workdir"]
         elif workdir:
             out_new["workdir"] = workdir
-        if is_merge_unit(unit_id):
-            out_new["baseline_branch"] = resolve_expected_base_branch(issue)
+        if is_merge_unit(eff_unit_out):
+            if existing_rec:
+                baseline_repos = _baseline_repos(
+                    folded, eff_unit_out, existing_rec["attempt"], out_repos, existing_rec.get("repo"),
+                )
+            out_new.update(_baseline_fields(forge, resolve_expected_base_branch(issue), baseline_repos, results))
         if branch:
             out_new["branch"] = branch
         if carried_over_pr is not None:

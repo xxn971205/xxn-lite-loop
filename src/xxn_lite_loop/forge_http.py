@@ -11,14 +11,14 @@ import subprocess
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timezone
 from typing import Any, Callable, Literal, Mapping, Sequence, TypeVar
 from urllib.parse import parse_qsl, quote, urlparse
 
 from .forge import (
-    ForgeAuthError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
-    ForgeRateLimitError, is_valid_git_branch_name,
+    BaselineBranchResult, ForgeAuthError, ForgeConflictError, ForgeError, ForgeNetworkError, ForgeNotFoundError,
+    ForgeRateLimitError, PrCiVerdict, is_valid_git_branch_name, utc_timestamp,
 )
 from .http_etag_cache import (
     CachedHttpEntry,
@@ -1110,6 +1110,7 @@ class CliHttpClient:
     def get_json(
         self, endpoint: str, *, headers: Mapping[str, str] | None = None,
         timeout: float | None = None, pinned_token_override: Any = _USE_CLIENT_TOKEN,
+        expected_status: int | None = None,
     ) -> Any:
         secrets = self._secrets(pinned_token_override)
         resp = self.request(
@@ -1118,6 +1119,8 @@ class CliHttpClient:
         )
         if resp.status is None or not (200 <= resp.status < 300):
             raise classify_http_error(self.platform, resp, secrets=secrets)
+        if expected_status is not None and resp.status != expected_status:
+            raise ForgeNetworkError(f"{self.platform} GET HTTP {resp.status}, expected {expected_status}")
         if resp.returncode != 0:
             raise ForgeNetworkError(redact_secrets(f"{self.platform} GET HTTP {resp.status} exited {resp.returncode}: {resp.stderr.strip()}", secrets), sent=True)
         if resp.body_json is None:
@@ -1201,15 +1204,54 @@ class CliHttpClient:
         return validate_write_json_response(self.platform, resp, required_keys=required_keys, allow_empty_204=allow_empty_204, secrets=secrets)
 
 
-def read_branch_head(client: CliHttpClient, endpoint: str, sha_key: str) -> str | None:
+def bind_head_time(client: CliHttpClient, verdict: PrCiVerdict, endpoint: str) -> PrCiVerdict:
+    if verdict.disposition != "awaiting_first_report":
+        return verdict
     try:
         raw = client.get_json(endpoint)
     except ForgeNotFoundError:
+        return verdict
+    gitlab = client.platform == "gitlab"
+    if not isinstance(raw, Mapping) or raw.get("id" if gitlab else "sha") != verdict.head:
+        return verdict
+    if gitlab:
+        stamp = raw.get("committed_date")
+    else:
+        commit = raw.get("commit")
+        committer = commit.get("committer") if isinstance(commit, Mapping) else None
+        stamp = committer.get("date") if isinstance(committer, Mapping) else None
+    dt, initial = utc_timestamp(stamp), utc_timestamp(verdict.head_event_at)
+    if dt and (not initial or dt > initial):
+        return replace(verdict, head_event_at=stamp)
+    return verdict
+
+
+def _branch_or_missing(client: CliHttpClient, endpoint: str, sha_key: str) -> Any:
+    try:
+        return client.get_json(endpoint)
+    except ForgeNotFoundError:
+        project = endpoint.rsplit("/branches/", 1)[0]
+        if sha_key == "id":
+            project = project.removesuffix("/repository")
+        metadata = client.get_json(project, expected_status=200)
+        if not isinstance(metadata, Mapping):
+            raise ForgeNetworkError(f"仓库 {project} 元数据无效")
+        return None
+
+
+def read_branch_head(client: CliHttpClient, endpoint: str, sha_key: str) -> str | None:
+    try:
+        raw = _branch_or_missing(client, endpoint, sha_key)
+    except (ForgeNetworkError, ForgeRateLimitError) as exc:
+        raise type(exc)(f"remote_query_failed: {endpoint} 查询失败：{exc}", sent=exc.sent, cause=exc) from exc
+    except (ForgeNotFoundError, ForgeAuthError) as exc:
+        raise ForgeAuthError(f"remote_query_failed: 无法确认仓库存在且可读：{exc}", cause=exc) from exc
+    if raw is None:
         return None
     commit = raw.get("commit") if isinstance(raw, dict) else None
     sha = commit.get(sha_key) if isinstance(commit, dict) else None
     if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
-        raise ForgeError(f"平台未返回有效的分支提交号：{endpoint}")
+        raise ForgeNetworkError(f"remote_query_failed: 平台未返回有效的分支提交号：{endpoint}")
     return sha
 
 
@@ -1236,7 +1278,8 @@ def create_baseline_ref(
     response_field: str,
     expected: str,
     pinned_token_override: Any = _USE_CLIENT_TOKEN,
-) -> bool:
+) -> BaselineBranchResult:
+    ref = payload["ref"] if sha_key == "sha" else f"refs/heads/{expected}"
     try:
         raw = client.write_json(
             "POST", endpoint, json_body=payload, required_keys=(response_field,),
@@ -1259,8 +1302,8 @@ def create_baseline_ref(
             ) from read_exc
         if sha is None:
             raise
-        return ambiguous
-    return True
+        return BaselineBranchResult(ref, sha, ambiguous)
+    return BaselineBranchResult(ref, payload["sha" if sha_key == "sha" else "ref"], True)
 
 
 def is_loop_label(label: str) -> bool:

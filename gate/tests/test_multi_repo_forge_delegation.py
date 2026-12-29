@@ -17,11 +17,11 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from gate.tests.test_forge_github import _http_bytes  # noqa: E402
-from xxn_lite_loop.forge import ClosePrResult, Forge, ForgeAuthError, MergeResult  # noqa: E402
+from xxn_lite_loop.forge import BaselineBranchResult, ClosePrResult, Forge, ForgeAuthError, ForgeCompatibility, MergeResult, PrCiVerdict  # noqa: E402
 from xxn_lite_loop.forge_factory import MultiRepoForge, RepoTargetConfig, create_multi_repo_forge  # noqa: E402
 
 
-class _RecordingForgeAdapter:
+class _RecordingForgeAdapter(ForgeCompatibility):
     """Strict Forge adapter double that records every delegated call and validates kwargs."""
 
     self_hydrated_prs: bool = False
@@ -56,18 +56,19 @@ class _RecordingForgeAdapter:
         self._record("get_issue", (issue_ref,), {})
         return {"adapter": self.name, "ref": issue_ref, "comments": []}
 
-    def list_loop_issues(
+    def list_loop_issues_by_state(
         self,
         repos: Any,
         owner: str,
         *,
+        state: str = "all", updated_since: str | None = None,
         include_ended: bool = False,
         include_comments: bool = True,
     ) -> list[dict[str, Any]]:
         self._record(
-            "list_loop_issues",
+            "list_loop_issues_by_state",
             (list(repos), owner),
-            {"include_ended": include_ended, "include_comments": include_comments},
+            {"state": state, "updated_since": updated_since, "include_ended": include_ended, "include_comments": include_comments},
         )
         return [{"adapter": self.name, "repo": r} for r in repos]
 
@@ -127,9 +128,9 @@ class _RecordingForgeAdapter:
         self._record("get_branch_head", (repo, branch), {})
         return "a" * 40
 
-    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
-        self._record("ensure_baseline_branch", (repo, branch), {"base_branch": base_branch})
-        return True
+    def ensure_baseline_branch_result(self, repo: str, branch: str, *, base_branch: str | None = None) -> BaselineBranchResult:
+        self._record("ensure_baseline_branch_result", (repo, branch), {"base_branch": base_branch})
+        return BaselineBranchResult("refs/heads/" + branch, "a" * 40, True)
 
     def create_pr(
         self,
@@ -164,7 +165,7 @@ class _RecordingForgeAdapter:
         )
         return {"adapter": self.name, "pr": pr_id or f"{repo}#10"}
 
-    def check_pr_required_ci(
+    def check_pr_required_ci_verdict(
         self,
         issue_ref: str,
         unit_attempt_key: str,
@@ -173,13 +174,13 @@ class _RecordingForgeAdapter:
         branch: str | None = None,
         pr_id: str | None = None,
         allow_no_ci: bool | None = None,
-    ) -> tuple[bool, str | None, str]:
+    ) -> PrCiVerdict:
         self._record(
-            "check_pr_required_ci",
+            "check_pr_required_ci_verdict",
             (issue_ref, unit_attempt_key),
             {"repo": repo, "branch": branch, "pr_id": pr_id, "allow_no_ci": allow_no_ci},
         )
-        return True, None, f"{self.name}:ok"
+        return PrCiVerdict(True, None, f"{self.name}:ok", "passed_or_exempt", "a" * 40)
 
     def create_mainline_pr(
         self,
@@ -503,10 +504,17 @@ class TestMultiRepoForgeDelegation(unittest.TestCase):
 
         listed = router.list_loop_issues([main_repo, sub_repo.upper(), unowned_repo.upper()], "alice", include_ended=True, include_comments=False)
         self.assertEqual(gl_sub.calls[-1][1], ([sub_repo], "bob"))
-        self.assertFalse(any(call[0] == "list_loop_issues" for call in gl_unowned.calls))
+        self.assertFalse(any(call[0] == "list_loop_issues_by_state" for call in gl_unowned.calls))
         with self.assertRaises(ForgeAuthError):
             router.add_comment(f"{unowned_repo.upper()}#1", "blocked")
         exercised.add("list_loop_issues")
+        router.list_loop_issues_by_state([sub_repo.upper(), unowned_repo], "alice", state="closed",
+                                         updated_since="2026-01-01T08:00:00+08:00", include_comments=False)
+        exercised.add("list_loop_issues_by_state")
+        self.assertEqual(gl_sub.calls[-1], ("list_loop_issues_by_state", ([sub_repo], "bob"), {
+            "state": "closed", "updated_since": "2026-01-01T00:00:00Z", "include_ended": False, "include_comments": False,
+        }))
+        self.assertFalse(any(call[0] == "list_loop_issues_by_state" for call in gl_unowned.calls))
         self.assertEqual([(item["adapter"], item["repo"]) for item in listed], [("gh-main", main_repo), ("gl-sub", sub_repo)])
 
         self.assertEqual(router.add_comment(f"{main_repo}#1", "hi", author="alice", created_at="2026-12-13T00:00:00Z")["adapter"], "gh-main")
@@ -523,7 +531,10 @@ class TestMultiRepoForgeDelegation(unittest.TestCase):
 
         self.assertTrue(router.ensure_baseline_branch(sub_repo, "loop/Team+Main-1-main", base_branch="dev/v1"))
         exercised.add("ensure_baseline_branch")
-        self.assertEqual(gl_sub.calls[-1], ("ensure_baseline_branch", (sub_repo, "loop/Team+Main-1-main"), {"base_branch": "dev/v1"}))
+        result = router.ensure_baseline_branch_result(sub_repo, "loop/Team+Main-1-main", base_branch="dev/v1")
+        self.assertEqual(result.sha, "a" * 40)
+        exercised.add("ensure_baseline_branch_result")
+        self.assertEqual(gl_sub.calls[-1], ("ensure_baseline_branch_result", (sub_repo, "loop/Team+Main-1-main"), {"base_branch": "dev/v1"}))
         self.assertEqual(router.get_branch_head(sub_repo, "dev/v1"), "a" * 40)
         exercised.add("get_branch_head")
         self.assertEqual(gl_sub.calls[-1], ("get_branch_head", (sub_repo, "dev/v1"), {}))
@@ -545,6 +556,12 @@ class TestMultiRepoForgeDelegation(unittest.TestCase):
 
         ci_ok, _, ci_detail = router.check_pr_required_ci(f"{main_repo}#1", "3.1#1", repo=sub_repo, branch="h", pr_id=f"{sub_repo}!1", allow_no_ci=False)
         exercised.add("check_pr_required_ci")
+        verdict = router.check_pr_required_ci_verdict(
+            f"{main_repo}#1", "3.1#1", repo=sub_repo, branch="h", pr_id=f"{sub_repo}!1", allow_no_ci=False,
+        )
+        self.assertEqual(verdict.detail, "gl-sub:ok")
+        self.assertIs(gl_sub.calls[-1][2]["allow_no_ci"], False)
+        exercised.add("check_pr_required_ci_verdict")
         self.assertTrue(ci_ok)
         self.assertEqual(ci_detail, "gl-sub:ok")
 

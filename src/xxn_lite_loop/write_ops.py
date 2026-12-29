@@ -514,10 +514,7 @@ def _remote_baseline_exists(forge: Any, repo: str, branch: str) -> bool:
             project = f"repos/{repo}"
             branches = f"{project}/branches"
             sha_key = "sha"
-        if read_branch_head(client, f"{branches}/{quote(branch, safe='')}", sha_key) is not None:
-            return True
-        client.get_json(project)  # A branch 404 can also mean the repository is inaccessible.
-        return False
+        return read_branch_head(client, f"{branches}/{quote(branch, safe='')}", sha_key) is not None
     except (ForgeError, ValueError) as exc:
         raise ValidationError(f"无法核验 {repo} 远端基线 {branch}，拒绝修改 base_branch：{exc}") from exc
 

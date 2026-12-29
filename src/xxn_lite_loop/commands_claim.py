@@ -35,6 +35,7 @@ from .design_validate import ValidationError
 from .forge import (
     ForgeAuthorMismatchError,
     ForgeError,
+    ForgeNetworkError,
     now_iso,
     parse_fq_key,
 )
@@ -63,7 +64,7 @@ __all__ = [
     "probe_worktree_git_origin_and_baseline",
 ]
 
-_SHA_RE = re.compile(r"^[0-9a-fA-F]{40,64}$")
+_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 GitRunner = Callable[[Sequence[str], Path], subprocess.CompletedProcess[str]]
 
 
@@ -208,26 +209,25 @@ def probe_worktree_git_origin_and_baseline(
             raise ValidationError("无法推导需求基线分支，拒绝认领交付/修复 worktree")
         ref_spec = f"refs/heads/{baseline_branch}"
         try:
-            ls_proc = runner(["git", "ls-remote", "--heads", "origin", ref_spec], worktree_root)
+            ls_proc = runner(["git", "ls-remote", "--exit-code", "--heads", "origin", ref_spec], worktree_root)
         except (OSError, subprocess.TimeoutExpired) as exc:
-            raise ValidationError(
-                f"执行 `git ls-remote origin {ref_spec}` 失败：{exc}；无法核验远端基线（D1.5）"
-            ) from exc
+            raise ForgeNetworkError(f"remote_query_failed: 无法核验 origin {ref_spec}：{exc}") from exc
+        if ls_proc.returncode == 2:
+            raise ValidationError(f"remote_missing: 远端 origin 不存在需求基线分支 {baseline_branch!r}，请确认调度已创建基线")
         if ls_proc.returncode != 0:
-            err_msg = (ls_proc.stderr or ls_proc.stdout or "").strip()
-            raise ValidationError(
-                f"执行 `git ls-remote origin {ref_spec}` 失败（rc={ls_proc.returncode}）：{err_msg}"
-            )
-        for line in ls_proc.stdout.splitlines():
-            parts = line.strip().split()
-            if len(parts) >= 2 and parts[1] == ref_spec and _SHA_RE.fullmatch(parts[0]):
-                remote_baseline_sha = parts[0]
-                break
-        if not remote_baseline_sha:
-            raise ValidationError(
-                f"远端 origin 不存在需求基线分支 {baseline_branch!r}（`git ls-remote` 未返回 {ref_spec}），"
-                "请先确认调度已创建需求基线分支后再认领"
-            )
+            error = (ls_proc.stderr or ls_proc.stdout or "").strip()
+            message = f"remote_query_failed: git ls-remote origin {ref_spec} 失败（rc={ls_proc.returncode}）：{error}"
+            if re.search(r"rate limit|too many requests|\b429\b", error, re.IGNORECASE):
+                raise ForgeNetworkError(message)
+            if re.search(r"authentication failed|permission denied|access denied|repository .*not found|"
+                         r"could not read username|\b(401|403)\b|does not appear to be a git repository",
+                         error, re.IGNORECASE):
+                raise ValidationError(message)
+            raise ForgeNetworkError(message)
+        parts = ls_proc.stdout.split()
+        if len(parts) != 2 or parts[1] != ref_spec or not _SHA_RE.fullmatch(parts[0]):
+            raise ForgeNetworkError(f"remote_query_failed: git ls-remote 未返回 {ref_spec} 的有效提交号")
+        remote_baseline_sha = parts[0]
 
         try:
             anc_proc = runner(["git", "merge-base", "--is-ancestor", remote_baseline_sha, "HEAD"], worktree_root)
@@ -236,7 +236,7 @@ def probe_worktree_git_origin_and_baseline(
         if anc_proc.returncode != 0:
             q_bl = shlex.quote(baseline_branch)
             raise ValidationError(
-                f"当前 worktree 的 HEAD 未包含远端基线 {baseline_branch} 最新提交（{remote_baseline_sha[:12]}），"
+                f"local_stale: 当前 worktree 的 HEAD 未包含远端基线 {baseline_branch} 最新提交（{remote_baseline_sha[:12]}），"
                 f"禁止基于可能过期的本地引用认领（D1.5）。请先执行：\n"
                 f"  git fetch origin {q_bl} && git checkout --detach FETCH_HEAD\n"
                 f"（若已有本地提交需保留，请执行：git fetch origin {q_bl} && git rebase FETCH_HEAD）"
