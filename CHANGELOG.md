@@ -2,6 +2,28 @@
 
 本文件按 [Keep a Changelog](https://keepachangelog.com/) 规范记录 `xxn-lite-loop` 各正式版本的主要变化，版本号遵循语义化版本（SemVer）。
 
+## [4.3.0] - 2026-12-30
+
+### 新增与优化
+- **从事件识别到交付复盘全链路收敛**（`#394`，PR `#400`，提交 `9eaf9ee8`）：
+  - **巡检历史已结单增量水位与缓存容错**：`Forge` 适配层新增按状态与更新时间增量拉取接口 `list_loop_issues_by_state`（支持 GitHub `since`、GitLab `updated_after`，兼容旧接口）；批量巡检改按全量 `open` + 仓库已核验结单水位（扣除时钟回看窗口）之后的增量 `closed` + 本机活跃会话、未释放认领、增量写日志与残留意图并集拉取；彻底移除 7–10 天周期性强制过期重查，推进水位越过回看窗后自动裁剪稳态旧锚点杜绝 `patrol-runtime.json` 无限膨胀；对正常完结的 `closed` + `loop:已结束` 单跳过昂贵远端 PR 分页与基线深探；关单派生同步成功后直接写入结单锚点，并将运行态、预筛冷却与 HTTP ETag 缓存异常统一收敛为 `WARNING:` 安全降级（巡检运行态与预筛冷却文件损坏不覆盖原文件，HTTP ETag 传输缓存异常按既有自愈契约退回正常请求，`--dry-run` 严格零业务状态写入）。
+  - **跟进消息代理身份识别**：拉取与归一化链路严格按布尔类型提取并保留 `is_agent`，在入队过滤入口统一拦截机器人与普通用户形态代理消息（`is_agent=True`），字符串 `"false"` 与缺省字段历史旧消息不会因 `is_agent` 判断而被误滤，其余既有过滤规则保持不变，既有水位缓存零迁移。
+  - **远端需求基线精确核验**：新增 `ensure_baseline_branch_result` 返回精确 `ref` 与校验后的提交 SHA（兼容原布尔接口并在 `loop brief` 建单与幂等重放时透出），单点核验严格区分 `local_stale`（本地未刷新）、`remote_missing`（须仓库元数据可达防伪 404）与 `remote_query_failed` 三态，200+ 历史分支零列表截断误报、不自动删分支。
+  - **分组查询与单需求动作参数边界一致**：明确仅 `{status, next, patrol, retro metrics}` 接受工程组互斥范围参数 `(--group, --repo)`，全部单需求动作命令传 `--group` 前置返回 `rc=2` 与可执行纠偏指引，同步唤醒文案、方法论、公开文档与全表面命令示例解析门禁。
+  - **待裁决改计划关联校验与连续返工证据交接**：`loop record plan` 在存在活跃 `ask:待您裁决:...` 改计划/回需求规划路径时在 Stage A 写前拒绝漏传、错传关联引用或违反阶段约束的写入（`rc=1`，远端零写入），保留非待裁决直接改计划无引用放行语义；交付与修复单元在 `attempt >= 2` 重开简报自动分类重开原因并注入前次最小反例、已试修法与验证结果及新暴露首错点（含命令去执行化、协议标记转义与外发脱敏保护），不放宽审稿轮次上限与独立检查器隔离底线。
+  - **受保护主干无流水线快速引导**：新增 `check_pr_required_ci_verdict` 统一 `loop merge --mainline` 六态语义，确认目标受保护分支禁止无流水线自动放行时立即阻断并给出人工合入指引（消除无效 300 秒宽限等待），同时保留排队/运行中等待、绑定当前 `head` 时间戳的新提交首次上报宽限与未知状态阻断。
+  - **工程层合并前合成树组合探针与跨平台字节夹具**：新增 `gate/probes/pre_merge_combo_probe.py`（基于 `git merge-tree --write-tree` 与 `git archive` 离线校验全包导入冒烟与 `methods/` 字符预算）及 `gate/tests/fs_fixtures.py`（纯标准库覆盖 LF/CRLF/BOM 字节保真、跨平台隐藏文件与只读安全恢复）。
+  - **复盘指标四层检出节点、覆盖率分母透明与调度静默空窗分离**：在保持 `schema_version=1` 与 `status.v1.schema.json` 双出口兼容前提下，新增四层 `PID` 检出节点（需求基线合入后 / 合入主干前 / 合入主干后真实逃逸 / 未知阶段）与无 `PID` 主干冲突事件计数，修正 `post_merge_escape_count` 仅计真实主干后逃逸；为成本、耗时与 `ci_first_pass` 输出节级有效样本分母、缺失原因与已知小计；缺 `active_spans` 时控制面 `.seconds` 记为 `"未提供"` 而非窗口总长，并同步桌面工作台 `MetricRows` 兼容渲染与 `desktop/test/sample.cjs` Windows 虚拟化切页平台分级阈值。
+- **桌面工作台与品牌图标接入**（PR `#393`，提交 `95197137`）：新增 Lite Loop 品牌图标与 macOS `.icns` / Windows `.ico` / 运行时窗口图标，接入桌面打包、NSIS 卸载清单与 `README.md` 展示。
+
+### 变更
+- 同步版本号、锁定文件、随包文档、Skill 与三端洁净舱 CI 断言至 `4.3.0`。
+
+### 升级说明
+- 升级至 `4.3.0` 后，建议运行 `loop-install` 同步随包技能目录（可运行 `loop-install --check` 确认无版本漂移）。
+- 巡检缓存与复盘指标均保持向后兼容（旧版 `patrol-runtime.json` 会在首次正式巡检时自动初始化仓库级增量水位并逐步裁剪过期稳态老锚点，无需手工清理）。
+- 本仓自举升级前可用 `uv run --locked python gate/self_host_upgrade.py status` 核验本地 CLI 与主干文件是否对齐，并在自然空窗期通过 `uv run --locked python gate/self_host_upgrade.py upgrade` 核验无活跃需求、未停会话与未释放认领后重装。
+
 ## [4.2.0] - 2026-12-29
 
 ### 新增

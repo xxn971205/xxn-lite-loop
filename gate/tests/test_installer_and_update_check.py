@@ -180,6 +180,7 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
 
         entries = update_check.load_bundled_changelog()
         versions = [e.version for e in entries]
+        self.assertIn("4.3.0", versions)
         self.assertIn("4.2.0", versions)
         self.assertIn("4.1.2", versions)
         self.assertIn("4.1.1", versions)
@@ -191,8 +192,12 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
         self.assertIn("3.2.0", versions)
         self.assertIn("3.1.0", versions)
         self.assertIn("3.0.0", versions)
-        self.assertEqual(versions[0], "4.2.0")
+        self.assertEqual(versions[0], "4.3.0")
         self.assertEqual(entries[0].source, "bundled_changelog")
+        ranged_430 = update_check.filter_releases_range(entries, from_version="4.2.0", to_version="4.3.0")
+        self.assertEqual([e.version for e in ranged_430], ["4.3.0"])
+        self.assertIn("list_loop_issues_by_state", ranged_430[0].summary_md)
+        self.assertIn("is_agent", ranged_430[0].summary_md)
         ranged_420 = update_check.filter_releases_range(entries, from_version="4.1.2", to_version="4.2.0")
         self.assertEqual([e.version for e in ranged_420], ["4.2.0"])
         self.assertIn("desktop.v1", ranged_420[0].summary_md)
