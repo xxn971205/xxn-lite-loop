@@ -19,6 +19,23 @@ from unittest import mock
 
 from gate import run as gate_run
 from gate.exhaustive import explore
+from xxn_lite_loop.store import FakeForge
+
+
+class TestExploreCanonical(unittest.TestCase):
+    def test_pr_head_event_time_does_not_split_equivalent_states(self) -> None:
+        with tempfile.TemporaryDirectory() as home:
+            forge = FakeForge(Path(home) / "forge.json")
+            issue = forge.create_issue(explore.REPO, "demo", "", explore.OWNER)
+
+            def digest(head: str, stamp: str) -> str:
+                forge.set_pr(issue["ref"], "3.1#1", pr_id=f"{explore.REPO}#2",
+                             head=head, head_event_at=stamp)
+                return explore.canonical(forge, home, issue["ref"])
+
+            first = digest("a" * 40, "2026-12-01T00:00:00Z")
+            self.assertEqual(first, digest("a" * 40, "2026-12-01T00:00:01Z"))
+            self.assertNotEqual(first, digest("b" * 40, "2026-12-01T00:00:01Z"))
 
 
 class TestDefaultExhaustiveJobs(unittest.TestCase):
