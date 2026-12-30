@@ -8,14 +8,14 @@
 ## 2. 基线对照与分账采集（`baseline_comparison`）
 - **对照类型**：`首次建基线`（可选：`离线固定集 A/B` / `同档位前后对照` / `首次建基线`）
 - **基线锚点**：`owner/repo#1 (定型档位首单基线)`
-- **四段耗时与三分账成本对比**：有效施工 1800s / 审稿返工 600s / 控制面调度活跃 未提供 / 外部 CI 与人工等待 900s；三分账成本未挂载快照时如实标 `"未提供"`。
+- **四段耗时与三分账成本对比**：有效施工 1800s / 审稿返工 600s / 控制面调度窗口 4800s（活跃与静默空窗均未提供，缺活跃区间） / 外部 CI 与人工等待 900s；费用样本 0/3，缺快照，三分账成本和已知小计均为「未提供」。
 
 ## 3. 第一出错点追因与四路归因
 - 区分工程规范与基建 / 个人规范与偏好 / Loop 本身 / 本次需求偶发因素（偶发单列不叠规则）。
 
 ## 4. 结构优先硬化与审稿遏制双边校准（`review_containment_balance`）
 - **遏制不足信号**：R2+/返工阻塞 0 轮，裁决率 0.0，经裁决/确认驳回放行占比 未提供。
-- **过度遏制信号**：阶段 4 与合入后漏网问题 0 项，`normal_entry_contract_miss` 捕获 0 项。
+- **过度遏制信号**：需求基线合入后、合入主干前、合入主干后、未知节点各 0 项，无 PID 主干冲突 0 次，`normal_entry_contract_miss` 捕获 0 项。
 - **校准结论**：`保持`（可选：`保持` / `收紧` / `放松`）
 
 ## 5. 下一轮对照试验判据（`next_experiment`）
@@ -44,13 +44,13 @@
     "comparison_type": "首次建基线",
     "baseline_anchor": "owner/repo#1 (定型档位首单基线)",
     "breakdown_comparison": {
-      "duration_breakdown": "有效施工 1800s / 审稿返工 600s / 控制面调度活跃 未提供 / 外部 CI 与人工等待 900s",
-      "cost_breakdown": "有效交付 未提供 / 审稿返工 未提供 / 控制面 未提供"
+      "duration_breakdown": "有效施工 1800s / 审稿返工 600s / 控制面调度窗口 4800s（活跃与静默空窗均未提供，缺活跃区间） / 外部 CI 与人工等待 900s",
+      "cost_breakdown": "有效交付 未提供 / 审稿返工 未提供 / 控制面 未提供（费用样本 0/3，缺快照，已知小计未提供）"
     }
   },
   "review_containment_balance": {
     "under_containment_signals": "R2+/返工阻塞 0 轮，裁决率 0.0，经裁决/确认驳回放行占比 未提供",
-    "over_containment_signals": "阶段 4 与合入后漏网问题 0 项，normal_entry_contract_miss 捕获 0 项",
+    "over_containment_signals": "需求基线合入后、合入主干前、合入主干后、未知节点各 0 项，无 PID 主干冲突 0 次，normal_entry_contract_miss 捕获 0 项",
     "calibration": "保持"
   },
   "next_experiment": {

@@ -175,7 +175,11 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
         self.seed_comment_out_of_order(open_match["ref"])
         forge.refresh()
 
+        for kwargs in ({"state": "opened"}, {"updated_since": "yesterday"}, {"updated_since": "2026-01-01"}):
+            with self.assertRaises(ValueError):
+                forge.list_loop_issues_by_state([repo1], owner, **kwargs)
         listed_r1 = forge.list_loop_issues([repo1], owner)
+        self.assertEqual(forge.list_loop_issues_by_state([repo1], owner), listed_r1)
         self.assertEqual({iss["ref"] for iss in listed_r1}, {open_match["ref"], closed_match["ref"]})
         listed_open = next(iss for iss in listed_r1 if iss["ref"] == open_match["ref"])
         self.assertEqual([c["id"] for c in listed_open["comments"]], sorted([c1["id"], c2["id"]]))
@@ -412,6 +416,9 @@ class ForgeNonMergeContractMixin(ForgeContractAdapter):
                     base_branch=base, required_ci=req_ci,
                 )
                 ok, reason, _detail = forge.check_pr_required_ci(issue_ref, ua_key, repo=repo, pr_id=pr_id)
+                verdict = forge.check_pr_required_ci_verdict(issue_ref, ua_key, repo=repo, pr_id=pr_id)
+                self.assertEqual((verdict.ok, verdict.reason, verdict.detail), (ok, reason, _detail))
+                self.assertEqual(verdict.head, "1" * 40)
                 self.assertEqual(ok, exp_ok)
                 self.assertEqual(reason, exp_reason)
 

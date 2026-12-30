@@ -271,7 +271,9 @@ flowchart LR
 | 要做的事 | 设置与运行行为 |
 | --- | --- |
 | **混管多个账号** | `repos_config.<repo>` 按仓填 `forge`、`host`、登录账号 `owner`、主检出 `local_path`。同平台同主机可沿用顶层账号，跨平台或跨主机必须填 `repos_config.<repo>.owner`。 |
-| **按项目看进度** | 顶层 `groups` 将组名映射到已登记仓库列表；`status`、`next`、`patrol`、`retro metrics` 任选 `--group` 或 `--repo`（如 `loop status --group shop --json`）。按 `--issue` 过滤不得退场，局部结果不能判定全仓空闲或影响其他组；专职分组/分仓调度与巡检按同范围复查空闲后自行退场（巡检仅卸本范围预筛并停删自身定时器），冻结旧窗再被唤醒须当场停删下线。 |
+| **按项目看进度** | 顶层 `groups` 将组名映射到已登记仓库列表；`status`、`next`、`patrol`、`retro metrics` 任选 `--group` 或 `--repo`（如 `loop status --group shop --json`）。单需求动作去掉 `--group`，`follow` 的 `--group` 指跟进群名或别名。按 `--issue` 过滤不得退场，局部结果不能判定全仓空闲或影响其他组；专职分组/分仓调度与巡检按同范围复查空闲后自行退场（巡检仅卸本范围预筛并停删自身定时器），冻结旧窗再被唤醒须当场停删下线。 |
+| **裁决后改路线** | “待您裁决”已答改计划或回需求规划时，搭档在 `loop record plan` 加 `--refs`，照抄等待提示的本地提问键。新路线须立即生效。 |
+| **交付或修复重开** | 看简报第 4 节。失败返工带上次反例、修法、验证结果和首错点。失联换新标明证据缺口，改设计重做只注明来源。 |
 | **暂停后续跑** | 暂停期间巡检保留挂起的在途简报；搭档用 `loop record run` 恢复开工时，按返回的 `resumable_briefs` 优先唤醒原会话。 |
 | **公网仓与内网仓混用** | 全局查询保留可达仓结果；普通故障仓列入 `incomplete_repos`（启用并发限额时暂停开新会话）。仅在内网可用的仓可设 `repos_config.<repo>.allow_offline` 为 `true`（默认 `false`），离线时只列入 `offline_skipped_repos`，其他仓继续调度；显式查询离线目标仍报错。 |
 | **限制同时开工数** | 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，`max_follow_sessions` 单限全机跟进（默认 `null` 不限）；共享仓同时占用所属各组名额。 |
@@ -290,7 +292,7 @@ flowchart LR
 
 - **搭档代拍板与代裁决五项边界**：① 用户明确授权到单或批次；② 目标与验收不变时仅代确认设计、裁决技术或流程事项（产品方向、核心范围、不可逆操作、重启用户暂停的外部需求与未决高危安全/数据一致性争议交用户决定）；③ 复用证据，先单路独立精审，有分歧或不确定才追加复核；④ 最小修正，局部缺口更新设计；⑤ 记录授权、复核、修订及边界依据，说明结果与风险。
 - **自动唤醒与工作树回收**：交回可用 `host_wakeup_cmd` 唤醒调度，漏接由巡检按快照和等待时长补敲；管理会话到阈值后交接待办，新窗口从台账续接；已释放且核验安全的工作树与闲置本地工作分支自动回收。
-- **跨单复盘与量化度量**：搭档用 `loop retro notes --add "<现象>" --dimension 流程/方法论` 记本机便签，运行 `loop retro metrics --all-ended --since-watermark --json` 盘点各仓水位后的结单和低号补结单；逐项确认后用 `loop retro notes --set-watermark <仓#号>` 更新上限（仍在途低号各加 `--pending-issue <仓#号>`）再查增量核实。度量拆分为**成本三分账**（有效交付、审稿返工、控制面）与**四段耗时**（有效施工、审稿返工、控制面调度［活跃与静默空窗分列］、外部 CI 与人工等待）。
+- **跨单复盘与量化度量**：搭档用 `loop retro notes --add "<现象>" --dimension 流程/方法论` 记本机便签，运行 `loop retro metrics --all-ended --since-watermark --json` 盘点各仓水位后的结单和低号补结单；逐项确认后用 `loop retro notes --set-watermark <仓#号>` 更新上限（仍在途低号各加 `--pending-issue <仓#号>`）再查增量核实。度量拆分为**成本三分账**（有效交付、审稿返工、控制面）与**四段耗时**（有效施工、审稿返工、控制面调度［活跃与静默空窗分列］、外部 CI 与人工等待）。仅主干合入后首次检出的问题计线上逃逸。费用缺项时看已知小计和有效样本数，详见[复盘口径](docs/status-json-schema.md#复盘样本与检出节点)。
 
 ---
 

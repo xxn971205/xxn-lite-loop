@@ -5,48 +5,44 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-import hashlib
-import json
 import math
 from pathlib import Path
 from typing import Any
 
-from .body_hash import issue_body_sha256
 from .config_schema import normalize_repo_groups
 from .engine import (
     FoldedIssue,
-    _is_retro_ended,
     _unresolved_reconcile_bell,
     all_running_briefs,
-    all_unstopped_briefs,
     fold_issue,
     is_mainline_confirm_valid,
     issue_lifecycle,
-    is_retro_on,
     loop_next,
     mainline_targets_drifted,
 )
 from .repo_scope import RepoScope
-from .engine.state import _extract_comment_human_body, resolve_brief_repos
+from .engine.state import resolve_brief_repos
 from .forge import ForgeError
 from .pr_hydration import hydrate_issue_prs
-from .schema import ValidationError, is_valid_mainline_targets, parse_comment_record
+from .schema import ValidationError, is_valid_mainline_targets
 from .patrol_store import (
+    _parse_iso_dt,
+    _issue_write_log_sha256,
+    _build_issue_cache_fingerprint,
+    _is_ended_label_legitimate,
     PATROL_RUNTIME_FILENAME,
     PatrolRuntimeStore,
 )
-from .write_log import WriteLogStore, canonicalize_issue_ref, has_non_takeover_void_issue_log
+from .write_log import WriteLogStore, has_non_takeover_void_issue_log
 from .ledger_sync import (
     _sync_labels_and_ledger,
+    actual_ledger,
     build_expected_ledger_view,
     canonical_ledger_view_digest,
 )
 from .commit_errors import CommitStageError
 
 __all__ = [
-    "ENDED_ANCHOR_TTL_SECONDS",
-    "ENDED_ANCHOR_JITTER_SECONDS",
-    "ended_anchor_ttl_seconds",
     "PATROL_RUNTIME_FILENAME",
     "PatrolRuntimeStore",
     "TAKEOVER_FINGERPRINT_TTL_SECONDS",
@@ -66,8 +62,6 @@ __all__ = [
 ]
 
 _MANAGEMENT_ROLE_TOKENS = frozenset({"搭档", "调度", "巡检", "partner", "scheduler", "patrol"})
-ENDED_ANCHOR_TTL_SECONDS = 7 * 24 * 3600
-ENDED_ANCHOR_JITTER_SECONDS = 3 * 24 * 3600
 TAKEOVER_FINGERPRINT_TTL_SECONDS = 24 * 3600
 _CLOCK_SKEW_TOLERANCE_SECONDS = 60.0
 _CACHE_FINGERPRINT_FIELDS: tuple[str, ...] = (
@@ -78,24 +72,6 @@ _CACHE_FINGERPRINT_FIELDS: tuple[str, ...] = (
     "body_sha256",
     "issue_write_log_sha256",
 )
-
-
-def _parse_iso_dt(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
-        return None
-    text = raw.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(text)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    try:
-        return dt.astimezone(timezone.utc)
-    except (ValueError, OverflowError):
-        return None
 
 
 def _elapsed_seconds_since(iso_ts: Any, *, now_dt: datetime | None = None) -> float:
@@ -139,47 +115,6 @@ def _patrol_thresholds(config: Mapping[str, Any]) -> dict[str, int | None]:
     }
 
 
-def _issue_write_log_sha256(issue_ref: str, wl_entries: Sequence[Mapping[str, Any]]) -> str:
-    """Deterministic SHA-256 of ALL local write-log entries for `issue_ref` (including `takeover_void`)."""
-    canon = canonicalize_issue_ref(issue_ref)
-    items = [
-        entry
-        for entry in wl_entries
-        if isinstance(entry, Mapping)
-        and isinstance(entry.get("issue"), str)
-        and canonicalize_issue_ref(entry["issue"]) == canon
-    ]
-    raw = json.dumps(items, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
-
-
-def _build_issue_cache_fingerprint(
-    issue: Mapping[str, Any],
-    issue_ref: str,
-    wl_entries: Sequence[Mapping[str, Any]],
-    *,
-    comments_loaded: bool = False,
-) -> dict[str, Any]:
-    """Build observable issue + local-log fingerprint for ended/takeover early-exit screening."""
-    if comments_loaded:
-        raw_comments = issue.get("comments")
-        comments_count: int | None = len(raw_comments) if isinstance(raw_comments, list) else 0
-    else:
-        raw_cc = issue.get("comments_count")
-        if isinstance(raw_cc, int) and not isinstance(raw_cc, bool):
-            comments_count = raw_cc
-        else:
-            comments_count = None
-    return {
-        "state": str(issue.get("state") or ""),
-        "labels": sorted(str(lb) for lb in (issue.get("labels") or [])),
-        "updated_at": str(issue.get("updated_at") or ""),
-        "comments_count": comments_count,
-        "body_sha256": issue_body_sha256(str(issue.get("body") or "")),
-        "issue_write_log_sha256": _issue_write_log_sha256(issue_ref, wl_entries),
-    }
-
-
 def _has_host_running_session_for_issue(issue_ref: str, host_sessions: Mapping[str, Any] | None) -> bool:
     if not isinstance(host_sessions, Mapping):
         return False
@@ -201,24 +136,15 @@ def _is_ttl_fresh(verified_at: Any, *, ttl_seconds: int, now_dt: datetime) -> bo
     return -_CLOCK_SKEW_TOLERANCE_SECONDS <= age < float(ttl_seconds)
 
 
-def ended_anchor_ttl_seconds(issue_ref: str) -> int:
-    """Stagger deep scans of issues verified in the same patrol run."""
-    if ENDED_ANCHOR_JITTER_SECONDS <= 0:
-        return ENDED_ANCHOR_TTL_SECONDS
-    digest = hashlib.sha256(canonicalize_issue_ref(issue_ref).encode("utf-8")).digest()
-    return ENDED_ANCHOR_TTL_SECONDS + int.from_bytes(digest[:8], "big") % ENDED_ANCHOR_JITTER_SECONDS
-
-
 def _ended_anchor_matches(
     anchor: Any,
     fp: Mapping[str, Any],
     *,
     issue_ref: str,
     host_sessions: Mapping[str, Any] | None,
-    now_dt: datetime,
+    blocked: bool = False,
 ) -> bool:
-    """Return True iff `ended_anchor` matches all observable fields, is within its per-issue TTL, and has no live running session."""
-    if not isinstance(anchor, Mapping):
+    if blocked or not isinstance(anchor, Mapping) or type(anchor.get("comments_count")) is not int:
         return False
     if fp.get("state") != "closed" or "loop:已结束" not in (fp.get("labels") or ()):
         return False
@@ -228,8 +154,6 @@ def _ended_anchor_matches(
     for key in _CACHE_FINGERPRINT_FIELDS:
         if anchor.get(key) != fp.get(key):
             return False
-    if not _is_ttl_fresh(anchor.get("verified_at"), ttl_seconds=ended_anchor_ttl_seconds(issue_ref), now_dt=now_dt):
-        return False
     if isinstance(host_sessions, Mapping):
         return not _has_host_running_session_for_issue(issue_ref, host_sessions)
     # Without H6 host_sessions snapshot, we cannot prove absence of orphan host sessions,
@@ -245,9 +169,10 @@ def _takeover_fingerprint_matches(
     wl_entries: Sequence[Mapping[str, Any]],
     host_sessions: Mapping[str, Any] | None = None,
     now_dt: datetime,
+    blocked: bool = False,
 ) -> bool:
     """Return True iff cached `takeover_fingerprint` matches metadata/log, has no live host session, and is <24h fresh."""
-    if not isinstance(tfp, Mapping):
+    if blocked or fp.get("state") == "closed" or not isinstance(tfp, Mapping):
         return False
     if "loop:已结束" in (fp.get("labels") or ()):
         return False
@@ -320,26 +245,6 @@ def _collect_unverified_session_stale_reminders(
     return out, new_reminded
 
 
-def _is_ended_label_legitimate(
-    issue: Mapping[str, Any],
-    folded: FoldedIssue,
-    host_sessions: Mapping[str, Any] | None = None,
-) -> bool:
-    """Return True iff `loop:已结束` satisfies A4 Step ⑤: closed + close record + retro complete + 0 unstopped/running sessions."""
-    if issue.get("state") != "closed" or folded.close is None:
-        return False
-    if is_retro_on(folded.plan) and not _is_retro_ended(folded):
-        return False
-    if all_unstopped_briefs(folded):
-        return False
-    if isinstance(host_sessions, Mapping):
-        prefix = f"{folded.ref}:"
-        for skey, sess in host_sessions.items():
-            if isinstance(skey, str) and skey.startswith(prefix) and isinstance(sess, Mapping) and sess.get("state") == "running":
-                return False
-    return True
-
-
 def _compute_expected_and_actual_view_digests(
     issue: Mapping[str, Any],
     folded: FoldedIssue,
@@ -350,17 +255,7 @@ def _compute_expected_and_actual_view_digests(
     _, _, _, expected_digest, _ = build_expected_ledger_view(dict(issue), folded, fallback_dir=fallback_dir)
 
     actual_labels = list(issue.get("labels") or [])
-    actual_meta: dict[str, Any] | None = None
-    actual_body = ""
-    ledger_cid = getattr(folded, "ledger_comment_id", None)
-    if ledger_cid is not None:
-        for c in issue.get("comments") or []:
-            if isinstance(c, Mapping) and c.get("id") == ledger_cid:
-                parsed = parse_comment_record(dict(c))
-                if isinstance(parsed, dict) and parsed.get("kind") == "ledger":
-                    actual_meta = parsed
-                    actual_body = _extract_comment_human_body(str(c.get("body") or ""))
-                break
+    actual_meta, actual_body = actual_ledger(issue, folded)
     actual_digest = canonical_ledger_view_digest(actual_labels, actual_meta, actual_body)
     return expected_digest, actual_digest
 
@@ -379,6 +274,7 @@ def _evaluate_view_sync_for_issue(
     rt_issue: Mapping[str, Any],
     dry_run: bool,
     fallback_dir: Path | None,
+    protect_view: bool = False,
     host_sessions: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any], dict[str, Any], FoldedIssue]:
     """Compare expected vs actual labels/ledger view (tampering -> immediate mismatch; lag -> Round 1 refresh, Round 2 mismatch)."""
@@ -410,6 +306,13 @@ def _evaluate_view_sync_for_issue(
             rt_patch,
             iss,
             folded,
+        )
+
+    if protect_view and actual_digest != expected_digest:
+        return (
+            {"issue": folded.ref, "status": "tampered", "expected": expected_digest, "actual": actual_digest},
+            [{"category": "view_tamper", "target": "view", "reason": "已核验历史单或不可变基线锚点与台账不符"}],
+            rt_patch, iss, folded,
         )
 
     if actual_digest == expected_digest:

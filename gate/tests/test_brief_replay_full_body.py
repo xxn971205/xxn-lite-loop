@@ -239,6 +239,8 @@ class TestBriefReplayFullBody(unittest.TestCase):
             )
             self.assertEqual(first["brief"], _extract_comment_human_body(str(persisted_comment["body"])))
 
+            self.assertEqual(first["baseline_ref"], "refs/heads/" + first["baseline_branch"])
+            self.assertRegex(first["baseline_sha"], r"^[a-f0-9]{40}$")
             # Snapshot store & write-log bytes before replay
             store_before = h.store.read_bytes()
             wl_path = h.loop_home / "write-log.jsonl"
@@ -270,6 +272,9 @@ class TestBriefReplayFullBody(unittest.TestCase):
             self.assertEqual(manual_replayed["status"], "已存在")
             self.assertTrue(manual_replayed["dedup"])
             self.assertEqual(manual_replayed["brief"], first["brief"])
+            for replay in (replayed, manual_replayed):
+                for name in ("baseline_ref", "baseline_sha"):
+                    self.assertEqual(replay[name], first[name])
             self.assertEqual(h.store.read_bytes(), store_before, "manual replay must not mutate forge store")
             self.assertEqual(wl_path.read_bytes(), wl_before, "manual replay must not mutate write-log.jsonl")
 

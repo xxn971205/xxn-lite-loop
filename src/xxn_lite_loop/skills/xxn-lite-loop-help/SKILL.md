@@ -101,8 +101,10 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 ### 查不到需求、停在等待或合并受阻
 
+- “待您裁决”已答改计划或回需求规划，仍等搭档记路线时，核对 `loop record plan` 的 `--refs` 是否包含等待提示中的本地 `ask:待您裁决:…` 键。排除未答提问。回需求规划要求 `redo` 至少含 "2" 和 "4"，且阶段 2 在 4 前。
+- 交付或修复重开时查简报第 4 节。按来源键核对反例和验证结果，迟到回执不作有效证据。
 - 全局查询只返回查到的需求。若内网仓设置了 `repos_config.<repo>.allow_offline`（布尔值，默认 `false`），值为 `true` 时离线只列入 `offline_skipped_repos`，不冻结其他仓。要核实该仓，请接通网络后显式指定 `--repo` 查询，仍离线会报错。
-- 先查作用域。`status`、`next`、`patrol`、`retro metrics` 可按 `--repo` 或 `--group` 过滤，二者互斥。`--repo` 可重复、逗号分隔或写 `.`。对比 `loop status --group <组> --json` 和 `loop next --repo <仓> --json` 时先说清范围。启用限流且 `incomplete_repos` 非空时先排查查询失败的仓库。按 `--issue` 过滤不得退场，过滤结果不能触发全仓退场或影响其他组；专职 `--group`/`--repo` 调度或巡检仅按同范围确认空闲并复查一次后自行退场（巡检仅卸载本范围预筛并停删自身窗口定时器，不动全局或其他组）。换窗交接禁复用旧窗定时或 Webhook，已冻结或已退场旧巡检窗再被唤醒须当场停删自身定时并卸载预筛。
+- 单需求动作去掉 `--group`，`follow` 的 `--group` 指跟进群名或别名。先查作用域。`status`、`next`、`patrol`、`retro metrics` 可按 `--repo` 或 `--group` 过滤，二者互斥。`--repo` 可重复、逗号分隔或写 `.`。对比 `loop status --group <组> --json` 和 `loop next --repo <仓> --json` 时先说清范围。启用限流且 `incomplete_repos` 非空时先排查查询失败的仓库。按 `--issue` 过滤不得退场，过滤结果不能触发全仓退场或影响其他组；专职 `--group`/`--repo` 调度或巡检仅按同范围确认空闲并复查一次后自行退场（巡检仅卸载本范围预筛并停删自身窗口定时器，不动全局或其他组）。换窗交接禁复用旧窗定时或 Webhook，已冻结或已退场旧巡检窗再被唤醒须当场停删自身定时并卸载预筛。
 - 极小改动（单仓、零高危面、不改核心业务规则/对外契约/数据模型、体量一眼看完且零歧义，如纯文档/提示词/错别字/版本号发版/显而易见单点小修）可按 `common.md` 命中「免走 Loop（搭档直改）」免建单直接走独立分支/工作树 + 本地快检 + 轻复核 + 单个普通 PR 进主干过 CI 交付；同中「免走 Loop」与「直行」归「直行」；直改中途范围扩大、触高危面或用户要求留账时立刻停手转入标准 Loop 按三档判据建单。
 - `patrol_capability.mode` 的 `zero_token_ready`、`snapshot_only`、`standard_fallback` 分别表示可预筛、仅有快照、常规巡检。按 `observations` 的 `situation`、`observed_source`、`last_observed_at` 区分已核实在跑、快照未知、退出待巡检、新机待接管。快照未知不判失联。
 - 暂停时，`paused_suspended` 表示会话已挂起，等待巡检不代表失联。搭档恢复开工时，按 `resumable_briefs` 优先唤醒原会话。
@@ -110,7 +112,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 - 守门未触发时，检查客户端是否直接读配置，或已启用 Hook 桥接插件并指向该文件。核对 `matcher` 大小写和 `tool_input` 是否完整透传。按退出码判断的 `PreToolUse` 用 `--protocol exit-code`，误用 `decision-json` 可能静默放行。请用户在已认领工作树中通过客户端预演 `git push --dry-run --force . HEAD:refs/heads/loopwork/guard-check`，确认强推被守门拦截。
 - 分别解读 `wakeup.scheduler`、`wakeup.patrol` 的 `needed` 和 `reason`。请搭档核实是否接单，向导不启动会话。守门拦截时核对命令目录 `Cwd`、`cwd`、`workdir`、`working_directory` 是否冲突，顶层 `cwd` 是会话目录。
 - 联调由搭档或调度用 `loop merge --to-test --issue <仓#号>` 单向合入测试分支，禁止反向合回。GitHub 主干仅落后可按授权加 `--update-branch` 正向同步，复核 CI 后请搭档重确认新提交。GitLab 落后转修复。主干纯冲突直修按冲突提问选择「转入3.修解冲突」，保留双亲合回、复测再确认。以上操作会写入。
-- 复盘用 `loop help --topic retro --json`，用 `loop retro notes --json` 看便签。`工程/引擎`、`流程/方法论`、`个人/配置` 是便签维度。
+- 复盘用 `loop help --topic retro --json`，用 `loop retro notes --json` 看便签。`工程/引擎`、`流程/方法论`、`个人/配置` 是便签维度。用 `loop retro metrics --issue <仓#号> --json` 看首次检出节点、费用样本和调度活跃时间。仅主干合入后检出计线上逃逸。
 
 ### 搭档能否代拍板或代裁决
 

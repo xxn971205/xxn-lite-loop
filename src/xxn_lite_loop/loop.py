@@ -44,6 +44,7 @@ def _patrol_epilog() -> str:
         '  {"v": 1, "trusted": true, "updated_at": "2026-12-01T10:15:00+08:00", "max_age_seconds": 300, '
         '"sessions": {"owner/repo#1:brief:3.1#1": {"state": "running", "last_activity_at": "2026-12-01T10:15:00+08:00"}}}\n\n'
         "暂停时，在途会话退出或缺失只报 paused_suspended，不据此记失联。恢复后给原会话 grace_seconds 续跑。\n\n"
+        "批量查全部开放单及水位前 10 分钟起的结单变更，另查本机未结事项。历史单仅改标签可能不更新时间，用 --issue 强制复核。\n"
         + format_patrol_prescreen_contract_text()
     )
 
@@ -53,7 +54,22 @@ class _PatrolHelpFormatter(argparse.RawDescriptionHelpFormatter):
         super().add_text(text() if callable(text) else text)
 
 
-class _PrCreateParser(argparse.ArgumentParser):
+class _LoopParser(argparse.ArgumentParser):
+    def parse_known_args(self, args=None, namespace=None):
+        tokens = list(sys.argv[1:] if args is None else args)
+        if "--group" not in self._option_string_actions and not any(
+            isinstance(action, argparse._SubParsersAction) or action.nargs == argparse.REMAINDER
+            for action in self._actions
+        ):
+            for token in tokens:
+                if token == "--":
+                    break
+                if token.partition("=")[0] == "--group":
+                    self.error("请先用 loop next --group <组名> --json 选择动作，执行单需求动作时去掉 --group")
+        return super().parse_known_args(tokens, namespace)
+
+
+class _PrCreateParser(_LoopParser):
     def parse_known_args(self, args=None, namespace=None):
         tokens = list(sys.argv[1:] if args is None else args)
         for i, token in enumerate(tokens[:-1]):
@@ -83,7 +99,7 @@ def _add_receipt_design_args(parser: argparse.ArgumentParser) -> None:
 
 
 def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _LoopParser(
         prog="loop",
         description="xxn-lite-loop CLI",
         epilog="首次使用或不知道下一步：运行 loop help（只读向导）。外发敏感词拦截见 loop config --help。",
@@ -183,7 +199,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_rec.add_argument("--key")
     p_rec.add_argument("--stage")
     p_rec.add_argument("--attempt", type=int)
-    p_rec.add_argument("--refs")
+    p_rec.add_argument("--refs", help="逗号分隔的本地记录键。待您裁决已答改计划或回需求规划时，plan 须引用提示的 ask:待您裁决:… 键并立即生效。回需求规划须 redo 含 2、4 且阶段 2 在 4 前")
     p_rec.add_argument("--repo-dir", dest="repo_dir")
     p_rec.add_argument("--claim")
     p_rec.add_argument("--no-apply-preferences", dest="no_apply_preferences", action="store_true")
@@ -301,7 +317,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_br.add_argument("--action")
     p_br.add_argument("--issue")
     p_br.add_argument("--stage", default="")
-    p_br.add_argument("--attempt", type=int, default=1)
+    p_br.add_argument("--attempt", type=int, default=1, help="尝试次数。交付或修复重开时第 4 节标明来源和可用证据，重放返回已存正文")
     p_br.add_argument("--session", choices=["阶段", "修复", "裁决", "跟进", "复盘"])
     p_br.add_argument("--key")
     p_br.add_argument("--refs", default="")
@@ -499,7 +515,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     fol_sub = p_fol.add_subparsers(dest="follow_action", required=True)
     p_fcur = _add_sub(fol_sub, "cursor")
     p_fcur.add_argument("--issue", required=True)
-    p_fcur.add_argument("--group")
+    p_fcur.add_argument("--group", help="跟进群名或别名（非工程组范围过滤）")
     p_fcur.add_argument("--expected-cursor", "--expected-git-cursor", dest="expected_cursor")
     p_fcur.add_argument("--save-poll-cursor", dest="save_poll_cursor")
     p_fcur.add_argument("--claim")
@@ -507,7 +523,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     reply_scenarios = ("normal", "need-confirm", "defect-triage", "tech-sync")
     p_fchk = _add_sub(fol_sub, "check-reply")
     p_fchk.add_argument("--issue", required=True)
-    p_fchk.add_argument("--group")
+    p_fchk.add_argument("--group", help="跟进群名或别名（非工程组范围过滤）")
     p_fchk.add_argument("--file", required=True)
     p_fchk.add_argument("--scenario", choices=reply_scenarios, default="normal")
     p_fchk.add_argument("--markdown", action="store_true")
@@ -516,7 +532,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fchk.add_argument("--json", action="store_true")
     p_fsnd = _add_sub(fol_sub, "send")
     p_fsnd.add_argument("--issue", required=True)
-    p_fsnd.add_argument("--group", required=True)
+    p_fsnd.add_argument("--group", required=True, help="跟进群名或别名（非工程组范围过滤）")
     p_fsnd.add_argument("--file", required=True)
     p_fsnd.add_argument("--scenario", choices=reply_scenarios, required=True)
     p_fsnd.add_argument("--expected-sha256", dest="expected_sha256", default=None)
@@ -529,7 +545,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fsnd.add_argument("--json", action="store_true")
     p_fpol = _add_sub(fol_sub, "poll")
     p_fpol.add_argument("--issue", required=True)
-    p_fpol.add_argument("--group")
+    p_fpol.add_argument("--group", help="跟进群名或别名（非工程组范围过滤）")
     p_fpol.add_argument("--limit", type=int, default=50)
     p_fpol.add_argument("--save-empty-cursor", dest="save_empty_cursor", action="store_true")
     p_fpol.add_argument("--quiet-if-empty", dest="quiet_if_empty", action="store_true")
@@ -537,7 +553,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fpol.add_argument("--json", action="store_true")
     p_fmed = _add_sub(fol_sub, "fetch-media")
     p_fmed.add_argument("--issue", required=True)
-    p_fmed.add_argument("--group")
+    p_fmed.add_argument("--group", help="跟进群名或别名（非工程组范围过滤）")
     p_fmed.add_argument("--message-id", dest="message_id", required=True)
     p_fmed.add_argument("--file-key", dest="file_key", required=True)
     p_fmed.add_argument("--type", dest="media_type", choices=["image"], default="image")
@@ -625,7 +641,11 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_ret = _add_sub(sub, "retro")
     ret_sub = p_ret.add_subparsers(dest="retro_action", required=True)
 
-    p_rmet = _add_sub(ret_sub, "metrics")
+    p_rmet = _add_sub(
+        ret_sub, "metrics",
+        description="按首次检出节点统计缺陷，只有主干合入后检出才计线上逃逸。调度窗口与活跃、静默时间分列。"
+                    "用 --json 查看有效样本数、总数、缺失原因和已知小计。",
+    )
     for command in (p_st, p_nx, p_pat, p_rmet):
         selection = command.add_mutually_exclusive_group()
         selection.add_argument("--repo", dest="scope_repos", action="append", metavar="OWNER/REPO",
@@ -825,6 +845,8 @@ def _dispatch(args: argparse.Namespace, guard_tail: list[str] | None) -> int:
             raise ValidationError("--prescreen 须与 --dry-run 配合使用")
         runtime = build_cli_runtime(args, fake_forge_cls=FakeForge, config_loader=load_config)
         config = runtime.config
+        if args.host_sessions and args.cmd == "close":
+            config = {**config, "host_sessions_path": args.host_sessions}
         forge = runtime.forge
         host_store = runtime.host_store
         write_log = runtime.write_log

@@ -1035,6 +1035,7 @@ class TestReviewBlockingItemsHardValidation(unittest.TestCase):
             args = ["--brief", brief, "--file", str(path)]
             with mock.patch("xxn_lite_loop.forge.datetime") as clock, mock.patch("xxn_lite_loop.messages.datetime", clock, create=True):
                 clock.now.return_value = instant
+                clock.fromisoformat.side_effect = datetime.fromisoformat
                 for millis, expected in (("800", 1), ("500", 0)):
                     reviews = [
                         {"round": 1, "pass": False, "blocking": 1, "blocking_items": [_valid_item()],

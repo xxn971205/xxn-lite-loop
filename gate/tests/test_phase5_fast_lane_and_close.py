@@ -954,6 +954,19 @@ class TestD43CloseAllSteps(unittest.TestCase):
             iss_now = ff.get_issue(ref)
             self.assertEqual(iss_now["state"], "closed")
             self.assertIn("loop:已结束", iss_now["labels"])
+            runtime = json.loads((home / "state/patrol-runtime.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(runtime["issues"][ref]["ended_anchor"]), 7)
+
+            (home / "state/patrol-runtime.json").unlink()
+            patrol_dir = home / "roles/巡检"
+            patrol_dir.mkdir()
+            with mock.patch.object(FakeForge, "get_pr", side_effect=AssertionError("unexpected PR read")), \
+                    mock.patch.object(FakeForge, "find_prs", side_effect=AssertionError("unexpected PR list")), \
+                    mock.patch.object(FakeForge, "inspect_baseline_integrity", side_effect=AssertionError("unexpected baseline probe")):
+                rc, out, err = _run_cli(["--store", str(store_path), "--config", str(cfg_path), "patrol", "--dry-run"],
+                                        cwd=patrol_dir, home=home)
+            self.assertEqual(rc, 0, err)
+            self.assertEqual(json.loads(out)["view_sync"][0]["status"], "in_sync")
 
             # 2) Conflicting result rejected rc=1
             rc_bad, _, err_bad = _run_cli(

@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterator, Literal, Mapping, Sequence
 
 from .config_schema import _owner_for_entry, resolve_repo_owner
 from .forge import (
+    BaselineBranchResult, ForgeCompatibility, PrCiVerdict, ci_verdict, issue_since, utc_timestamp,
     TestMerge,
     is_full_commit_sha, is_valid_git_branch_name, resolve_mainline_branch,
     ALLOW_NO_CI_DETAIL_MARKER, AMBIGUOUS_PR_ERROR, CI_PENDING_REASON, ClosePrResult, ForgeAuthError, ForgeAuthorMismatchError,
@@ -47,17 +48,18 @@ _FAKE_CI_PENDING: frozenset[str] = frozenset({"pending", "running", "in_progress
 _FAKE_CI_MISSING: frozenset[Any] = frozenset({None, "", "missing"})
 
 
-def _fake_branch_unprotected(repo: Mapping[str, Any], branch: str) -> bool:
-    if not branch or repo.get("branch_protected") is not False or repo.get("protection_unverifiable"):
-        return False
+def _fake_branch_protection(repo: Mapping[str, Any], branch: str) -> bool | None:
     rules = repo.get("protected_branches", [])
-    if not isinstance(rules, list):
-        return False
+    if not branch or repo.get("protection_unverifiable") or not isinstance(rules, list):
+        return None
     for rule in rules:
         pattern = rule.get("name") if isinstance(rule, Mapping) else rule
-        if not isinstance(pattern, str) or not pattern or pattern == branch or fnmatchcase(branch, pattern):
-            return False
-    return True
+        if not isinstance(pattern, str) or not pattern:
+            return None
+        if fnmatchcase(branch, pattern):
+            return True
+    protected = repo.get("branch_protected")
+    return protected if isinstance(protected, bool) else None
 
 
 def _fake_pr_has_other_pending(pr: dict[str, Any]) -> bool:
@@ -150,9 +152,15 @@ def _build_pr_entry(
     same_repo: bool | None = None,
     after_comment_id: int | None = None,
     flags: dict[str, Any] | None = None,
+    created_at: str | None = None,
+    head_event_at: str | None = None,
+    head_event_sha: str | None = None,
+    updated_at: str | None = None,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "repo": repo, "pr": pr_id, "head": head,
+        "created_at": created_at, "head_event_at": head_event_at, "head_event_sha": head_event_sha,
+        "updated_at": updated_at,
         "head_branch": head_branch, "base_branch": base_branch,
         "state": state, "merged": state == "merged",
         "merged_at": merged_at or (now_iso() if state == "merged" else None),
@@ -204,7 +212,7 @@ def _build_fault_error(rule: dict[str, Any], *, landed_comment_id: int | None = 
     return ForgeError(message, code=str(rule.get("code") or err_kind), retryable=bool(rule.get("retryable", False)))
 
 
-class FakeForge:
+class FakeForge(ForgeCompatibility):
     """File-backed fake GitHub/GitLab issue, PR, and local host session store."""
 
     self_hydrated_prs: bool = True
@@ -362,15 +370,13 @@ class FakeForge:
         self._raise_if_fault("get_issue", issue_ref=issue_ref, target=issue_ref)
         return self._sanitize_issue_snapshot(self._get_issue_raw(issue_ref))
 
-    def list_loop_issues(
-        self,
-        repos: Sequence[str],
-        owner: str,
-        *,
-        include_ended: bool = False,
-        include_comments: bool = True,
+    def list_loop_issues_by_state(
+        self, repos: Sequence[str], owner: str, *, state: str = "all", updated_since: str | None = None,
+        include_ended: bool = False, include_comments: bool = True,
     ) -> list[dict[str, Any]]:
+        since = issue_since(state, updated_since)
         self._raise_if_fault("list_loop_issues", target=",".join(repos))
+        cutoff = utc_timestamp(since)
         matches = is_owned_loop_issue if include_ended else issue_visible_to_owner
         stored = {name.casefold(): name for name in self.data["repos"]}
         matched = []
@@ -382,7 +388,15 @@ class FakeForge:
                 target_owner = resolve_repo_owner(self.owner_config, repo)
             if target_owner:
                 issues = self.list_all_issues([stored.get(repo.casefold(), repo)])
-                matched.extend(issue for issue in issues if matches(issue, target_owner))
+                for issue in issues:
+                    if state != "all" and issue.get("state") != state:
+                        continue
+                    if cutoff is not None:
+                        updated = utc_timestamp(issue.get("updated_at"))
+                        if updated is not None and updated < cutoff:
+                            continue
+                    if matches(issue, target_owner):
+                        matched.append(issue)
         if include_comments:
             return matched
         out: list[dict[str, Any]] = []
@@ -440,7 +454,10 @@ class FakeForge:
             "url": comment_url(issue["repo"], issue["number"], cid),
         }
         issue["comments"].append(comment)
-        issue["updated_at"] = comment["created_at"]
+        previous = utc_timestamp(issue.get("updated_at"))
+        current = utc_timestamp(comment["created_at"])
+        if previous is None or (current is not None and current > previous):
+            issue["updated_at"] = comment["created_at"]
         self.save()
         if fault and fault.get("persist_before_raise"):
             raise _build_fault_error(fault, landed_comment_id=cid)
@@ -657,27 +674,31 @@ class FakeForge:
         if not is_valid_git_branch_name(branch):
             raise ValueError(f"非法分支 {branch!r}")
         sha = (self.data["repos"].get(repo, {}).get("branch_heads") or {}).get(branch)
-        if sha is not None and not is_full_commit_sha(sha):
-            raise ForgeError(f"仓库 {repo} 分支 {branch!r} 提交号无效")
+        if sha is not None and (not is_full_commit_sha(sha) or sha.lower() != sha):
+            raise ForgeNetworkError(f"remote_query_failed: 仓库 {repo} 分支 {branch!r} 提交号无效")
         return sha
 
-    def ensure_baseline_branch(self, repo: str, branch: str, *, base_branch: str | None = None) -> bool:
+    def ensure_baseline_branch_result(
+        self, repo: str, branch: str, *, base_branch: str | None = None,
+    ) -> BaselineBranchResult:
         validate_baseline_branch(branch)
         self._raise_if_fault("ensure_baseline_branch", target=f"{repo}:{branch}")
         project = self._ensure_repo(repo)
         heads = project.setdefault("branch_heads", {})
+        ref = f"refs/heads/{branch}"
         if branch in heads:
-            return False
+            return BaselineBranchResult(ref, heads[branch], False)
         default = project.get("default_branch", "main")
         if base_branch is None:
-            heads[branch] = heads.get(default) or hashlib.sha1(f"{repo}:{default}".encode("utf-8")).hexdigest()
+            sha = heads.get(default) or hashlib.sha1(f"{repo}:{default}".encode("utf-8")).hexdigest()
         else:
             sha = self.get_branch_head(repo, base_branch)
             if not sha:
                 raise ForgeNotFoundError(f"仓库 {repo} 起点分支 {base_branch!r} 不存在")
-            heads[branch] = sha
+        result = BaselineBranchResult(ref, sha, True)
+        heads[branch] = sha
         self.save()
-        return True
+        return result
 
     def create_pr(
         self,
@@ -718,6 +739,8 @@ class FakeForge:
             body=body,
             title=title.strip(),
         )
+        entry["created_at"] = entry["head_event_at"] = now_iso()
+        entry["head_event_sha"] = head_sha
         repo_obj.setdefault("extra_prs", []).append(entry)
         self.save()
         if fault and fault.get("persist_before_raise"):
@@ -781,7 +804,8 @@ class FakeForge:
             **extra_kwargs,
         )
         entry["same_repo"] = True
-        entry["created_at"] = now_iso()
+        entry["created_at"] = entry["head_event_at"] = now_iso()
+        entry["head_event_sha"] = head_sha
         repo_obj.setdefault("extra_prs", []).append(entry)
         self.save()
         if fault and fault.get("persist_before_raise"):
@@ -941,7 +965,8 @@ class FakeForge:
             if h_sync.lower() not in existing_shas:
                 commits_list.append({"sha": h_sync, "parents": [clean_head, default_head]})
 
-        pr_entry["head"] = h_sync
+        pr_entry["head"] = pr_entry["head_event_sha"] = h_sync
+        pr_entry["head_event_at"] = now_iso()
         pr_entry["behind"] = False
         pr_entry["conflict"] = False
         pr_entry["merge_state"] = "clean"
@@ -1301,6 +1326,17 @@ class FakeForge:
             resolved_body = str(existing_alias.get("body") or "")
         else:
             resolved_body = f"Loop: {issue_ref}"
+        if existing_alias and existing_alias.get("pr") == pr_id:
+            kwargs.setdefault("created_at", existing_alias.get("created_at"))
+            if existing_alias.get("head") == head:
+                kwargs.setdefault("head_event_at", existing_alias.get("head_event_at"))
+                kwargs.setdefault("head_event_sha", existing_alias.get("head_event_sha"))
+            else:
+                kwargs.setdefault("head_event_at", now_iso())
+        else:
+            kwargs.setdefault("created_at", now_iso())
+            kwargs.setdefault("head_event_at", kwargs["created_at"])
+        kwargs.setdefault("head_event_sha", head)
         entry = _build_pr_entry(
             repo=resolved_repo, pr_id=pr_id, head=head, body=resolved_body, flags=flags, **kwargs
         )
@@ -1327,8 +1363,11 @@ class FakeForge:
         resolved_repo = self._entry_repo(pr, issue["repo"])
         pr_id = str(pr.get("pr") or "")
 
+        pushed_at = now_iso()
+
         def _set_head(entry: dict[str, Any]) -> None:
-            entry["head"] = head
+            if entry.get("head") != head:
+                entry.update(head=head, head_event_sha=head, head_event_at=pushed_at)
 
         _set_head(pr)
         if pr_id:
@@ -1551,30 +1590,53 @@ class FakeForge:
         self.save()
         return ClosePrResult(closed=True, status="closed", pr_id=resolved_pr_id, repo=resolved_repo, detail=reason)
 
-    def check_pr_required_ci(
+    def check_pr_required_ci_verdict(
         self, issue_ref: str, unit_attempt_key: str, *, repo: str | None = None, branch: str | None = None, pr_id: str | None = None,
         allow_no_ci: bool | None = None,
-    ) -> tuple[bool, str | None, str]:
+    ) -> PrCiVerdict:
         pr = self.get_pr(issue_ref, unit_attempt_key, repo=repo, branch=branch, pr_id=pr_id)
         if pr is None:
-            return False, "找不到 PR", f"平台上找不到 {unit_attempt_key} 对应的目标 PR"
+            return PrCiVerdict(False, "找不到 PR", f"平台上找不到 {unit_attempt_key} 对应的目标 PR", "deterministic_non_pass")
         if pr.get("error"):
-            return False, "找不到 PR", str(pr["error"])
+            return PrCiVerdict(False, "找不到 PR", str(pr["error"]), "deterministic_non_pass")
         resolved_pr_id = str(pr.get("pr") or f"PR #{unit_attempt_key}")
-        ci_head = pr.get("ci_head")
-        if isinstance(ci_head, str) and ci_head.strip() and ci_head.strip() != str(pr.get("head") or ""):
-            return False, "缺必需的 CI 结果", f"{resolved_pr_id} CI 结果属于旧提交 {ci_head!r}，与当前 HEAD {pr.get('head')!r} 不符"
         slug = str(pr.get("repo") or repo or "")
         cfg = lookup_repo_config(self.repos_config, slug)
         policy = self.data["repos"].get(slug, {})
-        configured = cfg.get("required_ci")
-        required = policy.get("required_ci")
+        protected = _fake_branch_protection(policy, str(pr.get("base_branch") or ""))
+        configured, required = cfg.get("required_ci"), policy.get("required_ci")
+        req = pr.get("required_ci", {})
+        has_policy = bool(configured or required or req)
+        no_pipeline = (
+            isinstance(req, dict) and all(value in _FAKE_CI_MISSING for value in req.values())
+            and not pr.get("ci") and not pr.get("other_checks") and not pr.get("checks")
+            and (not pr.get("ci_head") or pr.get("ci_head") == pr.get("head"))
+        )
+        if policy.get("protection_unverifiable") or (protected is None and no_pipeline and unit_attempt_key.startswith("mainline:")):
+            return ci_verdict(
+                pr, (False, "缺必需的 CI 结果", f"{resolved_pr_id} 分支保护策略不可验证"),
+                protected=protected, required=has_policy, unverifiable=True,
+            )
+        result = self._evaluate_ci(
+            pr, resolved_pr_id, configured, required, protected, cfg.get("allow_no_ci") is True,
+            allow_no_ci, unit_attempt_key,
+        )
+        return ci_verdict(pr, result, protected=protected, required=has_policy, no_pipeline=no_pipeline)
+
+    @staticmethod
+    def _evaluate_ci(
+        pr: dict[str, Any], resolved_pr_id: str, configured: Any, required: Any, protected: bool | None,
+        exempt: bool, allow_no_ci: bool | None, unit_attempt_key: str,
+    ) -> tuple[bool, str | None, str]:
+        ci_head = pr.get("ci_head")
+        if isinstance(ci_head, str) and ci_head.strip() and ci_head.strip() != str(pr.get("head") or ""):
+            return False, "缺必需的 CI 结果", f"{resolved_pr_id} CI 结果属于旧提交 {ci_head!r}，与当前 HEAD {pr.get('head')!r} 不符"
         req = pr.get("required_ci", {})
         if (
-            allow_no_ci is not False and cfg.get("allow_no_ci") is True
+            allow_no_ci is not False and exempt
             and not configured and not required and req == {}
             and "ci" not in pr and not pr.get("checks") and not pr.get("other_checks")
-            and _fake_branch_unprotected(policy, str(pr.get("base_branch") or ""))
+            and protected is False
         ):
             return True, None, f"{resolved_pr_id} 无 CI 检查（已显式允许 {ALLOW_NO_CI_DETAIL_MARKER}）"
         if "required_ci" in pr or configured or required:

@@ -7,6 +7,7 @@ import errno
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -423,7 +424,24 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         # Local `refs/remotes/origin/<baseline>` is stale and matches wt HEAD, yet `git ls-remote` MUST reject!
         rc_stale, _, err_stale = self._run_cli(["claim", "--brief", fq_brief], cwd=wt)
         self.assertEqual(rc_stale, 1)
+        self.assertIn("local_stale", err_stale)
         self.assertIn("git fetch origin", err_stale)
+        from xxn_lite_loop.commands_claim import _default_git_runner
+
+        for code, data, expected, state in (
+            (2, "", 1, "remote_missing"), (128, "Authentication failed", 1, "remote_query_failed"),
+            (128, "403 rate limit", 3, "remote_query_failed"), (128, "timeout", 3, "remote_query_failed"), (0, "a" * 41, 3, "remote_query_failed"),
+        ):
+            def runner(cmd, cwd):
+                if cmd[1] == "ls-remote":
+                    self.assertIn("--exit-code", cmd)
+                    return subprocess.CompletedProcess(cmd, code, f"{data}\trefs/heads/{baseline}", data)
+                return _default_git_runner(cmd, cwd)
+
+            with mock.patch("xxn_lite_loop.commands_claim._default_git_runner", runner):
+                rc, _, err = self._run_cli(["claim", "--brief", fq_brief], cwd=wt)
+                self.assertEqual(rc, expected, err)
+                self.assertIn(state, err)
         self.assertIn(baseline, err_stale)
 
         # Follow the printed command: fetch + checkout --detach FETCH_HEAD -> claim succeeds!

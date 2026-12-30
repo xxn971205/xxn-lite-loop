@@ -32,7 +32,8 @@ for _p in (str(REPO_ROOT), str(SRC_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from gate.tests.test_status_json import assert_valid_status_v1  # noqa: E402
+from gate.tests.fs_fixtures import assert_bytes_unchanged, snapshot_bytes
+from gate.tests.test_status_json import _brief_rec, _intake_rec, _plan_rec, assert_valid_status_v1  # noqa: E402
 from xxn_lite_loop import loop as loop_cli  # noqa: E402
 from xxn_lite_loop.action_recheck import query_trusted_host_snapshot  # noqa: E402
 from xxn_lite_loop.design_validate import TEMPLATES_REPO_DIR  # noqa: E402
@@ -341,6 +342,116 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         self.config = {"owner": OWNER, "repos": [REPO]}
         self.config_path.write_text(json.dumps(self.config, ensure_ascii=False), encoding="utf-8")
         self.forge = FakeForge(self.store_path)
+
+    def _read_json(self, *args):
+        rc, out, err = _run_cli_inproc([
+            "--forge", "fake", "--store", str(self.store_path), "--config", str(self.config_path), *args,
+        ], cwd=self.root, home=self.home)
+        self.assertEqual(rc, 0, err)
+        return json.loads(out)
+
+    def _ledger(self, stages):
+        ref = self.forge.create_issue(repo=REPO, title="检出节点", body="init", assignee=OWNER, labels=["loop"])["ref"]
+
+        def add(minute, **fields):
+            rec = dict(v=1, stage="", refs=[], at=f"2026-12-01T{minute // 60:02}:{minute % 60:02}:00Z")
+            return _add_rec(self.forge, ref, {**rec, **fields})
+
+        add(0, **_intake_rec())
+        add(0, **_plan_rec(stages=[dict(id=s, name=s) for s in stages]))
+        return ref, add
+
+    def test_te18_only_proven_mainline_landings_count_as_escapes(self):
+        for mainline in (False, True):
+            ref, add = self._ledger(["4", "5"] if mainline else ["4"])
+            problem = dict(kind="problem", by="搭档", triage="修", state="待修", baseline="loop/b")
+            add(1, **problem, key="problem:P1:1", pid="P1")
+            add(2, **_brief_rec("4"))
+            add(3, kind="receipt", key="receipt:4#1", by="阶段", stage="4", attempt=1, refs=["brief:4#1"],
+                status="卡住", reason="卡住", mainline_conflict=True, checks=[])
+            if mainline:
+                add(4, **_brief_rec("5"))
+                add(5, **problem, key="problem:P2:1", pid="P2")
+            close = add(6, kind="close", key="close", by="搭档", result="完成", reason="完成")
+            add(7, **problem, key="problem:P3:1", pid="P3")
+            metrics = self._read_json("retro", "metrics", "--issue", ref, "--json")
+            over = metrics["review_containment_balance"]["over_containment_signals"]
+            self.assertEqual(over["mainline_anchor_status"], "verified" if mainline else "not_applicable")
+            self.assertEqual(over["detection_stage_pids"], {
+                "after_baseline_merge": [], "pre_mainline_merge": ["P2"] if mainline else [],
+                "post_mainline_escape": ["P3"] if mainline else [],
+                "unknown_stage": ["P1"] if mainline else ["P1", "P3"],
+            })
+            self.assertEqual(over["pre_mainline_conflict_event_count"], 1)
+            self.assertEqual(metrics["quality_defects"]["stage_evaluability"]["total_count"], 3 if mainline else 2)
+            self.assertEqual(over["post_merge_escape_count"], int(mainline))
+            self.assertEqual(over["total_escaped_defects"], 2 if mainline else 0)
+            self.assertEqual(metrics["quality_defects"]["stage5_escape_count"], 2 if mainline else 0)
+            if mainline:
+                issue = self.forge.get_issue(ref)
+                issue["mainline_status"] = {"verified": False, "errors": ["unverified"]}
+                failed = collect_issue_retro_metrics(None, self.config, issue, hydrate=False)
+                signals = failed["review_containment_balance"]["over_containment_signals"]
+                self.assertEqual(signals["mainline_anchor_status"], "missing")
+                self.assertEqual(signals["post_merge_escape_count"], 0)
+                issue["comments"].remove(close)
+                issue["mainline_status"] = {"verified": True, "repos": {REPO: {"method": "pr", "verified_pr": "p"}}}
+                issue["mainline_evidence"] = {REPO: {"prs": [{"pr": "p", "after_comment_id": close["id"] - 1}]}}
+                live = collect_issue_retro_metrics(None, self.config, issue, hydrate=False)
+                live_over = live["review_containment_balance"]["over_containment_signals"]
+                self.assertEqual(live_over["detection_stage_pids"]["post_mainline_escape"], ["P3"])
+
+    def test_te19_empty_summary_and_text(self):
+        ref, _ = self._ledger(["4"])
+        for selector, title in ((["--all-ended"], "共 0 条需求"), (["--issue", ref], ref)):
+            rc, out, err = _run_cli_inproc([
+                "--forge", "fake", "--store", str(self.store_path), "--config", str(self.config_path),
+                "retro", "metrics", *selector,
+            ], cwd=self.root, home=self.home)
+            self.assertEqual(rc, 0, err)
+            self.assertIn(title, out)
+            self.assertIn("主干合入后逃逸=0", out)
+            self.assertIn("控制面活跃=未提供", out)
+            self.assertIn("已知 0/0", out)
+
+    def test_te19_cost_samples_ci_gaps_and_control_time_dual_exit(self):
+        stages = ["2", "3.1", "4"]
+        ref, add = self._ledger(stages)
+        sessions = {}
+        for n, stage in enumerate(stages):
+            add(10 * n, **_brief_rec(stage))
+            add(10 * n + 10, kind="receipt", key=f"receipt:{stage}#1", by="阶段", stage=stage, attempt=1,
+                refs=[f"brief:{stage}#1"], status="完成", checks=[dict(id="C1", ok=True, evidence="ok")],
+                **({"result": "通过"} if stage == "4" else {}))
+            sessions[f"{ref}:brief:{stage}#1"] = {"state": "exited", "tokens": 10, **({"cost_usd": n} if n < 2 else {})}
+        add(110, kind="close", key="close", by="搭档", result="完成", reason="完成")
+        other = _seed_telemetry_issue(self.forge)
+        snap = self.root / "snapshot.json"
+        mgmt = dict(role="scheduler", issue_scope=ref)
+        for active, idle in ((NOT_PROVIDED, NOT_PROVIDED), (300, 4500)):
+            if active == 300:
+                mgmt["active_spans"] = [dict(start="2026-12-01T00:32:00Z", end="2026-12-01T00:37:00Z")]
+            snap.write_text(json.dumps(dict(v=1, trusted=True, updated_at=datetime.now(timezone.utc).isoformat(),
+                sessions=sessions, management_sessions={"scheduler:a": mgmt})), encoding="utf-8")
+            args = ["--host-sessions", str(snap)]
+            metrics = self._read_json(*args, "retro", "metrics", "--issue", ref, "--json")
+            status = self._read_json(*args, "status", "--issue", ref, "--json")
+            assert_valid_status_v1(status)
+            for section, key in (("cost_efficiency", "cost_breakdown"), ("duration_bottlenecks", "duration_breakdown")):
+                self.assertEqual(json.dumps(metrics[section][key]).encode(), json.dumps(status["issues"][0][key]).encode())
+            ctrl = metrics["duration_bottlenecks"]["duration_breakdown"]["控制面调度"]
+            self.assertEqual(ctrl, dict(seconds=active, active_seconds=active, window_seconds=4800, silent_idle_seconds=idle))
+            cov = metrics["cost_efficiency"]["telemetry_coverage"]["cost_usd"]
+            self.assertEqual(cov, dict(valid_count=2, total_count=3, missing_reasons={"missing_cost_usd": 1}, known_subtotal=1))
+            duration = metrics["duration_bottlenecks"]["telemetry_coverage"]["active_seconds"]
+            self.assertEqual(duration["known_subtotal"], active)
+            summary = self._read_json(*args, "retro", "metrics", "--issue", ref, "--issue", other, "--json")["summary"]
+            self.assertEqual(summary["duration_bottlenecks"]["duration_breakdown"]["控制面调度"]["seconds"], active)
+            ci = summary["quality_defects"]["ci_first_pass"]
+            self.assertIn(f"{ref}:3.1", ci["unevidenced_units"])
+            self.assertEqual(ci["total_count"] - ci["valid_count"], len(ci["unevidenced_units"]))
+            self.assertEqual(sum(ci["missing_reasons"].values()), len(ci["unevidenced_units"]))
+            self.assertEqual(summary["cost_efficiency"]["telemetry_coverage"]["cost_usd"]["known_subtotal"], 1)
 
     def test_te4_extended_snapshot_three_bucket_cost_four_segment_duration_and_dual_exit_parity(self) -> None:
         ref = _seed_telemetry_issue(self.forge)
@@ -811,6 +922,7 @@ class TestTE4AndTE5TelemetryAndDualExitParity(unittest.TestCase):
         db_open = m_open["duration_bottlenecks"]["duration_breakdown"]
         self.assertEqual(db_open["外部 CI 与人工等待"]["human_wait_seconds"], NOT_PROVIDED)
         self.assertEqual(db_open["外部 CI 与人工等待"]["seconds"], NOT_PROVIDED)
+        self.assertTrue(m_open["duration_bottlenecks"]["human_wait_unknown"])
         self.assertEqual(db_open["控制面调度"]["window_seconds"], NOT_PROVIDED)
         self.assertEqual(db_open["控制面调度"]["silent_idle_seconds"], NOT_PROVIDED)
 
@@ -1571,7 +1683,10 @@ class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
                 ref, "3.1#2", repo=REPO, pr_id="team/api#22",
                 expected_head="22222222bbbb", expected_base_branch="loop/team+api-1-main",
             )
-            # Stage 4 finds P1 (stage4_defect_count=1); Stage 5 finds P2 (post_merge_escape_count=1)
+            partner = {"v": 1, "kind": "problem", "key": "problem:P3:1", "by": "搭档", "stage": "",
+                       "refs": [], "at": "2026-12-01T02:55:00Z", "pid": "P3", "triage": "修",
+                       "state": "待修", "baseline": "loop/b"}
+            _add_rec(forge, ref, partner)
             _add_rec(forge, ref, {
                 "v": 1, "kind": "brief", "key": "brief:4#1", "by": "调度", "stage": "4", "attempt": 1,
                 "refs": ["confirm:ask:待您裁决:裁决:receipt:3.1#2#1"], "at": "2026-12-01T03:00:00Z",
@@ -1649,8 +1764,11 @@ class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
 
             over = rcb["over_containment_signals"]
             self.assertEqual(over["stage4_defect_count"], 1)
-            self.assertEqual(over["post_merge_escape_count"], 1)
-            self.assertEqual(over["total_escaped_defects"], 2)
+            self.assertEqual(over["detection_stage_pids"]["after_baseline_merge"], ["P3", "P1"])
+            self.assertEqual(over["detection_stage_pids"]["pre_mainline_merge"], ["P2"])
+            self.assertEqual(over["pre_mainline_defect_count"], 2)
+            self.assertEqual(over["post_merge_escape_count"], 0)
+            self.assertEqual(over["total_escaped_defects"], 3)
             self.assertEqual(over["normal_entry_contract_miss_count"], 1)
 
             # Separate pure-rework + r1_initial override fixture verifies exact rate=1.0 and cost_per_blocking_round_usd
@@ -1720,7 +1838,8 @@ class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
 
     def test_te6_historical_legacy_ledgers_168_175_183_degrade_gracefully(self) -> None:
         fixture_path = REPO_ROOT / "gate" / "tests" / "fixtures" / "historical_ledgers_168_175_183.json"
-        raw_fixtures = json.loads(fixture_path.read_text(encoding="utf-8"))
+        before = snapshot_bytes(fixture_path)
+        raw_fixtures = json.loads(before)
         collected: list[dict[str, Any]] = []
 
         for iss_num in ("168", "175", "183"):
@@ -1753,6 +1872,7 @@ class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
                 issue_dict,
                 hydrate=False,
             )
+            self.assertEqual(m["schema_version"], 1)
             collected.append(m)
             rcb = m["review_containment_balance"]
             self.assertTrue(rcb["legacy_degraded"], f"#{iss_num} should be legacy_degraded")
@@ -1764,6 +1884,7 @@ class TestTE6ReviewContainmentBalanceAndLegacyLedgers(unittest.TestCase):
             self.assertEqual(rcb["under_containment_signals"]["cost_per_blocking_round_usd"], NOT_PROVIDED)
             self.assertEqual(rcb["over_containment_signals"]["normal_entry_contract_miss_count"], NOT_PROVIDED)
 
+        assert_bytes_unchanged(fixture_path, before)
         agg = aggregate_retro_metrics(collected)
         agg_rcb = agg["review_containment_balance"]
         self.assertTrue(agg_rcb["legacy_degraded"])

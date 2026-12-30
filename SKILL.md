@@ -39,7 +39,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
    - 巡检在全仓扫描返回 `patrol_should_stop=true` 后复查一次，确认无活跃会话和待办才移交 `partner_handoff_user_waits`、卸载全局预筛并停用自身定时唤醒后退场；专职 `--group`/`--repo` 巡检同范围确认无活跃会话、待办与 `incomplete_repos` 后仅卸载本范围预筛并停删绑定自身窗口的定时唤醒后自行退场（不动全局或其他组定时器）。换窗交接须先卸载旧窗预筛并停删旧窗定时，新窗须新建自身定时（严禁复用旧窗定时或 Webhook）；已冻结或已退场的旧窗若再被唤醒，必须当场主动停删自身定时并确认卸载对应预筛彻底下线，严禁仅口头回复后继续空转。
    - 搭档、调度、巡检遇上下文或轮数阈值提醒时，核实台账，交接在途摘要、范围和待办。新窗口从台账续接，关闭原窗口。停会、合入基线或关单时按条件自动回收已释放的干净工作树及闲置本地工作分支。有未提交文件或无法核实的本地提交时保留现场，查看 `worktree_warning`。
 5. **随手记录与增量复盘**。搭档用 `loop retro notes --add "<环节与现象>" --dimension 流程/方法论 --issue <仓#号>` 追加到本机 `<loop_home>/state/retro-notes.md`。维度可选 `工程/引擎`、`流程/方法论`、`个人/配置`。不中断工作，不写需求单。阶段 6 用 `loop retro notes --issue <仓#号> --json` 盘点。
-   - 批量运行 `loop retro metrics --all-ended --since-watermark --json`。成本三分账为有效交付、审稿返工、控制面。四段耗时为有效施工、审稿返工、控制面调度（区分活跃与静默空窗）、外部 CI 与人工等待。无数据标未提供。
+   - 批量运行 `loop retro metrics --all-ended --since-watermark --json`。成本三分账为有效交付、审稿返工、控制面。四段耗时为有效施工、审稿返工、控制面调度（区分活跃与静默空窗）、外部 CI 与人工等待。无数据标未提供。按首次检出区分基线后、主干前、主干后和未知。仅主干后计线上逃逸。列有效数/总数、缺失原因与已知小计。
    - 用户逐项确认后由搭档或终端落地。用 `loop retro notes` 预览，按 `--resolve-id`、`--track-id <id>=<ref>`、`--wontfix-id` 或行内 `[x]`、`[已处理]`、`[已转单: <ref>]`、`[不处理]` 标记，以同一选择加 `--apply` 清理闭环项并去重。单独用 `loop retro notes --set-watermark <仓#号> --pending-issue <在途仓#号>` 保存每仓上限，逐个保留在途低号，再回读增量。
    - 拟出仓草案用 `loop retro redact --check --file <草案> --issue <仓#号> --repo-dir <仓路径>` 覆盖所有来源，零命中且用户逐字过目后，按 `loop retro apply --plan <计划> --dry-run` 的审批模板逐项授权，再用 `loop retro apply --plan <计划> --approval <审批单>` 执行。
 
@@ -92,7 +92,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 ### 按仓设置账号、范围和轨道
 
 - 用 `loop config template --scope json` 查看 `.loop-config.json`。顶层 `repos` 列出仓库，`groups` 把组名映射到非空仓库列表。`repos_config.<repo>.local_path` 指向本地主检出。按仓 `forge`、`host`、`owner` 指定平台、站点和登录账号。同平台同主机可沿用顶层 `owner`，跨平台或跨主机必填 `repos_config.<repo>.owner`，缺失时阻断写入。
-- `status`、`next`、`patrol`、`retro metrics` 选用 `--group <组>` 或 `--repo <仓>`，两者互斥。仓可重复、逗号分隔或用 `.` 指已登记主检出或已认领工作目录对应的当前仓。按 `--issue` 过滤不得退场，过滤结果不能用于全仓退场或影响其他组；专职分组/分仓调度与巡检按同范围确认空闲后自行退场，不动全局或其他组定时器。
+- `status`、`next`、`patrol`、`retro metrics` 选用 `--group <组>` 或 `--repo <仓>`，两者互斥。单需求动作去掉 `--group`，`follow` 的 `--group` 指跟进群名或别名。仓可重复、逗号分隔或用 `.` 指已登记主检出或已认领工作目录对应的当前仓。按 `--issue` 过滤不得退场，过滤结果不能用于全仓退场或影响其他组；专职分组/分仓调度与巡检按同范围确认空闲后自行退场，不动全局或其他组定时器。
 - 外发前按目标仓检查敏感词。`.loop-config.json` 的 `repos_config.<repo>.outbound_redact` 优先于顶层 `outbound_redact`。默认 `public` 合并个人 `<loop_home>/redact.yaml`、目标仓和已知本地参与仓 `.xxn-loop/redact.yaml` 的顶层与 `public_only` 规则。`internal` 只查个人和目标仓顶层，`repo_only` 只查目标仓顶层。复盘出仓仍查两层。
 - 词典可选，存在时须有 `v: 1`。日常输入命中时 Stage A 返回 `rc=1`，远端零写入。按字段、行号和规则序号脱敏后重试，不转述原词。用 `loop config check --json` 核对生效策略和词典错误，用 `loop doctor --json` 查配置漂移。
 - 全局查询遇到部分仓不可达时，先看 `incomplete_repos`。内网仓可在 `.loop-config.json` 设 `repos_config.<repo>.allow_offline` 为布尔值 `true`（默认 `false`）。该仓在线时照常计数，离线时列入 `offline_skipped_repos`，其他仓可继续开会话。显式查询离线目标仍报错。
@@ -106,6 +106,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 
 1. **建单（搭档）**：`loop new --repo <owner/repo> --title <标题> --file <设计或说明.md>`（6 节设计模板见 `loop template design`）。
 2. **记推进路线（搭档）**：`loop record plan --issue <仓#号> --file <plan.md> --json`（`--file` 同时支持 YAML frontmatter 与纯 JSON；必填 `version`、`stages` 每项含 `id`/`name`/`task`/`done_when`，有 `tier` 且零个人偏好时自动套用档位预设，无 `tier` 时必填 `gates`；离线校验 `loop template plan --validate --file <plan.md>`）。
+   - 用户在“待您裁决”选改计划或回需求规划后，按等待提示加 `--refs <ask:待您裁决:…>`，用本地提问键。新路线须立即生效。回需求规划时 `redo` 至少含 "2" 和 "4"，`stages` 先排 "2" 再排 "4"。
 3. **更新需求设计（搭档）**：`loop design --issue <仓#号> --file <design.md>`（离线校验 `loop design-check --file <design.md>`；阶段 1 在回执正文交回可行性、范围与风险，阶段 2 单元会话通过 `loop receipt --brief <简报key> --file <回执.md> --design-file <design.md>` 随回执提交）。
 4. **需求开工与暂停（搭档）**：`loop record run --issue <仓#号> --file <run.json> --json`（可选追加 `--body <说明>` 覆盖正文，但必填字段 `state` 须通过 `--file` 传入，仅支持 `on` / `off`）：
    - 开工纯 JSON：`{"state": "on", "body": "确认路线，开始推进"}`（或 YAML frontmatter `---` 块内写 `state: on`）；

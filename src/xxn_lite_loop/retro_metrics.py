@@ -15,7 +15,7 @@ from typing import Any, Mapping, Sequence
 from .action_recheck import fold_issue_for_command, hydrate_and_fold_issue
 from .engine import (
     BRIEF_KEY_RE, FoldedIssue, UnitAttempt, _valid_patrols_for_attempt,
-    is_attempt_invalidated_by_design,
+    is_attempt_invalidated_by_design, requires_mainline_landing,
     default_work_branch, has_release_override, is_merge_unit, is_valid_issue_baseline_branch,
 )
 from .forge import (
@@ -329,9 +329,136 @@ def _evaluate_ci_first_pass(folded: FoldedIssue, forge: Any | None) -> dict[str,
         "total": total,
         "rate": _ratio_or_not_provided(passed, total),
         "scope": CI_FIRST_PASS_SCOPE,
+        **_coverage(total, len(details), passed, Counter(details[u]["reason"] for u in unevidenced_units)),
         "unevidenced_units": unevidenced_units,
         "units": details,
     }
+
+
+_DETECTION_STAGES = ("after_baseline_merge", "pre_mainline_merge", "post_mainline_escape", "unknown_stage")
+
+
+def _coverage(valid: int, total: int, subtotal: int | float | str, reasons: Mapping[str, int]) -> dict[str, Any]:
+    return {
+        "valid_count": valid, "total_count": total, "known_subtotal": subtotal if valid else NOT_PROVIDED,
+        "missing_reasons": dict(reasons),
+    }
+
+
+def _pool_coverage(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    reasons: Counter[str] = Counter()
+    for item in items:
+        reasons.update(item["missing_reasons"])
+    return _coverage(
+        sum(x["valid_count"] for x in items), sum(x["total_count"] for x in items),
+        round(sum(x["known_subtotal"] for x in items if x["valid_count"]), 6), reasons,
+    )
+
+
+def _pool_telemetry(sections: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    fields = [s.get("telemetry_coverage", {}) for s in sections]
+    return {k: _pool_coverage([f[k] for f in fields if k in f]) for k in sorted({k for f in fields for k in f})}
+
+
+def _mainline_anchor(folded: FoldedIssue) -> tuple[str, int | None]:
+    """Use the last participating repository's landing, never the current status as a timestamp."""
+    status = folded.issue.get("mainline_status") or {}
+    verified = status.get("verified") is True
+    required = requires_mainline_landing(folded)
+    if not required and folded.plan:
+        return "not_applicable", None
+    if not required and not verified:
+        return "missing", None
+    close = folded.close
+    close_cid = folded.comment_id_by_key.get(close["key"]) if close and close.get("result") == "完成" else None
+    if not verified:
+        if (close_cid is None or folded.merge_evidence_errors or status.get("errors")
+                or status.get("error") or status.get("verified") is False):
+            return "missing", None
+        return "verified", close_cid
+    evidence = folded.issue.get("mainline_evidence") or {}
+    cids = []
+    for repo, info in (status.get("repos") or {}).items():
+        data = evidence.get(repo) or {}
+        if info.get("method") == "pr" and info.get("verified_pr"):
+            cid = next((p.get("after_comment_id") for p in data.get("prs", [])
+                        if p.get("pr") == info["verified_pr"]), None)
+        else:
+            cid = (data.get("direct_ancestry") or {}).get("observed_after_comment_id")
+        if type(cid) is not int:
+            return "verified", close_cid
+        cids.append(cid)
+    return "verified", max(cids, default=close_cid)
+
+
+def _detect_defects(folded: FoldedIssue) -> tuple[dict[str, Any], dict[str, Any]]:
+    anchor, landing_cid = _mainline_anchor(folded)
+    baseline_cid = min(
+        (m["after_comment_id"] for m in folded.merged_prs.values()
+         if isinstance(m, Mapping) and type(m.get("after_comment_id")) is int), default=None,
+    )
+    stage5_start = next((idx for idx, r in enumerate(folded.records)
+                         if r.get("kind") == "brief" and r.get("stage") == "5"), None)
+    pids: dict[str, list[str]] = {k: [] for k in _DETECTION_STAGES}
+    seen: set[str] = set()
+    stage5_pids = []
+    stage4_count = conflicts = 0
+    for idx, rec in enumerate(folded.records):
+        if rec["kind"] not in ("problem", "receipt"):
+            continue
+        stage = rec.get("stage")
+        attempt = folded.unit_attempts.get(stage, {}).get(rec.get("attempt"))
+        if attempt and attempt.late_delivery:
+            continue
+        if rec["kind"] == "receipt":
+            if stage in ("4", "5") and rec.get("mainline_conflict") is True and not rec.get("pid"):
+                conflicts += 1
+            continue
+        pid = rec.get("pid")
+        if pid not in folded.problems or pid in seen or idx <= folded.cutoff_for("4"):
+            continue
+        seen.add(pid)
+        cid = folded.comment_id_by_key[rec["key"]]
+        stage4 = stage == "4" and rec.get("by") == "阶段"
+        in_stage5 = stage5_start is not None and idx >= stage5_start
+        if in_stage5 and not stage4:
+            stage5_pids.append(pid)
+        if landing_cid is not None and cid > landing_cid:
+            key = "post_mainline_escape"
+        elif stage4:
+            key = "after_baseline_merge"
+            stage4_count += 1
+        elif stage == "5" or in_stage5:
+            key = "pre_mainline_merge"
+        elif baseline_cid is not None and cid > baseline_cid:
+            key = "after_baseline_merge"
+        else:
+            key = "unknown_stage"
+        pids[key].append(pid)
+
+    counts = {k: len(v) for k, v in pids.items()}
+    unknown = counts["unknown_stage"]
+    known = len(seen) - unknown
+    pre = counts["after_baseline_merge"] - stage4_count + counts["pre_mainline_merge"]
+    post = counts["post_mainline_escape"]
+    quality = {
+        "env_verify_defect_count": stage4_count,
+        "stage5_entered": stage5_start is not None,
+        "stage5_escape_count": len(stage5_pids),
+        "stage5_escape_pids": sorted(stage5_pids),
+        "stage_evaluability": _coverage(known, len(seen), known, {"unknown_stage": unknown} if unknown else {}),
+    }
+    signals = {
+        "mainline_anchor_status": anchor,
+        "detection_stage_pids": pids,
+        "detection_stage_counts": counts,
+        "stage4_defect_count": stage4_count,
+        "pre_mainline_defect_count": pre,
+        "pre_mainline_conflict_event_count": conflicts,
+        "post_merge_escape_count": post,
+        "total_escaped_defects": stage4_count + pre + post,
+    }
+    return quality, signals
 
 
 def _collect_quality_defects(folded: FoldedIssue, forge: Any | None) -> dict[str, Any]:
@@ -364,40 +491,6 @@ def _collect_quality_defects(folded: FoldedIssue, forge: Any | None) -> dict[str
             if unit_first_r1.get("pass") is True and unit_first_r1.get("blocking", 0) == 0:
                 review_first_passed += 1
 
-    stage5_first_brief_idx = next(
-        (idx for idx, rec in enumerate(folded.records) if rec.get("kind") == "brief" and str(rec.get("stage") or "") == "5"),
-        None,
-    )
-    stage5_entered = stage5_first_brief_idx is not None
-    late_attempts = {
-        (u_id, att_n) for u_id, by_att in folded.unit_attempts.items()
-        for att_n, att in by_att.items() if att.late_delivery
-    }
-    first_problem_by_pid: dict[str, tuple[int, dict[str, Any]]] = {}
-    for idx, rec in enumerate(folded.records):
-        if rec.get("kind") != "problem":
-            continue
-        pid = rec.get("pid")
-        if not isinstance(pid, str) or pid not in folded.problems or pid in first_problem_by_pid:
-            continue
-        u_id, att_n = str(rec.get("stage") or ""), rec.get("attempt")
-        if u_id and isinstance(att_n, int) and (u_id, att_n) in late_attempts:
-            continue
-        first_problem_by_pid[pid] = (idx, rec)
-
-    env_verify_defect_count = stage5_escape_count = 0
-    stage5_escape_pids: list[str] = []
-    for pid in sorted(folded.problems):
-        first_entry = first_problem_by_pid.get(pid)
-        if first_entry is None:
-            continue
-        first_idx, first_rec = first_entry
-        if first_rec.get("by") == "阶段" and str(first_rec.get("stage") or "") == "4":
-            env_verify_defect_count += 1
-        elif stage5_entered and stage5_first_brief_idx is not None and first_idx >= stage5_first_brief_idx:
-            stage5_escape_count += 1
-            stage5_escape_pids.append(pid)
-
     triage_counts: dict[str, int] = {"修": 0, "不修": 0, "有争议": 0, "改设计": 0}
     for prob in folded.problems.values():
         triage_counts[prob.triage] = triage_counts.get(prob.triage, 0) + 1
@@ -408,10 +501,6 @@ def _collect_quality_defects(folded: FoldedIssue, forge: Any | None) -> dict[str
         "review_first_pass": {"passed": review_first_passed, "total": review_first_total, "rate": _ratio_or_not_provided(review_first_passed, review_first_total)},
         "total_review_rounds": total_review_rounds,
         "total_review_blocking": total_review_blocking,
-        "env_verify_defect_count": env_verify_defect_count,
-        "stage5_entered": stage5_entered,
-        "stage5_escape_count": stage5_escape_count,
-        "stage5_escape_pids": stage5_escape_pids,
         "defect_root_cause_counts": {"by_triage": triage_counts, "technical_root_causes": NOT_PROVIDED},
     }
 
@@ -517,7 +606,7 @@ def _patrol_target_attempt(rec: Mapping[str, Any]) -> tuple[str, int] | None:
     return (stage, att_n) if stage and isinstance(att_n, int) and not isinstance(att_n, bool) else None
 
 
-def _collect_duration_bottlenecks(folded: FoldedIssue) -> dict[str, Any]:
+def _collect_duration_bottlenecks(folded: FoldedIssue, telemetry: Mapping[str, Any]) -> dict[str, Any]:
     dated = [(idx, dt, rec) for idx, rec in enumerate(folded.records) if (dt := _parse_iso_dt(rec.get("at"))) is not None]
     start_dt = (_parse_iso_dt(folded.intake.get("at")) if folded.intake else None) or (dated[0][1] if dated else None)
     is_closed = folded.close is not None
@@ -541,32 +630,39 @@ def _collect_duration_bottlenecks(folded: FoldedIssue) -> dict[str, Any]:
                 intervals_by_stage.setdefault(bucket, []).append((b_dt, e_dt))
                 all_exec.append((b_dt, e_dt))
 
-    wait_intervals: list[tuple[datetime, datetime]] = []
     long_waits: list[dict[str, Any]] = []
-    unparseable_wait = False
     for ask_key, ask_rec in folded.asks.items():
         if (conf_rec := folded.confirms_by_ask.get(ask_key)) is None:
             continue
         a_dt, c_dt = _parse_iso_dt(ask_rec.get("at")), _parse_iso_dt(conf_rec.get("at"))
         if a_dt is None or c_dt is None or c_dt < a_dt:
-            unparseable_wait = True
             continue
-        wait_intervals.append((a_dt, c_dt))
         wait_s = round((c_dt - a_dt).total_seconds(), 3)
         if wait_s > LONG_WAIT_THRESHOLD_SECONDS:
             long_waits.append({"ask_key": ask_key, "topic": str(ask_rec.get("topic") or ""), "wait_seconds": wait_s})
     long_waits.sort(key=lambda item: (-item["wait_seconds"], item["ask_key"]))
 
-    if wait_intervals:
-        gate_wait_s: float | str = _merge_intervals_seconds(wait_intervals)
-        gate_wait_ratio: float | str = (
-            round(min(1.0, gate_wait_s / e2e_s), 4) if isinstance(e2e_s, (int, float)) and e2e_s > 0 else NOT_PROVIDED
-        )
-    elif unparseable_wait:
-        gate_wait_s = gate_wait_ratio = NOT_PROVIDED
-    else:
-        gate_wait_s = 0.0
-        gate_wait_ratio = 0.0 if isinstance(e2e_s, (int, float)) and e2e_s > 0 else NOT_PROVIDED
+    breakdown = telemetry["duration_breakdown"]
+    gate_wait_s = breakdown["外部 CI 与人工等待"]["human_wait_seconds"]
+    gate_wait_ratio = (
+        round(min(1.0, gate_wait_s / e2e_s), 4)
+        if isinstance(e2e_s, (int, float)) and e2e_s > 0 and gate_wait_s != NOT_PROVIDED else NOT_PROVIDED
+    )
+    ctrl = breakdown["控制面调度"]
+    window_gap = "human_wait_unknown" if telemetry["human_wait_unknown"] else "missing_window"
+    active_gap = telemetry["control_time_gap"]
+    coverage = {}
+    for field, value, reason in (
+        ("e2e_duration_seconds", e2e_s, "missing_timestamps"),
+        ("human_wait_seconds", gate_wait_s, "human_wait_unknown"),
+        ("window_seconds", ctrl["window_seconds"], window_gap),
+        ("active_seconds", ctrl["active_seconds"], active_gap),
+        ("silent_idle_seconds", ctrl["silent_idle_seconds"], window_gap if ctrl["window_seconds"] == NOT_PROVIDED else active_gap),
+        ("effective_seconds", breakdown["有效施工"]["seconds"], "missing_or_unsplit_intervals"),
+        ("rework_seconds", breakdown["审稿返工"]["seconds"], "missing_or_unsplit_intervals"),
+    ):
+        valid = value != NOT_PROVIDED
+        coverage[field] = _coverage(int(valid), 1, value, {} if valid else {reason: 1})
 
     ref_max_idx: dict[str, int] = {}
     ruling_unit_keys: set[str] = set()
@@ -600,6 +696,9 @@ def _collect_duration_bottlenecks(folded: FoldedIssue) -> dict[str, Any]:
 
     patrol_total = len(folded.patrols)
     return {
+        "human_wait_unknown": telemetry["human_wait_unknown"],
+        "telemetry_coverage": coverage,
+        "duration_breakdown": breakdown,
         "e2e_duration_seconds": e2e_s,
         "is_closed": is_closed,
         "stage_exec_duration_seconds": {b: _merge_intervals_seconds(iv) for b, iv in sorted(intervals_by_stage.items())},
@@ -650,22 +749,27 @@ def _collect_cost_efficiency(
         else None
     )
 
+    coverage = {}
+
     def _summarize_host_field(field_name: str, *, integer_total: bool = False) -> dict[str, Any]:
-        if trusted_sessions is None or sessions_started == 0:
-            return {"total": NOT_PROVIDED, "covered_sessions": 0, "total_sessions": sessions_started, "coverage_ratio": NOT_PROVIDED}
-        vals = [
-            v for fq_key in valid_brief_fq_keys
-            if isinstance(sess := trusted_sessions.get(fq_key), Mapping)
-            and (v := _extract_host_metric_value(sess, field_name)) is not None
-        ]
-        if not vals:
-            return {"total": NOT_PROVIDED, "covered_sessions": 0, "total_sessions": sessions_started, "coverage_ratio": NOT_PROVIDED}
-        total_val = sum(vals)
+        name = "cost_usd" if field_name == "cost" else field_name
+        missing: Counter[str] = Counter()
+        vals = []
+        for key in valid_brief_fq_keys:
+            if trusted_sessions is None:
+                missing["untrusted_snapshot" if host_snapshot else "missing_snapshot"] += 1
+            elif not isinstance(sess := trusted_sessions.get(key), Mapping):
+                missing["missing_session"] += 1
+            elif (value := _extract_host_metric_value(sess, field_name)) is None:
+                missing[f"missing_{name}"] += 1
+            else:
+                vals.append(value)
+        subtotal = int(round(sum(vals))) if integer_total else round(sum(vals), 6)
+        coverage[name] = _coverage(len(vals), sessions_started, subtotal, missing)
         return {
-            "total": int(round(total_val)) if integer_total else round(total_val, 6),
-            "covered_sessions": len(vals),
+            "total": coverage[name]["known_subtotal"], "covered_sessions": len(vals),
             "total_sessions": sessions_started,
-            "coverage_ratio": round(len(vals) / sessions_started, 4),
+            "coverage_ratio": round(len(vals) / sessions_started, 4) if vals else NOT_PROVIDED,
         }
 
     wasted_attempts: set[tuple[str, int]] = set()
@@ -697,13 +801,14 @@ def _collect_cost_efficiency(
         "turns": _summarize_host_field("turns", integer_total=True),
         "tokens": _summarize_host_field("tokens", integer_total=True),
         "cost": _summarize_host_field("cost", integer_total=False),
+        "telemetry_coverage": coverage,
         "wasted_attempt_ratio": {"wasted": wasted_count, "total": sessions_started, "rate": _ratio_or_not_provided(wasted_count, sessions_started)},
     }
 
 
 def _collect_review_containment_balance(
     folded: FoldedIssue,
-    quality_defects: Mapping[str, Any],
+    detection: Mapping[str, Any],
     *,
     cost_breakdown: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -830,45 +935,6 @@ def _collect_review_containment_balance(
                 rulings_by_group[group_key] += 1
     repeat_rulings = sum(max(0, cnt - 1) for cnt in rulings_by_group.values())
 
-    stage4_defect_count = int(quality_defects.get("env_verify_defect_count", 0))
-    stage5_escape_pids = set(quality_defects.get("stage5_escape_pids") or [])
-    extra_post_merge_pids: set[str] = set()
-    earliest_merge_cid: int | None = None
-    for me in folded.merged_prs.values():
-        if isinstance(me, Mapping):
-            cid = me.get("after_comment_id")
-            if isinstance(cid, int) and not isinstance(cid, bool):
-                if earliest_merge_cid is None or cid < earliest_merge_cid:
-                    earliest_merge_cid = cid
-    if earliest_merge_cid is not None:
-        late_attempts = {
-            (u_id, att_n)
-            for u_id, by_att in folded.unit_attempts.items()
-            for att_n, att in by_att.items()
-            if att.late_delivery
-        }
-        seen_pid: set[str] = set()
-        for rec in folded.records:
-            if rec.get("kind") != "problem":
-                continue
-            pid = rec.get("pid")
-            if not isinstance(pid, str) or pid not in folded.problems or pid in seen_pid:
-                continue
-            u_id, att_n = str(rec.get("stage") or ""), rec.get("attempt")
-            if u_id and isinstance(att_n, int) and (u_id, att_n) in late_attempts:
-                continue
-            seen_pid.add(pid)
-            if rec.get("by") == "阶段" and str(rec.get("stage") or "") == "4":
-                continue
-            if pid in stage5_escape_pids:
-                continue
-            rec_cid = folded.comment_id_by_key.get(str(rec.get("key") or ""))
-            if isinstance(rec_cid, int) and rec_cid > earliest_merge_cid:
-                extra_post_merge_pids.add(pid)
-
-    post_merge_escape_count = len(stage5_escape_pids) + len(extra_post_merge_pids)
-    total_escaped_defects = stage4_defect_count + post_merge_escape_count
-
     legacy_degraded = missing_blocking_items_reviews > 0
     legacy_all_missing = blocking_reviews_total > 0 and reviews_with_blocking_items == 0
     by_scope_origin: dict[str, int] | str = (
@@ -927,19 +993,18 @@ def _collect_review_containment_balance(
             "cost_per_blocking_round_usd": cost_per_blocking_round_usd,
         },
         "over_containment_signals": {
-            "stage4_defect_count": stage4_defect_count,
-            "post_merge_escape_count": post_merge_escape_count,
-            "total_escaped_defects": total_escaped_defects,
+            **detection,
             "normal_entry_contract_miss_count": nec_miss,
         },
     }
 
 
 def _aggregate_review_containment_balance(
-    balances: Sequence[Mapping[str, Any]],
+    issues: Sequence[Mapping[str, Any]],
     *,
     aggregated_cost_breakdown: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    balances = [m.get("review_containment_balance") or {} for m in issues]
     under_list = [b.get("under_containment_signals") or {} for b in balances]
     over_list = [b.get("over_containment_signals") or {} for b in balances]
     any_degraded = any(bool(b.get("legacy_degraded")) for b in balances)
@@ -1011,7 +1076,13 @@ def _aggregate_review_containment_balance(
         agg_cost_per_blk = NOT_PROVIDED
 
     st4_sum = sum(int(o.get("stage4_defect_count", 0)) for o in over_list)
-    pm_sum = sum(int(o.get("post_merge_escape_count", 0)) for o in over_list)
+    pre_sum = sum(o.get("pre_mainline_defect_count", 0) for o in over_list)
+    pids = {
+        k: [f"{m['issue']}:{pid}" for m, o in zip(issues, over_list)
+            for pid in o.get("detection_stage_pids", {}).get(k, [])]
+        for k in _DETECTION_STAGES
+    }
+    pm_sum = len(pids["post_mainline_escape"])
 
     return {
         "legacy_degraded": any_degraded,
@@ -1041,9 +1112,15 @@ def _aggregate_review_containment_balance(
             "cost_per_blocking_round_usd": agg_cost_per_blk,
         },
         "over_containment_signals": {
+            "detection_stage_pids": pids,
+            "detection_stage_counts": {k: len(v) for k, v in pids.items()},
+            "mainline_anchor_status": {m["issue"]: o.get("mainline_anchor_status", "missing")
+                                       for m, o in zip(issues, over_list)},
+            "pre_mainline_conflict_event_count": sum(o.get("pre_mainline_conflict_event_count", 0) for o in over_list),
+            "pre_mainline_defect_count": pre_sum,
             "stage4_defect_count": st4_sum,
             "post_merge_escape_count": pm_sum,
-            "total_escaped_defects": st4_sum + pm_sum,
+            "total_escaped_defects": st4_sum + pre_sum + pm_sum,
             "normal_entry_contract_miss_count": nec_out,
         },
     }
@@ -1159,19 +1236,19 @@ def collect_issue_retro_metrics(
 
         host_snapshot = _resolve_host_snapshot(forge, host_store, host_sessions)
         telemetry = compute_issue_telemetry(folded, host_snapshot)
-        quality_defects = _collect_quality_defects(folded, forge)
+        quality_defects, detection = _detect_defects(folded)
+        quality_defects.update(_collect_quality_defects(folded, forge))
         if hydration_error is not None:
             quality_defects["ci_first_pass"]["hydration_error"] = hydration_error
             if unit_hydration_errors:
                 quality_defects["ci_first_pass"]["hydration_unit_errors"] = unit_hydration_errors
         rework_rejections = _collect_rework_rejections(folded)
-        duration_bottlenecks = _collect_duration_bottlenecks(folded)
-        duration_bottlenecks["duration_breakdown"] = telemetry["duration_breakdown"]
+        duration_bottlenecks = _collect_duration_bottlenecks(folded, telemetry)
         cost_efficiency = _collect_cost_efficiency(folded, host_snapshot, forge=forge)
         cost_efficiency["cost_breakdown"] = telemetry["cost_breakdown"]
         cost_efficiency["unit_cost_total"] = telemetry["unit_cost_total"]
         review_containment_balance = _collect_review_containment_balance(
-            folded, quality_defects, cost_breakdown=telemetry["cost_breakdown"]
+            folded, detection, cost_breakdown=telemetry["cost_breakdown"]
         )
 
     return {
@@ -1229,7 +1306,13 @@ def aggregate_retro_metrics(
     d_list = [m["duration_bottlenecks"] for m in issues]
     c_list = [m["cost_efficiency"] for m in issues]
 
-    ci_merged = {**_merge_rate_pair([q["ci_first_pass"] for q in q_list]), "scope": CI_FIRST_PASS_SCOPE}
+    ci_items = [q["ci_first_pass"] for q in q_list]
+    ci_merged = {
+        **_merge_rate_pair(ci_items), "scope": CI_FIRST_PASS_SCOPE,
+        **_pool_coverage([ci for ci in ci_items if "valid_count" in ci]),
+        "unevidenced_units": [f"{m['issue']}:{u}" for m, ci in zip(issues, ci_items) for u in ci.get("unevidenced_units", [])],
+        "units": {f"{m['issue']}:{u}": detail for m, ci in zip(issues, ci_items) for u, detail in ci.get("units", {}).items()},
+    }
     triage_merged: Counter[str] = Counter()
     for q in q_list:
         for k, v in (q["defect_root_cause_counts"].get("by_triage") or {}).items():
@@ -1251,7 +1334,7 @@ def aggregate_retro_metrics(
     e2e_vals = [d["e2e_duration_seconds"] for d in d_list if isinstance(d.get("e2e_duration_seconds"), (int, float))]
     wait_vals = [d["gate_wait_seconds"] for d in d_list if isinstance(d.get("gate_wait_seconds"), (int, float))]
     e2e_sum: float | str = round(sum(e2e_vals), 3) if e2e_vals else NOT_PROVIDED
-    wait_sum: float | str = round(sum(wait_vals), 3) if wait_vals else NOT_PROVIDED
+    wait_sum: float | str = round(sum(wait_vals), 3) if wait_vals and len(wait_vals) == len(issues) else NOT_PROVIDED
     wait_ratio: float | str = (
         round(min(1.0, wait_sum / e2e_sum), 4)
         if isinstance(e2e_sum, (int, float)) and e2e_sum > 0 and isinstance(wait_sum, (int, float))
@@ -1289,6 +1372,7 @@ def aggregate_retro_metrics(
         "quality_defects": {
             "checks_first_pass": _merge_rate_pair([q["checks_first_pass"] for q in q_list]),
             "ci_first_pass": ci_merged,
+            "stage_evaluability": _pool_coverage([q["stage_evaluability"] for q in q_list if "stage_evaluability" in q]),
             "review_first_pass": _merge_rate_pair([q["review_first_pass"] for q in q_list]),
             "total_review_rounds": sum(int(q["total_review_rounds"]) for q in q_list),
             "total_review_blocking": sum(int(q["total_review_blocking"]) for q in q_list),
@@ -1314,6 +1398,8 @@ def aggregate_retro_metrics(
             "long_waits_over_3d_count": sum(len(d["long_waits_over_3d"]) for d in d_list),
             "patrol_effectiveness": _merge_rate_pair([d["patrol_effectiveness"] for d in d_list], passed_key="effective", total_key="total"),
             "duration_breakdown": agg_duration_breakdown,
+            "human_wait_unknown": any(d.get("human_wait_unknown") for d in d_list),
+            "telemetry_coverage": _pool_telemetry(d_list),
         },
         "cost_efficiency": {
             "sessions_started": sum(int(c["sessions_started"]) for c in c_list),
@@ -1323,10 +1409,11 @@ def aggregate_retro_metrics(
             "tokens": _merge_host_field([c["tokens"] for c in c_list], integer_total=True),
             "cost": _merge_host_field([c["cost"] for c in c_list], integer_total=False),
             "wasted_attempt_ratio": _merge_rate_pair([c["wasted_attempt_ratio"] for c in c_list], passed_key="wasted", total_key="total"),
+            "telemetry_coverage": _pool_telemetry(c_list),
             "cost_breakdown": agg_cost_breakdown,
         },
         "review_containment_balance": _aggregate_review_containment_balance(
-            [m["review_containment_balance"] for m in issues if isinstance(m.get("review_containment_balance"), Mapping)],
+            issues,
             aggregated_cost_breakdown=agg_cost_breakdown,
         ),
         "anomaly_clusters": {

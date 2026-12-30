@@ -134,7 +134,7 @@ def canonical(forge, home, issue_ref, *, global_order=False):
     def normalize(value):
         if isinstance(value, dict):
             return {k: normalize(v) for k, v in value.items()
-                    if k not in {"at", "url", "created_at", "updated_at", "merged_at"}}
+                    if k not in {"at", "url", "created_at", "updated_at", "merged_at", "head_event_at"}}
         if isinstance(value, list):
             return [normalize(v) for v in value]
         if isinstance(value, str):

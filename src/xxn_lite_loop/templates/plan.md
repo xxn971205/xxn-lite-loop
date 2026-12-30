@@ -1,5 +1,7 @@
 ---
 # 推进路线（plan）模板：`loop record plan --issue <主仓>#<号> --file plan.md`
+# “待您裁决”已答改计划或回需求规划时，加 --refs <等待提示中的本地 ask:待您裁决:… 键>，不要混入未答提问。
+# 回需求规划须在 redo 中至少列出 "2"、"4"，且 stages 中 "2" 在 "4" 前。
 # 也支持传入纯 JSON 对象文件（以 `{` 开头）。
 # 注意：`stages` 每项必须是包含 id / name / task / done_when 的完整对象。
 # 说明：

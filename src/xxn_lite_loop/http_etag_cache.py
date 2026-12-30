@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
@@ -136,18 +137,21 @@ class ReadonlyEtagCacheScope:
         try:
             st = target.stat()
             if not target.is_file() or st.st_size <= 0 or st.st_size > _MAX_CACHE_FILE_BYTES:
+                print(f"WARNING: HTTP ETag 缓存大小或类型异常 {target}", file=sys.stderr)
                 if target.exists():
                     self.evict(key)
                 return None
             raw_text = target.read_text(encoding="utf-8")
         except FileNotFoundError:
             return None
-        except (OSError, UnicodeDecodeError):
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"WARNING: HTTP ETag 缓存读取失败 {target}: {exc}", file=sys.stderr)
             self.evict(key)
             return None
 
         entry = _deserialize_entry(raw_text)
         if entry is None:
+            print(f"WARNING: HTTP ETag 缓存损坏 {target}", file=sys.stderr)
             self.evict(key)
             return None
 
@@ -177,8 +181,8 @@ class ReadonlyEtagCacheScope:
             return
         try:
             (self.cache_dir / f"{key}.json").unlink(missing_ok=True)
-        except OSError:
-            pass
+        except OSError as exc:
+            print(f"WARNING: HTTP ETag 缓存驱逐失败 {key}: {exc}", file=sys.stderr)
 
 
 _ACTIVE_ETAG_SCOPE: contextvars.ContextVar[ReadonlyEtagCacheScope | None] = contextvars.ContextVar(
@@ -447,20 +451,24 @@ def _prune_cache(cache_dir: Path) -> None:
     for path in cache_dir.iterdir():
         if not re.fullmatch(r"[0-9a-f]{64}\.json", path.name):
             continue
-        with suppress(OSError):
+        try:
             if path.is_symlink() or not path.is_file():
                 continue
             stat = path.stat()
             entries.append((stat.st_mtime_ns, path, stat.st_size))
+        except OSError as exc:
+            print(f"WARNING: HTTP ETag 缓存检查失败 {path}: {exc}", file=sys.stderr)
     total = sum(size for _, _, size in entries)
     count = len(entries)
     for mtime_ns, path, size in sorted(entries):
         if mtime_ns >= cutoff * 1e9 and count <= _MAX_CACHE_FILES and total <= _MAX_CACHE_BYTES:
             break
-        with suppress(OSError):
+        try:
             path.unlink(missing_ok=True)
             total -= size
             count -= 1
+        except OSError as exc:
+            print(f"WARNING: HTTP ETag 缓存驱逐失败 {path}: {exc}", file=sys.stderr)
 
 
 def _atomic_write_entry(cache_dir: Path, key: str, entry: CachedHttpEntry) -> None:
@@ -493,8 +501,8 @@ def _atomic_write_entry(cache_dir: Path, key: str, entry: CachedHttpEntry) -> No
         os.replace(tmp_path, cache_dir / f"{key}.json")
         tmp_path = None
         _prune_cache(cache_dir)
-    except OSError:
-        pass
+    except OSError as exc:
+        print(f"WARNING: HTTP ETag 缓存写入失败 {cache_dir}: {exc}", file=sys.stderr)
     finally:
         if tmp_path is not None:
             with suppress(OSError):

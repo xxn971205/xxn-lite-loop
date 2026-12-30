@@ -374,7 +374,12 @@ class TestColdMachineTakeover(unittest.TestCase):
                 )
                 self.assertEqual(rc_p, 0, err_p)
                 pat = json.loads(out_p)
-                self.assertEqual(pat["findings"], [])
+                if target_ref == ref_ext:
+                    finding, = pat["findings"]
+                    self.assertFalse(finding["recorded"])
+                    self.assertIn("closed_without_ended_label", str(finding["evidence"]))
+                else:
+                    self.assertEqual(pat["findings"], [])
                 self.assertEqual(pat["takeover_pending"][0]["issue"], target_ref)
 
         # Closing issue is also takeover_pending
@@ -1663,6 +1668,10 @@ class TestColdMachineTakeover(unittest.TestCase):
         )
         self.h.forge.update_issue(ref, state="closed")
 
+        from xxn_lite_loop.ledger_sync import _sync_labels_and_ledger
+        with mock.patch.dict(os.environ, {"XXN_LOOP_HOME": str(self.h.old_home)}):
+            _sync_labels_and_ledger(self.h.forge, ref, OWNER,
+                                    write_log=JsonlWriteLogStore(path=self.h.old_home / "write-log.jsonl"))
         before_store = self.h.store_path.read_bytes()
         before_comment_cnt = len(self.h.forge.get_issue(ref)["comments"])
         patrol_cwd = self.h.role_dir(self.h.cold_home, "巡检")

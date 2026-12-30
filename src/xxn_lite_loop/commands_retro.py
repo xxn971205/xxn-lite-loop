@@ -186,92 +186,52 @@ def _parse_repo_dirs_for_redact(raw_args: list[str], *, cwd: Path) -> list[Path]
 
 
 def _format_metrics_text(payload: dict[str, Any]) -> str:
-    lines: list[str] = []
-    if "summary" in payload:
-        s = payload["summary"]
-        lines.append(f"跨需求复盘汇总（共 {s['issue_count']} 条需求）")
-        q = s["quality_defects"]
-        r = s["rework_rejections"]
-        d = s["duration_bottlenecks"]
-        c = s["cost_efficiency"]
-        rcb = s.get("review_containment_balance") or {}
-        lines.append(
-            f"- 质量与缺陷：checks首过={q['checks_first_pass']['rate']}，"
-            f"CI首过={q['ci_first_pass']['rate']}，阶段5逃逸={q['stage5_escape_count']}，"
-            f"评审阻断={q['total_review_blocking']}"
-        )
-        lines.append(
-            f"- 返工与打回：裁决={r['ruling_count']}，改设计重审={r['design_reconfirm_count']}"
-        )
-        db = d.get("duration_breakdown") or {}
-        ctrl_d = db.get("控制面调度") or {}
-        lines.append(
-            f"- 耗时与瓶颈：端到端={d['e2e_duration_seconds']}s，人工等待={d['gate_wait_seconds']}s，"
-            f"超3天等待={d['long_waits_over_3d_count']}，巡检有效率={d['patrol_effectiveness']['rate']}，"
-            f"控制面活跃={ctrl_d.get('active_seconds', '未提供')}s/静默空窗={ctrl_d.get('silent_idle_seconds', '未提供')}s"
-        )
-        cb = c.get("cost_breakdown") or {}
-        lines.append(
-            f"- 成本与效率：会话数={c['sessions_started']}，"
-            f"无效尝试比={c['wasted_attempt_ratio']['rate']}，"
-            f"turns={c['turns']['total']}，tokens={c['tokens']['total']}，cost={c['cost']['total']}，"
-            f"三分账(有效交付/审稿返工/控制面)="
-            f"{(cb.get('有效交付') or {}).get('cost_usd', '未提供')}/"
-            f"{(cb.get('审稿返工') or {}).get('cost_usd', '未提供')}/"
-            f"{(cb.get('控制面') or {}).get('cost_usd', '未提供')}"
-        )
-        if rcb:
-            under = rcb.get("under_containment_signals") or {}
-            over = rcb.get("over_containment_signals") or {}
-            lines.append(
-                f"- 审稿遏制平衡：遏制不足(R2+/返工阻塞轮={under.get('r2_or_rework_blocking_rounds', 0)}，"
-                f"裁决率={(under.get('ruling_rate') or {}).get('rate', '未提供')}，"
-                f"放行占比={(under.get('override_pass_ratio') or {}).get('rate', '未提供')})；"
-                f"过度遏制(阶段4/合入后漏网={over.get('total_escaped_defects', 0)}，"
-                f"normal_entry_contract_miss={over.get('normal_entry_contract_miss_count', '未提供')})"
-            )
-        return "\n".join(lines)
-    lines.append(f"单需求复盘指标：{payload.get('issue')}")
-    q = payload["quality_defects"]
-    r = payload["rework_rejections"]
-    d = payload["duration_bottlenecks"]
-    c = payload["cost_efficiency"]
-    rcb = payload.get("review_containment_balance") or {}
-    lines.append(
-        f"- 质量与缺陷：checks首过={q['checks_first_pass']['rate']}，"
-        f"CI首过={q['ci_first_pass']['rate']}，阶段5逃逸={q['stage5_escape_count']}，"
-        f"评审阻断={q['total_review_blocking']}"
-    )
-    lines.append(
-        f"- 返工与打回：重开>=2单元={len(r['reopen_ge_2_units'])}，"
-        f"改设计重审={r['design_reconfirm_count']}，排除作废={payload['excluded_void_count']}"
-    )
-    db = d.get("duration_breakdown") or {}
-    ctrl_d = db.get("控制面调度") or {}
-    lines.append(
-        f"- 耗时与瓶颈：端到端={d['e2e_duration_seconds']}s，人工等待={d['gate_wait_seconds']}s，"
-        f"控制面活跃={ctrl_d.get('active_seconds', '未提供')}s/静默空窗={ctrl_d.get('silent_idle_seconds', '未提供')}s"
-    )
-    cb = c.get("cost_breakdown") or {}
-    lines.append(
-        f"- 成本与效率：会话数={c['sessions_started']}，"
-        f"turns={c['turns']['total']}，tokens={c['tokens']['total']}，cost={c['cost']['total']}，"
-        f"三分账(有效交付/审稿返工/控制面)="
-        f"{(cb.get('有效交付') or {}).get('cost_usd', '未提供')}/"
-        f"{(cb.get('审稿返工') or {}).get('cost_usd', '未提供')}/"
-        f"{(cb.get('控制面') or {}).get('cost_usd', '未提供')}"
-    )
-    if rcb:
-        under = rcb.get("under_containment_signals") or {}
-        over = rcb.get("over_containment_signals") or {}
-        lines.append(
-            f"- 审稿遏制平衡：遏制不足(R2+/返工阻塞轮={under.get('r2_or_rework_blocking_rounds', 0)}，"
-            f"裁决率={(under.get('ruling_rate') or {}).get('rate', '未提供')}，"
-            f"放行占比={(under.get('override_pass_ratio') or {}).get('rate', '未提供')})；"
-            f"过度遏制(阶段4/合入后漏网={over.get('total_escaped_defects', 0)}，"
-            f"normal_entry_contract_miss={over.get('normal_entry_contract_miss_count', '未提供')})"
-        )
-    return "\n".join(lines)
+    summary = "summary" in payload
+    metrics = payload["summary"] if summary else payload
+    q = metrics["quality_defects"]
+    r = metrics["rework_rejections"]
+    d = metrics["duration_bottlenecks"]
+    c = metrics["cost_efficiency"]
+    balance = metrics["review_containment_balance"]
+    under = balance["under_containment_signals"]
+    over = balance["over_containment_signals"]
+    counts = over["detection_stage_counts"]
+    ci = q["ci_first_pass"]
+    ctrl = d["duration_breakdown"]["控制面调度"]
+    cb = c["cost_breakdown"]
+    cost = c["cost"]
+
+    def seconds(value: float | str) -> str:
+        return f"{value}s" if isinstance(value, (int, float)) else value
+
+    if summary:
+        title = f"跨需求复盘汇总（共 {metrics['issue_count']} 条需求）"
+        rework = f"裁决={r['ruling_count']}"
+        waits = f"，超3天等待={d['long_waits_over_3d_count']}，巡检有效率={d['patrol_effectiveness']['rate']}"
+        wasted = f"无效尝试比={c['wasted_attempt_ratio']['rate']}，"
+    else:
+        title = f"单需求复盘指标：{metrics['issue']}"
+        rework = f"重开>=2单元={len(r['reopen_ge_2_units'])}，排除作废={metrics['excluded_void_count']}"
+        waits = wasted = ""
+    return "\n".join([
+        title,
+        f"- 质量与缺陷：checks首过={q['checks_first_pass']['rate']}，CI首过={ci['rate']}"
+        f"（有证据 {ci['valid_count']}/{ci['total_count']}），阶段5以来检出={q['stage5_escape_count']}，"
+        f"评审阻断={q['total_review_blocking']}",
+        f"- 检出节点：需求基线合入后={counts['after_baseline_merge']}，合入主干前={counts['pre_mainline_merge']}，"
+        f"主干合入后逃逸={counts['post_mainline_escape']}，未知={counts['unknown_stage']}，"
+        f"无 PID 主干冲突事件={over['pre_mainline_conflict_event_count']}",
+        f"- 返工与打回：{rework}，改设计重审={r['design_reconfirm_count']}",
+        f"- 耗时与瓶颈：端到端={seconds(d['e2e_duration_seconds'])}，人工等待={seconds(d['gate_wait_seconds'])}{waits}，"
+        f"调度窗口={seconds(ctrl['window_seconds'])}，控制面活跃={seconds(ctrl['active_seconds'])}，"
+        f"静默空窗={seconds(ctrl['silent_idle_seconds'])}",
+        f"- 成本与效率：会话数={c['sessions_started']}，{wasted}turns={c['turns']['total']}，tokens={c['tokens']['total']}，"
+        f"cost={cost['total']}（已知 {cost['covered_sessions']}/{cost['total_sessions']}），"
+        f"三分账(有效交付/审稿返工/控制面)={cb['有效交付']['cost_usd']}/{cb['审稿返工']['cost_usd']}/{cb['控制面']['cost_usd']}",
+        f"- 审稿遏制平衡：遏制不足(R2+/返工阻塞轮={under['r2_or_rework_blocking_rounds']}，"
+        f"裁决率={under['ruling_rate']['rate']}，放行占比={under['override_pass_ratio']['rate']})；"
+        f"过度遏制(漏网合计={over['total_escaped_defects']}，normal_entry_contract_miss={over['normal_entry_contract_miss_count']})",
+    ])
 
 
 def _clean_issue_args(raw_values: Any) -> list[str]:

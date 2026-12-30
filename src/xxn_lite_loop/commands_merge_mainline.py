@@ -28,6 +28,8 @@ from .engine.policies import validate_live_mainline_targets_match
 from .forge import (
     ALLOW_NO_CI_DETAIL_MARKER,
     CI_PENDING_REASON,
+    PrCiVerdict,
+    utc_timestamp,
     ForgeConflictError,
     ForgeError,
     ForgeNetworkError,
@@ -1482,55 +1484,12 @@ def cmd_merge_mainline(
             )
             if rc_ex_state is not None:
                 return rc_ex_state
-            ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
-                issue_ref, ml_ua_key, repo=target_repo, pr_id=ex_pr_id, allow_no_ci=allow_no_ci
-            )
-            if not ci_ok:
-                if ci_reason == CI_PENDING_REASON:
-                    _emit(
-                        {
-                            "status": "等待CI",
-                            "merged": False,
-                            "ci_pending": True,
-                            "retryable": True,
-                            "pr": ex_pr_id,
-                            "repo": target_repo,
-                            "head": target_head,
-                            "reason": ci_reason,
-                            "detail": ci_detail,
-                            "recovery_cmd": rec_cmd_ex,
-                            "completed_steps": [],
-                        }
-                    )
-                    return 3
-                if ci_reason == "缺必需的 CI 结果":
-                    grace = resolve_ci_pending_grace_seconds_for_issue(config, issue_ref)
-                    created_dt = _parse_iso_dt(existing_pr.get("created_at")) if grace > 0 else None
-                    if grace > 0 and created_dt is not None and (_now_utc() - created_dt).total_seconds() < grace:
-                        _emit(
-                            {
-                                "status": "等待CI",
-                                "merged": False,
-                                "ci_pending": True,
-                                "ci_grace_wait": True,
-                                "retryable": True,
-                                "grace_seconds": grace,
-                                "pr": ex_pr_id,
-                                "repo": target_repo,
-                                "head": target_head,
-                                "reason": ci_reason,
-                                "detail": ci_detail,
-                                "recovery_cmd": rec_cmd_ex,
-                                "completed_steps": [],
-                            }
-                        )
-                        return 3
-                raise ValidationError(f"主干 PR {ex_pr_id} 必需 CI 校验未通过（{ci_reason}）：{ci_detail}")
 
         # ------------------------------------------------------------------
         # Stage B Step B1: Create mainline PR if absent (zero local-path leaks, no auto-close)
         # ------------------------------------------------------------------
         completed_steps: list[str] = []
+        created_at = None
         if existing_pr is None:
             pr_title = f"[Loop] 合并主分支：{issue['title']} ({issue_ref})"
             pr_body = (
@@ -1559,6 +1518,7 @@ def cmd_merge_mainline(
                     title=pr_title,
                     body=pr_body,
                 )
+                created_at = _now_utc()
             except (ForgeNetworkError, ForgeRateLimitError) as exc:
                 if getattr(exc, "sent", None) is False:
                     _emit(
@@ -1607,7 +1567,6 @@ def cmd_merge_mainline(
                     return 3
                 created_pr = recovered_pr
             completed_steps.append("create_mainline_pr")
-            target_pr = created_pr
             target_pr_id = str(created_pr["pr"])
             rec_cmd = _build_mainline_merge_cmd(
                 issue_ref, target_repo, pr_id=target_pr_id, update_branch=False, merge_method=resolved_merge_method,
@@ -1622,62 +1581,58 @@ def cmd_merge_mainline(
                     recovery=rec_cmd,
                     details={"completed_steps": completed_steps, "pr": target_pr_id},
                 )
-            ci_ok, ci_reason, ci_detail = forge.check_pr_required_ci(
-                issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=allow_no_ci
-            )
-            if not ci_ok:
-                if ci_reason == CI_PENDING_REASON:
-                    _emit(
-                        {
-                            "status": "等待CI",
-                            "merged": False,
-                            "ci_pending": True,
-                            "retryable": True,
-                            "pr": target_pr_id,
-                            "repo": target_repo,
-                            "head": target_head,
-                            "reason": ci_reason,
-                            "detail": ci_detail,
-                            "completed_steps": completed_steps,
-                            "recovery_cmd": rec_cmd,
-                        }
-                    )
-                    return 3
-                if ci_reason == "缺必需的 CI 结果":
-                    grace = resolve_ci_pending_grace_seconds_for_issue(config, issue_ref)
-                    if grace > 0:
-                        _emit(
-                            {
-                                "status": "等待CI",
-                                "merged": False,
-                                "ci_pending": True,
-                                "ci_grace_wait": True,
-                                "retryable": True,
-                                "grace_seconds": grace,
-                                "pr": target_pr_id,
-                                "repo": target_repo,
-                                "head": target_head,
-                                "reason": ci_reason,
-                                "detail": ci_detail,
-                                "completed_steps": completed_steps,
-                                "recovery_cmd": rec_cmd,
-                            }
-                        )
-                        return 3
-                raise CommitStageError(
-                    f"已创建主干 PR {target_pr_id}，但必需 CI 校验未通过（{ci_reason}）：{ci_detail}",
-                    exit_code=4,
-                    stage="B",
-                    issue_ref=issue_ref,
-                    recovery=rec_cmd,
-                    details={"completed_steps": completed_steps, "pr": target_pr_id, "reason": ci_reason},
-                )
         else:
-            target_pr = existing_pr
             target_pr_id = str(existing_pr["pr"])
             rec_cmd = _build_mainline_merge_cmd(
                 issue_ref, target_repo, pr_id=target_pr_id, update_branch=False, merge_method=resolved_merge_method,
             )
+
+        def check_ci() -> tuple[int | None, str]:
+            context = {
+                "merged": False, "pr": target_pr_id, "repo": target_repo, "head": target_head,
+                "completed_steps": completed_steps, "recovery_cmd": rec_cmd,
+            }
+            try:
+                verdict = forge.check_pr_required_ci_verdict(
+                    issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=allow_no_ci,
+                )
+            except (ForgeNetworkError, ForgeRateLimitError) as exc:
+                _emit({**context, "status": "待重试", "retryable": True, "detail": f"CI 状态未知：{exc}"})
+                return 3, ""
+            except ForgeError as exc:
+                verdict = PrCiVerdict(False, "缺必需的 CI 结果", f"CI 策略或状态不可验证：{exc}", "status_unverifiable")
+
+            detail = verdict.detail
+            wait = verdict.disposition == "running_or_queued"
+            if verdict.head != target_head:
+                if verdict.head or verdict.ok or wait or verdict.disposition == "awaiting_first_report":
+                    detail = f"CI 查询的 head {verdict.head!r} 与授权提交 {target_head} 不符，拒绝合并"
+                wait = False
+            elif verdict.ok:
+                return None, detail
+            elif verdict.disposition == "awaiting_first_report":
+                grace = resolve_ci_pending_grace_seconds_for_issue(config, issue_ref)
+                event = created_at or utc_timestamp(verdict.head_event_at)
+                if event and 0 <= (_now_utc() - event).total_seconds() < grace:
+                    wait = True
+                    context.update(ci_grace_wait=True, grace_seconds=grace)
+            if wait:
+                _emit({**context, "status": "等待CI", "ci_pending": True, "retryable": True,
+                       "reason": verdict.reason, "detail": detail})
+                return 3, ""
+            if verdict.manual_merge_guidance:
+                detail = f"{detail}。{verdict.manual_merge_guidance}"
+            message = f"主干 PR {target_pr_id} 必需 CI 校验未通过（{verdict.reason}）：{detail}"
+            if completed_steps:
+                raise CommitStageError(
+                    message, exit_code=4, stage="B", issue_ref=issue_ref, recovery=rec_cmd,
+                    details={**context, "reason": verdict.reason},
+                )
+            raise ValidationError(message)
+
+        rc_ci, _ = check_ci()
+        if rc_ci is not None:
+            return rc_ci
 
         # ------------------------------------------------------------------
         # Stage B Step B2: Final pre-merge PR re-read + `prepared` pending
@@ -1738,19 +1693,9 @@ def cmd_merge_mainline(
             )
             return 3
 
-        ci_ok_final, ci_reason_final, ci_detail_final = forge.check_pr_required_ci(
-            issue_ref, ml_ua_key, repo=target_repo, pr_id=target_pr_id, allow_no_ci=allow_no_ci
-        )
-        if not ci_ok_final:
-            if ci_reason_final == CI_PENDING_REASON:
-                return _wait_for_final_ci(ci_detail_final)
-            if completed_steps:
-                raise CommitStageError(
-                    f"合并前最后复核主干 PR {target_pr_id} CI 失败（{ci_reason_final}）：{ci_detail_final}",
-                    exit_code=4, stage="B", issue_ref=issue_ref, recovery=rec_cmd,
-                    details={"completed_steps": completed_steps, "pr": target_pr_id, "reason": ci_reason_final},
-                )
-            raise ValidationError(f"合并前最后复核主干 PR {target_pr_id} CI 失败（{ci_reason_final}）：{ci_detail_final}")
+        rc_ci, ci_detail_final = check_ci()
+        if rc_ci is not None:
+            return rc_ci
 
         ci_evidence = {}
         if allow_no_ci and ALLOW_NO_CI_DETAIL_MARKER in ci_detail_final:

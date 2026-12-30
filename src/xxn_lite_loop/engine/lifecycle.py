@@ -18,6 +18,7 @@ from .policies import (
     _conflict_replans,
     _consecutive_lost_streak,
     review_limit_exceeded,
+    ruling_policy_for_unit,
     _has_fix_batch_done_after,
     _host_running_briefs_for_issue,
     _prefix_cutoff,
@@ -433,6 +434,40 @@ def _is_obsolete_ruling_unit(folded: FoldedIssue, ru_id: str) -> bool:
         if "4" not in plan_stage_ids and not folded.pending_problems():
             return True
     return False
+
+
+def pending_ruling_replans(folded: FoldedIssue) -> list[str]:
+    """Only check decisions here. Whether the ruling is current requires PR state."""
+    return [
+        key for key, answer in folded.confirms_by_ask.items()
+        if key.startswith("ask:待您裁决:") and answer.get("choice") in {"改计划", "回需求规划"}
+        and folded.plan_referencing_ask(key) is None
+    ]
+
+
+def active_pending_ruling_replan_asks(folded: FoldedIssue) -> list[str]:
+    """Pauses and session stop actions hide scheduler waits but do not cancel decisions."""
+    if not folded.plan or issue_lifecycle(folded) not in {"在跑", "未开工/已停"}:
+        return []
+    required = []
+    for key in pending_ruling_replans(folded):
+        ru_id, _, attempt = key.removeprefix("ask:待您裁决:").rpartition("#")
+        att = folded.effective_latest_attempt(ru_id)
+        if not att or str(att.attempt) != attempt or att.late_delivery or not att.ruling:
+            continue
+        if att.ruling["outcome"] != "超出授权" or _is_obsolete_ruling_unit(folded, ru_id):
+            continue
+        answer = folded.confirms_by_ask[key]
+        policy = ruling_policy_for_unit(folded, ru_id)
+        if answer["choice"] not in policy["ask_options"]:
+            continue
+        parent = policy["parent"]
+        if parent:
+            latest = _latest_ruling_for_parent(folded, *parent)
+            if not latest or latest[0] != ru_id:
+                continue
+        required.append(key)
+    return required
 
 
 def _fix_prerequisites_changed(folded: FoldedIssue, brief_idx: int) -> bool:

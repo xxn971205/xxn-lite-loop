@@ -1337,7 +1337,7 @@ class Harness:
 
     def _next_head_sha(self, seed: str) -> str:
         self._head_seq += 1
-        return hashlib.sha1(f"{self.scenario_id}:{seed}:{self._head_seq}".encode("utf-8")).hexdigest()[:16]
+        return hashlib.sha1(f"{self.scenario_id}:{seed}:{self._head_seq}".encode("utf-8")).hexdigest()
 
     def ensure_pr(
         self,

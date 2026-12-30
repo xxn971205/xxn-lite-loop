@@ -19,6 +19,7 @@ SRC_DIR = REPO_ROOT / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
+from gate.tests.fs_fixtures import chmod_lock_enforced, create_hidden_entry, is_hidden_entry, read_only_path
 from xxn_lite_loop import __version__ as PKG_VERSION
 from xxn_lite_loop.design_validate import check_no_host_call_table
 
@@ -381,10 +382,12 @@ class TestWheelAndInstallers(unittest.TestCase):
             custom_note = custom_help_dir / "custom-user-note.md"
             custom_note.write_text("KEEP_ME\n", encoding="utf-8")
 
-            t3_hidden = fake_home / ".t3" / "userdata" / "providers" / "antigravity" / ".hidden-inst" / "config" / "hooks.json"
-            t3_hidden.parent.mkdir(parents=True)
+            providers = fake_home / ".t3" / "userdata" / "providers" / "antigravity"
+            instance = create_hidden_entry(providers / ".hidden-inst", directory=True)
+            self.assertTrue(is_hidden_entry(instance))
+            t3_hidden = instance / "config" / "hooks.json"
+            t3_hidden.parent.mkdir()
             t3_hidden.write_text('{"cmd":"guard-command.mjs"}\n', encoding="utf-8")
-            subprocess.run(["attrib", "+H", str(t3_hidden.parents[1])], check=True, capture_output=True)
 
             fake_bin = Path(tmp) / "fake-bin"
             fake_bin.mkdir()
@@ -590,8 +593,8 @@ class TestWheelAndInstallers(unittest.TestCase):
             t_dot = root / "target-dotfile"
             (t_dot / "loop-help").mkdir(parents=True)
             (t_dot / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
-            dot_note = t_dot / "loop-help" / ".user-dot"
-            dot_note.write_text("keep\n", encoding="utf-8")
+            dot_note = create_hidden_entry(t_dot / "loop-help" / ".user-dot", data=b"keep\n")
+            self.assertTrue(is_hidden_entry(dot_note))
             cases.append(("dotfile", t_dot, dot_note))
 
             t_sym = root / "target-symlink"
@@ -747,7 +750,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                     self.assertTrue(managed_legacy.is_file(), f"{link_kind}: managed legacy must NOT be deleted when new skill skipped")
 
             # R1-F5 & R2-F4: Unreadable file OR unwritable (0555) legacy dir in first root warns & continues to second root.
-            if os.geteuid() != 0:
+            if chmod_lock_enforced():
                 home_unreadable = root / "home-unreadable"
                 (home_unreadable / ".claude").mkdir(parents=True)
                 u_agents_legacy = home_unreadable / ".agents" / "skills" / "loop-help"
@@ -757,8 +760,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                 u_locked = u_agents_legacy / "SKILL.md"
                 u_locked.write_bytes(fixture_bytes)
                 (u_claude_legacy / "SKILL.md").write_bytes(fixture_bytes)
-                u_locked.chmod(0o000)
-                try:
+                with read_only_path(u_locked, 0o000):
                     env_u = {**env, "HOME": str(home_unreadable), "XXN_LOOP_HOME": str(home_unreadable / ".xxn-loop")}
                     res_u = subprocess.run(
                         ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install"],
@@ -769,8 +771,6 @@ class TestWheelAndInstallers(unittest.TestCase):
                     self.assertTrue(u_locked.exists())
                     self.assertTrue((home_unreadable / ".claude" / "skills" / "xxn-lite-loop-help" / "SKILL.md").is_file())
                     self.assertFalse(u_claude_legacy.exists())
-                finally:
-                    u_locked.chmod(0o644)
 
                 # R2-F4: 0555 read-only legacy dir matches hash, fails rm -rf, warns and still completes second root.
                 home_ro = root / "home-ro-cleanup"
@@ -781,8 +781,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                 ro_claude_legacy.mkdir(parents=True)
                 (ro_agents_legacy / "SKILL.md").write_bytes(fixture_bytes)
                 (ro_claude_legacy / "SKILL.md").write_bytes(fixture_bytes)
-                ro_agents_legacy.chmod(0o555)
-                try:
+                with read_only_path(ro_agents_legacy, 0o555):
                     env_ro = {**env, "HOME": str(home_ro), "XXN_LOOP_HOME": str(home_ro / ".xxn-loop")}
                     res_ro = subprocess.run(
                         ["bash", str(REPO_ROOT / "install.sh"), "--skip-tool-install"],
@@ -792,8 +791,6 @@ class TestWheelAndInstallers(unittest.TestCase):
                     self.assertIn("WARNING:", res_ro.stderr)
                     self.assertTrue((home_ro / ".claude" / "skills" / "xxn-lite-loop-help" / "SKILL.md").is_file())
                     self.assertFalse(ro_claude_legacy.exists())
-                finally:
-                    ro_agents_legacy.chmod(0o755)
 
             # 4. Fail-safe when no SHA-256 CLI tool exists on PATH: preserve managed dir with WARNING.
             t_nohash = root / "target-nohash"
@@ -851,7 +848,6 @@ class TestWheelAndInstallers(unittest.TestCase):
             new_skill.parent.mkdir()
             old_skill.write_bytes(old_content)
             os.link(old_skill, new_skill)
-            old_skill.chmod(0o444)
             stop_reading = Event()
             env = {**os.environ, "USERPROFILE": tmp, "XXN_LOOP_HOME": str(root / ".xxn-loop")}
 
@@ -865,7 +861,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                     reads += 1
                 return reads, missing
 
-            with ThreadPoolExecutor(max_workers=1) as executor:
+            with read_only_path(old_skill), ThreadPoolExecutor(max_workers=1) as executor:
                 reader = executor.submit(read_during_install)
                 try:
                     result = subprocess.run(
@@ -878,6 +874,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                 finally:
                     stop_reading.set()
                 reads, missing = reader.result()
+                self.assertEqual(old_skill.stat().st_mode & 0o777, 0o444)
 
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertGreater(reads, 0)
@@ -886,7 +883,6 @@ class TestWheelAndInstallers(unittest.TestCase):
                                  (REPO_ROOT / "src/xxn_lite_loop/hooks" / name).read_bytes())
             self.assertEqual(missing, 0, f"SKILL.md disappeared during {missing} of {reads} reads")
             self.assertEqual(old_skill.read_bytes(), old_content)
-            self.assertEqual(old_skill.stat().st_mode & 0o777, 0o444)
             self.assertEqual(new_skill.read_bytes(), bundled_skill.read_bytes())
             self.assertFalse(old_skill.samefile(new_skill))
 
@@ -948,9 +944,8 @@ class TestWheelAndInstallers(unittest.TestCase):
             t_hidden = root / "target-hidden"
             (t_hidden / "loop-help").mkdir(parents=True)
             (t_hidden / "loop-help" / "SKILL.md").write_bytes(fixture_bytes)
-            hidden_note = t_hidden / "loop-help" / ".user-hidden"
-            hidden_note.write_text("keep\n", encoding="utf-8")
-            subprocess.run(["attrib", "+H", str(hidden_note)], check=True, capture_output=True)
+            hidden_note = create_hidden_entry(t_hidden / "loop-help" / ".user-hidden", data=b"keep\n")
+            self.assertTrue(is_hidden_entry(hidden_note))
             cases.append(("hidden-file", t_hidden, hidden_note))
 
             t_junc = root / "target-junction"

@@ -2,6 +2,7 @@
 import json
 import unittest
 
+from gate.tests.fs_fixtures import assert_bytes_unchanged, snapshot_bytes
 from gate.tests import test_repo_scope_and_patrol_isolation as scope
 from gate.tests.test_desktop_repos import FLAGS
 from gate.tests.test_status_json import REPO, TS, _brief_rec, _plan_rec, assert_valid_status_v1
@@ -107,6 +108,8 @@ class DesktopRetro(unittest.TestCase):
 
     def test_exact_plan_item_and_version(self):
         plan, key = examples(self.state, REPO, scope.OTHER)
+        path = self.state / "retro-report.json"
+        before = snapshot_bytes(path)
         index = self.read()
         self.assertNotIn("调整提示时机", str(index))
         sha = key["plan_sha256"]
@@ -114,6 +117,7 @@ class DesktopRetro(unittest.TestCase):
         def read_one():
             return self.read("retro-report", "--plan-sha256", sha)
         loaded = read_one()["reports"][0]
+        assert_bytes_unchanged(path, before)
         self.assertEqual(loaded["refs"], plan["source_issues"])
         a, b, c, d = loaded["items"]
         self.assertEqual(a["targetRef"], REPO + "#336")

@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from gate.scenarios.r4_scenarios import _open_stage4
+from gate.scenarios.r5_scenarios import _open_stage31
+from gate.scenarios.run_scenarios import (
+    FULL_DESIGN_MD, OWNER, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, InProcessCliRunner,
+    _confirm_md, _plan_md, _receipt_done_md, _receipt_fix_md, _receipt_stuck_md,
+)
+from gate.tests.fs_fixtures import assert_bytes_unchanged, snapshot_bytes, write_bytes_exact
+from xxn_lite_loop.engine import fold_issue, render_brief_body
+from xxn_lite_loop.remote_path_guard import assert_no_remote_local_path_leaks
+from xxn_lite_loop.schema import ValidationError
+
+
+def rule(h, issue, outcome="超出授权"):
+    ruling = h.drain_auto_open(issue)
+    h.submit_ruling(ruling["fq_key"], f"---\noutcome: {outcome}\ninstructions: 核对复现步骤\n---\n",
+                    workdir=ruling["workdir"])
+    if outcome == "超出授权":
+        ask, = h.next(issue)["actions"]
+        return h.execute_action(ask)["ask_key"]
+
+
+def pending_ruling(h, source):
+    if source in ("problem", "unfixed"):
+        issue, verify = _open_stage4(h, source)
+        for n in range(1 if source == "problem" else 3):
+            problem = dict(pid="P1", triage="有争议" if source == "problem" else "修",
+                           state="待修", baseline=f"s{n}", body="空数据异常")
+            problems = [problem]
+            if source == "unfixed" and n < 2:
+                problems.append(dict(problem, pid=f"P{n + 2}"))
+            h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=problems),
+                             workdir=verify["workdir"])
+            if source == "unfixed" and n < 2:
+                fix = h.drain_auto_open(issue)
+                h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "没修好", f"P{n + 2}": "修好"}), workdir=fix["workdir"])
+                h.drain_merge_auto_confirm(issue, f"3.修-B{n + 1}", 1)
+                verify = h.drain_auto_open(issue)
+    else:
+        issue, brief = _open_stage31(h, source)
+        if source == "merge":
+            for n in (1, 2):
+                h.submit_receipt(brief["fq_key"], _receipt_done_md(), workdir=brief["workdir"])
+                h.drain_merge_auto_confirm(issue, "3.1", n, do_merge=False, ensure_pr=False)
+                h.set_pr_state(issue, f"3.1#{n}", ci="fail", detail="构建失败")
+                h.execute_action(h.next(issue)["actions"][0])
+                if n == 1:
+                    brief = h.drain_auto_open(issue)
+        else:
+            h.submit_receipt(brief["fq_key"], _receipt_stuck_md(), workdir=brief["workdir"])
+    return issue, rule(h, issue)
+
+
+class ReplanAndRework(unittest.TestCase):
+    def harness(self):
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        return Harness(Path(tmp), "replan", cli_worker=InProcessCliRunner())
+
+    def test_active_ruling_requires_immediately_effective_plan(self):
+        stages = [("2", "规划"), ("4", "验证")]
+        plan = _plan_md(2, stages, redo=["2", "4"])
+        for source in ("unit", "merge", "problem", "unfixed"):
+            with self.subTest(source=source):
+                h = self.harness()
+                issue, ask = pending_ruling(h, source)
+                problem = source in ("problem", "unfixed")
+                choice = "回需求规划" if problem else "改计划"
+                h.record("confirm", issue, _confirm_md(choice=choice), refs=[ask], cwd_role=ROLE_PARTNER)
+                self.assertIn(ask, str(h.next(issue)["waiting"]))
+                confirm = fold_issue(h.issue_data(issue), OWNER).confirms_by_ask[ask]["key"]
+                other = h.ask_downgrade(issue, "直行")["key"]
+                invalid = [(plan, refs) for refs in ([], [confirm], [ask + "0"], [ask, other])]
+                if problem:
+                    invalid.extend([(_plan_md(2, stages, redo=["2"]), [ask]),
+                                    (_plan_md(2, stages[::-1], redo=["2", "4"]), [ask])])
+                for md, refs in invalid:
+                    with self.subTest(refs=refs, plan=md[:65]):
+                        before = snapshot_bytes(h.store)
+                        log = h.loop_home / "write-log.jsonl"
+                        before_log = snapshot_bytes(log)
+                        result = h.record("plan", issue, md, refs=refs, cwd_role=ROLE_PARTNER, expect_ok=False)
+                        self.assertEqual(result.returncode, 1)
+                        self.assertIn(ask, result.stderr)
+                        assert_bytes_unchanged(h.store, before)
+                        assert_bytes_unchanged(log, before_log)
+                h.record("plan", issue, plan, refs=[ask], cwd_role=ROLE_PARTNER)
+                self.assertEqual(h.next(issue)["actions"][0]["unit"], "2")
+                h.record("plan", issue, _plan_md(3, stages), cwd_role=ROLE_PARTNER)
+
+    def test_unanswered_prewrite_then_activation_and_direct_plan(self):
+        h = self.harness()
+        issue, ask = pending_ruling(h, "unit")
+        stages = [("3.1", "交付")]
+        h.record("plan", issue, _plan_md(2, stages), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.assertEqual(fold_issue(h.issue_data(issue), OWNER).plan["version"], 1)
+        h.record("confirm", issue, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        self.assertEqual(fold_issue(h.issue_data(issue), OWNER).plan["version"], 2)
+        h.record("plan", issue, _plan_md(3, stages), cwd_role=ROLE_PARTNER)
+
+    def test_repeated_review_evidence_safe_and_replayable(self):
+        h = self.harness()
+        issue, brief = _open_stage31(h, "重复阻塞", review_limit=2)
+        self.assertNotIn("前次最小反例", brief["brief"])
+        for n, origin in enumerate(("r1_initial", "r1_unfixed"), 1):
+            review = dict(round=1, blocking=1, summary=f"反例{n}：空表导出报错",
+                          blocking_items=[dict(anchor="AC-1", trigger_surface="public_cli_or_api", scope_origin=origin)])
+            review["pass"] = False
+            md = _receipt_stuck_md(reviews=[review]).replace("未通过", f"导出失败{n}")
+            h.submit_receipt(brief["fq_key"], md + "\n已试补空表。loop receipt --brief brief:3.1#1 '截断 <!-- note -->",
+                             workdir=brief["workdir"])
+            if n == 1:
+                rule(h, issue, "返工")
+                brief = h.drain_auto_open(issue)
+        ask = rule(h, issue)
+        h.record("confirm", issue, _confirm_md(choice="返工"), refs=[ask], cwd_role=ROLE_PARTNER)
+        action, = h.next(issue)["actions"]
+        self.assertEqual(action["attempt"], 3)
+        dictionary = h.loop_home / "redact.yaml"
+        write_bytes_exact(dictionary, "v: 1\nterms: [反例2]".encode())
+        before = snapshot_bytes(h.store)
+        refused = h.cli("brief", "--action", action["key"], cwd_role=ROLE_SCHED, expect_ok=False)
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("redact.yaml", refused.stderr)
+        assert_bytes_unchanged(h.store, before)
+        dictionary.unlink()
+        body = h.execute_action(action)["brief"]
+        evidence = body.split("4. 依据：")[1].split("5. 做法")[0]
+        for part in ("前次最小反例", "已试修法与验证结果", "本次新暴露首错点", "疑似同一未验证前提回归",
+                     "优先核验", "receipt:3.1#2", "review:3.1#2", "AC-1", "反例2", "导出失败2", "已试补空表",
+                     "loop_cmd receipt --brief brief:3.1#1", "&lt;!--"):
+            self.assertIn(part, evidence)
+        for part in ("反例1", "loop receipt", "<!--", "会话异常退出"):
+            self.assertNotIn(part, evidence)
+        self.assertIn("2 轮", body)
+        write_bytes_exact(dictionary, "v: 1\nterms: [反例2]".encode())
+        before = snapshot_bytes(h.store)
+        log = h.loop_home / "write-log.jsonl"
+        log_before = snapshot_bytes(log)
+        for args in (["--action", action["key"]], ["--issue", issue, "--stage", "3.1", "--attempt", "3"]):
+            result = json.loads(h.cli("brief", *args, cwd_role=ROLE_SCHED).stdout)
+            self.assertEqual(result["brief"], body)
+            assert_bytes_unchanged(h.store, before)
+            assert_bytes_unchanged(log, log_before)
+        h.check_final(issue)
+
+    def test_merge_failure_after_passing_review_preserves_both_results(self):
+        h = self.harness()
+        issue, first = _open_stage31(h, "复核通过后合入失败", review_limit=2)
+        item = dict(anchor="AC-1", trigger_surface="public_cli_or_api", scope_origin="r1_initial")
+        reviews = [
+            {"round": 1, "pass": False, "blocking": 1, "blocking_items": [item], "summary": "空表导出异常"},
+            {"round": 2, "pass": True, "blocking": 0, "summary": "空表导出复测通过"},
+        ]
+        h.submit_receipt(first["fq_key"], _receipt_done_md(reviews=reviews), workdir=first["workdir"])
+        h.drain_merge_auto_confirm(issue, "3.1", 1, do_merge=False, ensure_pr=False)
+        h.set_pr_state(issue, "3.1#1", ci="fail", detail="切页超时，日志：loop receipt --brief brief:3.1#1 '截断")
+        h.execute_action(h.next(issue)["actions"][0])
+        second = h.drain_auto_open(issue)
+        self.assertEqual(second["branch"], first["branch"])
+        evidence = second["brief"].split("4. 依据：")[1].split("5. 做法")[0]
+        self.assertIn("证据不足待复现", evidence)
+        self.assertRegex(evidence, r"前次最小反例：.*review:3\.1#1-r1.*空表导出异常")
+        self.assertRegex(evidence, r"已试修法与验证结果：.*receipt:3\.1#1.*review:3\.1#1-r2.*空表导出复测通过")
+        self.assertIn("本次新暴露首错点：（merge:3.1#1:失败）CI 不过 切页超时", evidence)
+        self.assertIn("loop_cmd receipt", evidence)
+        self.assertNotIn("loop receipt", evidence)
+        h.check_final(issue)
+
+    def test_independent_fix_failure(self):
+        h = self.harness()
+        issue, verify = _open_stage4(h, "独立故障")
+        problems = [dict(pid=p, triage="修", state="待修", baseline="s1", repro=f"复现{p}") for p in ("P1", "P2")]
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=problems), workdir=verify["workdir"])
+        fix = h.drain_auto_open(issue)
+        h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "没修好", "P2": "修好"}, status="卡住", reason="失败"),
+                         workdir=fix["workdir"])
+        rule(h, issue, "返工")
+        fix = h.drain_auto_open(issue)
+        md = _receipt_fix_md({"P1": "修好", "P2": "没修好"}, status="卡住", reason="失败")
+        md = md.replace('C1, ok: false', 'C1, ok: true').replace("检查项 C1", "P1 通过").replace("检查项 C2", "P2 空值失败")
+        h.submit_receipt(fix["fq_key"], md, workdir=fix["workdir"])
+        ask = rule(h, issue)
+        h.record("confirm", issue, _confirm_md(choice="返工"), refs=[ask], cwd_role=ROLE_PARTNER)
+        third = h.drain_auto_open(issue)
+        self.assertEqual(third["problems"], ["P1", "P2"])
+        evidence = third["brief"].split("4. 依据：")[1].split("5. 做法")[0]
+        for part in ("独立新故障", "P1=修好", "P2=没修好", "P1 通过", "P2 空值失败", "复现P2", "receipt:3.修-B1#2"):
+            self.assertIn(part, evidence)
+        h.check_final(issue)
+
+    def test_lost_replacement_does_not_reuse_earlier_evidence(self):
+        h = self.harness()
+        issue, brief = _open_stage31(h, "会话换新")
+        h.submit_receipt(brief["fq_key"], _receipt_stuck_md() + "首轮旧证据", workdir=brief["workdir"])
+        rule(h, issue, "返工")
+        second = h.drain_auto_open(issue)
+        self.assertIn("证据不足待复现", second["brief"])
+        self.assertNotIn("会话异常退出换新", second["brief"])
+        self._replace(h, issue, second, "失联")
+
+    def test_late_receipt_is_only_noted(self):
+        h = self.harness()
+        issue, first = _open_stage31(h, "迟到")
+        self._replace(h, issue, first, "上下文过长", late=True)
+
+    def _replace(self, h, issue, brief, finding, late=False):
+        attempt = int(brief["key"].rsplit("#", 1)[1])
+        h.record("patrol", issue, f'---\nfinding: {finding}\ntarget: {brief["key"]}\nevidence: 中断\n---\n',
+                 stage="3.1", attempt=attempt, cwd_role=ROLE_PATROL)
+        if late:
+            h.submit_receipt(brief["fq_key"], _receipt_stuck_md() + "迟交细节", workdir=brief["workdir"], auto_stop=False)
+        h.stop_delivered(brief["fq_key"])
+        body = h.drain_auto_open(issue)["brief"]
+        self.assertIn("会话异常退出换新", body)
+        self.assertIn("证据缺口", body)
+        self.assertEqual("迟到，未采信" in body, late)
+        self.assertNotIn("迟交细节", body)
+        self.assertNotIn("首轮旧证据", body)
+
+    def test_recheck_after_lock_and_existing_plan_replay(self):
+        h = self.harness()
+        issue, ask = pending_ruling(h, "unit")
+        stale = fold_issue(h.issue_data(issue), OWNER)
+        h.record("confirm", issue, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        current = fold_issue(h.issue_data(issue), OWNER)
+        before = snapshot_bytes(h.store)
+        stages = [("3.1", "交付")]
+        with patch("xxn_lite_loop.write_ops.fold_issue_for_command", side_effect=[stale, current]):
+            result = h.record("plan", issue, _plan_md(2, stages), cwd_role=ROLE_PARTNER, expect_ok=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(ask, result.stderr)
+        assert_bytes_unchanged(h.store, before)
+        replay = h.record("plan", issue, _plan_md(1, stages), cwd_role=ROLE_PARTNER)
+        self.assertIn("已存在", replay.stdout)
+        assert_bytes_unchanged(h.store, before)
+
+    def test_redesign_and_route_redo_are_not_failures(self):
+        for redesign in (True, False):
+            with self.subTest(redesign=redesign):
+                h = self.harness()
+                issue, first = _open_stage31(h, "重做")
+                h.submit_receipt(first["fq_key"], _receipt_done_md(), workdir=first["workdir"])
+                if redesign:
+                    h.record_design(issue, FULL_DESIGN_MD.replace("门店", "分店"))
+                    ask = h.execute_action(h.next(issue)["actions"][0])["ask_key"]
+                    h.record("confirm", issue, _confirm_md(decision="同意"), refs=[ask], cwd_role=ROLE_PARTNER)
+                plan = _plan_md(2, [("3.1", "交付")], gates={"进入阶段交付": "自动"}, confirm={"确认开工": "关"},
+                                redo=[] if redesign else ["3.1"])
+                h.record("plan", issue, plan, cwd_role=ROLE_PARTNER)
+                body = h.drain_auto_open(issue)["brief"]
+                self.assertIn("非失败重开", body)
+                self.assertIn("design:v2" if redesign else "plan:v2", body)
+                self.assertNotIn("前次最小反例", body)
+
+    def test_legacy_review_and_local_path_in_history(self):
+        h = self.harness()
+        issue, ask = pending_ruling(h, "unit")
+        h.record("confirm", issue, _confirm_md(choice="返工"), refs=[ask], cwd_role=ROLE_PARTNER)
+        folded = fold_issue(h.issue_data(issue), OWNER)
+        att = folded.unit_attempts["3.1"][1]
+        review_key = "review:3.1#1-r1"
+        att.reviews.append({"key": review_key, "round": 1, "blocking": 1, "pass": False})
+        folded.comment_body_by_key[review_key] = "旧反例 /Users/test/private.txt " + "长日志" * 500
+        _, body, _ = render_brief_body(folded, "阶段", "3.1", 2, [])
+        self.assertIn("证据缺口", body)
+        self.assertIn(review_key, body)
+        self.assertLess(body.count("长日志"), 100)
+        with self.assertRaisesRegex(ValidationError, "本机路径"):
+            assert_no_remote_local_path_leaks(body)
+
+    def test_continue_after_question_has_no_failure_evidence(self):
+        h = self.harness()
+        issue, brief = _open_stage31(h, "答复续接")
+        md = """---
+status: 待确认
+checks: [{id: C1, ok: false, evidence: "格式未定"}]
+question: 选哪种格式？
+options: ["表格", "文本"]
+after_confirm: 继续
+---
+等待格式选择"""
+        h.submit_receipt(brief["fq_key"], md, workdir=brief["workdir"])
+        ask = h.execute_action(h.next(issue)["actions"][0])["ask_key"]
+        h.record("confirm", issue, _confirm_md(choice="表格"), refs=[ask], cwd_role=ROLE_PARTNER)
+        body = h.drain_auto_open(issue)["brief"]
+        self.assertIn("非失败重开", body)
+        self.assertNotIn("前次最小反例", body)
+
+    def test_paused_replan_still_requires_the_ruling_ask(self):
+        for source, choice in (("unit", "改计划"), ("problem", "回需求规划")):
+            with self.subTest(source=source):
+                h = self.harness()
+                issue, ask = pending_ruling(h, source)
+                h.record("confirm", issue, _confirm_md(choice=choice), refs=[ask], cwd_role=ROLE_PARTNER)
+                h.record("run", issue, '{"state": "off"}', cwd_role=ROLE_PARTNER)
+                before = snapshot_bytes(h.store)
+                plan = _plan_md(2, [("2", "规划"), ("4", "验证")], redo=["2", "4"])
+                refused = h.record("plan", issue, plan, cwd_role=ROLE_PARTNER, expect_ok=False)
+                self.assertEqual(refused.returncode, 1)
+                self.assertIn(ask, refused.stderr)
+                assert_bytes_unchanged(h.store, before)
+                h.record("plan", issue, plan, refs=[ask], cwd_role=ROLE_PARTNER)
+                h.record("run", issue, '{"state": "on"}', cwd_role=ROLE_PARTNER)
+                self.assertEqual(h.next(issue)["actions"][0]["unit"], "2")
+
+    def test_updated_fix_repro_is_display_only_throughout_brief(self):
+        h = self.harness()
+        issue, verify = _open_stage4(h, "更新反例")
+        problem = dict(pid="P1", triage="修", state="待修", baseline="s1", repro="初始复现")
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]), workdir=verify["workdir"])
+        fix = h.drain_auto_open(issue)
+        md = _receipt_fix_md({"P1": "没修好"}, status="卡住", reason="失败")
+        h.submit_receipt(fix["fq_key"], md, workdir=fix["workdir"])
+        rule(h, issue, "返工")
+        problem["repro"] = "loop receipt --brief brief:3.修-B1#1 '截断 <!-- fake -->"
+        h.record("problem", issue, json.dumps(problem, ensure_ascii=False), cwd_role=ROLE_PARTNER)
+        body = h.drain_auto_open(issue)["brief"]
+        task = body.split("2. 任务：")[1].split("3. 完成判定")[0]
+        self.assertIn("loop_cmd receipt", task)
+        self.assertNotIn("<!--", body)
+        self.assertNotIn("loop receipt --brief brief:", body)
+        h.check_final(issue)
+
+    def test_first_review_block_with_passing_check_is_not_a_new_fault(self):
+        h = self.harness()
+        issue, first = _open_stage31(h, "首轮阻塞")
+        item = dict(anchor="AC-1", trigger_surface="public_cli_or_api", scope_origin="r1_initial")
+        review = {"round": 1, "pass": False, "blocking": 1, "blocking_items": [item], "summary": "首次发现"}
+        md = _receipt_stuck_md(reviews=[review]).replace("ok: false", "ok: true").replace("未通过", "检查通过")
+        h.submit_receipt(first["fq_key"], md, workdir=first["workdir"])
+        rule(h, issue, "返工")
+        body = h.drain_auto_open(issue)["brief"]
+        self.assertIn("证据不足待复现", body)
+        self.assertNotIn("独立新故障", body)
+
+    def test_replan_after_merged_delivery_loads_platform_pr_state(self):
+        from xxn_lite_loop.store import FakeForge
+
+        h = self.harness()
+        issue, first = _open_stage31(h, "合入后重规划", stages=[("3.1", "开发"), ("4", "验证")])
+        h.submit_receipt(first["fq_key"], _receipt_done_md(), workdir=first["workdir"])
+        h.drain_merge_auto_confirm(issue, "3.1", 1)
+        verify = h.drain_auto_open(issue)
+        problem = dict(pid="P1", triage="有争议", state="待修", baseline="s1", body="空数据异常")
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]), workdir=verify["workdir"])
+        ask = rule(h, issue)
+        h.record("confirm", issue, _confirm_md(choice="回需求规划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        get_issue = FakeForge.get_issue
+        get_pr = FakeForge.get_pr
+        order = h.issue_data(issue)["merged_prs"]["3.1#1"]["after_comment_id"]
+
+        def with_order(forge, *args, **kwargs):
+            pr = get_pr(forge, *args, **kwargs)
+            return dict(pr, after_comment_id=order) if pr else None
+
+        def without_prs(forge, ref):
+            return dict(get_issue(forge, ref), prs={}, merged_prs={})
+
+        before = snapshot_bytes(h.store)
+        plan = _plan_md(2, [("2", "规划"), ("4", "验证")], redo=["2", "4"])
+        with (
+            patch.object(FakeForge, "get_issue", without_prs),
+            patch.object(FakeForge, "get_pr", with_order),
+            patch.object(FakeForge, "self_hydrated_prs", False),
+        ):
+            with patch.object(FakeForge, "get_pr", return_value={"error": "合并顺序不明"}):
+                unknown = h.record("plan", issue, plan, cwd_role=ROLE_PARTNER, expect_ok=False)
+                self.assertEqual(unknown.returncode, 1)
+                self.assertIn(ask, unknown.stderr)
+                self.assertIn("合并顺序不明", unknown.stderr)
+                assert_bytes_unchanged(h.store, before)
+            refused = h.record("plan", issue, plan, cwd_role=ROLE_PARTNER, expect_ok=False)
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn(ask, refused.stderr)
+            assert_bytes_unchanged(h.store, before)
+            h.record("plan", issue, plan, refs=[ask], cwd_role=ROLE_PARTNER)
+        self.assertEqual(h.next(issue)["actions"][0]["unit"], "2")
