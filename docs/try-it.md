@@ -525,7 +525,17 @@ loop pr create --brief <简报key> --title <标题> --json
 
 8. 核对 `stopped=true` 和 `host_verified=true`，按 `claim_release_hint` 处理待释放的认领。确认释放后用 `mode=native` 重新开始，从原群水位续读。高优项保留至生效的计划、设计或确认显式引用、原记录作废或正式收尾。
 
-在源码仓根运行 `uv run --locked python -m unittest gate.tests.test_external_follow` 可用临时台账、独立进程和收发替身复跑，不触达真实群。
+**离线验证定时和回收**。在源码仓根运行以下示例。它使用临时台账、独立执行进程和本机消息替身，不触达真实群。
+
+```sh
+uv run --locked python -m unittest -v gate.tests.test_external_follow.ExternalFollow.test_clocked_delivery_and_stop
+```
+
+1. 首份简报停在待投递状态。调度未补开会话，终止桥按原键取消，迟到的认领被拒绝。
+2. 第二份简报认领后丢弃回包。重投同一简报复用原认领。执行进程 从简报读取间隔，从配置读取工作时段。时钟从周一 09:00 推进 14 分钟，再推进 1 分钟。到期后才读取一页消息，写入两条高优承诺和一条摘要。
+3. 输出 `timer/poll/analysis` 依次表示当前定时任务数、消息读取次数和整页分析次数。外部应为 `[1, 1, 1]`，原生为 `[0, 0, 0]`。停跟后，终止桥取消定时，快照报告原键已退出、后台任务为零。示例核对进程退出和认领释放。
+
+可在上述示例中调整 `advance` 的分钟数和消息页。运行 `uv run --locked python -m unittest gate.tests.test_external_follow` 还可验证并发认领、受控收发与退回原生。
 
 ### 4. 按组查看进度和巡检
 
