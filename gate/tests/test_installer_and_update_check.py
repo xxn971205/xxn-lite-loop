@@ -180,6 +180,7 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
 
         entries = update_check.load_bundled_changelog()
         versions = [e.version for e in entries]
+        self.assertIn("4.3.1", versions)
         self.assertIn("4.3.0", versions)
         self.assertIn("4.2.0", versions)
         self.assertIn("4.1.2", versions)
@@ -192,8 +193,11 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
         self.assertIn("3.2.0", versions)
         self.assertIn("3.1.0", versions)
         self.assertIn("3.0.0", versions)
-        self.assertEqual(versions[0], "4.3.1")
+        self.assertEqual(versions[0], "4.4.0")
         self.assertEqual(entries[0].source, "bundled_changelog")
+        ranged_440 = update_check.filter_releases_range(entries, from_version="4.3.1", to_version="4.4.0")
+        self.assertEqual([e.version for e in ranged_440], ["4.4.0"])
+        self.assertIn("follow.mode", ranged_440[0].summary_md)
         ranged_431 = update_check.filter_releases_range(entries, from_version="4.3.0", to_version="4.3.1")
         self.assertEqual([e.version for e in ranged_431], ["4.3.1"])
         self.assertIn("验收环境", ranged_431[0].summary_md)

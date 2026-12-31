@@ -29,7 +29,7 @@ class TestWheelAndInstallers(unittest.TestCase):
         from gate.probes.desktop_isolation import check_members
 
         check_members(["xxn_lite_loop/desktop.py", "xxn_lite_loop/schemas/desktop.v1.schema.json"])
-        for member in ("desktop/package.json", "xxn_lite_loop-4.3.1/desktop/vendor/LICENSE",
+        for member in ("desktop/package.json", "xxn_lite_loop-4.4.0/desktop/vendor/LICENSE",
                        "xxn_lite_loop/assets/runtime.js"):
             with self.subTest(member=member), self.assertRaisesRegex(ValueError, re.escape(member)):
                 check_members([member])
@@ -42,9 +42,9 @@ class TestWheelAndInstallers(unittest.TestCase):
                 config = project["tool"]["hatch"]["build"]["targets"].get(target, {})
                 self.assertIn("/desktop", config.get("exclude", []))
 
-    def test_pyproject_version_is_4_3_1_and_wheel_contains_all_assets_and_exec_bit(self) -> None:
+    def test_pyproject_version_is_4_4_0_and_wheel_contains_all_assets_and_exec_bit(self) -> None:
         pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        self.assertEqual(pyproject["project"]["version"], "4.3.1")
+        self.assertEqual(pyproject["project"]["version"], "4.4.0")
         self.assertEqual(PKG_VERSION, pyproject["project"]["version"])
         self.assertEqual(pyproject["project"]["scripts"]["loop-install"], "xxn_lite_loop.installer:main")
 
@@ -62,7 +62,7 @@ class TestWheelAndInstallers(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            whls = sorted(Path(out_dir).glob("xxn_lite_loop-4.3.1-*.whl"))
+            whls = sorted(Path(out_dir).glob("xxn_lite_loop-4.4.0-*.whl"))
             self.assertEqual(len(whls), 1, whls)
 
             with zipfile.ZipFile(whls[0]) as zf:
