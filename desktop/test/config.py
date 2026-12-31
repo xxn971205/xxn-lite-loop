@@ -51,6 +51,9 @@ models:
         tracks={"daily": {"base": "main"}, "stable": {"base": "release"}}, default_track="daily")
     registry.write_text(json.dumps(settings), encoding="utf-8")
     before = {p: p.read_bytes() for p in [registry, personal, *root.glob("*/.xxn-loop/*")]}
+    subprocess.run([electron, "test/config.cjs", root, "follow"], env=env, check=True, timeout=60)
+    if "--follow-only" in sys.argv:
+        return
     if "--save-only" not in sys.argv:
         subprocess.run([electron, "test/config.cjs", root], env=env, check=True, timeout=100)
     assert not (root / "3/.xxn-loop/preferences.yaml").exists()

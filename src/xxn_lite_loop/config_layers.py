@@ -324,6 +324,7 @@ def merge_preference_patches(*patches: Mapping[str, Any]) -> EffectivePreference
         models={k: state["models"].get(k) for k in MODEL_ROLE_KEYS},
         patrol=PatrolPreferences(**state["patrol"]),
         follow=FollowPreferences(
+            mode=state["follow"]["mode"],
             poll_interval_minutes=state["follow"]["poll_interval_minutes"],
             work_hours=state["follow"]["work_hours"],
             workdays_only=state["follow"]["workdays_only"],

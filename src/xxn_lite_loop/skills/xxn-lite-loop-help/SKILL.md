@@ -81,6 +81,11 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 
 > 请按编码和验收用不同厂商、巡检和调度优先节省用量的思路，给我一份个人偏好草案。标明哪些阶段沿用默认模型，等我确认后再保存。
 
+### 群跟进由谁执行
+
+- 开始记录 mode 优先，其次个人 `follow.mode`，默认 native。仅个人可设，下次开始生效。对照 `loop help --method follow` 和跟进简报 follow_mode。external 只投外部宿主。工作台按本轮认领和新鲜可信快照核实接手，缺证据查原任务，禁止补开。退回原生先由搭档停跟，调度核原键退出及释放。
+- 摘要与承诺看本单会话，高优待办查 `loop follow cursor --issue <仓#号> --json`。停跟不清待办。
+
 ### 桌面工具显示能力受限
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`。按 `protocol[].available` 判断本机支持什么。旧版没有这个命令时，用 `loop status --json` 看进度，保留本窗口草稿。未知字段不写入。查用法时看 `example_effect`，实际操作前核对 `operation_effects`、`authorization` 和 `directory`。目录不授予权限。

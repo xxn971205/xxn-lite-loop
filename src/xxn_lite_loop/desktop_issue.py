@@ -35,6 +35,8 @@ def _evidence(folded):
         key = rec["key"]
         item = {k: rec[k] for k in ("key", "kind", "at", "refs", "checks", "status", "decision",
                                      "mainline_conflict", "conflict_repo", "conflict_files") if k in rec}
+        if rec["kind"] == "follow":
+            item.update({k: rec[k] for k in ("action", "group", "items", "commitment", "priority") if k in rec})
         timeline.append(dict(item, comment_id=folded.comment_id_by_key[key],
                              text=folded.comment_body_by_key[key]))
     return timeline

@@ -1,5 +1,6 @@
 const { viewport, fail } = require('./harness.cjs')
 const { app, dialog } = require('electron')
+const { execFileSync } = require('node:child_process')
 const { join, delimiter } = require('node:path')
 const { readFileSync, writeFileSync, existsSync } = require('node:fs')
 const { setTimeout: delay } = require('node:timers/promises')
@@ -53,7 +54,12 @@ app.once('browser-window-created', (_event, win) => {
           assert.equal(await run("document.querySelectorAll('img, script:not([src])').length"), 0)
         }
       }
-      assert.deepEqual(await run(`(${toolWalk})()`), [84, 45])
+      const catalog = JSON.parse(execFileSync(process.env.SMOKE_CLI,
+        ['desktop', 'capabilities', '--schema', 'desktop.v1', '--json']))
+      const { tools, fields } = await run(`(${toolWalk})()`)
+      assert.equal(tools, catalog.tools.length)
+      assert.deepEqual(fields.sort(), catalog.fields.map(f => f.key).sort())
+      console.log(`R05: ${tools} dialogs and simulated copies, ${fields.length} fields and 2 redirects OK`)
       await run("document.querySelector('.navrow[aria-label=工作台]').click()")
       await checkLiveTotal()
       await run("document.querySelector('.coverage-line .link').click()")
@@ -66,7 +72,6 @@ app.once('browser-window-created', (_event, win) => {
       await run("document.querySelector('.navrow[aria-label=工作台]').click()")
       await checkLiveTotal()
       console.log('On demand: 16 live, 20 total, 4 ended, back to live OK')
-      console.log('R05: 84 dialogs and simulated copies, 45 fields and 2 redirects OK')
       const config = process.env.LOOP_CONFIG
       const original = readFileSync(config, 'utf8')
       const checkout = join(process.argv[2], '新工程')
@@ -177,7 +182,7 @@ async function toolWalk() {
     await step()
   }
   const snippets = new Set()
-  let fields = 0
+  const fields = []
   let copied
   Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
     writeText: async value => { copied = value },
@@ -193,9 +198,10 @@ async function toolWalk() {
       if (!dialog.innerText.includes('恢复建议') || dialog.querySelector('input, textarea') ||
           dialog.querySelectorAll('button').length !== 2) throw Error(snippet)
       for (const detail of dialog.querySelectorAll('details')) {
-        detail.querySelector('summary').click()
+        const summary = detail.querySelector('summary')
+        summary.click()
         if (!detail.open || !detail.innerText.includes('默认')) throw Error(detail.innerText)
-        fields++
+        fields.push(summary.textContent.split(' · ').at(-1))
       }
       dialog.querySelector('.code button').click()
       await step()
@@ -212,7 +218,7 @@ async function toolWalk() {
     const result = find('.tool-layout').innerText
     if (!result.includes(name) || (q.startsWith('loop') && !result.includes('已停用'))) throw Error(q)
   }
-  return [snippets.size, fields]
+  return { tools: snippets.size, fields }
 }
 
 async function makeDraft() {

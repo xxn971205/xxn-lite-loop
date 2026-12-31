@@ -1,7 +1,15 @@
 const schema = require('../../src/xxn_lite_loop/schemas/status.v1.schema.json')
+const follow = schema.$defs.FollowSummary
+const desktopDefs = {
+  ...schema.$defs,
+  FollowSummary: {
+    ...follow,
+    required: follow.required.filter(key => key !== 'summaries_count' && key !== 'commitments_count'),
+  },
+}
 
 function matches(value, rule) {
-  if (rule.$ref) return matches(value, schema.$defs[rule.$ref.split('/').pop()])
+  if (rule.$ref) return matches(value, desktopDefs[rule.$ref.split('/').pop()])
   if (rule.oneOf) return rule.oneOf.filter(part => matches(value, part)).length === 1
   if (Object.hasOwn(rule, 'const') && value !== rule.const) return false
   if (rule.enum && !rule.enum.includes(value)) return false

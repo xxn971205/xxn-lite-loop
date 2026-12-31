@@ -1,3 +1,4 @@
+import { followView } from './follow.js'
 import { BodySearch, searchable, useDocument } from './documents.jsx'
 import { Preview as InitPreview } from './preview.jsx'
 import { NoteDraft } from './review.jsx'
@@ -58,6 +59,43 @@ import { configItems, ConfigEdit, Preview, searchSetting } from './settings.jsx'
 import { discover } from './discover.js'
 
 const ids = { 裁决: 'ruling', 复盘: 'retro', 阶段: 'stage', 修复: 'fix_batch' }
+function FollowRecords({ a, i, action }) {
+  const message = useDocument(a, i)
+  if (message) return <Note>{message}</Note>
+  const rows = i.detail?.timeline?.filter(r => r.kind === 'follow' && r.action === action) || []
+  if (!rows.length) return <small>未读取到对应的正式记录，请刷新核对。</small>
+  return (
+    <section class="stack g8 evidence-log">
+      {rows.map(r => (
+        <article key={r.key}>
+          <small>{r.group} · {r.at} {r.priority === 'high' && <Pill tone="amber">高优</Pill>}</small>
+          {r.commitment && <p>{r.commitment}</p>}
+          {r.items?.map((item, n) => <p key={n}>{item}</p>)}
+          <p>{r.text}</p>
+        </article>
+      ))}
+    </section>
+  )
+}
+
+function FollowDetail({ a, i }) {
+  const [record, select] = useState('')
+  const f = followView(i, a.stale)
+  return (
+    <>
+      <div class="rows box">
+        <Row name={f.group} sub={['本次选择 ' + f.requested, f.attempt].filter(Boolean).join(' · ')}>{f.state}</Row>
+        {f.reason && <Row name="核实情况">{f.reason}</Row>}
+        <Row name="本单累计">
+          <Button cl="sm" onClick={() => select('摘要')}>摘要记录 {f.summaries}</Button>
+          <Button cl="sm" onClick={() => select('新承诺')}>承诺记录 {f.commitments}</Button>
+        </Row>
+      </div>
+      {record && <FollowRecords a={a} i={i} action={record} />}
+    </>
+  )
+}
+
 function Timeline({ i }) {
   return (
     <div class="timeline">
@@ -343,6 +381,8 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
         {tab === 'deal' && <DecisionDetail {...{ a, i, change }} />}
         {tab === 'activity' && (
           <div class="stack">
+            <h3>群跟进</h3>
+            <FollowDetail key={i.issue} a={a} i={i} />
             <div class="between wrap g8">
               <h3>当前会话</h3>
               {!!i.active_sessions?.length && <span class="f13 sub">实际调用模型未采集</span>}
@@ -384,12 +424,6 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
             ) : (
               !hostOnly.length && <Empty title="当前没有会话" />
             )}
-            <h3>群跟进</h3>
-            <div class="rows box">
-              <Row name="跟进状态">{i.history?.follow?.active ? '跟进中' : '未在跟进'}</Row>
-              <Row name="摘要记录">{i.history?.follow?.summaries_count ?? '未提供'}</Row>
-              <Row name="承诺记录">{i.history?.follow?.commitments_count ?? '未提供'}</Row>
-            </div>
             <Code text={'loop where --issue "' + i.issue + '"'} caption="查看工作目录、角色与未停简报" />
           </div>
         )}

@@ -589,6 +589,11 @@ class TestBriefNoWorkdirContract(unittest.TestCase):
             stages=[("1", "需求承接")],
         )
         sched = self.home / "roles" / "调度"
+        start = self.home / "start.json"
+        start.write_text(json.dumps({"action": "开始", "group": "chat", "body": "开始跟进"}), encoding="utf-8")
+        rc, _, err = self._run_cli(["record", "follow", "--issue", multi_ref, "--file", str(start)],
+                                   cwd=self.home / "roles" / "搭档")
+        self.assertEqual(rc, 0, err)
         for unit, session in (("1", "阶段"), ("裁决:receipt:1#1", "裁决"), ("跟进", "跟进")):
             rc_m, out_m, err_m = self._run_cli(
                 ["brief", "--issue", multi_ref, "--stage", unit, "--session", session],

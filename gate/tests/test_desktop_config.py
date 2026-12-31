@@ -42,7 +42,7 @@ class DesktopConfig(unittest.TestCase):
         self.assertEqual(data["personal"]["declarations"]["review_limit"], 2)
         self.assertEqual(data["personal"]["file"]["revision"], hashlib.sha256(self.me.read_bytes()).hexdigest())
         config = row["config"]
-        self.assertEqual(len(config["sources"]), 41)
+        self.assertEqual(len(config["sources"]), 42)
         self.assertCountEqual(config["same_value"], ["confirm.确认开工", "follow.readonly_probe_hints"])
         self.assertEqual(config["sources"]["confirm.确认开工"], "工程")
         self.assertIsNone(config["declarations"]["review_limit"])

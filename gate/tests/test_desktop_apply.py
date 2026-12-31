@@ -35,14 +35,14 @@ class SavePreferences(unittest.TestCase):
             for layer in f["layers"]:
                 target = {} if layer == "personal" else {"repo": REPO}
                 edits.append(dict(key=f["key"], layer=layer, op="set", value=value, **target))
-        self.assertEqual((len({e["key"] for e in edits}), len(edits)), (40, 64))
+        self.assertEqual((len({e["key"] for e in edits}), len(edits)), (41, 65))
         plan = self.preview(*edits)
         self.apply(plan, *edits)
         data, row = self.read()
         for target, expected in [(data["personal"], plan["personal"]), (row["config"], plan["repos"][0]["config"])]:
             self.assertEqual(target["declarations"], expected["declarations"])
             self.assertEqual(target["effective"], expected["effective"])
-        self.assertEqual(len(data["personal"]["declarations"]), 40)
+        self.assertEqual(len(data["personal"]["declarations"]), 41)
         self.assertEqual(len(row["config"]["declarations"]), 24)
         remove = [dict({k: v for k, v in e.items() if k != "value"}, op="remove") for e in edits]
         self.apply(self.preview(*remove), *remove)

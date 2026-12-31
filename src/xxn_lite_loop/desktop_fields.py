@@ -11,7 +11,7 @@ def field_directory() -> list[dict]:
         for leaf, default in (values.items() if isinstance(values, dict) else [("", values)]):
             key = f"{group}.{leaf}" if leaf else group
             fields.append({
-                "key": key, "layers": layers, "default": default,
+                "key": key, "layers": ["personal"] if key == "follow.mode" else layers, "default": default,
                 "lock": "", "nullable": default is None, "empty_list": False,
                 "remove": "删去本层声明，恢复继承", **_constraints(group, leaf, key),
             })
@@ -39,6 +39,8 @@ def _constraints(group: str, leaf: str, key: str) -> dict:
                 "fallback": "stage" if leaf in config.STAGE_SUBSTAGE_MODEL_KEYS else None}
     if key == "follow.readonly_probe_hints":
         return {"type": "texts", "empty_list": True, "constraint": "非空文字列表，[] 清空继承提示"}
+    if key == "follow.mode":
+        return {"type": "enum", "values": list(config.FOLLOW_MODES)}
     if key == "follow.work_hours":
         return {"type": "hours", "constraint": "同日 HH:MM-HH:MM，结束晚于开始"}
     if key in ("retro", "prod_verify", "follow.workdays_only"):

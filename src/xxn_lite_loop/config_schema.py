@@ -216,8 +216,10 @@ PATROL_FIELDS: frozenset[str] = frozenset(
     }
 )
 
+FOLLOW_MODES = ("native", "external")
 FOLLOW_FIELDS: frozenset[str] = frozenset(
     {
+        "mode",
         "poll_interval_minutes",
         "work_hours",
         "workdays_only",
@@ -312,9 +314,11 @@ class FollowPreferences:
     work_hours: str = "09:00-20:00"
     workdays_only: bool = True
     readonly_probe_hints: tuple[str, ...] = ()
+    mode: str = "native"
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "mode": self.mode,
             "poll_interval_minutes": self.poll_interval_minutes,
             "work_hours": self.work_hours,
             "workdays_only": self.workdays_only,
@@ -758,7 +762,11 @@ def _validate_follow_map(raw: Any, *, source_label: str) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in mapping.items():
         fpath = f"{source_label}:follow.{k}"
-        if k == "poll_interval_minutes":
+        if k == "mode":
+            if v not in FOLLOW_MODES:
+                raise ValidationError(f"{fpath} 仅允许 native 或 external")
+            out[k] = v
+        elif k == "poll_interval_minutes":
             out[k] = _require_int(v, fpath, min_value=1)
         elif k == "work_hours":
             out[k] = validate_work_hours(v, field_path=fpath)
@@ -825,6 +833,8 @@ def validate_preferences_mapping(
         out["patrol"] = _validate_patrol_map(mapping["patrol"], source_label=source_label)
     if "follow" in mapping:
         out["follow"] = _validate_follow_map(mapping["follow"], source_label=source_label)
+        if scope == "repo" and "mode" in out["follow"]:
+            raise ValidationError(f"{source_label} 中的 follow.mode 仅允许在个人层配置")
     return out
 
 

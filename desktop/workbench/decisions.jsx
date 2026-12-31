@@ -174,7 +174,9 @@ export function FocusPanel({ a, p, kit, f, tier = '', route = false }) {
           )
         })}
       </div>
-      {!locked && (valid || f.kind !== 'texts') && (
+      {f.key === 'follow.mode' && (!valid || !p.isBase || !a.data.directory?.fields[f.key]) ? (
+        <small>{!a.data.directory?.fields[f.key] ? '当前引擎未提供执行方式设置' : !valid ? '未读取个人设置' : '仅可在个人默认设置中修改'}</small>
+      ) : !locked && (valid || f.kind !== 'texts') && (
         <div class="wrap g8">
           <Button cl="primary" icon="edit" onClick={() => cardEdit(a, p, f, primary, tier)}>
             {actionLabel(primary)}
@@ -607,7 +609,7 @@ export function Limits({ a, p, kit }) {
   )
 }
 export function Follow({ a, p, kit }) {
-  const [key, choose] = usePageValue(a, 'follow-field', a.opts.highlight || 'follow.poll_interval_minutes')
+  const [key, choose] = usePageValue(a, 'follow-field', a.opts.highlight || 'follow.mode')
   const items = kit.configItems.filter((f) => f.tab === '群跟进'),
     cfg = p.config.effective.follow
   return (

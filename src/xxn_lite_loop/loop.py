@@ -166,7 +166,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
             "  - 搭档：intake / plan / run / confirm / follow / problem\n"
             "  - 调度（配合 --action <动作key>）：ask / confirm / bell / follow\n"
             "  - 巡检：patrol\n"
-            "  - 跟进会话：follow\n\n"
+            "  - 跟进会话：follow。仅开始可指定 mode（native / external），缺省取个人 follow.mode 或 native。外部新承诺必带 msg_id。\n\n"
             "专用子命令（禁止直接调用 loop record 写入）：\n"
             "  - design -> `loop design --issue <仓#号> --file <设计.md>`\n"
             "  - receipt（含 review 逐轮审稿结论 reviews，delivery_pr 自动读取平台 PR）-> `loop receipt --brief <简报key> --file <回执.md>`\n"
@@ -201,7 +201,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_rec.add_argument("--attempt", type=int)
     p_rec.add_argument("--refs", help="逗号分隔的本地记录键。待您裁决已答改计划或回需求规划时，plan 须引用提示的 ask:待您裁决:… 键并立即生效。回需求规划须 redo 含 2、4 且阶段 2 在 4 前")
     p_rec.add_argument("--repo-dir", dest="repo_dir")
-    p_rec.add_argument("--claim")
+    p_rec.add_argument("--claim", help="外部跟进在受管目录传完整 fq_claim_id，含纯拉取。只读查水位免传")
     p_rec.add_argument("--no-apply-preferences", dest="no_apply_preferences", action="store_true")
     p_rec.add_argument("--json", action="store_true", help="Output structured JSON including wakeup signals")
 
@@ -260,7 +260,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_clm.add_argument("--release", action="store_true", help="Release local claim marker for a stopped brief")
     p_clm.add_argument("--claim", help="Explicit claim ID (for --release)")
     p_clm.add_argument("--repo", help="Explicit repository slug")
-    p_clm.add_argument("--mode", choices=["worktree", "light"], default=None)
+    p_clm.add_argument("--mode", choices=["worktree", "light"], default=None, help="外部跟进仅在简报受管根轻量认领一次，断线用 --resume-claim 和完整认领号")
     p_clm.add_argument("--json", action="store_true")
 
     # R5-S1: Keep parsers for `problem` and `ask` so calling them produces clean rc=1 ValidationError
@@ -271,7 +271,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
         p_forb.add_argument("--refs")
 
     p_stop = _add_sub(sub, "stop")
-    p_stop.add_argument("--action", required=True)
+    p_stop.add_argument("--action", required=True, help="结束会话动作键。外部跟进按原简报键确认 exited 且后台清空，投递未达须先撤销")
     p_stop.add_argument("--issue")
     p_stop.add_argument("--json", action="store_true", help="Output structured JSON")
 
@@ -323,7 +323,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_br.add_argument("--refs", default="")
     p_br.add_argument("--title")
     p_br.add_argument("--workdir")
-    p_br.add_argument("--json", action="store_true", help="Output structured JSON")
+    p_br.add_argument("--json", action="store_true", help="跟进按 follow_mode 派发。external 仅原样投递外部宿主，禁止自动回退")
 
     p_des = _add_sub(
         sub,
@@ -518,7 +518,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fcur.add_argument("--group", help="跟进群名或别名（非工程组范围过滤）")
     p_fcur.add_argument("--expected-cursor", "--expected-git-cursor", dest="expected_cursor")
     p_fcur.add_argument("--save-poll-cursor", dest="save_poll_cursor")
-    p_fcur.add_argument("--claim")
+    p_fcur.add_argument("--claim", help="外部跟进在受管目录传完整 fq_claim_id，含纯拉取。只读查水位免传")
     p_fcur.add_argument("--json", action="store_true")
     reply_scenarios = ("normal", "need-confirm", "defect-triage", "tech-sync")
     p_fchk = _add_sub(fol_sub, "check-reply")
@@ -541,7 +541,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fsnd.add_argument("--markdown", action="store_true")
     p_fsnd.add_argument("--reply-to", dest="reply_to")
     p_fsnd.add_argument("--reply-in-thread", dest="reply_in_thread", action="store_true")
-    p_fsnd.add_argument("--claim")
+    p_fsnd.add_argument("--claim", help="外部跟进在受管目录传完整 fq_claim_id，含纯拉取。只读查水位免传")
     p_fsnd.add_argument("--json", action="store_true")
     p_fpol = _add_sub(fol_sub, "poll")
     p_fpol.add_argument("--issue", required=True)
@@ -549,7 +549,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fpol.add_argument("--limit", type=int, default=50)
     p_fpol.add_argument("--save-empty-cursor", dest="save_empty_cursor", action="store_true")
     p_fpol.add_argument("--quiet-if-empty", dest="quiet_if_empty", action="store_true")
-    p_fpol.add_argument("--claim")
+    p_fpol.add_argument("--claim", help="外部跟进在受管目录传完整 fq_claim_id，含纯拉取。只读查水位免传")
     p_fpol.add_argument("--json", action="store_true")
     p_fmed = _add_sub(fol_sub, "fetch-media")
     p_fmed.add_argument("--issue", required=True)
@@ -558,7 +558,7 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
     p_fmed.add_argument("--file-key", dest="file_key", required=True)
     p_fmed.add_argument("--type", dest="media_type", choices=["image"], default="image")
     p_fmed.add_argument("--max-bytes", dest="max_bytes", type=int, default=10_485_760)
-    p_fmed.add_argument("--claim")
+    p_fmed.add_argument("--claim", help="外部跟进在受管目录传完整 fq_claim_id，含纯拉取。只读查水位免传")
     p_fmed.add_argument("--json", action="store_true")
 
     p_dc = _add_sub(sub, "design-check")

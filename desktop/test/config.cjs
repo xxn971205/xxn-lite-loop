@@ -31,6 +31,34 @@ app.once('browser-window-created', (_, win) => {
   win.webContents.once('did-finish-load', async () => {
     try {
       await click('.navrow[aria-label=配置中心]')
+      if (process.argv[3] === 'follow') {
+        const prefs = join(process.env.XXN_LOOP_HOME, 'preferences.yaml')
+        const before = readFileSync(prefs, 'utf8')
+        await click('.config-head button', '群跟进')
+        await contains('下次开始跟进生效')
+        for (const choice of ['外部托管', '移除该层']) {
+          await click('.cadence-row', '默认执行方式')
+          await click('.decision-panel button', '调整个人默认')
+          await click('.edit-modal button', choice)
+          await click('.edit-modal .primary:not(:disabled)', '预览')
+          await contains('已由本机引擎试算')
+          await click('.preview-modal .primary:not(:disabled)', '确认并保存')
+          await contains('偏好已保存')
+          await click('.preview-modal button', '完成')
+          await click('.config-head button', '总览')
+          await click('.config-head button', '群跟进')
+          await check("document.querySelector('.cadence-row').innerText.includes('" +
+            (choice === '外部托管' ? '外部托管' : '原生') + "')")
+        }
+        assert.equal(readFileSync(prefs, 'utf8'), before)
+        await click('.projects-nav button', 'project-1')
+        await click('.config-head button', '群跟进')
+        await click('.cadence-row', '默认执行方式')
+        await contains('仅可在个人默认设置中修改')
+        console.log('Follow mode: personal preview, save, read, reset and project read-only OK')
+        app.exit()
+        return
+      }
       if (process.argv[3] === 'registration') {
         await click('.projects-nav button', 'project-0')
         await click('.config-head button', '工程与轨道')
