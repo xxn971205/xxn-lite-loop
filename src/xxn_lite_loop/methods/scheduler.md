@@ -14,6 +14,8 @@
 - 无 `model_candidates` 时用动作 `model`（空值沿用默认）。候选池优先匹配用途说明（use），无明显匹配按顺位取首项；不可用或耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档。
 - 进入阶段 4 前或收到验证请求后，确认交付和修复均已合进基线。联调执行 `loop merge --to-test --issue <仓#号> --json`（单仓加 `--repo <参与仓>`，省略处理已绑 `test_branch` 仓）。
   预合冲突全批停步按 `conflict_files` 通知复测；部分推送失败按 `completed_repos` 和恢复命令处理。
+- 派发阶段 4 前按 TE 核实环境、授权和额度。按当前基线提交核对检查和独立审查记录。涉及候选包时，优先用项目脚本核实来源提交、版本和所需签名。
+  缺项或不符则通知搭档协调责任人补齐，待授权项列明操作和费用，复核后再派，不阻塞其他需求。
 - GitHub 主干仅落后时按授权执行 `loop merge --mainline --update-branch --issue <仓#号> --repo <目标仓>`，核实同步结果并通知搭档重确认；冲突不盲合。
 - 路线不含阶段 `"4"` 时简报自动附测试期望（TE）全文；不含阶段 `"5"` 且 `mainline_merge: true` 时完成后按 `loop next --json` 落主干合并提问，
   合入后可用 `loop close --issue <仓#号> --result 完成 --reason <原因> --all-steps --json` 收尾。

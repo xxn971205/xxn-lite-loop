@@ -1,7 +1,7 @@
 ---
 name: xxn-lite-loop
   # 安装器通过下行识别技能版本，发布时与包版本同步。
-  # xxn-lite-loop (v4.3.0)
+  # xxn-lite-loop (v4.3.1)
 description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单、结构化评论记录、角色隔离会话与独立审稿推进到交付。支持单仓与多仓，以及直行、定型、实证三档，零个人配置即可运行。
 ---
 
@@ -115,6 +115,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 5. **调度查动作、写简报与停会话（调度）**：`loop next --json` → `loop brief --action <动作key> --json`（交付/修复自动准备 `loop/*` 基线分支）；提问/自动确认/门铃/停跟用 `loop record <ask|confirm|bell|follow> --action <动作key> --json`；停会用 `loop stop --action <动作key> --json`。
 6. **单元认领（单元会话）**：交付/修复在基于远端 `loop/*` 基线创建的独立 Git linked worktree 内执行 `loop claim --brief <简报key> --json`（多仓附加仓加 `--join <根claim_id>`）；非代码单元轻量认领执行 `loop claim --brief <简报key> --mode light --json`；已停简报释放用 `loop claim --release --brief <简报key> --json`。
 7. **交付推送、受控开 PR、非作者独立实证与交回执（单元会话）**：
+   - 阶段 2 按测试期望列明环境、构建责任人、操作授权、费用上限与证据缺口。调度派发阶段 4 前按当前需求基线核对所需产物和审查记录，缺项通知搭档协调，补齐授权和证据后再派。
    - 高成本评测保留 `problems[].repro` 全步骤。若另给 `smoke_repro`，修复只跑离线单测和最小冒烟，阶段 4 统一跑全套。同一 HEAD 遇基础设施或网络瞬断可保留已过分片，仅补失败分片。
    - 先推送干活分支 `git push origin HEAD:refs/heads/loopwork/...`，再执行 `loop pr create --brief <简报key> --title <标题> --json`（可加 `--body <正文>` 或 `--body-file <工作目录内文件>`，二选一。文件用 UTF-8，`-` 读标准输入。正文非空、无 NUL，含 `Loop: <主仓>#<号>` 归属行最多 256 KiB。严禁直调平台建 PR 命令）；完成本地快检与非作者独立实证验收后即可交回，勿在交付/修复会话内同步等待远端 PR CI（远端 required CI 门禁由调度合进基线时校验）；
    - 无独立审稿写子命令：交付（`3.x`）与修复（`3.修-B<k>`）须把逐轮非作者独立实证验收（及高危按需深审）结论写入回执 frontmatter 的 `reviews` 列表（每轮必填 `round` 从 1 递增、`pass` 布尔、`blocking` 非负整数、`summary`）。有阻塞时附等长 `blocking_items`，逐项写 `anchor`、`trigger_surface`、`scope_origin`。随 `loop receipt --brief <简报key> --file <回执.md> --json` 一次原子落盘（worktree 单元认领后自动绑定，亦可显式传 `--claim '<认领ID>'`；非代码轻量认领单元须显式传 `--claim '<认领ID>'`）；
