@@ -100,6 +100,17 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                     self.assertIn("路线串行依赖", hard)
                     self.assertIn("独立工作分支", hard)
 
+    def test_acceptance_readiness_in_hard_protocol(self) -> None:
+        for role, required in {
+            "planning": ("按 TE", "构建责任人", "授权", "费用上限", "可复用证据"),
+            "scheduler": ("派发阶段 4 前", "当前基线提交", "版本", "签名", "独立审查", "待授权", "复核后再派"),
+            "verification": ("基线或产物变化", "不得沿用"),
+        }.items():
+            with self.subTest(role=role):
+                hard = (METHODS_REPO_DIR / f"{role}.md").read_text(encoding="utf-8").partition("## 默认内环实践")[0]
+                for item in required:
+                    self.assertIn(item, hard)
+
     def test_smoke_and_full_verification_are_separate_hard_requirements(self) -> None:
         for name in ("fix.md", "verification.md"):
             with self.subTest(method=name):

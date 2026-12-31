@@ -73,7 +73,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 - `models` 和 `concurrency` 只能配在个人文件里，分别决定角色用什么模型、同时能开多少会话。按 `models_overview` 说明 12 个外环槽位和 1 个可选内环槽位的来源和候选数。`models.subagent` 仅供本机承接、规划、交付和修复的子代理使用。阶段 1 至 5 单独配置时整槽覆盖 `stage`，未配时沿用它。修复、裁决、跟进、复盘、巡检和调度未配时直接用宿主默认。候选池 `model_candidates` 优先匹配用途 `use`，否则按顺位首选。不可用或耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档或用户。编码与验收可选不同厂商。核对具体名称用 `loop config show`，答复里不复述模型名。
 - 从 `config_summary.effective_summary.concurrency` 读取并发上限。`max_mainline_sessions` 限制全机主线会话数，`max_group_mainline_sessions` 分别限制每个工程组或未分组单仓。共享仓须同时满足所属各组的上限。`max_follow_sessions` 单独限制全机跟进会话数。各项填正整数，默认 `null` 表示不限。两层主线上限都设置时，单组上限不能超过全机上限。
 - `patrol` 控制巡检间隔和提醒阈值，`follow` 控制跟进时段和频率。`prod_verify` 决定是否上线后验证，`retro` 决定是否收尾复盘。
-- 阶段 2 在「需求设计」节点一起确认设计和测试期望。`config_summary.deprecation_notices` 非空时按实转述待清理项。用 `loop config check --json` 核对冲突。`optional_suggestions` 只列按需建议。
+- 阶段 2 在「需求设计」节点一起确认设计和测试期望。验收资源写在「在哪测」列，调度派发阶段 4 前核对当前基线的产物、审查证据和授权。`config_summary.deprecation_notices` 非空时按实转述待清理项。用 `loop config check --json` 核对冲突。`optional_suggestions` 只列按需建议。
 
 可直接发给搭档的话术
 
