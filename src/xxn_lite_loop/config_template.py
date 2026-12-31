@@ -186,9 +186,13 @@ def render_config_template(scope: str = "personal") -> str:
         lines.append("# 群跟进轮询与工作时段（取值范围均由 config_schema.py 校验）：")
         lines.append("# - poll_interval_minutes: >= 1 正整数（默认 15）；workdays_only: true / false（默认 true）")
         lines.append("# - work_hours: 严格 HH:MM-HH:MM（00:00..23:59 且开始早于结束）；readonly_probe_hints: 元素为非空字符串的列表（默认 []）")
+        if scope == "personal":
+            lines.append("# - mode: native 原生（默认）或 external 外部托管，仅个人可设，下次开始跟进生效")
         lines.append("follow:")
         follow_map = follow.to_dict()
         for field_name in sorted(FOLLOW_FIELDS):
+            if scope == "repo" and field_name == "mode":
+                continue
             val = follow_map[field_name]
             if isinstance(val, list):
                 lines.append(f"  {field_name}: []")

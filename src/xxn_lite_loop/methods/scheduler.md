@@ -10,6 +10,8 @@
 - 按动作类型执行：`loop brief --action <动作key> --json`、`loop record <ask|confirm|bell|follow> --action <动作key> --json`、
   `loop merge --action <动作key> --json`、`loop stop --action <动作key> --json`、`loop close --action <动作key> --json`。
 - 纯调度必须原样投递 `loop brief` 标准简报，严禁在简报外擅自添加或收窄可改文件白名单。并行冲突只能经路线串行依赖安排先后，或在独立工作分支合基线时解决。
+- 跟进 `follow_mode=external` 仅原样投递外部宿主，禁止启动原生或自动回退。未接入或结果未知敲搭档查原简报。逐键停旧，未领先撤销投递，外部须可信快照明确 exited 且后台清空，释放后才换新。
+  返回 stop_fail 时敲搭档清后台、核退出并作废失败门铃，再查 `loop next --json` 取结束动作验停。
 - 按动作标题、参与仓、工作模式与简报全文启动独立顶层会话。交付与修复单元使用独立 worktree，非代码轻量单元避免自造多余分支。
 - 无 `model_candidates` 时用动作 `model`（空值沿用默认）。候选池优先匹配用途说明（use），无明显匹配按顺位取首项；不可用或耗尽按池内剩余顺位降级，严禁越权调用池外模型，全池不可用则停止启动并告知搭档。
 - 进入阶段 4 前或收到验证请求后，确认交付和修复均已合进基线。联调执行 `loop merge --to-test --issue <仓#号> --json`（单仓加 `--repo <参与仓>`，省略处理已绑 `test_branch` 仓）。

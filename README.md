@@ -240,6 +240,12 @@ flowchart LR
 | **复盘中心** | 点击**读取历史**核对新增、补结与首次盘点，用 `loop desktop retro-inventory --schema desktop.v1 --json` 对账；`retro-reports` 列出本机报告，`retro-report` 按计划摘要读取；查看[摩擦与改进凭据](docs/try-it.md#核对复盘与改进凭据)不会推进水位。 |
 | **配置中心** | `loop desktop config-read --schema desktop.v1 --json` 仅在本机核对偏好固定项、模型继承来源与三层提示原文；`loop desktop config-preview --schema desktop.v1 --json` 从标准输入读取个人与工程草稿 JSON，试算筛选外影响与三档新路线（不写入）；核对目标层、文件版本与影响后点击**确认并保存**，或从标准输入向 `loop desktop config-apply --schema desktop.v1 --json` 传原 `edits` 与 `preview_id`；在**工程与轨道**按仓单独确认本机登记，保存策略不会授予代合权限，部分写入时先核对各仓实际值。见[查看配置来源](docs/try-it.md#查看配置来源)。 |
 
+### 群跟进由谁执行
+
+默认用原生会话。已有外部助手时，可按[接入示例](docs/try-it.md#外部助手托管群跟进)挂载守门和宿主快照。个人偏好 `follow.mode` 可选 `native` 或 `external`，工程不可覆盖。搭档记开始时的 `mode` 优先。更改偏好只影响下次开始。
+
+调度按简报 `follow_mode` 只派一份。外部投递结果未知时先查原任务。工作台“运行与巡检”显示本次选择和实际接手证据，点进会话能查摘要和承诺。切换前先停、验退并释放。停跟保留未处理的高优事项。
+
 ### 核心治理、平台适配与随包能力
 
 - **双平台原生适配**：支持 GitHub（`gh`）与 GitLab（`glab`，含自建 GitLab 12.6+），零个人配置冷启动时自动从 `git remote get-url origin` 与当前登录账号解析上下文。详见 [docs/forge-adapters.md](docs/forge-adapters.md)。

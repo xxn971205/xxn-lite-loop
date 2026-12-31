@@ -158,6 +158,12 @@ loop status --json --include-ended
 
 `post_merge_escape_count` 只计主干后逃逸。`pre_mainline_defect_count` 合计前两组中未计入阶段 4 的问题。`total_escaped_defects` 为阶段 4、其余主干前和主干后三项之和。`quality_defects.stage5_escape_count` 沿用阶段 5 开始以来的检出口径，不能当作线上逃逸数。
 
+### 群跟进接手证据
+
+`history.follow.active` 反映台账开关和未停简报。工作台另从 `loop desktop observe` 顶层 `follow[完整需求号]` 读取 `requested_mode`、`actual_mode`、`state`、`reason`、`attempt`。`observation.follow` 仍是占用量。旧数据缺方式或身份时不推测已接手。
+
+H6 的 `sessions[完整简报键]` 可带 `follow_mode`（`native` 或 `external`）及 `fq_claim_id`。可信且新鲜、运行中、唯一匹配本轮方式和有效根认领才显示已接手。工作台不展示认领号。后台定时计入运行中，外部退出须原键明确 `exited` 且无后台任务。
+
 ### H6 会话快照的词元口径
 
 每个会话优先采用顶层非负整数 `tokens`。缺少有效总数时，按 `total_tokens = input_tokens + output_tokens` 计算。

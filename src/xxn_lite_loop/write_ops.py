@@ -41,7 +41,8 @@ from .engine.lifecycle import active_pending_ruling_replan_asks, pending_ruling_
 from .engine.policies import validate_live_mainline_targets_match
 from .engine.state import FoldedIssue, _is_plan_effective, resolve_brief_repos
 from .follow import find_voided_follow_commitment_dedup
-from .follow_state import resolve_follow_owner
+from .follow_session import require_clear_follow, require_current_follow
+from .follow_state import resolve_follow_owner, resolve_follow_interval_minutes
 from .forge import (
     ForgeAuthorMismatchError,
     ForgeError,
@@ -599,6 +600,7 @@ def record_entry(
     pre_folded: tuple[dict[str, Any], Any] | None = None,
     management_command: tuple[str, str | None] | None = None,
     confirm_had_problems: bool = False,
+    host_store: Any | None = None,
 ) -> dict[str, Any]:
     """Validate (I3, I5, R5-S1/H1, schema + contextual), dedup by key, append comment, log digest, nonfatal sync."""
     if kind == "ledger":
@@ -860,6 +862,26 @@ def record_entry(
             ):
                 raise ValidationError(f"跟进会话写 follow 时工作目录必须在自己简报 {bkey} 的 workdir 内（I5）")
 
+    if kind == "follow" and caller_role == "搭档" and rec.get("action") == "开始":
+        rec.setdefault("mode", config.get("follow", {}).get("mode", "native"))
+        toggle = owner_folded.latest_follow_toggle()
+        if toggle and toggle["action"] == "开始":
+            interval, _ = resolve_follow_interval_minutes(owner_folded)
+            requested = rec.get("interval_minutes") or (owner_folded.plan or {}).get("follow_interval_minutes") or 15
+            if (rec.get("group"), rec["mode"], requested) != (toggle["group"], toggle.get("mode", "native"), interval):
+                raise ValidationError("跟进已开始，切换群、执行方式或间隔前请先停跟")
+            rec["key"] = toggle["key"]
+        else:
+            require_clear_follow(owner_folded, forge, wl_store, host_store)
+    if kind == "follow" and caller_role == "跟进":
+        active = require_current_follow(owner_folded, caller_attempt, cwd, eff_claim_id)
+        if rec.get("group") != owner_folded.latest_follow_toggle()["group"]:
+            raise ValidationError("禁止跨群写入跟进记录（I5）")
+        if active.brief.get("follow_mode") == "external" and rec.get("action") == "新承诺":
+            if not isinstance(rec.get("msg_id"), str) or not rec["msg_id"].strip():
+                raise ValidationError("外部跟进新承诺必须提供稳定 msg_id")
+            rec["key"] = _deterministic_key(kind, rec, owner_folded)
+
     if not rec.get("key"):
         rec["key"] = _deterministic_key(kind, rec, owner_folded)
 
@@ -1093,6 +1115,13 @@ def record_entry(
             )
         else:
             require_issue_has_intake(issue_ref, fresh_folded, action_label=f"写入 {kind}")
+        if kind == "follow" and caller_role == "跟进":
+            require_current_follow(fresh_folded, caller_attempt, cwd, eff_claim_id)
+            if eff_claim_id:
+                verify_active_claim_for_attempt(
+                    fresh_folded, issue_ref=issue_ref, unit_id="跟进", attempt=caller_attempt,
+                    claim_id=eff_claim_id, ctx=sess_ctx, write_log=wl_store, forge=forge,
+                )
         if rec["key"] in fresh_folded.by_key:
             if kind == "confirm":
                 _validate_delegated_mainline_confirm_replay(

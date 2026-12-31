@@ -94,7 +94,7 @@ class DesktopDirectory(unittest.TestCase):
 
     def test_field_scope_and_default(self):
         fields = {f["key"]: f for f in self.directory()["fields"]}
-        self.assertEqual(len(fields), 45)
+        self.assertEqual(len(fields), 46)
         defaults = config_schema.EffectivePreferences().to_dict()
         self.assertEqual(set(defaults), config_schema.PERSONAL_TOP_LEVEL_KEYS)
         expected = set()
@@ -105,7 +105,7 @@ class DesktopDirectory(unittest.TestCase):
                 with self.subTest(key=key):
                     field = fields[key]
                     self.assertEqual(field["default"], default)
-                    allowed = ["personal", "repo"] if group in config_schema.REPO_TOP_LEVEL_KEYS else ["personal"]
+                    allowed = ["personal", "repo"] if key != "follow.mode" and group in config_schema.REPO_TOP_LEVEL_KEYS else ["personal"]
                     self.assertEqual(field["layers"], allowed)
                     self.assertEqual(bool(field["lock"]), key == "confirm.合并主分支")
                     if field["nullable"]:

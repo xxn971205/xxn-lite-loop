@@ -166,6 +166,17 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
         self.assertEqual(rc, 0, f"loop new failed: {err}")
         issue_ref = json.loads(out)["issue"]
 
+        if unit == "跟进":
+            # Record follow start via partner
+            fstart_md = self.root / "fstart.md"
+            fstart_md.write_text("---\naction: 开始\ngroup: 研发群\n---\n开始群跟进\n", encoding="utf-8")
+            self.assertEqual(
+                self._run_cli(
+                    ["record", "follow", "--issue", issue_ref, "--file", str(fstart_md)],
+                    cwd=self.home / "roles" / "搭档",
+                )[0],
+                0,
+            )
         # Create brief via scheduler
         brief_args = ["brief", "--issue", issue_ref, "--stage", unit, "--attempt", str(attempt)]
         if session:
@@ -797,16 +808,6 @@ class TestClaimAndUnitWriteAuth(unittest.TestCase):
 
         # 2) Follow via light `--claim` (`loop record follow`)
         issue_f, fq_br_f, _ = self._seed_issue_and_brief(repo=self.repo_a, unit="跟进", session="跟进")
-        # Record follow start via partner
-        fstart_md = self.root / "fstart.md"
-        fstart_md.write_text("---\naction: 开始\ngroup: 研发群\n---\n开始群跟进\n", encoding="utf-8")
-        self.assertEqual(
-            self._run_cli(
-                ["record", "follow", "--issue", issue_f, "--file", str(fstart_md)],
-                cwd=self.home / "roles" / "搭档",
-            )[0],
-            0,
-        )
         rc_fc, out_fc, err_fc = self._run_cli(["claim", "--brief", fq_br_f, "--json"], cwd=main_a)
         self.assertEqual(rc_fc, 0, err_fc)
         follow_claim = json.loads(out_fc)["fq_claim_id"]

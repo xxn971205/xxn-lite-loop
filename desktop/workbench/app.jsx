@@ -271,6 +271,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     opts,
     options,
     demo,
+    stale: !!scanMessage,
     scenes: replay?.scenes,
     page,
     scope,

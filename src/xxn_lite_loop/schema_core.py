@@ -142,7 +142,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "brief": {
         "required": {"title", "session", "done_when"},
-        "optional": {"workdir", "problems", "branch", "repos", "repo"},
+        "optional": {"workdir", "problems", "branch", "repos", "repo", "follow_mode"},
     },
     "receipt": {
         "required": {"status"},
@@ -184,7 +184,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "follow": {
         "required": {"action", "group"},
-        "optional": {"items", "cursor", "commitment", "priority", "msg_id", "interval_minutes"},
+        "optional": {"items", "cursor", "commitment", "priority", "msg_id", "interval_minutes", "mode"},
     },
     "patrol": {
         "required": {"finding", "target", "evidence"},
@@ -234,6 +234,8 @@ ENUM_RULES: dict[tuple[str, str], set[str]] = {
     ("ruling", "outcome"): {"返工", "放行", "改计划", "问题分诊", "重开跟进", "超出授权"},
     ("confirm", "decision"): {"同意", "拒绝"},
     ("follow", "action"): {"开始", "停", "摘要", "新承诺"},
+    ("follow", "mode"): {"native", "external"},
+    ("brief", "follow_mode"): {"native", "external"},
     ("follow", "priority"): {"normal", "high"},
     ("patrol", "finding"): {"失联", "上下文过长", "轮数过多", "偏离", "对账不符"},
     ("merge", "reason"): VALID_MERGE_REASONS,

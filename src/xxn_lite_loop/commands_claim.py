@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .follow_session import require_current_follow
 from .claim_auth import normalize_claim_arg
 from .claim_marker import MARKER_FILENAME, WorktreeInspection, inspect_linked_worktree
 from .claim_store import (
@@ -466,6 +467,11 @@ def _handle_release(
     return 0
 
 
+def _check_follow_source(ctx, issue_ref, local_brief):
+    if ctx.role == "跟进" and (ctx.issue_ref != issue_ref or local_brief != f"brief:跟进#{ctx.attempt}"):
+        raise ValidationError("跟进目录只能认领或恢复所属需求的本次跟进简报（I5）")
+
+
 def _handle_resume(
     args: argparse.Namespace,
     forge: Any,
@@ -488,6 +494,7 @@ def _handle_resume(
     if not local_brief:
         raise ValidationError("无法从 --resume-claim 推导简报键")
 
+    _check_follow_source(ctx, issue_ref, local_brief)
     # Stage A probe before acquiring lock (never touches write-log!)
     probe_claim_stage_a_writable(
         issue_ref=issue_ref,
@@ -529,6 +536,8 @@ def _handle_resume(
             if unit_id != "跟进" and (ua.receipt is not None or ua.ruling is not None):
                 raise ValidationError(f"简报 {issue_ref}:{bkey} 已交回执/裁决，禁止恢复认领（I5）")
 
+            if unit_id == "跟进":
+                require_current_follow(folded, attempt, cwd, args.resume_claim)
             if ua.active_root_claim is None or local_claim not in ua.active_claims:
                 raise ValidationError(
                     f"认领 {issue_ref}:{local_claim} 不是当前有效认领（可能已作废或已被新根认领取代），拒绝恢复（I5）"
@@ -746,6 +755,7 @@ def cmd_claim(
         issue_ref, local_brief = parse_fq_key(brief_arg)
     except ValueError as exc:
         raise ValidationError(str(exc)) from exc
+    _check_follow_source(ctx, issue_ref, local_brief)
     if not local_brief.startswith("brief:"):
         raise ValidationError(f"--brief 必须指向 brief:<单元>#<尝试>，收到 {brief_arg!r}")
 
@@ -818,6 +828,14 @@ def cmd_claim(
                 raise ValidationError(f"简报 {issue_ref}:{local_brief} 已记 stopped，禁止再认领（I4/D1）")
             if unit_id != "跟进" and (ua.receipt is not None or ua.ruling is not None):
                 raise ValidationError(f"简报 {issue_ref}:{local_brief} 已交回执/裁决，禁止再认领（D1）")
+
+            if unit_id == "跟进":
+                require_current_follow(folded, attempt, cwd, acquiring=True)
+                if brief_rec.get("follow_mode") == "external":
+                    if join_arg or in_linked_wt or explicit_mode == "worktree":
+                        raise ValidationError("外部跟进仅支持一个轻量根认领")
+                    if ua.active_root_claim:
+                        raise ValidationError("外部跟进已认领，原执行者请用 --resume-claim <完整认领号>")
 
             delivery_unit = is_merge_unit(unit_id)
             if delivery_unit:

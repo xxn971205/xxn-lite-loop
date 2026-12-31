@@ -77,6 +77,7 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_worktree_gc": 10.330,
     "test_stop_snapshot_and_paused_closure": 1.340,
     "test_follow_v3": 2.398,
+    "test_external_follow": 8.0,
     "test_d4_ade_reconcile_and_stop_release": 9.084,
     "test_retro_redact_and_apply": 3.783,
     "test_phase3_r5": 0.994,

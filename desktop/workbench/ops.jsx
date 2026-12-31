@@ -1,3 +1,4 @@
+import { followView } from './follow.js'
 import {
   h,
   Fragment,
@@ -450,7 +451,7 @@ export function Run({ a }) {
   const flags = live.filter((i) => inInbox(i, '有阻塞')),
     follow = live.filter(
       (i) =>
-        i.history?.follow?.active ||
+        i.follow || i.history?.follow?.group || i.plan?.follow_group || i.history?.follow?.active ||
         i.history?.follow?.summaries_count ||
         i.history?.follow?.commitments_count
     )
@@ -588,15 +589,17 @@ export function Run({ a }) {
           </div>
           {follow.length ? (
             <div class="rows box">
-              {follow.map((i) => (
-                <Row name={i.title} sub={titleFor(i)}>
-                  <span>{i.history.follow.active ? '跟进中' : '已停跟'}</span>
-                  <Button cl="sm" onClick={() => a.open(i, 'activity')}>
-                    摘要 {i.history.follow.summaries_count ?? '—'} · 承诺记录{' '}
-                    {i.history.follow.commitments_count ?? '—'} <I n="right" size={14} />
-                  </Button>
-                </Row>
-              ))}
+              {follow.map((i) => {
+                const f = followView(i, a.stale)
+                return (
+                  <Row key={i.issue} name={i.title} sub={[titleFor(i), f.group, '本次选择 ' + f.requested].join(' · ')}>
+                    <span title={f.reason}>{f.state}</span>
+                    <Button cl="sm" onClick={() => a.open(i, 'activity')}>
+                      摘要 {f.summaries} · 承诺记录 {f.commitments} <I n="right" size={14} />
+                    </Button>
+                  </Row>
+                )
+              })}
             </div>
           ) : (
             <Empty icon="chat" title="当前范围暂无跟进记录" />

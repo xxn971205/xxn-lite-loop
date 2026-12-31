@@ -16,13 +16,13 @@ import os
 import re
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
 from .design_validate import ValidationError
 from .file_locks import atomic_write_json, resolve_compat_fallback_dir
-from .write_log import is_issue_takeover_pending, load_write_log_entries
+from .write_log import issue_lock, is_issue_takeover_pending, load_write_log_entries
 from .follow_lark import FOLLOW_LARK_READ_CMD_ENV, cmd_follow_poll
 from .follow_media import cmd_follow_fetch_media
 from .follow_reply import (
@@ -139,6 +139,8 @@ def validate_follow_record(record: Mapping[str, Any]) -> None:
         raise ValidationError("follow.group 必须为非空字符串")
 
     action = record.get("action")
+    if "mode" in record and (action != "开始" or record["mode"] not in ("native", "external")):
+        raise ValidationError("仅跟进开始可指定 mode，取 native 或 external")
     priority = record.get("priority")
     if priority is not None:
         if not isinstance(priority, str) or priority not in VALID_FOLLOW_PRIORITIES:
@@ -675,6 +677,18 @@ def cmd_follow(
     if not issue_ref:
         raise ValidationError("必须指定 --issue <仓#号>")
 
+    writing = action == "send"
+    if action == "cursor" and getattr(args, "save_poll_cursor", None) is not None:
+        _, ctx, _ = _resolve_caller_context()
+        writing = getattr(args, "claim", None) is not None or getattr(ctx, "role", None) == "跟进"
+    lock = issue_lock(issue_ref, fallback_dir=_resolve_fallback_dir_for_cmd(write_log, forge)) if writing else nullcontext()
+    with lock:
+        return _run_follow(args, forge, config, issue_ref, action, file_lock_fn, write_log,
+                           fold_issue_fn, transport_fn, read_transport_fn)
+
+
+def _run_follow(args, forge, config, issue_ref, action, file_lock_fn, write_log,
+                fold_issue_fn, transport_fn, read_transport_fn):
     forge.refresh()
     issue = forge.get_issue(issue_ref)
     canonical_ref = str(issue.get("ref") or issue_ref)

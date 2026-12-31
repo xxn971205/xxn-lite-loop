@@ -14,7 +14,7 @@ function progressFingerprint(i) {
     问题: rows(i.open_problems, ['pid', 'triage', 'state']),
     评审: [h.review_rounds, h.review_blocking_rounds, h.rulings_count],
     合并记录: [rows(h.merged_prs, ['repo', 'pr', 'head', 'base_branch', 'unit_attempt']), h.merge_failures_count],
-    跟进: [h.follow?.active, h.follow?.summaries_count, h.follow?.commitments_count],
+    跟进: [i.follow, h.follow?.group, h.follow?.active, h.follow?.summaries_count, h.follow?.commitments_count],
   }
 }
 

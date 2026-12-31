@@ -54,6 +54,8 @@ export const configItems = [
       group: '巡检与提醒',
     })
   ),
+  item(follow, 'follow.mode', '默认执行方式', ['native', 'external'],
+    '下次开始跟进生效。在途任务保持原方式。选择外部托管前请先接入宿主。', { only: '个人', group: '跟进时段' }),
   num(follow, 'follow.poll_interval_minutes', '轮询间隔偏好', '分钟', 1, null, {
     group: '跟进时段',
     help: '实际间隔先看最新跟进开始记录，再看需求路线，均未指定时为 15 分钟。',

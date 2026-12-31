@@ -449,6 +449,8 @@ def validate_record(
                 raise ValidationError("plan.redo 必须为阶段 id 字符串列表")
 
     elif kind == "brief":
+        if "follow_mode" in record and record.get("session") != "跟进":
+            raise ValidationError("仅跟进简报可指定 follow_mode")
         dw = record["done_when"]
         if not isinstance(dw, list) or not dw:
             raise ValidationError("brief.done_when 必须为非空列表")

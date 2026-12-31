@@ -311,6 +311,11 @@ class TestRegisteredMainCheckoutAndRoleTable(unittest.TestCase):
         self.assertEqual(rc_b2, 0, err_b2)
         fq_b2 = json.loads(out_b2)["fq_key"]
 
+        start = self.home / "start.json"
+        start.write_text(json.dumps({"action": "开始", "group": "chat", "body": "开始跟进"}), encoding="utf-8")
+        rc, _, err = self._run_cli(["record", "follow", "--issue", issue_ref, "--file", str(start)],
+                                   cwd=self.home / "roles" / "搭档")
+        self.assertEqual(rc, 0, err)
         rc_bf, out_bf, err_bf = self._run_cli(
             ["brief", "--issue", issue_ref, "--stage", "跟进", "--attempt", "1", "--session", "跟进"],
             cwd=main_a,

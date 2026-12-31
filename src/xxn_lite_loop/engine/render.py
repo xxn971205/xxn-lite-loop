@@ -243,15 +243,17 @@ def _format_unit_protocol_clauses(
     plan: Mapping[str, Any] | None,
     tier: str,
     push_branch: str | None = None,
+    external: bool = False,
 ) -> str:
     if session == "裁决":
         return "裁决硬契约：禁止手写公共字段 `by`；子代理不写 Git、不对外说话；不改业务代码或路线。"
     if session == "跟进":
+        claim = " --claim '<fq_claim_id>'" if external else ""
         return (
             "五不红线：只读、不写代码、不改环境数据、不改计划、不私自承诺；子代理不写 Git、不回群。"
-            f"受控发群与看图：对外回复仅经 `loop follow send --issue {issue_ref} --group '<群名>' --file 回复稿.md --scenario '<场景>'`"
+            f"受控发群与看图：对外回复仅经 `loop follow send --issue {issue_ref}{claim} --group '<群名>' --file 回复稿.md --scenario '<场景>'`"
             "（按实际场景选 `normal` / `need-confirm` / `defect-triage` / `tech-sync`，禁直调外部发群命令），"
-            f"看图仅经 `loop follow fetch-media --issue {issue_ref} --message-id '<消息ID>' --file-key '<文件键>'`，"
+            f"看图仅经 `loop follow fetch-media --issue {issue_ref}{claim} --message-id '<消息ID>' --file-key '<文件键>'`，"
             f"拉取前查 `loop follow cursor --issue {issue_ref} --json`；禁止手写公共字段 `by`。"
         )
     if is_merge_unit(unit_id):
@@ -408,22 +410,27 @@ def render_brief_body(
     if session == "跟进":
         design_part = f"；设计版本 {design_info}" if folded.design else ""
         f_group, f_cursor, f_interval = resolve_follow_brief_metadata(folded, loop_home=loop_home)
+        mode = (folded.latest_follow_toggle() or {}).get("mode", "native")
+        if mode == "external":
+            multi_repo_extra = ""
+            task = "仅由外部宿主按简报全键去重，在受管根轻量认领成功后独占采集和定时。执行操作均传 --claim <fq_claim_id>，新承诺必带 msg_id。"
         group_part = f" | 群：{f_group}" if f_group else ""
         cursor_part = f" | 当前游标：{f_cursor}" if f_cursor else " | 当前游标：无（首次拉取）"
         interval_part = f" | 拉取间隔：{f_interval}分钟"
+        claim_hint = "仅使用完整 fq_claim_id" if mode == "external" else "使用 claim_id 或 fq_claim_id"
         follow_protocol = _format_unit_protocol_clauses(
-            session, unit_id, issue_ref=issue_ref, fq_brief_key=fq_brief_key, plan=folded.plan, tier=tier
+            session, unit_id, external=mode == "external", issue_ref=issue_ref, fq_brief_key=fq_brief_key, plan=folded.plan, tier=tier
         )
         body = "\n".join(
             [
-                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier}{group_part}{cursor_part}{interval_part}",
+                f"1. 头：{title} | 需求：{issue_ref} | 简报：{fq_brief_key} | {claim_part} | 身份：跟进会话 | 第 {attempt} 次 | 档位：{tier} | follow_mode={mode}{group_part}{cursor_part}{interval_part}",
                 f"2. 任务：{task}",
                 f"3. 依据：refs={refs}{design_part}",
                 f"4. 方法论与规则：\n{methods_block}",
                 (
                     f"5. 交回：{follow_protocol}"
-                    f"在未记 stopped 前，有摘要或新承诺时记 `loop record follow --issue {issue_ref} --claim '<认领ID>' --file 跟进.md`"
-                    "（将 `'<认领ID>'` 替换为 `loop claim` 返回的 `claim_id` 或 `fq_claim_id`），新承诺敲搭档。"
+                    f"仅跟进有效且未暂停时，有摘要或新承诺时记 `loop record follow --issue {issue_ref} --claim '<认领ID>' --file 跟进.md`"
+                    f"（将 `'<认领ID>'` 替换为认领返回值，{claim_hint}），新承诺敲搭档。"
                     f"停跟或收尾时由调度直接结束会话并清理拉取定时，简报已记 stopped 后不再接收任何记录。{multi_repo_extra}"
                     f"{COMPACTION_REREAD_CLAUSE}"
                 ),

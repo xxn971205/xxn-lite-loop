@@ -38,6 +38,8 @@ def run(root):
             if scope == "repo":
                 op["repo"] = repo
             value = field["default"] if field["type"] != "model" else ["oak", "elm"]
+            if key == "follow.mode":
+                value = "external"
             for change in [dict(op, op="set", value=value), dict(op, op="remove")]:
                 plan = call("config-preview", dict(edits=[change]))
                 reply = call("config-apply", dict(edits=[change], preview_id=plan["preview_id"]))
@@ -49,8 +51,8 @@ def run(root):
                 assert actual["sources"] == expected["sources"], change
                 assert (key in actual["declarations"]) == (change["op"] == "set"), change
             count += 1
-    assert (len(keys), count) == (40, 64)
-    print("TE-23: 40 fields, 64 layer round trips, independent CLI preview/apply/read OK")
+    assert (len(keys), count) == (41, 65)
+    print("TE-23: 41 fields, 65 layer round trips, independent CLI preview/apply/read OK")
 
 
 if __name__ == "__main__":

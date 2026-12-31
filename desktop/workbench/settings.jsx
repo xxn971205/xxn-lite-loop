@@ -85,7 +85,9 @@ const get = (p, f) =>
 const source = (p, f) =>
   f.prop ? p.registrationSources?.[f.key] || '登记' : f.kind === 'model' ? get(p, f)?.source || '未核实' : p.config.sources[f.key] || '未核实'
 const raw = (x, f) =>
-  x === undefined
+  f.key === 'follow.mode'
+    ? ({ native: '原生', external: '外部托管' }[x] || '未读取')
+    : x === undefined
     ? '未提供'
     : f.key.startsWith('confirm.') && ['开', '关'].includes(x)
     ? x === '开'
@@ -140,6 +142,7 @@ function configFile(a, p, layer) {
   return displayPath(fileLayer(a.data, p, layer), a)
 }
 function cardEdit(a, p, item, layer, tier = '') {
+  if (item.key === 'follow.mode' && (!p.isBase || !a.data.directory?.fields[item.key] || !p.config.ok)) return
   if (item.kind === 'track' && !Object.keys(p.tracks).length) {
     a.modal('tool', {
       c: {

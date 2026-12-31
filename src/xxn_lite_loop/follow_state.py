@@ -23,6 +23,7 @@ from typing import Any
 from .claim_auth import resolve_unit_caller_context, verify_active_claim_for_attempt
 from .claim_store import parse_local_claim_key
 from .design_validate import ValidationError
+from .follow_session import external_follow, require_current_follow
 from .file_locks import atomic_write_text
 from .paths import (
     WorkdirContext,
@@ -163,6 +164,20 @@ def _check_follow_writer_permission(
     except ValidationError as exc:
         err = str(exc)
         return False, err if action_label in err else f"{err}，禁止执行 {action_label}"
+
+    if folded is not None:
+        if external_follow(folded) and sess_ctx.role != "跟进" and (
+                action_label.startswith("loop follow poll")
+                or sess_ctx.kind not in {"registered_main_checkout", "legacy_role"}):
+            return False, "外部跟进必须在受管目录持完整认领执行（I5）"
+        if sess_ctx.role == "跟进" and sess_ctx.issue_ref and _canonical_issue_key(sess_ctx.issue_ref) != _canonical_issue_key(canonical_ref):
+            return False, f"跟进会话工作目录所属需求不符，禁止跨需求执行 {action_label}（I5）"
+        if sess_ctx.role == "跟进" or eff_claim_id:
+            key = parse_local_claim_key(eff_claim_id, canonical_ref) if eff_claim_id else None
+            try:
+                require_current_follow(folded, key[1] if key else sess_ctx.attempt, eff_cwd, eff_claim_id)
+            except ValidationError as exc:
+                return False, str(exc)
 
     using_claim_ctx = sess_ctx.kind == "claimed_worktree" or (
         sess_ctx.kind in {"unclaimed_outside", "registered_main_checkout"} and eff_claim_id is not None
