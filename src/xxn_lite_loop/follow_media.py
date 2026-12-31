@@ -46,6 +46,7 @@ from .follow_state import (
     validate_follow_message_id,
 )
 from .forge import ForgeNetworkError
+from .write_log import issue_lock
 
 __all__ = [
     "ALLOWED_IMAGE_EXTENSIONS",
@@ -653,27 +654,29 @@ def cmd_follow_fetch_media(
     fb_dir = resolve_compat_fallback_dir(forge=forge, write_log=write_log)
 
     claim_arg = getattr(args, "claim", None)
-    can_access, deny_reason = _check_follow_writer_permission(
-        canonical_ref=canonical_ref,
-        folded=folded,
-        config=config,
-        action_label="loop follow fetch-media",
-        claim_id=claim_arg,
-        write_log=write_log,
-        forge=forge,
-    )
-    if not can_access:
-        raise ValidationError(deny_reason)
-
     caller_state, caller_ctx, _ = _resolve_caller_context()
     is_follow_session = (
         (caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进")
         or claim_arg is not None
         or caller_state == "invalid"
     )
-    _check_issue_open_and_follow_active(folded, require_active_follow=is_follow_session)
 
-    ledger_group = resolve_ledger_follow_group(folded)
+    def authorize(folded):
+        can_access, deny_reason = _check_follow_writer_permission(
+            canonical_ref=canonical_ref,
+            folded=folded,
+            config=config,
+            action_label="loop follow fetch-media",
+            claim_id=claim_arg,
+            write_log=write_log,
+            forge=forge,
+        )
+        if not can_access:
+            raise ValidationError(deny_reason)
+        _check_issue_open_and_follow_active(folded, require_active_follow=is_follow_session)
+        return resolve_ledger_follow_group(folded)
+
+    ledger_group = authorize(folded)
     if not ledger_group:
         raise ValidationError(f"需求 {canonical_ref} 未绑定跟进群，禁止拉取群媒体资源")
     if explicit_group is not None and explicit_group != ledger_group:
@@ -709,6 +712,13 @@ def cmd_follow_fetch_media(
             f"资源 key {file_key!r} 不属于目标消息 {message_id} 的已核验正文（已发现 {len(msg_keys)} 个图片 key），拒绝下载"
         )
 
+    def recheck():
+        forge.refresh()
+        current = fold_issue_fn(forge.get_issue(canonical_ref), owner, write_log=write_log, forge=forge)
+        if authorize(current) != bound_group or current.latest_follow_toggle() != folded.latest_follow_toggle():
+            raise ValidationError("看图期间群跟进已变更，丢弃本次结果")
+
+    recheck()
     hit = _check_existing_cache(issue_dir, base_stem, max_bytes=max_bytes)
     if hit is not None:
         result = {
@@ -758,20 +768,22 @@ def cmd_follow_fetch_media(
         if os.name != "nt":
             os.chmod(candidate, 0o600)
 
-        with file_lock_fn(media_root / ".follow-media.lock"):
-            safe_issue_dir = _ensure_safe_dir_chain(home_root, (*FOLLOW_MEDIA_CACHE_SUBDIR, issue_sha16), create=True)
-            final_path = safe_issue_dir / f"{base_stem}.{verified_ext}"
-            try:
-                existing_st = os.lstat(final_path)
-            except FileNotFoundError:
-                existing_st = None
-            if existing_st is not None:
-                bad_links = existing_st.st_nlink > 1 or (os.name != "nt" and existing_st.st_nlink != 1)
-                if _is_reparse_or_symlink_stat(existing_st) or not stat.S_ISREG(existing_st.st_mode) or bad_links:
-                    raise ValidationError(f"目标缓存路径存在符号链接、硬链接或非普通文件，拒绝覆盖：{final_path}")
-            os.replace(candidate, final_path)
-            if os.name != "nt":
-                os.chmod(final_path, 0o600)
+        with issue_lock(canonical_ref, fallback_dir=fb_dir):
+            recheck()
+            with file_lock_fn(media_root / ".follow-media.lock"):
+                safe_issue_dir = _ensure_safe_dir_chain(home_root, (*FOLLOW_MEDIA_CACHE_SUBDIR, issue_sha16), create=True)
+                final_path = safe_issue_dir / f"{base_stem}.{verified_ext}"
+                try:
+                    existing_st = os.lstat(final_path)
+                except FileNotFoundError:
+                    existing_st = None
+                if existing_st is not None:
+                    bad_links = existing_st.st_nlink > 1 or (os.name != "nt" and existing_st.st_nlink != 1)
+                    if _is_reparse_or_symlink_stat(existing_st) or not stat.S_ISREG(existing_st.st_mode) or bad_links:
+                        raise ValidationError(f"目标缓存路径存在符号链接、硬链接或非普通文件，拒绝覆盖：{final_path}")
+                os.replace(candidate, final_path)
+                if os.name != "nt":
+                    os.chmod(final_path, 0o600)
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
 

@@ -16,11 +16,14 @@ import unittest
 
 from gate.cli_worker import scrub_hermetic_env
 from gate.tests.hermetic_env import isolate_loop_environment as setUpModule
-from xxn_lite_loop import forge_factory, loop
+from xxn_lite_loop import commands_session, follow, forge_factory, loop
+from xxn_lite_loop.action_recheck import fold_issue_for_command
+from xxn_lite_loop.write_log import file_lock
+from gate.tests.test_follow_media_v32 import SAMPLE_PNG, _image_msg_resp, _make_fetch_args
 from xxn_lite_loop.config_schema import validate_preferences_mapping
 from xxn_lite_loop.design_validate import ValidationError
 from xxn_lite_loop.host_sessions import FileHostSessionStore
-from gate.scenarios.run_scenarios import Harness, ROLE_PARTNER, ROLE_SCHED, _plan_md, _run_md
+from gate.scenarios.run_scenarios import Harness, OWNER, fold_issue, ROLE_PARTNER, ROLE_SCHED, _plan_md, _run_md
 
 
 class ExternalFollow(unittest.TestCase):
@@ -247,7 +250,46 @@ else:
         put(False, action="摘要", cursor="1700000000003:om_3", items=["迟到"])
         put(False, msg_id="late")
 
-    def stop(self, issue, sessions, rc=0, trusted=True):
+    def test_stop_during_media_read(self):
+        (self.h.loop_home / "group-aliases.yaml").write_text("aliases:\n  A: oc_test_1\n", encoding="utf-8")
+        for revoke_on in ("get_message", "download_resource"):
+            with self.subTest(revoke_on=revoke_on):
+                i = self.create()
+                self.toggle(i, mode="external")
+                root, claim = self.receive(self.dispatch(i))
+                calls = []
+                args = _make_fetch_args(i)
+                args.claim = claim
+
+                def transport(request):
+                    op = request["operation"]
+                    calls.append(op)
+                    if op == revoke_on:
+                        self.toggle(i, "停")
+                    if op == "get_message":
+                        return _image_msg_resp("oc_test_1", args.message_id, args.file_key)
+                    Path(request["output_path"]).write_bytes(SAMPLE_PNG)
+                    return {"ok": True, "data": {"saved_path": request["output"]}}
+
+                with (
+                    patch.dict(os.environ, XXN_LOOP_HOME=str(self.h.loop_home)),
+                    contextlib.chdir(root),
+                    self.assertRaisesRegex(ValidationError, "已停跟"),
+                ):
+                    follow.cmd_follow(
+                        args,
+                        self.h.forge,
+                        json.loads(self.h.config.read_text(encoding="utf-8")),
+                        file_lock_fn=file_lock,
+                        fold_issue_fn=fold_issue_for_command,
+                        read_transport_fn=transport,
+                    )
+                self.assertEqual(
+                    calls, ["get_message"] if revoke_on == "get_message" else ["get_message", revoke_on]
+                )
+                self.assertFalse(list((self.h.loop_home / "cache").rglob("*.png")))
+
+    def stop(self, issue, sessions, rc=0, trusted=True, stop_fail=False):
         (action,) = [
             a for a in self.h.next(issue)["actions"] if a["type"] == "结束会话" and a["unit"] == "跟进"
         ]
@@ -278,6 +320,7 @@ else:
         out, err = io.StringIO(), io.StringIO()
         with (
             patch.object(forge_factory, "build_cli_runtime", runtime),
+            patch.object(commands_session, "_STOP_RECHECK_SECONDS", 0),
             patch.dict(os.environ, XXN_LOOP_HOME=str(self.h.loop_home)),
             contextlib.chdir(self.h.loop_home / "roles" / "调度"),
             contextlib.redirect_stdout(out),
@@ -295,7 +338,12 @@ else:
                 ]
             )
         self.assertEqual(code, rc, (out.getvalue(), err.getvalue()))
-        self.assertEqual(calls, [action["brief_key"]])
+        self.assertEqual(calls, [action["brief_key"]] * (2 if stop_fail else 1))
+        if stop_fail:
+            result = json.loads(out.getvalue())
+            self.assertTrue(result["stop_fail"])
+            self.assertFalse(result["stopped"])
+            return result["bell_key"]
         if not rc:
             self.h.forge.reload()
             self.h.forge.set_session(action["brief_key"], **sessions[action["brief_key"]])
@@ -326,6 +374,20 @@ else:
         self.call(root, "claim", "--resume-claim", claim, ok=False)
         self.stop(i, {}, rc=3)
         self.stop(i, {}, rc=3, trusted=False)
+        bell = self.stop(i, {b["fq_key"]: dict(state="exited", active_background_tasks=1)}, stop_fail=True)
+        self.assertFalse(any(a["type"] == "结束会话" for a in self.h.next(i)["actions"]))
+        self.h.set_host_session(b["fq_key"], state="exited", active_background_tasks=0)
+        comment = fold_issue(self.h.issue_data(i), OWNER).comment_id_by_key[bell]
+        self.h.cli(
+            "void",
+            "--issue",
+            i,
+            "--comment",
+            str(comment),
+            "--reason",
+            "已核实退出并清空后台",
+            cwd_role=ROLE_PARTNER,
+        )
         self.toggle(i, mode="native", ok=False)
         self.stop(i, {b["fq_key"]: dict(state="exited", background_active=False, active_background_tasks=0)})
         self.tasks.pop(i)

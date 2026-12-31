@@ -518,7 +518,12 @@ loop pr create --brief <简报key> --title <标题> --json
    ```
 
 6. 断线先核原任务，原执行者用 `loop claim --resume-claim "$C"` 恢复索引。暂停时挂起，恢复后核原身份。停跟或收尾丢弃未交结果，清理定时并退出。退回原生时搭档先用第一步命令提交 `{"action":"停","group":"验收群","body":"停止跟进"}`。
-7. 调度按每个原简报键经终止桥或宿主直接结束，刷新可信快照，执行 `loop stop --action <结束动作键> --json`。从未认领的任务也先撤销投递。外部宿主确认已退出或已取消且未启动后，按原键报 `state=exited`、`background_active=false`、`active_background_tasks=0`。缺键、未核实或仍有后台任务不能切换。补齐证据后重验原动作，按提示释放。确认停妥后用 `mode=native` 重新开始，从原群水位续读。高优项保留至生效的计划、设计或确认显式引用、原记录作废或正式收尾。
+7. 调度按每个原简报键经终止桥或宿主直接结束，刷新可信快照，执行 `loop stop --action <结束动作键> --json`。从未认领的任务也先撤销投递。外部宿主确认已退出或已取消且未启动后，按原键报 `state=exited`、`background_active=false`、`active_background_tasks=0`。缺键、未核实或仍有后台任务不能切换。按返回结果处理。
+
+   - 返回 `retryable=true` 时补齐可信退出证据，按 `recovery_cmd` 重试。
+   - 返回 `stop_fail=true` 时已产生失败门铃。调度把 `bell_key` 和 `url` 交给搭档。搭档清理后台、刷新快照并核实原键退出后，用门铃链接中的评论编号作废该门铃。例如评论编号为 123 时，执行 `loop void --issue team/demo#1 --comment 123 --reason 已核实退出并清空后台`。调度再查 `loop next --json`，用重新给出的结束动作键执行验停。直接重试旧动作可能返回“已失效”。
+
+8. 核对 `stopped=true` 和 `host_verified=true`，按 `claim_release_hint` 处理待释放的认领。确认释放后用 `mode=native` 重新开始，从原群水位续读。高优项保留至生效的计划、设计或确认显式引用、原记录作废或正式收尾。
 
 在源码仓根运行 `uv run --locked python -m unittest gate.tests.test_external_follow` 可用临时台账、独立进程和收发替身复跑，不触达真实群。
 
