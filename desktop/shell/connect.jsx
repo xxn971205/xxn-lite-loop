@@ -29,7 +29,9 @@ function Connect() {
       }
       if (reply.data && reply.data.status.owner === previous.status.owner &&
           reply.data.identity === previous.identity) return true
-      return confirm('连接中断或工程身份已改变。继续会丢弃本窗口草稿和便签，取消则保留原窗口。')
+      const discard = confirm('连接中断或工程身份已改变。继续会丢弃本窗口草稿和便签，取消则保留原窗口。')
+      if (!discard) show({ ...result, message: '刷新未完成，保留上次快照和草稿。' })
+      return discard
     })
     const accepted = !!scanId && next?.scanId === scanId
     if (scanId) window.loop.finishScan(scanId, accepted)

@@ -1,21 +1,19 @@
 # 群跟进方法论（全篇为 Loop 硬协议，不可覆盖）
 
 ## 1. 定位、拉取节奏与游标隔离
-- 同一需求最多开一个群跟进会话（关联群写在路线 `follow_group` 或开启记录中），不占主线会话名额。
-- 工作日 `09:00-20:00` 优先用纯 CLI 预筛。间隔 1–120 分钟，依次取 `follow(开始)` 的 `interval_minutes`、路线 `follow_interval_minutes`、默认 15 分钟。
-  `loop follow poll --issue <仓#号> --quiet-if-empty --save-empty-cursor --json` 增量拉取，过滤机器人与代理，无新消息零输出，否则只读研判。
-  只读子代理**绝不回群、绝不写 Git**。
+- 每单仅一个跟进，不占主线名额。群取开始记录或路线 `follow_group`。`follow_mode=external` 时按简报全键查重，仅外部宿主定时、采集和研判。
+  在 `<loop_home>/work/主仓编码-单号/跟进#尝试号/主仓编码`（仓名 / 换 +）挂守门，`loop where` 核身份，`loop claim --brief <全键>` 轻量认领后才启动。
+  外部拉取、写水位、看图、发送、记账均加 `--claim <fq_claim_id>`。可信快照按简报全键报 `follow_mode`、`fq_claim_id` 和后台存活。断线核原任务后用 `loop claim --resume-claim <全号>`。
+- 按 `loop config show --repo-dir <主仓> --json` 的 `effective.follow` 时段执行，默认工作日 `09:00-20:00`。
+  间隔 1–120 分钟，依次取开始 `interval_minutes`、路线 `follow_interval_minutes`、默认 15 分钟。
+  `loop follow poll --issue <仓#号> --quiet-if-empty --save-empty-cursor --json` 增量预筛，过滤机器人与代理，空页静默。只读子代理不回群、不写 Git。
 - 严禁绕过受控命令直接调用 `lark-cli` 等外部命令发群。`loop guard` 在 Loop 根目录内对全角色拦截 `lark-cli im +messages-send` 与 `+messages-reply`，提示受控通道。仅跟进会话可用
   `loop follow send --issue <仓#号> --group <群或别名> --file <回复稿.md> --scenario <...> [--dry-run]` 向已授权绑定群发送 5.6 允许的业务直答或规定兜底话术。
   用只读 `loop follow check-reply` 或 `--dry-run` 预览 `reply_sha256`，发送与重试见第 4 节。
-- 拉取前查 `loop follow cursor --issue <仓#号> --json` 读 `(需求, 群)` 的 `group`、`git_cursor`、`effective_cursor` 与未闭合高优待办（`pending_high_priority_commitments`）。
-- 仅在未记 `stopped` 期间增量写账：
-  - **纯闲聊或无关页**：不产回复稿、不写 Git，
-    仅通过 `loop follow cursor --issue <仓#号> --group <群名> --expected-cursor <拉取时的effective_cursor或空串> --save-poll-cursor <页尾游标> --json`
-    更新本机可丢弃水位缓存（`<loop_home>/state/follow-poll-cache.json`）。
-  - **同页多条高优事项 / 新承诺**：每条单独记 `loop record follow --issue <仓#号>`（`action: 新承诺`、`priority: high`、`msg_id: <稳定消息ID>`），单条绝不推进页尾游标；
-    整页处理完再记一条 `action: 摘要`（携带 `cursor: <页尾不透明游标>`）推进页尾游标。
-- 收到停跟或收尾信号后立即停止跟进、清理拉取定时，等待调度结束会话并记 `stopped`。
+- 拉取前查 `loop follow cursor --issue <仓#号> --json`，按需求和群读 `effective_cursor` 与高优待办。
+  闲聊不回复、不写 Git，仅用 `loop follow cursor --issue <仓#号> --group <群名> --expected-cursor <原水位或空串> --save-poll-cursor <页尾游标> --json` 存本机水位。
+  每项单记 `loop record follow --issue <仓#号>`（`action: 新承诺`，外部必带稳定 `msg_id`），不推进游标。整页成功才记 `action: 摘要` 和页尾 cursor。
+- 暂停即挂起，恢复核原身份。停跟、失权或收尾立即丢弃未交结果、清定时、退出，等待调度验停并记 `stopped`。
 
 ## 2. 只读排查能力与五不红线
 - **五不红线（硬约束）**：**只读、不写代码、不改环境数据、不改计划、不私自承诺**。
@@ -28,17 +26,11 @@
 
 ## 3. 业务大白话直答与测试失败排查规范
 
-- 下列直答均用业务大白话，经预检后用 `loop follow send` 回复已授权绑定群，并在 Git `摘要` 记明依据。
-- 设计或路线已明确的问题按记录直答。历史逻辑与现行逻辑（原行为、变化及原因）结合只读代码变更（`git log` / `git diff` / PR）与需求设计文档查实，查无依据绝不编造，转负责人确认。
-- **测试反馈“某单子为何失败”**：主动只读排查代码与测试环境/日志：
-  1. 测试数据/操作问题或符合已定设计逻辑，查实后直答。
-  2. 查实为代码缺陷、环境异常或拿不准的：将「单号 + 排查根因 + 涉及代码位置 + 建议处理方式」记入 Git `新承诺`（`priority: high`）敲搭档请负责人拍板，按第 1 节发 `defect-triage` 规定兜底话术。
-- **被 `@` 或涉及调范围 / 改验收口径 / 要排期承诺 / 报新问题**：绝不私改设计或路线；
-  先记 Git `新承诺`（`priority: high`、`msg_id`）并以 `loop follow cursor --issue <仓#号> --json` 产出的高优门铃文本提醒搭档，按第 1 节发 `need-confirm` 规定兜底话术，
-  负责人确认并写入正式设计或路线后再答复。
-- 负责人在群内口头承诺时不接话，只记 Git `新承诺` 敲搭档补录进正式设计或路线。
-- **高优待办闭合规则**：`follow(停)` 仅结束跟进会话，绝不闭合未处理的高优 `新承诺`；
-  保留在 `pending_high_priority_commitments`，直至有显式在 `refs` 中引用该 `follow` 记录 key 的正式 `plan` / `design` / `confirm`（或需求 `close`，或原评论被 `loop void` 作废）才闭合。
+- 用业务大白话，经 `loop follow send` 预检后回复绑定群，Git `摘要` 记依据。按设计或路线直答，历史逻辑、现状与变化原因须对照代码和设计查实。无依据转负责人。
+- 测试失败查代码与只读环境日志。数据、操作问题或符合设计的查实后直答。缺陷、环境异常或不确定时记单号、原因、代码位置和建议，未知写明，发 `defect-triage`。
+- 被 `@`、调范围、改验收、要排期或报新问题发 `need-confirm`，等负责人确认并写入设计或路线再答。负责人群内口头承诺不接话。
+- 上述两种兜底与口头承诺均先记 Git `新承诺`（`priority: high`、`msg_id`），用游标结果的高优门铃敲搭档请负责人拍板或补录。
+- 停跟保留 `pending_high_priority_commitments`。仅生效 `plan` / `design` / `confirm` 的 `refs` 显式引用对应记录、需求 `close` 或原记录经 `loop void` 作废才闭合。
 
 ## 4. 回复稿格式预检、受控发送与四场景规范
 

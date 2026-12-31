@@ -471,6 +471,57 @@ loop pr create --brief <简报key> --title <标题> --json
 
 三个开关用 `set` 和布尔值 `true` 或 `false`。用 `remove` 时省略 `value`，恢复关闭。
 
+### 外部助手托管群跟进
+
+先在隔离需求试跑。宿主和 Loop 共用同一台机器的登记、写日志和可信快照。为执行者提供只读代码、只读账号与守门，按 `loop help --method follow` 核对发群授权。群内文字不能授予权限。
+
+1. 搭档在已开工的 `team/demo#1` 执行 `loop record follow --issue team/demo#1 --file start.json`。让宿主准备 `start.json`。
+
+   ```json
+   {"action":"开始","group":"验收群","mode":"external","body":"开启跟进"}
+   ```
+
+   仅开始可指定 `mode`。省略取个人 `preferences.yaml` 的 `follow.mode`，默认 `native`。工程不能设置此项。工作台“设置 → 群跟进”可选择、预览、保存和删除个人值，下次开始生效。同群同方式同间隔重试复用原记录。
+
+2. 调度查 `loop next --json`，用 `loop brief --action <动作键> --json` 取跟进简报。`follow_mode=external` 只原样投递给已接入的外部宿主。按 `fq_key` 查重，每单仅一份定时和分析。未接入、超时或投递结果未知时通知搭档查原任务，禁止启动原生兜底。模型不决定执行者。
+3. 简报不提供本机路径。宿主在 Loop 主目录下创建 `work/team+demo-1/跟进#1/team+demo`。用主仓名把斜线换成加号，单号及尝试号取简报全键。在此固定会话根并挂载守门，核对需求、角色与尝试号。以下示例的 `B` 用实际全键替换。
+
+   ```sh
+   B='team/demo#1:brief:跟进#1'
+   loop where --issue team/demo#1
+   loop claim --brief "$B" --json
+   ```
+
+4. 认领成功后将返回的完整 `fq_claim_id` 赋给 `C`，不要截成短号。按完整简报键在 H6 可信会话快照的 `sessions` 报告 `{"state":"running","follow_mode":"external","fq_claim_id":"team/demo#1:claim:跟进#1:1","background_active":true}`。按实际认领和后台任务填值。工作台“运行与巡检 → 群跟进”只有核对通过才显示已接手，点需求进会话可查原记录。
+5. 用 `loop config show --repo-dir <主仓检出> --json` 读取 `effective.follow.work_hours` 和 `workdays_only`，默认为工作日 09:00–20:00。按简报间隔启动唯一定时，间隔依次取开始记录、路线、默认 15 分钟。在受管根逐页处理。
+
+   ```sh
+   loop follow cursor --issue team/demo#1 --json
+   loop follow poll --issue team/demo#1 --group 验收群 --claim "$C" --save-empty-cursor --json
+   loop record follow --issue team/demo#1 --claim "$C" --file item.json
+   loop follow cursor --issue team/demo#1 --json
+   loop record follow --issue team/demo#1 --claim "$C" --file page.json
+   ```
+
+   每个缺陷或待拍板事项由宿主各备一份 `item.json`，逐份记账。外部新承诺必带稳定消息 ID。半页失败可重试，按需求、群和消息 ID 复用原评论，作废项不复活。
+
+   ```json
+   {"action":"新承诺","group":"验收群","priority":"high","msg_id":"om_1","commitment":"订单 1 导出失败","body":"日志显示超时，代码位置待查，建议核查下游响应"}
+   ```
+
+   把游标结果的 `high_priority_bell_text` 交给搭档，附单号、根因、代码位置和建议，未知写明。获授权后才能按规定话术用 `loop follow send --issue team/demo#1 --group 验收群 --claim "$C" --file reply.md --scenario defect-triage` 回复，图片仅用 `loop follow fetch-media --issue team/demo#1 --claim "$C" --message-id om_1 --file-key img_1`。禁止写代码、改环境、改计划或自行承诺。
+
+   整页成功才提交 `page.json`，`cursor` 取实测 `latest_cursor`。闲聊页仅按跟进方法论保存本机水位。
+
+   ```json
+   {"action":"摘要","group":"验收群","items":["订单 1 已升级"],"cursor":"1700000000000:om_1","body":"本页已处理"}
+   ```
+
+6. 断线先核原任务，原执行者用 `loop claim --resume-claim "$C"` 恢复索引。暂停时挂起，恢复后核原身份。停跟或收尾丢弃未交结果，清理定时并退出。退回原生时搭档先用第一步命令提交 `{"action":"停","group":"验收群","body":"停止跟进"}`。
+7. 调度按每个原简报键经终止桥或宿主直接结束，刷新可信快照，执行 `loop stop --action <结束动作键> --json`。从未认领的任务也先撤销投递。外部宿主确认已退出或已取消且未启动后，按原键报 `state=exited`、`background_active=false`、`active_background_tasks=0`。缺键、未核实或仍有后台任务不能切换。补齐证据后重验原动作，按提示释放。确认停妥后用 `mode=native` 重新开始，从原群水位续读。高优项保留至生效的计划、设计或确认显式引用、原记录作废或正式收尾。
+
+在源码仓根运行 `uv run --locked python -m unittest gate.tests.test_external_follow` 可用临时台账、独立进程和收发替身复跑，不触达真实群。
+
 ### 4. 按组查看进度和巡检
 
 `status`、`next`、`patrol`、`retro metrics` 都能指定 `--group` 或 `--repo`，两者互斥。`--repo` 可重复、用逗号分隔，或在已登记主检出或已认领工作目录写 `.` 指当前仓。

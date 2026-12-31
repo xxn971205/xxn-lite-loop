@@ -86,6 +86,8 @@ function toWorkbench(status, version, registry, history = false) {
         ['missing_owner', 'slug_collision', 'offline'].includes(p.coverage)) throw Error('Invalid issue')
     const context = registry?.decisions?.[i.issue]
     const row = { ...i, repo: p.id, issue }
+    const follow = registry?.follow?.[i.issue]
+    if (follow) row.follow = follow
     const review = registry?.reviews?.[i.issue]
     if (review?.result === '完成' && /^receipt:6#[1-9]\d*$/.test(review.key)) row.review = review
     if (context) {

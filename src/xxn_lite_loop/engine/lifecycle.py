@@ -6,6 +6,7 @@ import re
 from dataclasses import replace
 from typing import Any, NamedTuple
 
+from ..follow_session import obsolete_follows, open_follows
 from ..forge import HostSessionSnapshot
 from ..paths import encode_repo_path
 from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit
@@ -176,19 +177,14 @@ def _running_follow_attempt(folded: FoldedIssue) -> UnitAttempt | None:
 
 
 def _follow_needs_stop_record(folded: FoldedIssue) -> bool:
-    if _running_follow_attempt(folded) is None:
+    if not open_follows(folded):
         return False
     toggle = folded.latest_follow_toggle()
     return bool(toggle and toggle["action"] == "开始")
 
 
 def _follow_needs_stop_session(folded: FoldedIssue) -> bool:
-    if _running_follow_attempt(folded) is None:
-        return False
-    toggle = folded.latest_follow_toggle()
-    if toggle and toggle["action"] == "停":
-        return True
-    return folded.close is not None
+    return bool(obsolete_follows(folded))
 
 
 def _is_retro_ended(folded: FoldedIssue) -> bool:
@@ -599,7 +595,7 @@ def _session_already_pending_stop(
             or (folded.close is None and folded.issue.get("state") == "closed")
             or folded.reconcile_patrols
             or _unresolved_reconcile_bell(folded) is not None
-            or _follow_needs_stop_session(folded)
+            or att in obsolete_follows(folded)
             or getattr(att, "stop_fail_bell", None) is not None
             or has_patrol_stop
         )

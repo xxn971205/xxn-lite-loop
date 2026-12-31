@@ -703,6 +703,7 @@ def cmd_record(
                 write_log=wl_store,
                 management_command=record_mgmt_cmd,
                 confirm_had_problems=confirm_had_problems,
+                host_store=host_store,
             )
         if as_json:
             out_rec: dict[str, Any] = {

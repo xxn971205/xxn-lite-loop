@@ -28,7 +28,8 @@ from .follow_state import (
     validate_follow_message_id,
 )
 from .forge import ForgeNetworkError
-from .write_log import is_issue_takeover_pending, load_write_log_entries
+from .follow_session import external_follow
+from .write_log import is_issue_takeover_pending, issue_lock, load_write_log_entries
 
 __all__ = [
     "DEFAULT_POLL_LIMIT",
@@ -581,19 +582,26 @@ def cmd_follow_poll(
 
     save_empty_cursor = bool(getattr(args, "save_empty_cursor", False))
     quiet_if_empty = bool(getattr(args, "quiet_if_empty", False))
-    if save_empty_cursor:
-        claim_arg = getattr(args, "claim", None)
+    claim_arg = getattr(args, "claim", None)
+    caller_state, caller_ctx, _ = _resolve_caller_context()
+    follow_caller = claim_arg is not None or caller_state == "invalid" or getattr(caller_ctx, "role", None) == "跟进"
+
+    def check_access(folded):
         can_write, deny_reason = _check_follow_writer_permission(
             canonical_ref=canonical_ref,
             folded=folded,
             config=config,
-            action_label="loop follow poll --save-empty-cursor",
+            action_label="loop follow poll",
             claim_id=claim_arg,
             write_log=write_log,
             forge=forge,
         )
         if not can_write:
             raise ValidationError(deny_reason)
+
+    if save_empty_cursor or follow_caller or external_follow(folded):
+        check_access(folded)
+    if save_empty_cursor:
         wl_entries = load_write_log_entries(write_log=write_log, forge=forge, ignore_corrupt_log=False)
         if is_issue_takeover_pending(issue, owner, wl_entries):
             raise ValidationError(
@@ -601,13 +609,7 @@ def cmd_follow_poll(
                 f"请确认旧机已停止写入后由搭档执行 `loop sync --adopt-log --issue {canonical_ref}` 接管，"
                 "或从旧机 write-log.jsonl 整体拷入该需求的全部条目"
             )
-        caller_state, caller_ctx, _ = _resolve_caller_context()
-        is_follow_caller = (
-            (caller_state == "valid_role" and caller_ctx is not None and caller_ctx.role == "跟进")
-            or claim_arg is not None
-            or caller_state == "invalid"
-        )
-        if is_follow_caller:
+        if follow_caller:
             if not state.get("active"):
                 raise ValidationError("当前需求群跟进已停止，禁止写入新的本地拉取水位缓存")
             active_group = str(compute_cursor_state_fn(folded, fallback_dir=fb_dir).get("group") or "").strip()
@@ -661,17 +663,21 @@ def cmd_follow_poll(
     )
 
     poll_cache_updated = False
-    if not filtered["has_new"] and save_empty_cursor and filtered["cursor_advanced"] and filtered["latest_cursor"]:
-        save_poll_cursor_fn(
-            canonical_ref,
-            bound_group,
-            str(filtered["latest_cursor"]),
-            lock_fn=file_lock_fn,
-            base_git_cursor=grp_state.get("git_cursor"),
-            expected_effective_cursor=effective_cursor or "",
-            fallback_dir=fb_dir,
-        )
-        poll_cache_updated = True
+    save_cursor = not filtered["has_new"] and save_empty_cursor and filtered["cursor_advanced"] and filtered["latest_cursor"]
+    if save_cursor or (follow_caller and external_follow(folded)):
+        with issue_lock(canonical_ref, fallback_dir=fb_dir):
+            forge.refresh()
+            latest = fold_issue_fn(forge.get_issue(canonical_ref), owner, write_log=write_log, forge=forge)
+            check_access(latest)
+            if latest.latest_follow_toggle() != folded.latest_follow_toggle():
+                raise ValidationError("拉取期间跟进已变更，丢弃本页")
+            if save_cursor:
+                save_poll_cursor_fn(
+                    canonical_ref, bound_group, str(filtered["latest_cursor"]), lock_fn=file_lock_fn,
+                    base_git_cursor=grp_state.get("git_cursor"), expected_effective_cursor=effective_cursor or "",
+                    fallback_dir=fb_dir,
+                )
+                poll_cache_updated = True
 
     if not filtered["has_new"] and quiet_if_empty:
         return 0

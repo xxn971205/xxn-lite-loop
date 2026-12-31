@@ -47,8 +47,8 @@ from .policies import (
     next_mainline_ask_key,
     ruling_policy_for_unit,
 )
+from ..follow_session import obsolete_follows
 from .lifecycle import (
-    _follow_needs_stop_session,
     _running_follow_attempt,
     _unresolved_reconcile_bell,
     is_unit_pending_open,
@@ -195,18 +195,19 @@ def _evaluate_unit(
     # Follow unit special handling
     if unit_id == "跟进":
         running_follow = _running_follow_attempt(folded)
-        if _follow_needs_stop_session(folded) and running_follow is not None and running_follow.brief is not None:
+        for obsolete in obsolete_follows(folded):
             toggle = folded.latest_follow_toggle()
             stop_refs = [toggle["key"]] if toggle else []
             _emit_or_wait_stop(
                 folded,
                 "跟进",
-                running_follow,
-                reason="跟进已停，结束跟进会话",
+                obsolete,
+                reason="结束已停或与当前开始不符的跟进会话",
                 trigger_refs=stop_refs,
                 actions=actions,
                 waiting=waiting,
             )
+        if actions or waiting:
             return actions, waiting
         if paused:
             if running_follow is not None:

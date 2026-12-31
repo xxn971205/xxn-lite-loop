@@ -96,10 +96,10 @@ class TestConfigTemplateSchemaParity(unittest.TestCase):
                 self.assertIn("1..100", yaml_text)
                 self.assertIn("HH:MM-HH:MM", yaml_text)
                 self.assertIn("poll_interval_minutes", yaml_text)
-                self.assertEqual(set(validated["follow"].keys()), FOLLOW_FIELDS)
+                self.assertEqual(set(validated["follow"].keys()), FOLLOW_FIELDS - ({"mode"} if scope == "repo" else set()))
                 follow_norm = dict(validated["follow"])
                 follow_norm["readonly_probe_hints"] = list(follow_norm["readonly_probe_hints"])
-                self.assertEqual(follow_norm, eff["follow"])
+                self.assertEqual(follow_norm, {k: eff["follow"][k] for k in follow_norm})
                 if scope == "personal":
                     self.assertEqual(set(validated["concurrency"].keys()), CONCURRENCY_FIELDS)
                     self.assertEqual(validated["concurrency"], eff["concurrency"])

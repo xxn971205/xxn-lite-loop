@@ -194,6 +194,13 @@ def _open_unit_action(
         "record": f"loop brief --action {action_key}",
         "then": note or default_then,
     }
+    if unit_id == "跟进":
+        toggle = folded.latest_follow_toggle() or {}
+        act["follow_mode"] = toggle.get("mode", "native")
+        if toggle.get("key") and toggle["key"] not in act["refs"]:
+            act["refs"].append(toggle["key"])
+        if act["follow_mode"] == "external":
+            act["then"] = "仅原样投递外部宿主，按简报全键查重。投递未知时通知搭档，禁止启动原生跟进"
     if model_candidates is not None:
         act["model_candidates"] = model_candidates
     lineage_round, _, _ = compute_branch_lineage(folded, unit_id, attempt)
@@ -379,6 +386,7 @@ def _stop_session_action(
     return {
         "key": action_key,
         "type": "结束会话",
+        **({"follow_mode": att.brief.get("follow_mode", "native")} if unit_id == "跟进" else {}),
         "issue": ref,
         "unit": unit_id,
         "stage": unit_id,
@@ -491,6 +499,7 @@ def _follow_stop_record_action(folded: FoldedIssue, group: Any, follow_brief_key
         "follow_key": follow_key,
         "type": "收尾步骤",
         "step": "follow_stop_record",
+        "follow_mode": (folded.latest_follow_toggle() or {}).get("mode", "native"),
         "issue": ref,
         "group": group,
         "refs": [follow_brief_key] + ([folded.close["key"]] if folded.close else []),

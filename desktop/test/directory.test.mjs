@@ -14,7 +14,7 @@ const check = value => directory(value, version)
 test('every desktop.v1 entry matches the workbench by identity, effect and scope', () => {
   const result = check(raw)
   assert.deepEqual(result.missing, [])
-  assert.equal(raw.fields.length, 45)
+  assert.equal(raw.fields.length, 46)
   assert.equal(raw.tools.length, 84)
   assert.equal(raw.retired.length, 2)
   assert.equal(raw.protocol.length, 11)

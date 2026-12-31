@@ -33,6 +33,7 @@ from .engine import (
 from .engine.actions import _batch_target_repo
 from .engine.state import FoldedIssue, is_valid_issue_baseline_branch, resolve_brief_repos
 from .forge import BaselineBranchResult, ForgeError, ForgeNetworkError, ForgeRateLimitError, HostSessionSnapshot
+from .follow_session import require_clear_follow, require_running_issue
 from .host_sessions import ENV_HOST_REFRESH_CMD, FileHostSessionStore, _parse_iso_utc
 from .paths import brief_legacy_workdir, is_cwd_within_brief_workdir, parse_loop_workdir, workdir_matches_attempt
 from .pr_hydration import (
@@ -146,6 +147,8 @@ def _replay_brief(forge: Any, folded: FoldedIssue, info: dict[str, Any]) -> int:
         "done_when": rec.get("done_when", []),
         "brief": info.get("body", ""),
     }
+    if unit == "跟进":
+        output["follow_mode"] = rec.get("follow_mode", "native")
     if rec.get("workdir") is not None:
         output["workdir"] = rec["workdir"]
     if is_merge_unit(unit):
@@ -235,6 +238,16 @@ def cmd_brief(
 
         issue, folded = hydrate_and_fold_issue(forge, forge.get_issue(issue_ref), owner, write_log=wl_store)
         require_issue_has_intake(issue_ref, folded, action_label="创建简报")
+        if (session == "跟进") != (unit_id == "跟进"):
+            raise ValidationError("跟进简报的单元与角色必须一致")
+        if unit_id == "跟进":
+            require_running_issue(folded)
+            require_clear_follow(folded, forge, wl_store, hstore)
+            toggle = folded.latest_follow_toggle()
+            if not toggle or toggle["action"] != "开始" or attempt != folded.max_attempt_num("跟进") + 1:
+                raise ValidationError("跟进简报须对应当前开始及下一次尝试")
+            if toggle["key"] not in refs:
+                refs = [*refs, toggle["key"]]
         brief_repos = resolve_brief_repos(folded)
         batch_problems = _batch_problems_for_unit(folded, unit_id, problems_override) if is_fix_batch_unit(unit_id) else None
         batch_repo = _batch_target_repo(folded, batch_problems)
@@ -325,6 +338,8 @@ def cmd_brief(
             "repos": brief_repos,
             "done_when": done_when,
         }
+        if unit_id == "跟进":
+            fields["follow_mode"] = toggle.get("mode", "native")
         if workdir:
             fields["workdir"] = workdir
         if branch:
@@ -449,6 +464,8 @@ def cmd_brief(
             "done_when": existing_rec.get("done_when", done_when) if existing_rec else done_when,
             "brief": persisted_brief,
         }
+        if eff_unit_out == "跟进":
+            out_new["follow_mode"] = (existing_rec or fields).get("follow_mode", "native")
         if existing_rec is not None:
             if existing_rec.get("workdir") is not None:
                 out_new["workdir"] = existing_rec["workdir"]
@@ -2491,8 +2508,15 @@ def _host_running(snap: HostSessionSnapshot, fq_brief: str) -> bool:
     return snap.trusted and snap.sessions.get(fq_brief, {}).get("state") == "running"
 
 
-def _host_confirmed_stopped(snap: HostSessionSnapshot | None, fq_brief: str) -> bool:
-    return snap is not None and snap.trusted and not _host_running(snap, fq_brief)
+def _host_confirmed_stopped(snap: HostSessionSnapshot | None, fq_brief: str, attempt=None) -> bool:
+    if not snap or not snap.trusted or _host_running(snap, fq_brief):
+        return False
+    if attempt and (attempt.brief or {}).get("follow_mode") == "external":
+        entry = snap.sessions.get(fq_brief, {})
+        return entry.get("state") == "exited" and not (
+            entry.get("background_active") or entry.get("active_background_tasks")
+        )
+    return True
 
 
 def _verify_stop_snapshot(
@@ -2500,7 +2524,13 @@ def _verify_stop_snapshot(
 ) -> tuple[HostSessionSnapshot | None, dict[str, Any] | None]:
     if not isinstance(store, FileHostSessionStore):
         return snap, None
-    fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger_at)
+    def freshness(snapshot):
+        result = store.is_snapshot_fresh_for_stop(snapshot, trigger_at=trigger_at)
+        if result[0] and ":brief:跟进#" in fq_brief:
+            return store.is_snapshot_fresh_for_stop(snapshot)
+        return result
+
+    fresh, age, reason = freshness(snap)
     if fresh and not (store.supports_refresh and _host_running(snap, fq_brief)):
         return snap, None
     diagnostic = reason or "快照仍显示会话运行中"
@@ -2508,7 +2538,7 @@ def _verify_stop_snapshot(
         ok, error = store.try_refresh_external_snapshot()
         if ok:
             snap = store.query_sessions()
-            fresh, age, reason = store.is_snapshot_fresh_for_stop(snap, trigger_at=trigger_at)
+            fresh, age, reason = freshness(snap)
             if fresh:
                 return snap, None
             diagnostic = reason or "刷新后快照不可信"
@@ -2551,7 +2581,7 @@ def _apply_post_stop_claim_release(
     trusted = bool(getattr(host_snap, "trusted", False))
 
     hint_cmd = f"loop claim --release --brief {fq_brief}"
-    if _host_confirmed_stopped(host_snap, fq_brief):
+    if _host_confirmed_stopped(host_snap, fq_brief, ua):
         released_claims: list[dict[str, Any]] = []
         release_warnings: list[str] = []
         for idx_p, data in local_indices:
@@ -2721,7 +2751,7 @@ def cmd_stop(
                         exist_snap, diagnostic = _verify_stop_snapshot(hstore, exist_snap, rec_exist.get("at"), exist_fq)
                         if diagnostic:
                             out_exist.update(diagnostic)
-                    out_exist["host_verified"] = _host_confirmed_stopped(exist_snap, exist_fq)
+                    out_exist["host_verified"] = _host_confirmed_stopped(exist_snap, exist_fq, ua_exist)
                     out_exist.update(
                         _apply_post_stop_claim_release(
                             issue_ref=issue_ref,
@@ -2836,6 +2866,18 @@ def cmd_stop(
             print(json.dumps(out_fail, ensure_ascii=False))
             return 0
 
+        if unit_id == "跟进":
+            target = stop_folded.unit_attempts[unit_id][attempt]
+            if target.brief.get("follow_mode") == "external" and not _host_confirmed_stopped(host_snap, fq_brief, target):
+                hint = "请确认宿主已退出并清空后台任务"
+                if not target.had_any_claim:
+                    hint += "；未接入时须先撤销投递，由宿主按原键报告 exited"
+                print(json.dumps({
+                    "status": "待核实退出", "stopped": False, "host_verified": False,
+                    "authority_revoked": False, "retryable": True, "snapshot_diagnostic": hint,
+                    "recovery_cmd": _format_cli_command([*_retry_command_prefix(args), "stop", "--action", args.action]),
+                }, ensure_ascii=False))
+                return 3
         stopped_body = verified_body if host_snap.trusted else unverified_body
         if not host_snap.trusted:
             stopped_fields["host_verified"] = False

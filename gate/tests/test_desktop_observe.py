@@ -31,6 +31,43 @@ class DesktopObserve(unittest.TestCase):
         assert_valid_status_v1(data["status"])
         return data["status"], data["observation"]
 
+    def test_follow_requires_current_host_identity(self):
+        start = dict(kind="follow", key="follow:开始:1", by="搭档", action="开始", group="chat", mode="external")
+        brief = dict(_brief_rec("跟进", session="跟进", refs=[start["key"]]), follow_mode="external")
+        claim = dict(kind="claim", key="claim:跟进#1:1", by="跟进", stage="跟进", attempt=1,
+                     refs=[brief["key"]], brief=brief["key"], repo=REPO, mode="light", seq=1)
+        ref = self.ready(REPO, start, brief, claim)
+        other = self.ready(scope.OTHER, start)
+        for age, mode, identity, expected in [
+            (0, "external", ref, "外部已接手"), (0, "native", ref, "接手未核实"),
+            (0, "external", other, "接手未核实"), (45, "external", ref, "接手未核实")]:
+            entry = dict(state="running", follow_mode=mode, fq_claim_id=identity + ":" + claim["key"])
+            self.host.write_text(json.dumps(dict(v=1, trusted=True, sessions={ref + ":" + brief["key"]: entry},
+                updated_at=(datetime.now(timezone.utc) - timedelta(seconds=age)).isoformat())), encoding="utf-8")
+            rows = self.env.cli("desktop", "observe", *FLAGS)["follow"]
+            self.assertEqual(rows[ref]["state"], expected, rows)
+            self.assertEqual(rows[ref]["actual_mode"], "external" if expected == "外部已接手" else None)
+            self.assertEqual(rows[other]["state"], "等待接手")
+            self.assertNotIn("claim:", json.dumps(rows, ensure_ascii=False))
+
+    def test_legacy_two_briefs_retire_individually(self):
+        first = dict(kind="follow", key="follow:开始:1", by="搭档", action="开始", group="chat")
+        second = dict(first, key="follow:开始:2")
+        stop = dict(first, key="follow:停:3", action="停")
+        ref = self.ready(REPO, first, _brief_rec("跟进", session="跟进", refs=[first["key"]]),
+                         second, _brief_rec("跟进", 2, session="跟进", refs=[second["key"]]), stop)
+        def status():
+            return self.env.cli("desktop", "observe", *FLAGS)["follow"][ref]["state"]
+        self.assertEqual(status(), "冲突待回收")
+        actions = self.env.cli("next", "--issue", ref, "--json")["actions"]
+        stops = [a for a in actions if a["type"] == "结束会话"]
+        self.assertEqual({a["attempt"] for a in stops}, {1, 2})
+        (self.env.home / "roles" / "调度").mkdir(exist_ok=True)
+        for action in stops:
+            res = self.env.cli("stop", "--action", action["key"], cwd=self.env.home / "roles" / "调度")
+            self.assertTrue(res["stopped"])
+        self.assertEqual(status(), "已停跟")
+
     def test_same_round_occupancy_follow_and_queue(self):
         self.prefs.write_text("""concurrency:
   max_mainline_sessions: 2

@@ -27,7 +27,9 @@ pnpm test
 
 ## 运行桌面定向检查
 
-先执行上方构建步骤。以下命令在 `desktop/` 执行。用仓库虚拟环境的 Python 运行 `test/roundtrip.py`，逐一验证 40 项偏好的 64 个允许层组合。每次设值和删键后用新进程核对引擎回读。首次运行需要 curl 下载 Electron 45.0.0。也可预置官方 `electron-v45.0.0-darwin-arm64.zip` 或 `electron-v45.0.0-win32-x64.zip` 到 `build/`。[打包脚本](package.py) 在解压前核对固定 SHA-256。验收运行时独立解压到 `build/runner/`。
+群跟进的默认执行方式仅在个人层可改，下次开始生效。运行列表和详情显示本次选择。只有本轮唯一认领、方式和新鲜可信的宿主快照一致才显示已接手。点进会话可核对有效摘要和承诺，数字按需求累计。
+
+先执行上方构建步骤。以下命令在 `desktop/` 执行。用仓库虚拟环境的 Python 运行 `test/roundtrip.py`，逐一验证 41 项偏好的 65 个允许层组合。每次设值和删键后用新进程核对引擎回读。首次运行需要 curl 下载 Electron 45.0.0。也可预置官方 `electron-v45.0.0-darwin-arm64.zip` 或 `electron-v45.0.0-win32-x64.zip` 到 `build/`。[打包脚本](package.py) 在解压前核对固定 SHA-256。验收运行时独立解压到 `build/runner/`。
 
 macOS arm64 使用以下命令。`PACK` 指向通过核验的交接包根目录。只有逐屏对照需要它。
 

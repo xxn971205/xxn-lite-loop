@@ -26,9 +26,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
+from .design_validate import ValidationError
 from .forge import HostSessionSnapshot, HostSessionStore, UnavailableHostSessionStore
 from .paths import active_loop_home, is_windows_style_path
-from .schema import ValidationError
 from .telemetry_metrics import (
     clone_session_entry,
     sanitize_management_sessions,

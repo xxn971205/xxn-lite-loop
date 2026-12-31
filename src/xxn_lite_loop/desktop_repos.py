@@ -13,6 +13,7 @@ from .commands_query import status_payload
 from .config_schema import _normalize_host_key, normalize_repo_groups
 from .desktop_apply import apply_preferences, attach_recovery, preview_preferences, linked_path
 from .desktop_config import configuration, role_candidates
+from .desktop_follow import follow_status
 from .desktop_issue import decision_context, issue_read
 from .desktop_protocol import SCHEMA
 from .desktop_retro import inventory, report_library, single_review
@@ -100,10 +101,7 @@ def _bucket_key(bucket: QuotaBucket) -> str:
     return ("g:" if bucket.kind == "group" else "r:") + bucket.label
 
 
-def _observation(usage: SessionUsage, config, store, snap):
-    fresh = False
-    if isinstance(store, FileHostSessionStore):
-        fresh, _, _ = store.is_snapshot_fresh_for_stop(snap)
+def _observation(usage: SessionUsage, config, fresh, snap):
     occupied = []
     assigned = set()
     for key in sorted(usage.main | usage.follow):
@@ -278,6 +276,8 @@ def _registry(args, write_repos=()):
 
         snap = host.query_sessions()
         reader = _FrozenHostSessionStore(snap)
+        fresh = isinstance(host, FileHostSessionStore) and host.is_snapshot_fresh_for_stop(snap)[0]
+        follow = {}
     else:
         reader = host
     decisions = {}
@@ -290,6 +290,8 @@ def _registry(args, write_repos=()):
             reviews[folded.ref] = review
         if usage is None:
             return
+        if row := follow_status(folded, snap, fresh, home):
+            follow[folded.ref] = row
         context = decision_context(folded)
         if context["asks"] or context["conflict_repo"]:
             decisions[folded.ref] = context
@@ -306,7 +308,8 @@ def _registry(args, write_repos=()):
     if include_retro:
         result.update(inventory=inventory(rows, status), reviews=reviews)
     if usage is not None:
-        result.update(decisions=decisions, configuration=settings, observation=_observation(usage, config, host, snap))
+        result.update(decisions=decisions, configuration=settings, follow=follow,
+                      observation=_observation(usage, config, fresh, snap))
     return result
 
 

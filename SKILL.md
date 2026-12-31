@@ -96,6 +96,7 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 - 外发前按目标仓检查敏感词。`.loop-config.json` 的 `repos_config.<repo>.outbound_redact` 优先于顶层 `outbound_redact`。默认 `public` 合并个人 `<loop_home>/redact.yaml`、目标仓和已知本地参与仓 `.xxn-loop/redact.yaml` 的顶层与 `public_only` 规则。`internal` 只查个人和目标仓顶层，`repo_only` 只查目标仓顶层。复盘出仓仍查两层。
 - 词典可选，存在时须有 `v: 1`。日常输入命中时 Stage A 返回 `rc=1`，远端零写入。按字段、行号和规则序号脱敏后重试，不转述原词。用 `loop config check --json` 核对生效策略和词典错误，用 `loop doctor --json` 查配置漂移。
 - 全局查询遇到部分仓不可达时，先看 `incomplete_repos`。内网仓可在 `.loop-config.json` 设 `repos_config.<repo>.allow_offline` 为布尔值 `true`（默认 `false`）。该仓在线时照常计数，离线时列入 `offline_skipped_repos`，其他仓可继续开会话。显式查询离线目标仍报错。
+- 群跟进开始按单次 mode、个人 `follow.mode`、默认 native 选执行者，工程不可覆盖。`follow_mode=external` 只投外部宿主，受管根轻量认领，拉取和写操作传完整认领号。投递未知查原任务，切换前先停、验退并释放。见 `loop help --method follow`。
 - 个人 `preferences.yaml` 的 `concurrency` 下，`max_mainline_sessions` 限全机主线，`max_group_mainline_sessions` 限各组或未分组单仓，共享仓同时受所属各组约束。`max_follow_sessions` 单限全机跟进。值为正整数或 `null`（不限），组限不得高于已设的全机主线限额。满额排队，启用限额且有 `incomplete_repos` 时暂停开会话。
 - 按仓声明 `tracks` 和 `default_track`。每轨 `base` 必填，`test` 可选，`release` 默认沿用起点规则。允许精确名或非空规则列表，`*` 和 `?` 不跨斜杠，禁 `**`、`[]` 和首段可匹配 `loop` 或 `loopwork` 的规则。`default_base`、`default_test`、`default_release` 须为命中规则的确定分支名。
 - 路线 `repo_tracks` 按仓绑定 `track`、`base_branch`、`test_branch`、`release_branch`。单轨自动选取，多轨无默认时显式选。单个精确起点可推断。未指定测试目标且无默认则跳过联调，发布目标依次取默认发布分支、起点。未配轨道的仓省略绑定，从平台默认分支起步并发布。
