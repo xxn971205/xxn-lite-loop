@@ -146,6 +146,57 @@ else:
         self.tasks[issue] = (key, root, claim)
         return root, claim
 
+    def test_clocked_delivery_and_stop(self):
+        from gate.tests.follow_clock import clock_host
+
+        issue = self.create()
+        for pending in (True, False):
+            self.toggle(issue, mode="external")
+            brief = self.dispatch(issue)
+            key = brief["fq_key"]
+            with clock_host(self.h, self.cli_env(), brief) as host:
+                self.assertEqual(host.actions(issue), [])
+                if not pending:
+                    claim = host.request(op="deliver", brief=brief)["claim"]
+                    self.assertEqual(host.request(op="deliver", brief=brief)["claim"], claim)
+                    self.assertEqual(host.actions(issue), [])
+                    page = [
+                        dict(message_id=f"om_{n}", create_time=str(1700000000000 + n), msg_type="text",
+                             sender={"sender_type": "user", "id": "ou_1"}, body={"content": f"订单{n}失败"})
+                        for n in (1, 2)
+                    ]
+                    (self.h.dir / "messages.json").write_text(json.dumps(page), encoding="utf-8")
+                    early = host.request(op="advance", minutes=14)
+                    self.assertEqual(early["counts"]["external"], [1, 0, 0])
+                    self.assertFalse(self.reads.exists())
+                    tick = host.request(op="advance", minutes=1)
+                    self.assertEqual(tick["counts"], {"external": [1, 1, 1], "native": [0, 0, 0]})
+                    self.assertEqual(self.reads.read_text(), "x")
+                    records = fold_issue(self.h.issue_data(issue), OWNER).follows
+                    self.assertEqual([r["msg_id"] for r in records if r["action"] == "新承诺"], ["om_1", "om_2"])
+                    self.assertEqual([r["cursor"] for r in records if r["action"] == "摘要"], ["1700000000002:om_2"])
+                    print("timer/poll/analysis", tick["counts"])
+
+                self.toggle(issue, "停")
+                self.toggle(issue, mode="native", ok=False)
+                (action,) = host.actions(issue)
+                self.assertEqual((action["type"], action["brief_key"]), ("结束会话", key))
+                result = host.stop(action["key"])
+                self.assertTrue(result["stopped"] and result["host_verified"])
+                self.assertFalse(result["claim_release_required"])
+                self.assertEqual(host.process.wait(timeout=5), 0)
+                session = host.store.get_session(key)
+                self.assertEqual(session["state"], "exited")
+                self.assertFalse(session["background_active"])
+                self.assertEqual(session["active_background_tasks"], 0)
+                self.assertEqual(host.actions(issue), [])
+                if pending:
+                    self.call(self.workdir(key), "claim", "--brief", key, ok=False)
+                    self.assertFalse(self.reads.exists())
+                else:
+                    self.assertEqual([c["fq_claim_id"] for c in result["released_claims"]], [claim])
+                print("unknown delivery cancelled" if pending else "timer reclaimed", key, "no reopen")
+
     def test_competing_claims(self):
         i = self.create()
         self.toggle(i, mode="external")
