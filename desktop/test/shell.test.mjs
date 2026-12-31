@@ -1,3 +1,6 @@
+import { execFileSync } from 'node:child_process'
+import { followView } from '../workbench/follow.js'
+import { validate } from '../shell/contract.cjs'
 import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import test from 'node:test'
@@ -128,7 +131,6 @@ test('invalid responses cannot replace the last verified summary or expose old t
 })
 
 test('the CLI contract rejects invalid nested fields and wrong primary keys', async () => {
-  const { validate } = await import('../shell/contract.cjs')
   const { toWorkbench } = await import('../shell/status.cjs')
   const { data } = sample()
   const status = { ...data.status, schema_version: 1, owner: 'a', summary: { total_issues: 16 } }
@@ -139,13 +141,36 @@ test('the CLI contract rejects invalid nested fields and wrong primary keys', as
   assert.throws(() => toWorkbench({ ...raw, issues: [{ ...i, repo: 'different/repo' }] }, '4.1.2'))
 })
 
-test('partial PR reads keep both healthy and partially covered issues visible', async () => {
-  const { execFileSync } = await import('node:child_process')
-  const { validate } = await import('../shell/contract.cjs')
-  const { toWorkbench } = await import('../shell/status.cjs')
-  const fixtures = JSON.parse(execFileSync('uv', ['run', '--locked', '--offline', 'python', 'desktop/test/partial.py'],
+let fixtures
+function partialFixtures() {
+  return fixtures ??= JSON.parse(execFileSync('uv', ['run', '--locked', '--offline', 'python', 'desktop/test/partial.py'],
     { cwd: '..', env: { ...process.env, PYTHONUTF8: '1' } }))
-  for (const [index, { reply, visible, partial }] of fixtures.entries()) {
+}
+
+test('missing follow counts are distinct from zero and only those two keys may be omitted', () => {
+  const status = structuredClone(partialFixtures()[0].reply.status)
+  const issue = status.issues[0]
+  const base = { group: 'A', active: true }
+  for (const [counts, summaries, commitments] of [
+    [{}, '未提供', '未提供'],
+    [{ summaries_count: 0 }, 0, '未提供'],
+    [{ commitments_count: 2 }, '未提供', 2],
+  ]) {
+    issue.history.follow = { ...base, ...counts }
+    validate(status, false)
+    const view = followView(issue, false)
+    assert.deepEqual([view.summaries, view.commitments], [summaries, commitments])
+  }
+  for (const invalid of [{ active: true }, { group: 'A' }, { ...base, extra: 1 },
+    { ...base, summaries_count: -1 }, { ...base, commitments_count: '0' }, { ...base, summaries_count: null }]) {
+    issue.history.follow = invalid
+    assert.throws(() => validate(status, false), /Invalid status/)
+  }
+})
+
+test('partial PR reads keep both healthy and partially covered issues visible', async () => {
+  const { toWorkbench } = await import('../shell/status.cjs')
+  for (const [index, { reply, visible, partial }] of partialFixtures().entries()) {
     validate(reply.status, false)
     const data = toWorkbench(reply.status, reply.engine_version, reply)
     assert.equal(data.repos.find(p => p.id === partial).coverage, ['denied', 'incomplete'][index])
