@@ -45,10 +45,13 @@ print(json.dumps({"message_id":"om_sent"}))
             encoding="utf-8",
         )
         self.reader.write_text(
-            r"""import json, pathlib, sys
+            r"""import json, os, pathlib, sys
 req = json.load(sys.stdin)
 with pathlib.Path(__file__).with_name('reads').open('a') as log:
     log.write('x')
+if mode := os.environ.get('XXN_LOOP_TEST_CLOCK_MODE'):
+    with pathlib.Path(__file__).with_name(mode + '.poll').open('a') as log:
+        log.write('x')
 if req['operation'] == 'get_message':
     img = dict(message_id=req['message_id'], chat_id='oc_test_1', msg_type='image',
                body={'content': json.dumps({'image_key': 'img_demo'})})
@@ -57,7 +60,8 @@ elif req['operation'] == 'download_resource':
     pathlib.Path(req['output_path']).write_bytes(b'\x89PNG\r\n\x1a\n' + b'\x00\x00\x00\rIHDR' + b'\x00' * 24)
     print(json.dumps({'ok':True,'data':{'saved_path':req['output']}}))
 else:
-    print(json.dumps({'data': {'items': json.loads(pathlib.Path('page').read_text())}}))
+    page = pathlib.Path(os.environ.get('XXN_LOOP_TEST_CLOCK_PAGE', 'page'))
+    print(json.dumps({'data': {'items': json.loads(page.read_text(encoding='utf-8'))}}))
 """,
             encoding="utf-8",
         )
@@ -90,6 +94,17 @@ else:
         self.assertEqual(brief["follow_mode"], mode)
         return brief
 
+    def cli_env(self):
+        h = self.h
+        return dict(
+            scrub_hermetic_env(os.environ),
+            XXN_LOOP_HOME=str(h.loop_home),
+            PYTHONUTF8="1",
+            PYTHONPATH=str(Path(__file__).resolve().parents[2] / "src"),
+            XXN_LOOP_FOLLOW_TRANSPORT_CMD=f'"{sys.executable}" "{self.sender}"',
+            XXN_LOOP_FOLLOW_LARK_READ_CMD=f'"{sys.executable}" "{self.reader}"',
+        )
+
     def invoke(self, root, *args):
         h = self.h
         return subprocess.run(
@@ -109,14 +124,7 @@ else:
             capture_output=True,
             text=True,
             encoding="utf-8",
-            env=dict(
-                scrub_hermetic_env(os.environ),
-                XXN_LOOP_HOME=str(h.loop_home),
-                PYTHONUTF8="1",
-                PYTHONPATH=str(Path(__file__).resolve().parents[2] / "src"),
-                XXN_LOOP_FOLLOW_TRANSPORT_CMD=f'"{sys.executable}" "{self.sender}"',
-                XXN_LOOP_FOLLOW_LARK_READ_CMD=f'"{sys.executable}" "{self.reader}"',
-            ),
+            env=self.cli_env(),
         )
 
     def call(self, root, *args, ok=True):
@@ -156,8 +164,13 @@ else:
             key = brief["fq_key"]
             with clock_host(self.h, self.cli_env(), brief) as host:
                 self.assertEqual(host.actions(issue), [])
+                self.assertIsNone(host.store.get_session(key))
                 if not pending:
-                    claim = host.request(op="deliver", brief=brief)["claim"]
+                    self.assertIsNone(host.request(op="deliver", brief=brief, drop_reply=True))
+                    host.store.refresh()
+                    running = host.store.get_session(key)
+                    self.assertEqual((running["follow_mode"], running["active_background_tasks"]), ("external", 1))
+                    claim = running["fq_claim_id"]
                     self.assertEqual(host.request(op="deliver", brief=brief)["claim"], claim)
                     self.assertEqual(host.actions(issue), [])
                     page = [
@@ -175,7 +188,7 @@ else:
                     records = fold_issue(self.h.issue_data(issue), OWNER).follows
                     self.assertEqual([r["msg_id"] for r in records if r["action"] == "新承诺"], ["om_1", "om_2"])
                     self.assertEqual([r["cursor"] for r in records if r["action"] == "摘要"], ["1700000000002:om_2"])
-                    print("timer/poll/analysis", tick["counts"])
+                    print("lost reply, replay, timer/poll/analysis", tick["counts"])
 
                 self.toggle(issue, "停")
                 self.toggle(issue, mode="native", ok=False)
@@ -189,6 +202,7 @@ else:
                 self.assertEqual(session["state"], "exited")
                 self.assertFalse(session["background_active"])
                 self.assertEqual(session["active_background_tasks"], 0)
+                self.h.set_host_session(key, **session)
                 self.assertEqual(host.actions(issue), [])
                 if pending:
                     self.call(self.workdir(key), "claim", "--brief", key, ok=False)
