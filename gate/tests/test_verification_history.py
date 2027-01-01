@@ -51,13 +51,16 @@ class VerificationHistory(VerificationFixture):
                                      "--reason", "删除不能跳验", cwd_role=ROLE_PARTNER, expect_ok=False)
                 self.assertEqual(refused.returncode, 1)
 
+    def submit_standalone(self):
+        delivery = self.open()
+        self.submit(delivery, report(_receipt_done_md(), {
+            "impact": "TE-2|影响导出", "TE-1": "实跑|B|扫码通过", "TE-2": "实跑|B|导出通过"}))
+
     def test_te2_latest_delivery_by_merge_order(self):
         self.start()
         without_four = [*EXTRA[:2], STAGES[-1]]
         self.replan(without_four)
-        delivery = self.open()
-        self.submit(delivery, report(_receipt_done_md(), {
-            "impact": "TE-2|影响导出", "TE-1": "实跑|B|扫码通过", "TE-2": "实跑|B|导出通过"}))
+        self.submit_standalone()
         self.h.drain_merge_auto_confirm(self.issue, "3.2")
         self.assertEqual(self.h.next(self.issue)["actions"][0]["unit"], "5")
         self.replan(EXTRA, ["3.1"], 3)
@@ -66,6 +69,48 @@ class VerificationHistory(VerificationFixture):
         result = self.h.next(self.issue)
         self.assertFalse(result["actions"], result)
         self.assertIn("恢复阶段 4", result["waiting"][0]["why"])
+
+    def test_te2_late_merge_cannot_cover_intervening_delivery(self):
+        self.start()
+        route = [*EXTRA[:2], STAGES[-1]]
+        self.replan(route)
+        self.submit_standalone()
+        self.replan(EXTRA, ["3.1"], 3)
+        self.land(self.open(), "TE-1|扫码")
+        self.h.drain_merge_auto_confirm(self.issue, "3.2")
+        with self.subTest(entry="preview"):
+            gaps = self.preview(plan(route, version=4))["estimate"]["gaps"]
+            self.assertTrue(any("恢复阶段 4" in gap for gap in gaps), gaps)
+        self.replan(route, version=4)
+        with self.subTest(entry="next"):
+            result = self.h.next(self.issue)
+            self.assertFalse(result["actions"], result)
+            self.assertIn("恢复阶段 4", result["waiting"][0]["why"])
+        self.replan(EXTRA[:2], version=5)
+        refused = self.h.cli("close", "--all-steps", "--issue", self.issue, "--result", "完成",
+                             "--reason", "旧交付不能覆盖中途合入", cwd_role=ROLE_PARTNER, expect_ok=False)
+        self.assertEqual(refused.returncode, 1, refused)
+        self.assertIn("恢复阶段 4", refused.stderr)
+
+    def test_te2_late_merge_after_verification_redo_requires_fresh_run(self):
+        for stuck in (False, True):
+            with self.subTest(stuck=stuck):
+                self.start()
+                route = [*EXTRA[:2], STAGES[-1]]
+                self.replan(route)
+                self.submit_standalone()
+                self.replan(STAGES, ["4"], 3)
+                if stuck:
+                    self.submit(self.open(), _receipt_stuck_md("卡住"))
+                self.replan(route, version=4)
+                self.h.drain_merge_auto_confirm(self.issue, "3.2")
+                result = self.h.next(self.issue)
+                self.assertFalse(result["actions"], result)
+                self.assertIn("恢复阶段 4", result["waiting"][0]["why"])
+                self.replan(route, ["3.2"], 5)
+                self.submit_standalone()
+                self.h.drain_merge_auto_confirm(self.issue, "3.2", attempt=2)
+                self.assertEqual(self.h.next(self.issue)["actions"][0]["unit"], "5")
 
     def test_te2_implicit_retest(self):
         for stages, initial in ((STAGES, ["3.1"]), (EXTRA, [])):
