@@ -8775,13 +8775,14 @@ class SingleSwitchAndFirstReworkContract(unittest.TestCase):
                    gates={"进入环境验证": "停"}, confirm={}, redo=["4"], review_limit=2)
             state1 = _Issue(f1.ref, f1.issue, OWNER)
             state1.host_sessions = {}; state1.has_host_sessions = True
-            self.assertIsNone(checker._other_ready_candidate(state1, "main"))
+            self.assertEqual(checker._merge_failures_since_last_ruling(state1, "3.修-B1"), [])
+            self.assertEqual(checker._other_ready_candidate(state1, "main")["unit"], "3.修-B2")
             f2 = Fixture(self, number=2, home=f1.home)
             f2.i = f1.i + 10
             f2.plan(["1"])
             run2 = f2.add("run", "run:1", state="on")
             wait2 = dict(f2.wait(run2["key"], on="会话", unit="1"), why="等名额")
-            self.bad("I1", lambda: self._next_multi(self._merge_fixtures(f1, f2), f1, f2, f2.out(waiting=[wait2]), cfg))
+            self._next_multi(self._merge_fixtures(f1, f2), f1, f2, f2.out(waiting=[wait2]), cfg)
 
         with self.subTest(kind="consecutive_second_lost_opens_ruling_not_reopen"):
             f1 = self.fixture(1)
@@ -10531,9 +10532,8 @@ class MainlineConflictAndDerivedStateContract(unittest.TestCase):
         with self.assertRaisesRegex(CheckerViolation, "I4"):
             f.next(f.out(waiting=[{"issue": f.ref, "on": "会话", "ref": f"{f.ref}:{old_fix['key']}"}]))
         f.stopped("3.修-B1")
-        stale_new = f.brief("3.修-B2", problems=["CONFLICT-1"])
-        with self.assertRaisesRegex(CheckerViolation, "I4"):
-            f.next(f.out(waiting=[{"issue": f.ref, "on": "会话", "ref": f"{f.ref}:{stale_new['key']}"}]))
+        retained = f.brief("3.修-B2", problems=["CONFLICT-1"])
+        f.next(f.out(waiting=[f.wait(retained["key"], "会话", "3.修-B2")]))
         f.stopped("3.修-B2")
         f.add("problem", "problem:CONFLICT-1:2", "4", 2, by="搭档", pid="CONFLICT-1", triage="修", state="待修")
         b_ok = f.brief("3.修-B3", problems=["CONFLICT-1"])
@@ -10970,14 +10970,13 @@ class MainlineConflictAndDerivedStateContract(unittest.TestCase):
         approve_cid = f.i
         state_after = checker._Issue(f.ref, f.issue, OWNER)
         self.assertEqual(state_after.cutoff("4"), approve_cid)
-        self.assertEqual(checker._pending(checker._problem_snapshot(state_after)[0]), set())
-        f.next(f.out(actions=[{"type": "开会话", "issue": f.ref, "key": f"open:{f.ref}:4#1",
-                               "unit": "4", "attempt": 1, "session": "阶段", "model": None}]))
+        self.assertEqual(checker._pending(checker._problem_snapshot(state_after)[0]), {"P1"})
+        f.next(f.out([f.action("3.修-B1", extra=dict(attempt=1, problems=["P1"]))]))
         f.add("problem", "problem:P2:1", "4", 1, by="搭档", pid="P2", triage="修", state="待修")
         with self.assertRaisesRegex(CheckerViolation, "I7"):
             f.next(f.out(actions=[{"type": "开会话", "issue": f.ref, "key": f"open:{f.ref}:3.修-B1#1",
                                    "unit": "3.修-B1", "attempt": 1, "session": "修复",
-                                   "problems": ["P1", "P2"], "model": None}]))
+                                   "problems": ["P2"], "model": None}]))
 
         for triage, status in (("不修", "关闭"), ("改设计", "待修"), ("有争议", "待修")):
             f2 = Fixture(self)
@@ -11922,6 +11921,508 @@ class MainlineConflictAndDerivedStateContract(unittest.TestCase):
             self.write(fb, ["merge", "--action", f"merge:{fb.ref}:3.修-B1#1"], role="调度",
                        merged=True, pr="PR 1", head=self.FIX, merge_method="squash",
                        pre_prs={"__repo_prs__": {fb.repo: [self.ml_pr(fb.repo, head=self.STAGE, merge_state="conflict")]}})
+
+
+class ReopenedVerificationContract(unittest.TestCase):
+    B1 = "3.修-B1"
+    B2 = "3.修-B2"
+    SHA = "a" * 40
+
+    def state(self, f):
+        state = _Issue(f.ref, f.issue, OWNER)
+        self.assertEqual(state.corrupt, [])
+        state.host_sessions = {}
+        state.has_host_sessions = False
+        return state
+
+    def transition(self, f, rec):
+        cfg = checker._load_effective_config(f.data, {}, home=None, step="test")
+        scope = checker._OwnedIssues(f.data, OWNER, cfg, "test")
+        records = [dict(rec, issue=f.ref)]
+        checker._check_i3(scope, [], records, "test")
+        checker._check_write_transitions(scope, [], records, {}, "test")
+
+    def open_fix(self, f, pids, unit=B1, attempt=1):
+        action = f.action(unit, extra=dict(problems=pids, attempt=attempt, key=f"open:{f.ref}:{unit}#{attempt}"))
+        checker._check_i2({f.ref: self.state(f)}, f.out([action]), "test")
+
+    def seed(self, *, dispute=False, tracked=False, **fields):
+        f = Fixture(self)
+        if tracked:
+            f.add("plan", "plan:v1", version=1, stages=[{"id": "4"}], repo_tracks={f.repo: RepoTracksContract.BINDING})
+        else:
+            f.plan(["4"])
+        f.add("run", "run:1", state="on")
+        f.add("brief", "brief:4#1", "4", 1, session="阶段", **fields)
+        f.add("problem", "problem:P1:1", "4", 1, pid="P1", triage="修", state="待修")
+        if dispute:
+            f.add("problem", "problem:P2:1", "4", 1, pid="P2", triage="有争议", state="待修")
+        checks = [dict(id=x["id"], ok=True, evidence="实跑通过") for x in fields.get("done_when", [])]
+        f.receipt("4", result="有问题", stop=True, **({"checks": checks} if checks else {}))
+        return f
+
+    def replan(self, f, target="problem:P2:1", *, refile=False):
+        direct = target == "problem:P2:1"
+        target = target.removesuffix(":dispute")
+        ru = "裁决:" + target
+        f.brief(ru)
+        f.add("ruling", f"ruling:{ru}#1", ru, 1, outcome="问题分诊" if direct else "超出授权",
+              triage={"P2": "改设计"} if direct else {})
+        f.stopped(ru)
+        key = "ask:改设计:" + target if direct else f"ask:待您裁决:{ru}#1"
+        f.add("ask", key, ru, 1, topic="改设计" if direct else "待您裁决")
+        f.add("confirm", "confirm:" + key, ru, 1, refs=[key], choice="回需求规划")
+        if refile:
+            self.report(f, "P2", 2)
+        f.plan(["2", "4"], n=2, redo=["2", "4"], refs=[key])
+        f.brief("2", 2)
+        f.receipt("2", 2, stop=True)
+        f.confirm("需求设计", "2", 2)
+
+    def report(self, f, pid, n=1):
+        f.add("problem", f"problem:{pid}:{n}", "4", n, by="搭档", pid=pid, triage="修", state="待修")
+
+    def land(self, f, unit, attempt=1):
+        f.confirm("合并进基线", unit, attempt, by="偏好", head="sha1")
+        f.merged(unit, attempt)
+        f.issue["merged_prs"][f"{unit}#{attempt}"].update(landed_sha=self.SHA, baseline_tip_sha=self.SHA)
+
+    def test_P1_1_retained_problem_through_merge(self):
+        for target in ("problem:P2:1", "receipt:4#1:P2", "problem:P2:1:dispute"):
+            with self.subTest(target=target):
+                f = self.seed(dispute=True)
+                self.replan(f, target)
+                self.assertEqual(_problem_snapshot(self.state(f))[0], {"P1": ("修", "待修")})
+                f.next(f.out([f.action(self.B1, extra=dict(attempt=1, problems=["P1"]))]))
+                self.transition(f, f.brief(self.B1, problems=["P1"]))
+                f.next(f.out(waiting=[f.wait(f"brief:{self.B1}#1", "会话", self.B1)]))
+                f.add("review", f"review:{self.B1}#1-r1", self.B1, 1, by="修复", round=1,
+                      blocking=0, **{"pass": True})
+                self.transition(f, f.receipt(self.B1, fixes={"P1": "修好"}))
+                f.stopped(self.B1)
+                f.issue["prs"][self.B1 + "#1"] = dict(pr="PR 1", head="sha1", ci="pass", state="open")
+                for typ in ("记确认（自动通过）", "合进基线"):
+                    action = f.action(self.B1, typ, dict(node="合并进基线", attempt=1))
+                    checker._check_i2({f.ref: self.state(f)}, f.out([action]), "test")
+                    if typ != "合进基线":
+                        self.transition(f, f.confirm("合并进基线", self.B1, by="偏好", head="sha1"))
+                f.merged(self.B1)
+                self.assertEqual(_problem_snapshot(self.state(f))[0], {"P1": ("修", "已修")})
+
+    def test_P1_2_N1_2_new_and_replacement_batches(self):
+        f = self.seed(dispute=True)
+        self.replan(f)
+        self.report(f, "P3")
+        self.open_fix(f, ["P1", "P3"])
+        for pids in (["P2"], ["P1", "P2", "P3"], ["P3"]):
+            with self.subTest(pids=pids), self.assertRaisesRegex(CheckerViolation, "I7"):
+                self.open_fix(f, pids)
+        with self.assertRaisesRegex(CheckerViolation, "I7"):
+            self.transition(f, f.brief(self.B1, problems=["P3"]))
+        f = self.seed(dispute=True)
+        self.replan(f, refile=True)
+        self.open_fix(f, ["P1", "P2"])
+        f = self.seed()
+        f.brief(self.B1, problems=["P1"])
+        f.patrol(self.B1)
+        f.stopped(self.B1)
+        self.report(f, "P3")
+        self.open_fix(f, ["P1"], attempt=2)
+        self.transition(f, f.brief(self.B1, 2, problems=["P1"]))
+        f.stopped(self.B1, 2)
+        f.plan(["4"], n=2, redo=["4"])
+        self.open_fix(f, ["P1", "P3"], self.B2)
+
+    def test_P1_2_retriage_resets_streak_and_attempt(self):
+        for via in ("裁决", "修", "改为修"):
+            with self.subTest(via=via):
+                f = self.seed()
+                for n, unit in enumerate((self.B1, self.B2), 2):
+                    other = f"P{n}"
+                    self.report(f, other)
+                    f.brief(unit, problems=["P1", other])
+                    f.receipt(unit, stop=True, fixes={"P1": "没修好", other: "修好"})
+                    self.land(f, unit)
+                self.assertEqual(checker._repairable(self.state(f)), set())
+                ru = "裁决:problem:P1:1"
+                f.brief(ru)
+                f.add("ruling", f"ruling:{ru}#1", ru, 1, outcome="问题分诊" if via == "裁决" else "超出授权",
+                      triage={"P1": "修"} if via == "裁决" else {})
+                f.stopped(ru)
+                if via != "裁决":
+                    key = f"ask:待您裁决:{ru}#1"
+                    f.add("ask", key, ru, 1, topic="待您裁决")
+                    f.add("confirm", "confirm:" + key, ru, 1, refs=[key], choice=via)
+                self.assertEqual(checker._repairable(self.state(f)), {"P1"})
+                self.open_fix(f, ["P1"], "3.修-B3")
+
+    def test_N1_1_N1_4_N1_5_invalid_fix_and_merge(self):
+        for mode in ("旧简报", "已交回", "迟到", "无回执", "无锁定", "漂移"):
+            with self.subTest(mode=mode):
+                f = self.seed()
+                f.brief(self.B1, problems=["P1"])
+                if mode == "旧简报":
+                    f.plan(["4"], n=2, redo=["4"])
+                    with self.assertRaisesRegex(CheckerViolation, "I4"):
+                        checker._check_i4({f.ref: self.state(f)}, f.out(), "test")
+                    with self.assertRaisesRegex(CheckerViolation, "I4"):
+                        self.transition(f, f.receipt(self.B1, fixes={"P1": "修好"}))
+                elif mode != "无回执":
+                    if mode == "迟到":
+                        f.patrol(self.B1)
+                    f.receipt(self.B1, fixes={"P1": "修好"}, late=mode == "迟到",
+                              **({"delivery_pr": None} if mode == "无锁定" else {}))
+                f.stopped(self.B1)
+                if mode == "已交回":
+                    f.plan(["4"], n=2, redo=["4"])
+                    self.assertFalse(self.state(f).session_for(self.B1, 1).late_delivery)
+                f.issue["prs"][self.B1 + "#1"] = dict(pr="PR 1", head="other" if mode == "漂移" else "sha1")
+                for typ in ("记确认（自动通过）", "合进基线"):
+                    a = f.action(self.B1, typ, dict(node="合并进基线", attempt=1))
+                    with self.assertRaisesRegex(CheckerViolation, "I4" if mode in {"迟到", "旧简报"} else "I2"):
+                        checker._check_i2({f.ref: self.state(f)}, f.out([a]), "test")
+                if mode == "已交回":
+                    with self.assertRaisesRegex(CheckerViolation, "I2"):
+                        self.transition(f, f.confirm("合并进基线", self.B1, by="偏好", head="sha1"))
+                    with self.assertRaisesRegex(CheckerViolation, "I2"):
+                        self.transition(f, f.add("merge", "merge:3.修-B1#1:失败", self.B1, 1, reason="冲突"))
+
+    def test_N1_3_nonrepairable_pid(self):
+        for triage in ("不修", "有争议", "改设计", "已修"):
+            with self.subTest(triage=triage):
+                f = self.seed()
+                if triage == "已修":
+                    f.brief(self.B1, problems=["P1"])
+                    f.receipt(self.B1, stop=True, fixes={"P1": "修好"})
+                    self.land(f, self.B1)
+                else:
+                    f.brief("4", 2)
+                    f.add("problem", "problem:P1:2", "4", 2, pid="P1", triage=triage,
+                          state="关闭" if triage == "不修" else "待修")
+                    f.receipt("4", 2, result="有问题", stop=True)
+                f.plan(["4"], n=2, redo=["4"])
+                with self.assertRaisesRegex(CheckerViolation, "I7"):
+                    self.open_fix(f, ["P1"], self.B2)
+                self.report(f, "P3")
+                with self.assertRaisesRegex(CheckerViolation, "I7"):
+                    self.open_fix(f, ["P1", "P3"], self.B2)
+
+    def test_P1_3_N1_6_N1_7_legacy_only_with_complete_untouched_history(self):
+        for mode in ("旧版", "新版", "混用", "空", "畸形", "删冻结", "缺前轮", "缺TE", "错来源", "缺正文",
+                     "普通重开", "重开两次", "本轮引用", "重报", "部分修好"):
+            with self.subTest(mode=mode):
+                te = [dict(id="TE-1", verify_from=""), dict(id="TE-2", verify_from="")]
+                old = dict(done_when=te)
+                current = copy.deepcopy(old)
+                if mode in ("新版", "混用", "删冻结"):
+                    old["verification"] = {"mode": "verification"}
+                if mode in ("新版", "空", "畸形"):
+                    current["verification"] = {"新版": {"mode": "verification"}, "空": None, "畸形": []}[mode]
+                if mode == "删冻结":
+                    current["done_when"][0]["reason"] = "首验"
+                if mode == "缺前轮":
+                    old = {}
+                if mode == "缺TE":
+                    current["done_when"].pop()
+                if mode == "错来源":
+                    current["done_when"][0]["verify_from"] = "receipt:4#1"
+                f = self.seed(dispute=mode != "普通重开", **old)
+                if mode != "缺正文":
+                    f.issue["body"] = "## 测试期望\n- TE-1: 功能\n- TE-2: 边界\n"
+                if mode == "普通重开":
+                    f.plan(["4"], n=2, redo=["4"])
+                else:
+                    self.replan(f)
+                if mode == "本轮引用":
+                    current["refs"] = ["problem:P1:1"]
+                if mode == "重开两次":
+                    f.brief(self.B1, problems=["P1"])
+                    f.stopped(self.B1)
+                    f.plan(["2", "4"], n=3, redo=["4"])
+                if mode == "重报":
+                    self.report(f, "P1", 2)
+                if mode == "部分修好":
+                    self.report(f, "P3")
+                    f.brief(self.B1, problems=["P1", "P3"])
+                    f.receipt(self.B1, stop=True, fixes={"P1": "没修好", "P3": "修好"})
+                    self.land(f, self.B1)
+                f.add("brief", "brief:4#2", "4", 2, session="阶段", **current)
+                rec = f.receipt("4", 2, result="通过", stop=True,
+                                checks=[dict(id=t["id"], ok=True, evidence="实跑通过") for t in te])
+                state = self.state(f)
+                allowed = mode == "旧版"
+                if allowed:
+                    self.transition(f, rec)
+                else:
+                    with self.assertRaisesRegex(CheckerViolation, "I7"):
+                        self.transition(f, rec)
+                self.assertEqual(checker._unit_done(state, "4")[0], allowed)
+                self.assertEqual(checker._d1(state)[0], allowed)
+                self.assertEqual(_problem_snapshot(state)[0].get("P1"), ("修", "待修"))
+                f.plan(["4", "5"], n=4)
+                advance = f.out([f.action("5")])
+                if allowed:
+                    checker._check_i2({f.ref: self.state(f)}, advance, "test")
+                else:
+                    with self.assertRaisesRegex(CheckerViolation, "I7"):
+                        checker._check_i2({f.ref: self.state(f)}, advance, "test")
+
+    def ruling_target(self, f, kind, unit=B1):
+        if kind == "problem":
+            return "裁决:problem:P1:1"
+        if kind == "receipt-pid":
+            return "裁决:receipt:4#1:P1"
+        if kind == "unknown":
+            return "裁决:认不出:例"
+        if kind == "follow":
+            f.brief("跟进")
+            key = f.patrol("跟进", finding="失联")["key"]
+            f.stopped("跟进")
+            return "裁决:" + key
+        f.brief(unit, problems=["P1"])
+        if kind == "review":
+            key = f.add("review", f"review:{unit}#1-r3", unit, 1, by="修复",
+                        round=3, blocking=1, **{"pass": False})["key"]
+        if kind == "patrol":
+            key = f.patrol(unit, finding="偏离")["key"]
+            f.stopped(unit)
+        else:
+            receipt = f.receipt(unit, status="卡住", fixes={"P1": "修好"}, stop=True)
+            if kind == "receipt":
+                key = receipt["key"]
+            if kind == "merge":
+                key = f.add("merge", f"merge:{unit}#1:失败", unit, 1, unit=unit, reason="冲突")["key"]
+        return "裁决:" + key
+
+    def test_P2_1_N2_1_N2_2_cutoff_stop_and_late_rulings(self):
+        for kind in ("receipt", "merge", "review", "patrol", "problem", "receipt-pid", "迟触发"):
+            for late in (False, True):
+                with self.subTest(kind=kind, late=late):
+                    f = self.seed()
+                    if kind == "迟触发":
+                        f.brief(self.B1, problems=["P1"])
+                        f.stopped(self.B1)
+                        ru = "裁决:merge:3.修-B1#1:失败"
+                    else:
+                        ru = self.ruling_target(f, kind)
+                    f.brief(ru)
+                    f.plan(["2", "4"], n=2, redo=["2", "4"])
+                    if kind == "迟触发":
+                        f.add("merge", ru.removeprefix("裁决:"), self.B1, 1, unit=self.B1, reason="冲突")
+                    states = {f.ref: self.state(f)}
+                    with self.assertRaisesRegex(CheckerViolation, "I4"):
+                        checker._check_i4(states, f.out(waiting=[f.wait("brief:" + ru + "#1", "会话", ru)]), "test")
+                    checker._check_i4(states, f.out([f.stop_action(ru)]), "test")
+                    outcome = "放行" if kind in ("receipt", "patrol") else "超出授权"
+                    rec = f.add("ruling", f"ruling:{ru}#1", ru, 1, outcome=outcome, late=late)
+                    if not late:
+                        with self.assertRaisesRegex(CheckerViolation, "I4"):
+                            self.transition(f, rec)
+                        continue
+                    self.transition(f, rec)
+                    f.stopped(ru)
+                    state = self.state(f)
+                    self.assertTrue(state.session_for(ru, 1).late_delivery)
+                    self.assertFalse(checker._unit_done(state, self.B1)[0])
+                    self.assertEqual(checker._repairable(state), {"P1"})
+        for kind in ("merge", "review"):
+            f = self.seed()
+            ru = self.ruling_target(f, kind)
+            f.brief(ru)
+            f.plan(["4"], n=2, redo=["4"])
+            with self.assertRaisesRegex(CheckerViolation, "I3"):
+                self.transition(f, f.add("ruling", f"ruling:{ru}#1", ru, 1, outcome="放行", late=True))
+
+    def test_P2_2_preserve_current_rulings(self):
+        for kind in ("receipt", "新修复", "problem", "receipt-pid", "follow", "unknown"):
+            for late in (False, True):
+                with self.subTest(kind=kind, late=late):
+                    f = self.seed()
+                    if kind in ("新修复", "problem", "receipt-pid"):
+                        f.plan(["4"], n=2, redo=["4"])
+                    ru = self.ruling_target(f, "receipt", self.B2) if kind == "新修复" else self.ruling_target(f, kind)
+                    f.brief(ru)
+                    if kind in ("follow", "unknown"):
+                        f.plan(["4"], n=2, redo=["4"])
+                    checker._check_i4({f.ref: self.state(f)}, f.out(), "test")
+                    rec = f.add("ruling", f"ruling:{ru}#1", ru, 1, late=late,
+                                outcome="放行" if kind in ("receipt", "新修复") else "超出授权")
+                    if late:
+                        with self.assertRaisesRegex(CheckerViolation, "I4"):
+                            self.transition(f, rec)
+                    else:
+                        self.transition(f, rec)
+                        f.stopped(ru)
+                        f.plan(["4"], n=3, redo=["4"])
+                        self.assertFalse(self.state(f).session_for(ru, 1).late_delivery)
+
+    def history(self, mode):
+        f = self.seed(tracked=True)
+        unit = self.B1
+        attempt = 2 if mode == "多尝试" else 1
+        if attempt == 2:
+            f.brief(unit, problems=["P1"])
+            f.stopped(unit)
+        repo = "o/aux" if mode == "参与仓" else f.repo
+        f.issue["repos"] = [repo]
+        f.add("brief", f"brief:{unit}#{attempt}", unit, attempt, session="修复", repo=repo, problems=["P1"])
+        fixes = dict(P1="修好")
+        if mode in ("普通", "多尝试", "参与仓", "迟到回执"):
+            f.receipt(unit, attempt, stop=True, fixes=fixes, late=mode == "迟到回执")
+        elif mode in ("待确认", "自证"):
+            f.receipt(unit, stop=True, fixes=fixes, status="待确认", after_confirm="完成")
+            if mode == "待确认":
+                key = f"ask:回执提问:{unit}#1"
+                f.add("ask", key, unit, 1, topic="回执提问")
+                f.add("confirm", "confirm:" + key, unit, 1, decision="同意")
+        else:
+            if mode == "无回执":
+                ru = "裁决:" + f.patrol(unit, finding="偏离")["key"]
+                f.stopped(unit)
+            else:
+                ru = "裁决:" + f.receipt(unit, status="卡住", fixes=fixes, stop=True)["key"]
+            f.brief(ru)
+            outcome = "放行" if mode in ("裁决", "无回执", "迟到裁决", "后续未答") else "超出授权"
+            f.add("ruling", f"ruling:{ru}#1", ru, 1, late=mode == "迟到裁决",
+                  outcome="返工" if mode == "返工" else outcome)
+            f.stopped(ru)
+            if mode == "后续未答":
+                f.brief(ru, 2)
+                f.add("ruling", f"ruling:{ru}#2", ru, 2, outcome="超出授权")
+                f.stopped(ru, 2)
+            if outcome == "超出授权":
+                key = f"ask:待您裁决:{ru}#1"
+                if mode == "早答":
+                    f.add("confirm", "confirm:" + key, ru, 1, choice="放行")
+                f.add("ask", key, ru, 1, topic="待您裁决")
+                if mode not in ("早答", "未答", "晚答"):
+                    f.add("confirm", "confirm:" + key, unit if mode == "父单元" else ru, 1,
+                          choice="放行", by="偏好" if mode == "非用户" else "用户")
+                if mode in ("拒绝", "他单元拒绝"):
+                    f.add("confirm", "confirm:拒绝", self.B2 if mode == "他单元拒绝" else ru,
+                          1, refs=[key], choice="返工", decision="拒绝")
+        self.land(f, unit, attempt)
+        if mode == "晚答":
+            f.add("confirm", "confirm:" + key, ru, 1, choice="放行")
+        f.add("plan", "plan:v2", version=2, stages=[{"id": "4"}], redo=["4"],
+              repo_tracks={f.repo: RepoTracksContract.BINDING})
+        info = f.issue["merged_prs"][f"{unit}#{attempt}"]
+        info["repo"] = repo
+        if mode in ("等号", "两次之间"):
+            info["after_comment_id"] = f.i + int(mode == "两次之间")
+            f.add("run", "run:2", state="on")
+            f.add("plan", "plan:v3", version=3, stages=[{"id": "4"}], redo=["4"],
+                  repo_tracks={f.repo: RepoTracksContract.BINDING})
+        if mode == "无见证":
+            info.pop("after_comment_id")
+        f.issue["mainline_evidence"] = {repo: dict(
+            default_branch="stable" if repo == f.repo else "main", baseline_branch=RepoTracksContract.BASE,
+            baseline_deleted=False, baseline_tip=self.SHA, expected_baseline_tip=self.SHA,
+            required_stage_commits=[self.SHA], anchor_sha="b" * 40, baseline_covers_required=True, prs=[],
+            direct_ancestry=dict(baseline_tip=self.SHA, on_default=True, non_empty_vs_anchor=True,
+                                 covers_required_commits=True, compare_valid=True))}
+        return f, repo, info
+
+    def required(self, f):
+        cfg = checker._load_effective_config(f.data, {"repos_config": {
+            f.repo: {"tracks": {"app": RepoTracksContract.SPEC}, "default_track": "app"}}}, home=None, step="test")
+        return checker._test_targets(_Issue(f.ref, f.issue, OWNER, config=cfg), None, "test")[1]
+
+    def test_P2_3_N2_3_N2_4_historical_landing(self):
+        good = ("普通", "待确认", "多尝试", "参与仓", "裁决", "用户", "父单元", "无回执", "他单元拒绝")
+        bad = ("自证", "未答", "迟到回执", "迟到裁决", "后续未答", "返工", "非用户", "早答", "晚答",
+               "拒绝", "等号", "两次之间", "无见证")
+        for mode in good + bad:
+            with self.subTest(mode=mode):
+                f, repo, info = self.history(mode)
+                state = self.state(f)
+                self.assertEqual(checker._stage_merges(state), [(repo, info)] if mode in good else [])
+                self.assertEqual(checker._mainline_landed(state), mode in good)
+                self.assertEqual(self.required(f), {repo} if mode in good else set())
+                status = "已修" if mode in good and mode != "无回执" else "待修"
+                self.assertEqual(_problem_snapshot(state)[0].get("P1"), ("修", status))
+                if mode in ("普通", "裁决", "用户"):
+                    f.issue["merged_prs"].clear()
+                    self.assertEqual(checker._stage_merges(self.state(f)), [])
+                    self.assertEqual(self.required(f), set())
+                    self.assertEqual(checker._repairable(self.state(f)), {"P1"})
+        f, _, _ = self.history("普通")
+        self.report(f, "P3")
+        f.brief(self.B2, problems=["P3"])
+        with self.assertRaisesRegex(CheckerViolation, "I2"):
+            self.required(f)
+
+    def failed(self, mode):
+        f = Fixture(self)
+        f.plan(["4"])
+        f.add("run", "run:1", state="on")
+        f.brief("4")
+        if mode not in ("缺失", "晚报"):
+            f.add("problem", "problem:P1:1", "4", 1, pid="P1",
+                  triage="不修" if mode == "关闭" else "修", state="关闭" if mode == "关闭" else "待修")
+        pid = f.i
+        if mode in ("先撤", "反向"):
+            f.add("void", "void:problem", comment=pid)
+        if mode == "迟到":
+            f.patrol("4")
+        rec = f.receipt("4", result="通过" if mode == "矛盾" else "有问题", late=mode == "迟到",
+                        checks=[dict(id="C1", ok=0 if mode == "类型" else False,
+                                     evidence="TODO" if mode == "占位" else "登录返回错误")])
+        if mode == "晚报":
+            self.report(f, "P1")
+        if mode in ("撤回", "恢复"):
+            f.add("void", "void:problem", comment=pid)
+        if mode in ("恢复", "反向"):
+            f.add("void", "void:restore", comment=pid + 1 if mode == "反向" else f.i)
+        return f, rec
+
+    def test_P3_2_delivery_changes_retest_basis_even_without_failed_check(self):
+        f = self.seed()
+        f.add("void", "void:problem", comment=5)
+        f.plan(["3.1", "4"], n=2)
+        f.brief("3.1")
+        f.receipt("3.1", stop=True)
+        self.land(f, "3.1")
+        f.next(f.out([f.action("4", extra=dict(attempt=2, key=f"open:{f.ref}:4#2"))]))
+
+    def test_P3_1_P3_2_N3_3_void_and_new_delivery(self):
+        for mode in ("撤回", "恢复", "新交付"):
+            with self.subTest(mode=mode):
+                f, _ = self.failed("恢复" if mode == "恢复" else "撤回")
+                f.stopped("4")
+                if mode == "新交付":
+                    f.plan(["3.1", "4"], n=2)
+                    f.brief("3.1")
+                    f.receipt("3.1", stop=True)
+                    self.land(f, "3.1")
+                if mode == "撤回":
+                    key = "ask:验证未过:4#1"
+                    f.add("ask", key, "4", 1, topic="环境验证未过")
+                    f.next(f.out(waiting=[f.wait(key, "用户", "4")]))
+                state = self.state(f)
+                out = f.out([f.action("4", extra=dict(attempt=2, key=f"open:{f.ref}:4#2"))])
+                if mode == "新交付":
+                    f.next(out)
+                else:
+                    with self.assertRaisesRegex(CheckerViolation, "D6" if mode == "恢复" else "D7"):
+                        checker._check_i2({f.ref: state}, out, "test")
+                if mode == "撤回":
+                    f.add("confirm", "confirm:" + key, "4", 1, choice="放行")
+                    self.assertTrue(checker._d1(self.state(f))[0])
+
+    def test_N3_1_N3_2_N3_3_invalid_at_submission(self):
+        for mode in ("缺失", "晚报", "关闭", "先撤", "反向", "矛盾", "类型", "占位", "迟到"):
+            with self.subTest(mode=mode):
+                f, rec = self.failed(mode)
+                if mode != "迟到":
+                    self.assertIn(f.i - int(mode in ("晚报", "反向")), _Issue(f.ref, f.issue, OWNER).corrupt)
+                with self.assertRaisesRegex(CheckerViolation, "I4" if mode == "迟到" else "RECEIPT"):
+                    self.transition(f, rec)
+        for kind in ("problem", "review"):
+            f = Fixture(self)
+            f.brief("4")
+            f.add(kind, kind + ":P1:1", "4", 1, pid="P1", refs=["brief:4#2"])
+            self.assertIn(f.i, _Issue(f.ref, f.issue, OWNER).corrupt)
 
 
 if __name__ == "__main__":
