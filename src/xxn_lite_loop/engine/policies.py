@@ -140,9 +140,8 @@ def _latest_user_answer_for_ask(
     folded: FoldedIssue,
     ask_idx: int,
     ask: Mapping[str, Any],
-    unit_id: str,
-    attempt: int,
     *,
+    unit_attempt: tuple[str, int] | None = None,
     until_cid: int | None = None,
 ) -> dict[str, Any] | None:
     local_ask = _local_key(str(ask.get("key") or ""), folded.ref)
@@ -153,7 +152,7 @@ def _latest_user_answer_for_ask(
                 continue
         if rec.get("by") not in {"用户", "模拟用户"}:
             continue
-        if not _ua_compatible(_record_unit_attempt(rec), unit_id, attempt):
+        if unit_attempt is not None and not _ua_compatible(_record_unit_attempt(rec), *unit_attempt):
             continue
         if rec.get("key") == f"confirm:{local_ask}" or any(
             isinstance(r, str) and _local_key(r, folded.ref) == local_ask
@@ -190,7 +189,7 @@ def _latest_unit_ask_answer(
     ask_idx = folded.record_index.get(str(ask.get("key") or ""), -1)
     if ask_idx < 0:
         return None
-    return _latest_user_answer_for_ask(folded, ask_idx, ask, unit_id, attempt, until_cid=until_cid)
+    return _latest_user_answer_for_ask(folded, ask_idx, ask, unit_attempt=(unit_id, attempt), until_cid=until_cid)
 
 
 def _formal_node_rejection(
@@ -210,7 +209,7 @@ def _formal_node_rejection(
                 continue
         if not _ask_matches_confirm_node(rec, node, unit_id, attempt):
             continue
-        answer = _latest_user_answer_for_ask(folded, a_idx, rec, unit_id, attempt, until_cid=until_cid)
+        answer = _latest_user_answer_for_ask(folded, a_idx, rec, unit_attempt=(unit_id, attempt), until_cid=until_cid)
         if answer is not None and _is_formal_rejection(answer):
             return answer
     return None
@@ -1327,6 +1326,23 @@ def _has_pending_problem_after(folded: FoldedIssue, after_order: tuple[int, int]
     return False
 
 
+def _ruling_at_merge(
+    folded: FoldedIssue, unit_id: str, att: UnitAttempt, merged: tuple[int, int],
+) -> tuple[str, int, dict[str, Any]] | None:
+    latest = None
+    latest_idx = -1
+    for ru_id in folded.ruling_units_by_parent.get((unit_id, att.attempt), ()):
+        for session in folded.unit_attempts[ru_id].values():
+            rec = session.ruling
+            if not rec or session.late_delivery or folded.record_order(rec["key"]) > merged:
+                continue
+            idx = folded.record_index[rec["key"]]
+            if idx > latest_idx and att.first_idx > _prefix_cutoff(folded, unit_id, idx):
+                latest = ru_id, session.attempt, rec
+                latest_idx = idx
+    return latest
+
+
 def _completion_basis_info(
     folded: FoldedIssue,
     unit_id: str,
@@ -1340,7 +1356,9 @@ def _completion_basis_info(
     if outdated_verification(folded, unit_id, att):
         return None
     # Path 3 & 4a: Ruling 放行 (only when I3 allows) or user 放行 in 待您裁决
-    ruling_info = _latest_ruling_for_parent(folded, unit_id, att.attempt)
+    merged = _merged_pr_order(folded, unit_id, att) if is_merge_unit(unit_id) else None
+    ruling_info = (_ruling_at_merge(folded, unit_id, att, merged) if merged is not None
+                   else _latest_ruling_for_parent(folded, unit_id, att.attempt))
     if ruling_info is not None:
         ru_id, ru_att_n, r_rec = ruling_info
         r_idx = folded.record_index.get(r_rec["key"], -1)
@@ -1353,6 +1371,11 @@ def _completion_basis_info(
         if r_rec["outcome"] == "超出授权":
             ask_key = f"ask:待您裁决:{ru_id}#{ru_att_n}"
             conf = folded.confirms_by_ask.get(ask_key)
+            if merged is not None and ask_key in folded.asks:
+                conf = _latest_user_answer_for_ask(
+                    folded, folded.record_index[ask_key], folded.asks[ask_key], until_cid=merged[0])
+                if conf and att.first_idx <= _prefix_cutoff(folded, unit_id, folded.record_index[conf["key"]]):
+                    conf = None
             if conf and conf.get("choice") == "放行":
                 b_ord = folded.record_order(conf["key"])
                 if unit_id == "4" and (_has_pending_problem_after(folded, b_ord) or _has_fix_batch_done_after(folded, b_ord)):
@@ -1516,6 +1539,19 @@ def completion_is_visible(folded: FoldedIssue, att: UnitAttempt | None, order: t
 def is_unit_done(folded: FoldedIssue, unit_id: str) -> bool:
     att = folded.effective_latest_attempt(unit_id)
     return completion_is_visible(folded, att, attempt_completion(folded, unit_id, att).done_order)
+
+
+def prior_landed_repairs(folded: FoldedIssue) -> Iterator[tuple[str, UnitAttempt]]:
+    """Reopening verification retires repair sessions, but their landed changes still ship."""
+    cutoff = folded.cutoff_for("4")
+    if cutoff < 0:
+        return
+    for uid, attempts in folded.unit_attempts.items():
+        if not is_fix_batch_unit(uid):
+            continue
+        for att in attempts.values():
+            if att.first_idx <= cutoff and _attempt_done_order(folded, uid, att) is not None:
+                yield uid, att
 
 
 def is_merge_ask_superseded(folded: FoldedIssue, ask_key: str) -> bool:

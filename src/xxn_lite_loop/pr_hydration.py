@@ -15,6 +15,7 @@ from typing import Any
 
 from .baseline_integrity import collect_issue_anchors, collect_known_merged_prs_by_repo
 from .baseline_probe import _clean_sha, _is_full_sha40, _parse_iso_tz
+from .engine.policies import prior_landed_repairs
 from .engine.state import resolve_expected_base_branch
 from .engine import (
     FoldedIssue,
@@ -1103,6 +1104,10 @@ def _hydrate_mainline_landing(
         elif not (is_fix_batch_unit(uid) and att.stopped is not None):
             participants.setdefault(target_repo, [])
             repo_missing_merges.add(target_repo)
+
+    for uid, att in prior_landed_repairs(folded):
+        target_repo = resolve_target_repo(folded, uid, att) or main_repo
+        participants.setdefault(target_repo, []).append(merged_prs_map[f"{uid}#{att.attempt}"])
 
     known_merged_prs_by_repo = collect_known_merged_prs_by_repo(
         issue,

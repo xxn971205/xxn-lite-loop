@@ -457,7 +457,7 @@ class FoldedIssue:
 
     def cutoff_for(self, unit_id: str) -> int:
         if is_fix_batch_unit(unit_id):
-            return -1
+            return self.redo_cutoff.get("4", -1)
         if unit_id.startswith("裁决:"):
             trigger = unit_id.split("裁决:", 1)[1]
             if trigger.startswith("认不出:"):
