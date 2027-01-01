@@ -150,7 +150,6 @@ function Checklist({ scope, rows, receipt, estimate = false }) {
         <details key={r.source}>
           <summary>授权豁免 · {r.unit} · {r.scope}</summary>
           <p>{r.reason}</p>
-          {receipt && r.execution !== '未测' && <div>本轮检查 · <Source rows={rows} source={receipt} check={r.id} /></div>}
           <Source rows={rows} source={r.source} />
           {Object.entries(r.baselines).map(([repo, sha]) => <Baseline key={repo} name={repo} sha={sha} />)}
         </details>
