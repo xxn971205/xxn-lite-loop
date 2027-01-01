@@ -12352,18 +12352,52 @@ class ReopenedVerificationContract(unittest.TestCase):
                   repo_tracks={f.repo: RepoTracksContract.BINDING})
         if mode == "无见证":
             info.pop("after_comment_id")
+        self.mainline_evidence(f, repo)
+        return f, repo, info
+
+    def mainline_evidence(self, f, repo):
         f.issue["mainline_evidence"] = {repo: dict(
             default_branch="stable" if repo == f.repo else "main", baseline_branch=RepoTracksContract.BASE,
             baseline_deleted=False, baseline_tip=self.SHA, expected_baseline_tip=self.SHA,
             required_stage_commits=[self.SHA], anchor_sha="b" * 40, baseline_covers_required=True, prs=[],
             direct_ancestry=dict(baseline_tip=self.SHA, on_default=True, non_empty_vs_anchor=True,
                                  covers_required_commits=True, compare_valid=True))}
-        return f, repo, info
 
     def required(self, f):
         cfg = checker._load_effective_config(f.data, {"repos_config": {
             f.repo: {"tracks": {"app": RepoTracksContract.SPEC}, "default_track": "app"}}}, home=None, step="test")
         return checker._test_targets(_Issue(f.ref, f.issue, OWNER, config=cfg), None, "test")[1]
+
+    def test_only_current_regular_delivery_required_after_replan(self):
+        for mode in ("重做", "移除"):
+            with self.subTest(mode=mode):
+                f = Fixture(self, intake=False)
+                f.add("intake", "intake", owner=OWNER, repos=[f.repo, "o/aux"])
+                tracks = {f.repo: RepoTracksContract.BINDING}
+                stages = [{"id": "3.1"}, {"id": "4"}]
+                first = stages if mode == "重做" else [stages[0], {"id": "3.2", "repo": "o/aux"}, stages[1]]
+                f.add("plan", "plan:v1", version=1, stages=first, repo_tracks=tracks)
+                for stage in first[:-1]:
+                    unit = stage["id"]
+                    f.brief(unit)
+                    f.receipt(unit, stop=True)
+                    self.land(f, unit)
+                old = f.issue["merged_prs"]["3.1#1" if mode == "重做" else "3.2#1"]
+                old.update(repo=f.repo if mode == "重做" else "o/aux", landed_sha="c" * 40, baseline_tip_sha="c" * 40)
+                before = f.i
+                f.add("plan", "plan:v2", version=2, stages=stages, repo_tracks=tracks,
+                      redo=["3.1", "4"] if mode == "重做" else ["4"])
+                if mode == "重做":
+                    f.brief("3.1", 2)
+                    f.receipt("3.1", 2, stop=True)
+                    self.land(f, "3.1", 2)
+                current = f.issue["merged_prs"]["3.1#2" if mode == "重做" else "3.1#1"]
+                self.mainline_evidence(f, f.repo)
+                state = self.state(f)
+                self.assertIn((old["repo"], old), checker._stage_merges(state, before))
+                self.assertEqual(self.required(f), {f.repo})
+                self.assertTrue(checker._mainline_landed(state))
+                self.assertEqual(checker._stage_merges(state), [(f.repo, current)])
 
     def test_P2_3_N2_3_N2_4_historical_landing(self):
         good = ("普通", "待确认", "多尝试", "参与仓", "裁决", "用户", "父单元", "无回执", "他单元拒绝")
