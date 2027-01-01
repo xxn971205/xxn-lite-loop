@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -16,6 +17,7 @@ from gate.tests.fs_fixtures import assert_bytes_unchanged, snapshot_bytes, write
 from gate.tests.verification_fixtures import STAGES, plan as verification_plan, report, workdir
 from xxn_lite_loop.commands_merge_test import _targets
 from xxn_lite_loop.engine import fold_issue, render_brief_body
+from xxn_lite_loop.engine.policies import attempt_completion, verification_history
 from xxn_lite_loop.pr_hydration import hydrate_issue_prs
 from xxn_lite_loop.remote_path_guard import assert_no_remote_local_path_leaks
 from xxn_lite_loop.schema import ValidationError
@@ -82,23 +84,7 @@ class ReplanAndRework(unittest.TestCase):
         self.assertEqual(ask, "ask:验证未过:receipt:4#1")
         self.assertIn(ask, str(h.next(issue)["waiting"]))
 
-    def test_redo_verification_stops_old_fix_but_keeps_problem(self):
-        h = self.harness()
-        issue, verify = _open_stage4(h, "重开时修复在途")
-        problem = dict(pid="P1", triage="修", state="待修", baseline="s1", body="导出失败")
-        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]), workdir=verify["workdir"])
-        old = h.drain_auto_open(issue)
-        h.record("plan", issue, _plan_md(2, [("4", "验证")], redo=["4"]), cwd_role=ROLE_PARTNER)
-        stop, = h.next(issue)["actions"]
-        self.assertEqual(stop["key"], f"stop:{issue}:3.修-B1#1")
-        h.submit_receipt(old["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=old["workdir"])
-        folded = fold_issue(h.issue_data(issue), OWNER)
-        self.assertTrue(folded.by_key["receipt:3.修-B1#1"]["late"])
-        self.assertEqual(folded.problem("P1").state, "待修")
-        fresh, = h.next(issue)["actions"]
-        self.assertEqual((fresh["unit"], fresh["problems"]), ("3.修-B2", ["P1"]))
-
-    def test_redo_verification_keeps_landed_repair_in_release_and_test_targets(self):
+    def _open_repair(self):
         h = self.harness()
         repos = {REPO: {"tracks": {"stable": {"base": "main", "test": "qa", "default_test": "qa"}}}}
         h.update_config(repos_config=repos)
@@ -112,25 +98,165 @@ class ReplanAndRework(unittest.TestCase):
         h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]), workdir=verify["workdir"])
         fix = h.drain_auto_open(issue)
         h.ensure_pr(issue, "3.修-B1#1", head="b" * 40)
-        h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=workdir(fix))
-        h.drain_merge_auto_confirm(issue, "3.修-B1")
-        retest = h.drain_auto_open(issue)
-        h.submit_receipt(retest["fq_key"], _receipt_done_md("通过"), workdir=retest["workdir"])
-        h.record("plan", issue, verification_plan(stages, ["4"]), cwd_role=ROLE_PARTNER)
-        fresh = h.drain_auto_open(issue)
-        h.submit_receipt(fresh["fq_key"], _receipt_done_md("通过"), workdir=fresh["workdir"])
+        return h, issue, fix, stages, repos
+
+    def _assert_repair_targets(self, h, issue, repos, landed):
         h.forge.reload()
         h.forge.data["repos"][REPO]["mainline_enforced"] = True
         data = h.issue_data(issue)
-        merged = data["merged_prs"]["3.修-B1#1"]
         with h._with_loop_home(h.real_home):
             hydrated = hydrate_issue_prs(h.forge, data, OWNER, force_mainline_check=True)
         evidence = hydrated["mainline_evidence"][REPO]
-        with self.subTest(target="main"):
+        if landed:
+            merged = data["merged_prs"]["3.修-B1#1"]
             self.assertEqual(evidence["required_stage_commits"], [merged["landed_sha"]])
             self.assertEqual(evidence["expected_baseline_tip"], merged["baseline_tip_sha"])
-        with self.subTest(target="qa"):
-            self.assertEqual(_targets(fold_issue(hydrated, OWNER), {"repos_config": repos}, None), [(REPO, "qa", True)])
+        else:
+            self.assertEqual(evidence["required_stage_commits"], [])
+        self.assertEqual(_targets(fold_issue(hydrated, OWNER), {"repos_config": repos}, None), [(REPO, "qa", landed)])
+
+    def _release(self, h, issue, outcome):
+        ask = rule(h, issue, outcome)
+        if ask:
+            h.record("confirm", issue, _confirm_md(choice="放行"), refs=[ask], cwd_role=ROLE_PARTNER)
+
+    def test_redo_verification_keeps_landed_repair_in_release_and_test_targets(self):
+        for outcome in (None, "放行", "超出授权"):
+            with self.subTest(outcome=outcome):
+                h, issue, fix, stages, repos = self._open_repair()
+                options = dict(status="卡住", reason="争议") if outcome else {}
+                h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "修好"}, **options), workdir=workdir(fix))
+                if outcome:
+                    self._release(h, issue, outcome)
+                h.drain_merge_auto_confirm(issue, "3.修-B1")
+                retest = h.drain_auto_open(issue)
+                h.submit_receipt(retest["fq_key"], _receipt_done_md("通过"), workdir=retest["workdir"])
+                h.record("plan", issue, verification_plan(stages, ["4"]), cwd_role=ROLE_PARTNER)
+                folded = fold_issue(h.issue_data(issue), OWNER)
+                self.assertIsNone(folded.effective_latest_attempt("3.修-B1"))
+                self.assertEqual(folded.problem("P1").state, "已修")
+                events, gaps = verification_history(folded)
+                self.assertEqual(gaps, [])
+                self.assertEqual([e.unit for e in events], ["3.修-B1#1"])
+                fresh = h.drain_auto_open(issue)
+                self.assertEqual(fresh["key"], "brief:4#3")
+                h.submit_receipt(fresh["fq_key"], _receipt_done_md("通过"), workdir=fresh["workdir"])
+                self._assert_repair_targets(h, issue, repos, landed=True)
+
+    def test_redo_delivery_keeps_released_landing_in_verification_history(self):
+        for outcome in ("放行", "超出授权"):
+            with self.subTest(outcome=outcome):
+                h = self.harness()
+                issue, first = _open_stage31(h, "放行合入后重开交付", stages=STAGES, retro=False)
+                h.submit_receipt(first["fq_key"], _receipt_stuck_md(), workdir=workdir(first))
+                self._release(h, issue, outcome)
+                h.drain_merge_auto_confirm(issue, "3.1")
+                verify = h.drain_auto_open(issue)
+                h.submit_receipt(verify["fq_key"], _receipt_done_md("通过"), workdir=workdir(verify))
+                h.record("plan", issue, verification_plan(STAGES, ["3.1", "4"]), cwd_role=ROLE_PARTNER)
+                second = h.drain_auto_open(issue)
+                self.assertEqual(second["key"], "brief:3.1#2")
+                h.submit_receipt(second["fq_key"], _receipt_done_md(), workdir=workdir(second))
+                h.drain_merge_auto_confirm(issue, "3.1", attempt=2)
+                events, gaps = verification_history(fold_issue(h.issue_data(issue), OWNER))
+                self.assertEqual(gaps, [])
+                self.assertEqual([e.unit for e in events], ["3.1#1", "3.1#2"])
+                self.assertEqual(h.drain_auto_open(issue)["key"], "brief:4#2")
+
+    def test_release_after_merge_or_after_redo_cannot_complete_repair(self):
+        for outcome in ("放行", "超出授权"):
+            with self.subTest(outcome=outcome):
+                h, issue, fix, stages, _ = self._open_repair()
+                md = _receipt_fix_md({"P1": "修好"}, status="卡住", reason="争议")
+                h.submit_receipt(fix["fq_key"], md, workdir=workdir(fix))
+                self._release(h, issue, outcome)
+                h.drain_merge_auto_confirm(issue, "3.修-B1")
+                data = h.issue_data(issue)
+                folded = fold_issue(data, OWNER)
+                unit = "3.修-B1"
+                basis = attempt_completion(folded, unit, folded.unit_attempts[unit][1]).basis
+                release_id = folded.comment_id_by_key[basis[1]]
+                with self.subTest(boundary="合入早于放行"):
+                    data["merged_prs"]["3.修-B1#1"]["after_comment_id"] = release_id - 1
+                    before = fold_issue(data, OWNER)
+                    self.assertIsNone(attempt_completion(before, unit, before.unit_attempts[unit][1]).basis)
+                with self.subTest(boundary="重开早于放行"):
+                    h.record("plan", issue, verification_plan(stages, ["4"]), cwd_role=ROLE_PARTNER)
+                    data = h.issue_data(issue)
+                    comments = data["comments"]
+                    plan = comments.pop()
+                    pos = next(i for i, c in enumerate(comments) if c["id"] == release_id)
+                    for c in comments[pos:]:
+                        c["id"] += 1
+                    plan["id"] = release_id
+                    comments.insert(pos, plan)
+                    data["merged_prs"]["3.修-B1#1"]["after_comment_id"] += 1
+                    after = fold_issue(data, OWNER)
+                    self.assertIsNone(attempt_completion(after, unit, after.unit_attempts[unit][1]).basis)
+                    self.assertEqual(after.problem("P1").state, "待修")
+
+    def _assert_unlanded_repair(self, h, issue, repos):
+        folded = fold_issue(h.issue_data(issue), OWNER)
+        unit = "3.修-B1"
+        self.assertIsNone(folded.effective_latest_attempt(unit))
+        self.assertIsNone(attempt_completion(folded, unit, folded.unit_attempts[unit][1]).basis)
+        self.assertEqual(verification_history(folded), ([], []))
+        self.assertEqual(folded.problem("P1").state, "待修")
+        self._assert_repair_targets(h, issue, repos, landed=False)
+        fresh, = h.next(issue)["actions"]
+        self.assertEqual((fresh["unit"], fresh["problems"]), ("3.修-B2", ["P1"]))
+
+    def test_redo_verification_stops_old_fix_but_keeps_problem(self):
+        h, issue, old, stages, repos = self._open_repair()
+        h.record("plan", issue, verification_plan(stages, ["4"]), cwd_role=ROLE_PARTNER)
+        stop, = h.next(issue)["actions"]
+        self.assertEqual(stop["key"], f"stop:{issue}:3.修-B1#1")
+        h.submit_receipt(old["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=workdir(old))
+        self.assertTrue(fold_issue(h.issue_data(issue), OWNER).by_key["receipt:3.修-B1#1"]["late"])
+        self._assert_unlanded_repair(h, issue, repos)
+
+    def test_redo_verification_stops_ruling_and_rejects_late_release(self):
+        h, issue, fix, stages, repos = self._open_repair()
+        md = _receipt_fix_md({"P1": "修好"}, status="卡住", reason="争议")
+        h.submit_receipt(fix["fq_key"], md, workdir=workdir(fix))
+        ruling = h.drain_auto_open(issue)
+        h.record("plan", issue, verification_plan(stages, ["4"]), cwd_role=ROLE_PARTNER)
+        stop, = json.loads(h.cli("next", "--issue", issue, "--json").stdout)["actions"]
+        self.assertEqual(stop["key"], f"stop:{issue}:裁决:receipt:3.修-B1#1#1")
+        release = h.write_md("ruling", "---\noutcome: 放行\ninstructions: 已核对\n---\n")
+        result = InProcessCliRunner.run(
+            ["--store", str(h.store), "--config", str(h.config), "ruling", "--brief", ruling["fq_key"],
+             "--file", str(release)],
+            cwd=h._resolve_target_cwd(workdir(ruling), None), env=dict(os.environ, XXN_LOOP_HOME=str(h.loop_home)))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(h.execute_action(stop)["stopped"])
+        folded = fold_issue(h.issue_data(issue), OWNER)
+        self.assertTrue(folded.by_key["ruling:裁决:receipt:3.修-B1#1#1"]["late"])
+        self.assertTrue(folded.unit_attempts["裁决:receipt:3.修-B1#1"][1].late_delivery)
+        self._assert_unlanded_repair(h, issue, repos)
+
+    def test_redo_verification_retires_unmerged_release_and_pending_ask(self):
+        for outcome in ("待答", "放行", "超出授权"):
+            with self.subTest(outcome=outcome):
+                h, issue, fix, stages, repos = self._open_repair()
+                md = _receipt_fix_md({"P1": "修好"}, status="卡住", reason="争议")
+                h.submit_receipt(fix["fq_key"], md, workdir=workdir(fix))
+                if outcome == "待答":
+                    ask = rule(h, issue)
+                else:
+                    self._release(h, issue, outcome)
+                    h.drain_merge_auto_confirm(issue, "3.修-B1", do_merge=False)
+                    merge, = h.next(issue)["actions"]
+                    self.assertEqual(merge["type"], "合进基线")
+                h.record("plan", issue, verification_plan(stages, ["4"]), cwd_role=ROLE_PARTNER)
+                if outcome == "待答":
+                    folded = fold_issue(h.issue_data(issue), OWNER)
+                    self.assertTrue(folded.is_ask_voided_by_redo(folded.asks[ask]))
+                else:
+                    result = h.execute_action(merge)
+                    self.assertEqual(result["status"], "已失效")
+                    self.assertFalse(result["merged"])
+                self._assert_unlanded_repair(h, issue, repos)
 
     def test_new_landing_after_voiding_only_problem_triggers_verification(self):
         h = self.harness()
