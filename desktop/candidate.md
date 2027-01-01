@@ -4,6 +4,8 @@
 
 ## 核对单一候选
 
+本轮 CLI 为 4.5.0，工作台单独标为 2.0.0。按提交和包摘要核对候选。在仓根将 `git archive 67f4ec68 src` 的输出解到空临时目录，令 `PREVIOUS_CLI_SRC` 指向解出的 `src` 绝对路径。桌面升级或回退按下方步骤操作。若还需回退引擎，先暂停相关需求，在副本上验证旧版读取能力。旧版不能核算时只查历史，恢复兼容版本并核对清单后再推进。
+
 在仓根记录 `git rev-parse HEAD`、`git status --short`、系统版本、架构和 `uv run --locked loop --version`。以下命令在 `desktop/` 执行。Mac 使用 arm64，Windows 使用 x64。两端都核对 Electron 45.0.0 压缩包内置摘要。签名时间、文件时间和压缩工具可能影响包摘要。重打包后保留新摘要，按新候选重新验证。
 
 ```sh
@@ -21,6 +23,7 @@ unset ELECTRON_RUN_AS_NODE
 ../.venv/bin/python test/smoke.py "$RUNNER" "$OLD_SRC"
 ../.venv/bin/python test/observe.py "$RUNNER"
 ../.venv/bin/python test/issues.py "$RUNNER"
+../.venv/bin/python test/verification.py "$RUNNER" "$PREVIOUS_CLI_SRC"
 ../.venv/bin/python test/config.py "$RUNNER"
 ../.venv/bin/python test/retro.py "$RUNNER"
 ../.venv/bin/python test/smoke.py "$RUNNER" --sample

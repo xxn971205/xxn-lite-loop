@@ -85,6 +85,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     [density, resize] = useState(() => getPref('density', 'normal')),
     [os, setOS] = useState(() => demo ? getPref('os', 'auto') : 'auto')
   const [drafts, setDrafts] = useState([]),
+    [plans, setPlans] = useState({}),
     [replies, setReplies] = useState({}),
     [edits, edit] = useState({}),
     [notes, setNotes] = useState([]),
@@ -290,6 +291,8 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     choose: (value, k, opt) => choose(value, k, opt, true),
     config,
     switchData,
+    plans,
+    setPlans,
     drafts,
     setDrafts,
     edits,
@@ -361,7 +364,7 @@ export function Shell({ replay, liveData, refresh, busy, message: scanMessage })
     window.addEventListener('keydown', handle)
     return () => window.removeEventListener('keydown', handle)
   })
-  const dirty = !!(Object.keys(edits).length || drafts.length || notes.length || Object.keys(replies).length)
+  const dirty = !!(Object.keys(edits).length || Object.values(plans).some(Boolean) || drafts.length || notes.length || Object.keys(replies).length)
   useLayoutEffect(() => {
     const guard = (e) => {
       if (dirty) {

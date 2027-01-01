@@ -2,7 +2,7 @@ const { app, dialog, ipcMain, Menu } = require('electron')
 const { basename, join } = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { createWindow } = require('./window.cjs')
-const { applyConfig, previewConfig, readConfig, readRetro, readIssue, readStatus, filename, preview } = require('./status.cjs')
+const { verification, applyConfig, previewConfig, readConfig, readRetro, readIssue, readStatus, filename, preview } = require('./status.cjs')
 
 app.whenReady().then(() => {
   Menu.setApplicationMenu(Menu.buildFromTemplate([
@@ -112,6 +112,14 @@ app.whenReady().then(() => {
       if (pending.get('trial') === job) pending.delete('trial')
     }
   }, 2)
+  handle('loop:verification', (id, ref, plan) => {
+    const row = reader?.data.canVerify && id === reader.data.readerId && reader.rows.get(ref)
+    if (!row || (plan !== null && typeof plan !== 'string')) return null
+    const key = 'verification:' + ref
+    pending.get(key)?.abort()
+    pending.delete(key)
+    return readLocal(key, reader, (file, data, signal) => verification(file, data, row, plan, signal))
+  }, 3)
   handle('loop:issue', async (id, ref) => {
     const row = reader && Number.isInteger(id) && id === reader.data.readerId && reader.rows.get(ref)
     if (!row || pending.has(ref)) return null
