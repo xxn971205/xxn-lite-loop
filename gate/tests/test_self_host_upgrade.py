@@ -328,7 +328,7 @@ class TestSelfHostUpgrade(unittest.TestCase):
         hints_text = (REPO_ROOT / ".xxn-loop" / "hints.md").read_text(encoding="utf-8")
         script_text = SCRIPT_PATH.read_text(encoding="utf-8")
 
-        self.assertEqual(LOOP_VERSION, "4.5.0")
+        self.assertEqual(LOOP_VERSION, "4.5.1")
         self.assertIn("## 8.", agents_text)
         for token in (
             "gate/self_host_upgrade.py upgrade",

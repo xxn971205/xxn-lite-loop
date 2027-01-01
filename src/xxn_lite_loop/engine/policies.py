@@ -1802,6 +1802,29 @@ def baseline(events: list[Landing]) -> str:
     return ",".join(f"{repo}={tip}" for repo, tip in tips.items())
 
 
+def _same_rework_landing(folded: FoldedIssue, uid: str, att: UnitAttempt, pr: Mapping[str, Any], owner: Landing) -> bool:
+    """Branch lookups for earlier attempts can return the final PR after rework."""
+    if (pr.get("error") or pr.get("merge_order_unknown") or pr.get("merged_by")
+            or pr.get("state") != "merged" or owner.attempt.attempt <= att.attempt):
+        return False
+    info = folded.merged_prs[owner.unit]
+    if (resolve_unit_target_repo(folded, uid, att) != owner.repo
+            or any(not pr.get(k) or pr[k] != info.get(k) for k in ("repo", "base_branch", "pr", "head"))):
+        return False
+    delivery = (att.receipt or {}).get("delivery_pr") or att.merge_failure or {}
+    if delivery.get("pr") != pr["pr"]:
+        return False
+    landed = pr.get("landed_sha") or pr.get("squash_commit_sha") or pr.get("merge_commit_sha")
+    if not landed or landed != info.get("landed_sha"):
+        return False
+    if any(pr.get(k) and info.get(k) and pr[k] != info[k]
+           for k in ("baseline_tip_sha", "merge_commit_sha", "squash_commit_sha")):
+        return False
+    # Use the recorded branches. A later redo changes the current lineage cutoff.
+    branch = (att.brief or {}).get("branch")
+    return bool(branch and branch == (owner.attempt.brief or {}).get("branch"))
+
+
 def verification_history(folded: FoldedIssue) -> tuple[list[Landing], list[str]]:
     """Actual merges outlive plan.redo. Never use a delivery head as a landing."""
     events = []
@@ -1810,15 +1833,21 @@ def verification_history(folded: FoldedIssue) -> tuple[list[Landing], list[str]]
     for uid, attempts in folded.unit_attempts.items():
         if not is_merge_unit(uid):
             continue
-        for n, att in attempts.items():
+        # Establish owners from independently verified later attempts first.
+        confirmed: list[Landing] = []
+        for n, att in sorted(attempts.items(), reverse=True):
             key = f"{uid}#{n}"
             pr = prs.get(key) or {}
             info = folded.merged_prs.get(key) or {}
-            if not info and (not pr.get("merged") or pr.get("merged_by", key) != key):
+            if not info and (not pr.get("merged") or (pr.get("merged_by") or key) != key):
                 if pr.get("error") and (att.receipt or {}).get("delivery_pr") and not att.merge_failure:
                     gaps.append(f"{key} 无法确认合入状态，请补查平台记录")
                 continue
             completion = attempt_completion(folded, uid, att)
+            if not info and not completion.merge_confirm and sum(
+                _same_rework_landing(folded, uid, att, pr, owner) for owner in confirmed
+            ) == 1:
+                continue
             order = completion.merged_order
             repo = info.get("repo") or pr.get("repo") or folded.issue["repo"]
             tip = info.get("baseline_tip_sha") or info.get("landed_sha")
@@ -1828,7 +1857,8 @@ def verification_history(folded: FoldedIssue) -> tuple[list[Landing], list[str]]
                     or not re.fullmatch("[0-9a-fA-F]{40}", str(tip or ""))):
                 gaps.append(f"{key} 缺少已合入的基线提交、有效确认或可信顺序，请核对平台合入记录")
                 continue
-            events.append(Landing(order, repo, key, tip, att))
+            confirmed.append(Landing(order, repo, key, tip, att))
+        events.extend(confirmed)
     witnessed = {event.unit for event in events}
     for att in folded.unit_attempts.get("4", {}).values():
         for ref in (att.brief or {}).get("verification", {}).get("merges", []):
