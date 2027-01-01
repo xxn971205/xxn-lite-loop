@@ -1247,7 +1247,7 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
     )
     SEPARATE_RENDER_KINDS: frozenset[str] = frozenset({"ledger"})
 
-    # Kinds handled in `fold_issue` Pass 1/2 before chronological Pass 3 in `_fold_clean_records`.
+    # Kinds handled in `_fold_ledger` Pass 1/2 before chronological Pass 3 in `_fold_clean_records`.
     FOLD_PREPASS_ONLY_KINDS: frozenset[str] = frozenset({"void", "ledger"})
 
     DEDICATED_OR_SYSTEM_RECORD_KINDS: dict[str, str] = {
@@ -1335,12 +1335,15 @@ class TestSchemaRecordKindInventory(unittest.TestCase):
         all_kinds = set(schema.KIND_SCHEMAS.keys())
         fold_tree = _parse_module("engine/fold.py")
 
-        # 1. Pass 1/2 (`fold_issue`) handles `void` and `ledger`
+        # 1. Live and historical folds share Pass 1/2 for void and ledger records.
         fold_issue_fn = _find_func(fold_tree, "fold_issue")
-        prepass_kinds = _extract_compared_str_literals(fold_issue_fn, var_names={"kind"}, subscript_key="kind")
+        self.assertTrue(any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                            and node.func.id == "_fold_ledger" for node in ast.walk(fold_issue_fn)))
+        prepass = _find_func(fold_tree, "_fold_ledger")
+        prepass_kinds = _extract_compared_str_literals(prepass, var_names={"kind"}, subscript_key="kind")
         self.assertTrue(
             self.FOLD_PREPASS_ONLY_KINDS.issubset(prepass_kinds),
-            f"fold_issue Pass 1/2 missing prepass kinds: {sorted(self.FOLD_PREPASS_ONLY_KINDS - prepass_kinds)}",
+            f"_fold_ledger Pass 1/2 missing prepass kinds: {sorted(self.FOLD_PREPASS_ONLY_KINDS - prepass_kinds)}",
         )
 
         # 2. Pass 3 (`_fold_clean_records` chronological loop) must explicitly dispatch every non-prepass kind
