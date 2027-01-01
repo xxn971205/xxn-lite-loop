@@ -63,6 +63,38 @@ class ReplanAndRework(unittest.TestCase):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         return Harness(Path(tmp), "replan", cli_worker=InProcessCliRunner())
 
+    def test_voiding_only_problem_keeps_failed_verification_awaiting_decision(self):
+        h = self.harness()
+        issue, verify = _open_stage4(h, "撤销误报")
+        problem = dict(pid="P1", triage="修", state="待修", baseline="s1", body="导出失败")
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]),
+                         workdir=verify["workdir"], auto_stop=False)
+        cid = fold_issue(h.issue_data(issue), OWNER).comment_id_by_key["problem:P1:1"]
+        h.cli("void", "--issue", issue, "--comment", str(cid), "--reason", "误报", cwd_role=ROLE_PARTNER)
+        h.stop_delivered(verify["fq_key"])
+        self.assertFalse(fold_issue(h.issue_data(issue), OWNER).unit_attempts["4"][1].late_delivery)
+        action, = h.next(issue)["actions"]
+        self.assertEqual(action["topic"], "环境验证未过")
+        ask = h.execute_action(action)["ask_key"]
+        self.assertEqual(ask, "ask:验证未过:receipt:4#1")
+        self.assertIn(ask, str(h.next(issue)["waiting"]))
+
+    def test_redo_verification_stops_old_fix_but_keeps_problem(self):
+        h = self.harness()
+        issue, verify = _open_stage4(h, "重开时修复在途")
+        problem = dict(pid="P1", triage="修", state="待修", baseline="s1", body="导出失败")
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]), workdir=verify["workdir"])
+        old = h.drain_auto_open(issue)
+        h.record("plan", issue, _plan_md(2, [("4", "验证")], redo=["4"]), cwd_role=ROLE_PARTNER)
+        stop, = h.next(issue)["actions"]
+        self.assertEqual(stop["key"], f"stop:{issue}:3.修-B1#1")
+        h.submit_receipt(old["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=old["workdir"])
+        folded = fold_issue(h.issue_data(issue), OWNER)
+        self.assertTrue(folded.by_key["receipt:3.修-B1#1"]["late"])
+        self.assertEqual(folded.problem("P1").state, "待修")
+        fresh, = h.next(issue)["actions"]
+        self.assertEqual((fresh["unit"], fresh["problems"]), ("3.修-B2", ["P1"]))
+
     def test_active_ruling_requires_immediately_effective_plan(self):
         stages = [("2", "规划"), ("4", "验证")]
         plan = _plan_md(2, stages, redo=["2", "4"])
@@ -126,6 +158,31 @@ class ReplanAndRework(unittest.TestCase):
         fix = out["actions"][0]
         self.assertEqual(fix["unit"], "3.修-B1")
         self.assertEqual(fix["problems"], ["P2"])
+
+    def test_redesign_ruling_only_retires_the_disputed_problem(self):
+        h = self.harness()
+        issue, verify = _open_stage4(h, "争议改设计后继续修复")
+        problems = [dict(pid="P1", triage="修", state="待修", baseline="s1", body="导出失败"),
+                    dict(pid="P2", triage="有争议", state="待修", baseline="s1", body="导出格式待定")]
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=problems), workdir=verify["workdir"])
+        ruling = h.drain_auto_open(issue)
+        h.submit_ruling(ruling["fq_key"], "---\noutcome: 问题分诊\ninstructions: 调整格式\ntriage: {P2: 改设计}\n---\n",
+                        workdir=ruling["workdir"])
+        ask = h.execute_action(h.next(issue)["actions"][0])["ask_key"]
+        h.record("confirm", issue, _confirm_md(choice="回需求规划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        plan = _plan_md(2, [("2", "规划"), ("4", "验证")], redo=["2", "4"])
+        h.record("plan", issue, plan, refs=[ask], cwd_role=ROLE_PARTNER)
+        planning = h.drain_auto_open(issue)
+        h.submit_receipt(planning["fq_key"], _receipt_done_md(), workdir=planning["workdir"])
+        approval = h.execute_action(h.next(issue)["actions"][0])["ask_key"]
+        h.record("confirm", issue, _confirm_md(decision="同意"), refs=[approval], cwd_role=ROLE_PARTNER)
+        action, = h.next(issue)["actions"]
+        self.assertEqual((action["unit"], action["problems"]), ("3.修-B1", ["P1"]))
+        self.assertIn("problem:P1:1", action["refs"])
+        fresh = h.execute_action(action)
+        out = json.loads(h.cli("next", "--issue", issue, "--json").stdout)
+        self.assertEqual(out["actions"], [])
+        self.assertIn(fresh["fq_key"], str(out["waiting"]))
 
     def test_unanswered_prewrite_then_activation_and_direct_plan(self):
         h = self.harness()
