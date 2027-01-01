@@ -223,7 +223,8 @@ problems:
 ---
 发现 P1 需修复。
 """
-    h.submit_receipt(b4_1["fq_key"], stage4_prob_md, workdir=b4_1["workdir"])
+    tip = h.issue_data(iss)["merged_prs"]["3.1#3"]["baseline_tip_sha"]
+    h.submit_receipt(b4_1["fq_key"], stage4_prob_md.replace("|b1|", f"|{tip}|"), workdir=b4_1["workdir"])
     st_p1 = _status_json_verified(h, issue=iss)
     assert [p["pid"] for p in st_p1["issues"][0]["open_problems"]] == ["P1"]
     assert st_p1["issues"][0]["problems_summary"]["open"] == 1
@@ -271,7 +272,8 @@ problems:
 ---
 阶段 4 复测通过。
 """
-    h.submit_receipt(b4_2["fq_key"], stage4_pass_md, workdir=b4_2["workdir"])
+    tip = h.issue_data(iss)["merged_prs"]["3.修-B1#1"]["baseline_tip_sha"]
+    h.submit_receipt(b4_2["fq_key"], stage4_pass_md.replace("|b2|", f"|{tip}|"), workdir=b4_2["workdir"])
 
     # 10. Close (完成) -> 收尾中 -> 复盘中 -> 已结束
     _drain_single(h, iss, "记收尾")

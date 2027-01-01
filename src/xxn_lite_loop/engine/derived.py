@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -242,6 +243,28 @@ class DerivedIssueState:
 
     def unit(self, uid: str) -> UnitDerivedState:
         return self.units.get(uid) or UnitDerivedState()
+
+
+def verification_baseline(folded: FoldedIssue, derived: DerivedIssueState) -> str | None:
+    """Freeze the latest landed baseline per repository, never the pre-merge PR head."""
+    tips: dict[str, tuple[Order, str]] = {}
+    for uid, unit in derived.units.items():
+        att = unit.latest_attempt
+        order = unit.merged_pr_order
+        if not att or not order:
+            continue
+        merged = folded.merged_prs[f"{uid}#{att.attempt}"]
+        repo = str(merged.get("repo") or folded.issue["repo"])
+        if repo in tips and tips[repo][0] >= order:
+            continue
+        tip = merged.get("baseline_tip_sha") or merged.get("landed_sha")
+        tips[repo] = (order, str(tip or ""))
+    # A missing merge witness blocks issuance, not read-only status or historical replay.
+    if any(not re.fullmatch(r"[0-9a-fA-F]{40}", tip) for _, tip in tips.values()):
+        return None
+    if len(tips) == 1:
+        return next(iter(tips.values()))[1]
+    return ",".join(f"{repo}={tips[repo][1]}" for repo in sorted(tips))
 
 
 def reusable_verification_sources(folded: FoldedIssue, derived: DerivedIssueState, ids: list[str]) -> dict[str, str]:

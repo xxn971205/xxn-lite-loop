@@ -439,6 +439,7 @@ def render_brief_body(
         return title, body, done_when
 
     criteria = []
+    verify_at = ""
     for i, item in enumerate(done_when, 1):
         cid = item.get("id", f"C{i}") if isinstance(item, dict) else f"C{i}"
         text = str(item)
@@ -447,12 +448,17 @@ def render_brief_body(
                     "evidence 填 编号列表（英文逗号分隔）|依据 或 核心|理由、不明|理由、全量|理由。")
         elif unit_id == "4" and isinstance(item, dict) and cid.startswith("TE-") and "verify_from" in item:
             source = item["verify_from"]
-            original = {k: v for k, v in item.items() if k not in ("id", "verify_from")}
+            verify_at = item.get("verify_at", "")
+            original = {k: v for k, v in item.items() if k not in ("id", "verify_from", "verify_at")}
             text = (f"可复用，evidence 填 复用|{source}|未受影响依据 或 扩验|原因|基线|命令和结果"
                     if source else "必跑，evidence 填 实跑|基线|命令和结果")
             if original:
                 text += f" {original}"
         criteria.append(f"  - {cid}: {text}")
+    if verify_at is None:
+        raise ValidationError("缺少已合入的基线提交，须核实合并记录后再开验收简报")
+    if verify_at:
+        criteria.append(f"  实跑和扩验须核实所测版本，基线栏完整填写 {verify_at}")
     dw_lines = "\n".join(criteria)
     plan_stage_ids = (
         {

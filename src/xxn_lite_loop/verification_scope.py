@@ -57,8 +57,14 @@ def scope_error(brief: dict[str, Any], record: dict[str, Any]) -> str | None:
         if not source:
             if not parts or parts[0] != "实跑":
                 return f"{cid} 必跑，evidence 须填 实跑|基线|命令和结果"
-        elif not (parts and parts[:2] == ["复用", source]):
+            baseline = parts[1]
+        elif parts and parts[:2] == ["复用", source]:
+            continue
+        else:
             expanded = _parts(value, 4)
             if not expanded or expanded[0] != "扩验":
                 return f"{cid} 须填 复用|{source}|未受影响依据 或 扩验|原因|基线|命令和结果"
+            baseline = expanded[2]
+        if "verify_at" in item and baseline != item["verify_at"]:
+            return f"{cid} 实跑或扩验的基线须与简报一致：{item['verify_at']}"
     return None

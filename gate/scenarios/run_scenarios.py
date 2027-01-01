@@ -1150,7 +1150,8 @@ class Harness:
         if scope and isinstance(md_content, _DefaultReceipt):
             rows = []
             for item in scope:
-                proof = "全量|夹具覆盖核心流程" if item["id"] == "impact" else "实跑|fixture|场景检查通过"
+                tip = item.get("verify_at", "fixture")
+                proof = "全量|夹具覆盖核心流程" if item["id"] == "impact" else f"实跑|{tip}|场景检查通过"
                 rows.append(f'  - {{id: {item["id"]}, ok: true, evidence: "{proof}"}}')
             eff_md = eff_md.replace("checks:\n", "checks:\n" + "\n".join(rows) + "\n", 1)
         f = self.write_md("receipt", eff_md)
@@ -1980,15 +1981,16 @@ def scenario_s4(h: Harness) -> None:
     out4 = h.next(iss)
     assert len(out4["actions"]) == 1 and out4["actions"][0]["unit"] == "4" and out4["actions"][0]["attempt"] == 2, out4
     b4_2 = h.execute_action(out4["actions"][0])
+    tip = h.issue_data(iss)["merged_prs"]["3.修-B1#1"]["baseline_tip_sha"]
     assert b4_2["done_when"] == out4["actions"][0]["done_when"]
     assert "TE-1: 必跑" in b4_2["brief"] and "TE-2: 可复用" in b4_2["brief"], b4_2["done_when"]
     h.submit_receipt(
         b4_2["fq_key"],
         _receipt_done_md(
             result="通过",
-            problems=[{"pid": "P1", "triage": "修", "state": "已复测", "baseline": "sha222", "body": "复测通过"}],
-        ).replace("checks:\n", 'checks:\n  - {id: TE-1, ok: true, evidence: "实跑|sha222|扫码重试通过"}\n'
-                              '  - {id: TE-2, ok: true, evidence: "复用|receipt:4#1|脱敏链路未变"}\n'),
+            problems=[{"pid": "P1", "triage": "修", "state": "已复测", "baseline": tip, "body": "复测通过"}],
+        ).replace("checks:\n", 'checks:\n  - {id: TE-1, ok: true, evidence: "实跑|%s|扫码重试通过"}\n'
+                              '  - {id: TE-2, ok: true, evidence: "复用|receipt:4#1|脱敏链路未变"}\n' % tip),
         workdir=b4_2["workdir"],
     )
 

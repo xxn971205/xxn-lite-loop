@@ -135,7 +135,7 @@ class ExternalFirstOrder(unittest.TestCase):
         problem = dict(pid="P1", triage="修", state="待修", baseline=delivery, body="导出超时")
         self.deliver("4#1", _receipt_done_md("有问题", problems=[problem], failed_evidence="导出超时").replace(
             "checks:\n", 'checks:\n  - {id: TE-1, ok: false, evidence: "导出超时"}\n'
-                         '  - {id: TE-2, ok: true, evidence: "实跑|v1|脱敏通过"}\n'))
+                         '  - {id: TE-2, ok: true, evidence: "实跑|%s|脱敏通过"}\n' % delivery))
 
         forge.reload()
         project = forge.data["repos"][PROJECT]
@@ -151,8 +151,8 @@ class ExternalFirstOrder(unittest.TestCase):
         self.assertEqual(project["ancestry"][tip], [delivery, repair])
         self.assertEqual(forge.get_pr(self.ref, "3.修-B1#1")["merge_method"], "merge")
         self.deliver("4#2", _receipt_done_md("通过", problems=[dict(problem, state="已复测", baseline=tip)]).replace(
-            "checks:\n", 'checks:\n  - {id: TE-1, ok: true, evidence: "实跑|v2|导出通过"}\n'
-                         '  - {id: TE-2, ok: true, evidence: "实跑|v2|脱敏通过"}\n'))
+            "checks:\n", 'checks:\n  - {id: TE-1, ok: true, evidence: "实跑|%s|导出通过"}\n'
+                         '  - {id: TE-2, ok: true, evidence: "实跑|%s|脱敏通过"}\n' % (tip, tip)))
         self.deliver("5#1", _receipt_done_md())
         ask = self.ask("ask:合并主分支:5#1")
         targets = {PROJECT: {"head": tip, "base_branch": "main"}}

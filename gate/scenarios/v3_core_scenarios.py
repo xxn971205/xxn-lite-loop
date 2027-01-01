@@ -232,7 +232,8 @@ problems:
 ---
 阶段 4 环境验证报出 P1 待修。
 """
-    h.submit_receipt(b4["fq_key"], stage4_problem_md, workdir=b4["workdir"])
+    tip = h.issue_data(iss)["merged_prs"]["3.1#2"]["baseline_tip_sha"]
+    h.submit_receipt(b4["fq_key"], stage4_problem_md.replace("|b1|", f"|{tip}|"), workdir=b4["workdir"])
 
     # 4) Role 修复 (fix)
     act_fix = _assert_role_model_matrix(

@@ -10,7 +10,7 @@ from ..design_validate import validate_design_doc
 from ..forge import format_fq_key
 from ..messages import render_bell_message
 from ..schema import ValidationError, is_delivery_substage, is_fix_batch_unit, unit_to_session_role
-from .derived import DerivedIssueState, derive_issue_state, reusable_verification_sources
+from .derived import DerivedIssueState, derive_issue_state, reusable_verification_sources, verification_baseline
 from .state import (
     FoldedIssue,
     UnitAttempt,
@@ -64,10 +64,14 @@ def _unit_task_and_done_when(
                 dw = list(st.get("done_when") or [])
                 if unit_id == "4":
                     ids = validate_design_doc(folded.issue.get("body") or "").te_ids
-                    sources = reusable_verification_sources(folded, derived or derive_issue_state(folded), ids)
+                    snapshot = derived or derive_issue_state(folded)
+                    sources = reusable_verification_sources(folded, snapshot, ids)
+                    baseline = verification_baseline(folded, snapshot) if ids else ""
                     by_id = {c.get("id"): i for i, c in enumerate(dw) if isinstance(c, dict)}
                     for te in ids:
                         check = {"id": te, "verify_from": sources.get(te, "")}
+                        if baseline != "":
+                            check["verify_at"] = baseline
                         if te in by_id:
                             index = by_id[te]
                             dw[index] = {**dw[index], **check}

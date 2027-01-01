@@ -484,15 +484,31 @@ class TestDeliveryHandoff(unittest.TestCase):
         h.drain_merge_auto_confirm(issue, "3.修-B1")
         retest = h.drain_auto_open(issue)
         passed = _receipt_done_md("通过", problems=[{**problem, "state": "已复测", "body": "扫码成功"}])
-        ran = ("TE-1", "true", "实跑|s2|扫码成功")
+        tip = h.issue_data(issue)["merged_prs"]["3.修-B1#1"]["baseline_tip_sha"]
+        ran = ("TE-1", "true", f"实跑|{tip}|扫码成功")
         reused = ("TE-2", "true", "复用|receipt:4#1|未改脱敏")
+        old = "a" * 40
+        stale = report(passed, ("TE-1", "true", f"实跑|{old}|扫码成功"), reused)
+        reject(retest, stale, "基线")
+        reject(retest, report(passed, ran, ("TE-2", "true", f"扩验|共用输入|{old}|脱敏通过")), "基线")
+        offline = h.cli("template", "receipt", "--validate", "--brief", retest["fq_key"], "--file",
+                        str(h.write_md("receipt", stale)), cwd_role=retest["workdir"], expect_ok=False)
+        self.assertEqual(offline.returncode, 1)
+        self.assertIn(tip, offline.stdout + offline.stderr)
+        self.assertIn(tip, retest["brief"])
         reject(retest, report(passed, ran), "TE-2")
         reject(retest, report(passed, ("TE-1", "true", reused[2]), reused), "TE-1")
         for bad in ("复用|receipt:4#9|未改脱敏", "复用|receipt:4#1|", "实跑|s2|脱敏通过", "扩验||s2|脱敏通过"):
             reject(retest, report(passed, ran, ("TE-2", "true", bad)), "TE-2")
-        h.submit_receipt(retest["fq_key"], report(passed, ran, ("TE-2", "true", "扩验|共用输入|s2|脱敏通过")),
+        h.submit_receipt(retest["fq_key"], report(passed, ran, ("TE-2", "true", f"扩验|共用输入|{tip}|脱敏通过")),
                          workdir=retest["workdir"])
-        self.assertFalse(fold_issue(h.issue_data(issue), OWNER).corrupted)
+        data = h.issue_data(issue)
+        self.assertFalse(fold_issue(data, OWNER).corrupted)
+        for comment in data["comments"]:
+            rec = parse_comment_record(comment)
+            if rec and rec["key"] == "receipt:4#2":
+                comment["body"] = comment["body"].replace(tip, old)
+        self.assertTrue(any("基线" in err.error for err in fold_issue(data, OWNER).corrupted))
 
     def test_stage4_failed_check_pauses_release_until_retest(self) -> None:
         for with_release in (True, False):
