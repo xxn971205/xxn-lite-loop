@@ -652,20 +652,30 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5", 2)
         self.finish()
 
-    def drop_four(self, *, stuck=False):
+    def test_dropping_unfinished_four_blocks_release(self):
+        for stuck in (False, True):
+            with self.subTest(stuck=stuck):
+                h = self.prepare()
+                brief = h.execute_action(self.one("开会话"))
+                if stuck:
+                    h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+                self.change_route(stages=("5",))
+                if not stuck:
+                    h.stop_delivered(brief["fq_key"])
+                out = h.next(self.ref)
+                self.assertFalse(out["actions"], out)
+                self.assertIn("恢复阶段 4", out["waiting"][0]["why"])
+
+    def drop_verified_four(self):
         h = self.prepare()
-        brief = h.execute_action(self.one("开会话"))
-        if stuck:
-            h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+        self.stage("4")
         self.change_route(stages=("5",))
-        if not stuck:
-            h.stop_delivered(brief["fq_key"])
         return h
 
     def test_te2_wait_before_restored_four(self):
-        for stuck, redo in ((False, []), (True, []), (False, ["5"])):
-            with self.subTest(stuck=stuck, redo=redo):
-                h = self.drop_four(stuck=stuck)
+        for redo in ([], ["4"], ["5"]):
+            with self.subTest(redo=redo):
+                h = self.drop_verified_four()
                 self.stage("5", stuck=True)
                 ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
                 h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
@@ -674,7 +684,7 @@ class TestConflictRepair(unittest.TestCase):
                     out = h.next(scope)
                     self.assertFalse(out["actions"], out)
                     self.assertEqual([w["on"] for w in out["waiting"]], ["搭档"], out)
-                self.change_route(4, refs=[ask], redo=["4"] if stuck else [])
+                self.change_route(4, refs=[ask], redo=[] if "4" in redo else ["4"])
                 self.stage("4", 2)
                 self.stage("5", 2)
                 self.finish()
@@ -683,7 +693,7 @@ class TestConflictRepair(unittest.TestCase):
         for restored, redo in ((False, []), (False, ["5"]), (True, []), (True, ["5"])):
             for delivered in (False, True):
                 with self.subTest(restored=restored, redo=redo, delivered=delivered):
-                    h = self.drop_four() if restored else self.prepare("5")
+                    h = self.drop_verified_four() if restored else self.prepare("5")
                     self.stage("5", stuck=True)
 
                     def add_four():

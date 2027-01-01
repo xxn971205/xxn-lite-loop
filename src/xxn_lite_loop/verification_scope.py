@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from .design_validate import ValidationError, _is_placeholder
@@ -25,7 +26,8 @@ def impact_ids(value: Any, ids: list[str]) -> set[str]:
         if fields[0] == "无业务影响":
             change = _parts(value, 4)
             if (change and change[1] in ("测试", "文档", "构建")
-                    and all(part not in {"通过", "已通过", "无", "无影响", "ok", "OK"} for part in change[2:])):
+                    and all(part.casefold() not in {"通过", "已通过", "无", "无影响", "ok"}
+                            and not re.fullmatch(r"[\w./\\-]+\.[a-zA-Z]\w*", part) for part in change[2:])):
                 return set()
             raise ValidationError("impact 无业务影响须填 无业务影响|测试、文档或构建|排除依据|可重复检查")
         affected = [s.strip() for s in fields[0].split(",")]

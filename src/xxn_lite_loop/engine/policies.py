@@ -1804,21 +1804,63 @@ def verification_route_gap(folded: FoldedIssue, plan: dict[str, Any] | None) -> 
         if "5" not in ids or ids.index("4") < ids.index("5"):
             return ""
     else:
-        last_check = max(folded.unit_attempts["4"].values(), key=lambda a: a.first_idx)
-        deliveries = [uid for uid in ids if is_merge_unit(uid)]
-        if not any(uid in (plan.get("redo") or []) or not is_unit_done(folded, uid) for uid in deliveries):
-            events, gaps = verification_history(folded)
-            verdict = (last_check.receipt or {}).get("result")
-            if last_check.brief and (not verdict or is_unit_done(folded, "4")) and not gaps and all(
-                    e.order < folded.record_order(last_check.brief["key"]) for e in events):
+        events, gaps = verification_history(folded)
+        redo = (plan.get("redo") or []) if plan is not folded.plan else ()
+        pending = any(is_merge_unit(uid) and (uid in redo or not is_unit_done(folded, uid)) for uid in ids)
+        if not gaps and not pending:
+            if is_unit_done(folded, "4"):
                 return ""
-        for uid in reversed(ids):
-            if is_merge_unit(uid):
-                last = folded.effective_latest_attempt(uid)
-                if last and (last.brief or {}).get("verification", {}).get("mode") == "delivery" and is_unit_done(folded, uid):
+            # A complete standalone delivery can cover an earlier verification gap.
+            # Plan order is not landing order: an earlier stage may have been reopened.
+            if events:
+                latest = events[-1]
+                att = latest.attempt
+                frozen = (att.brief or {}).get("verification", {})
+                last_check = max(folded.unit_attempts["4"].values(), key=lambda a: a.first_idx)
+                if (frozen.get("mode") == "delivery" and folded.design and last_check.brief
+                        and latest.order > folded.record_order(last_check.brief["key"])
+                        and frozen.get("design_hash") == _design_hash_of(folded.design)
+                        and frozen.get("te_hash") == _te_hash_of(folded.design)
+                        and not att.late_delivery and _brief_checks_all_ok(att)
+                        and (att.receipt["status"] == "完成" or
+                             (att.receipt["status"] == "待确认" and att.receipt.get("after_confirm") == "完成"))):
                     return ""
-                break
     return "已有环境验证历史，请恢复阶段 4 或按无 4 路线重新交付并逐项实测"
+
+
+def verification_reported(folded: FoldedIssue, att: UnitAttempt) -> bool:
+    r = att.receipt
+    if not r or not att.brief or att.late_delivery or r.get("late") or r.get("result") not in ("通过", "有问题"):
+        return False
+    if r.get("status") == "完成":
+        return True
+    ask = folded.asks.get(f"ask:回执提问:4#{att.attempt}")
+    return bool(r.get("status") == "待确认" and r.get("after_confirm") == "完成"
+                and _latest_unit_ask_answer(folded, ask, "4", att.attempt))
+
+
+def _lost_verification_source(folded: FoldedIssue, att: UnitAttempt) -> bool:
+    # A successful expansion supersedes the suggested source for that item only.
+    proofs = {c["id"]: c for c in (att.receipt or {}).get("checks") or []}
+    for item in att.brief.get("done_when", []):
+        if not isinstance(item, dict) or not (source := item.get("verify_from")):
+            continue
+        if not isinstance(source, str) or not isinstance(item.get("id"), str):
+            return True
+        check = proofs.get(item["id"])
+        if check and check.get("ok") and check["evidence"].partition("|")[0].strip() == "扩验":
+            continue
+        rec = folded.by_key.get(source)
+        if not rec or rec.get("stage") != "4" or rec.get("kind") != "receipt":
+            return True
+        original = folded.unit_attempts["4"].get(rec["attempt"])
+        if (not original or not verification_reported(folded, original) or original.first_idx >= att.first_idx
+                or (original.brief_design_hash, original.brief_te_hash) != (att.brief_design_hash, att.brief_te_hash)):
+            return True
+        if not any(c["id"] == item["id"] and c["ok"] and c["evidence"].partition("|")[0].strip() in ("实跑", "扩验")
+                   for c in rec["checks"]):
+            return True
+    return False
 
 
 def outdated_verification(folded: FoldedIssue, uid: str, att: UnitAttempt | None) -> bool:
@@ -1837,6 +1879,8 @@ def outdated_verification(folded: FoldedIssue, uid: str, att: UnitAttempt | None
     if gaps or any(e.order > folded.record_order(att.brief["key"]) for e in events):
         return True
     if uid == "4":
+        if _lost_verification_source(folded, att):
+            return True
         frozen = att.brief.get("verification")
         if isinstance(frozen, dict):
             return frozen.get("merges") != [e.reference() for e in events]
@@ -1847,6 +1891,5 @@ def outdated_verification(folded: FoldedIssue, uid: str, att: UnitAttempt | None
             if not ids or set(ids) != set(checks):
                 return True
             target = baseline(events)
-            return any(c.get("verify_at", "") != target or
-                       (c["verify_from"] and c["verify_from"] not in folded.by_key) for c in checks.values())
+            return any(c.get("verify_at", "") != target for c in checks.values())
     return False

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from gate.scenarios.run_scenarios import (
     FULL_DESIGN_MD, OWNER, REPO, ROLE_PARTNER, ROLE_SCHED, Harness, InProcessCliRunner,
-    _confirm_md, _receipt_done_md, _run_md,
+    _confirm_md, _receipt_done_md, _receipt_stuck_md, _run_md,
 )
 from gate.tests.fs_fixtures import snapshot_bytes
 from gate.tests.verification_fixtures import EXTRA, FIXTURE, STAGES, VerificationFixture, plan, report
@@ -29,6 +29,43 @@ class VerificationHistory(VerificationFixture):
         rows["CHANGE-1"] = f"实跑|{tip}|执行夹具测试通过"
         self.submit(check, report(_receipt_done_md("通过"), rows))
         self.assertEqual(self.open()["key"], "brief:5#1")
+
+    def test_te2_unfinished_verification_does_not_cover_merges(self):
+        for stuck in (False, True):
+            with self.subTest(stuck=stuck):
+                self.start()
+                self.replan()
+                self.land(self.open(), "TE-1|扫码")
+                verify = self.open()
+                if stuck:
+                    self.submit(verify, _receipt_stuck_md("卡住"))
+                without_four = EXTRA[:2] if stuck else [*EXTRA[:2], STAGES[-1]]
+                self.assertTrue(self.preview(plan(without_four, version=3))["estimate"]["gaps"])
+                self.replan(without_four, version=3)
+                if not stuck:
+                    self.h.stop_delivered(verify["fq_key"])
+                result = self.h.next(self.issue)
+                self.assertFalse(result["actions"], result)
+                self.assertIn("恢复阶段 4", result["waiting"][0]["why"])
+                refused = self.h.cli("close", "--all-steps", "--issue", self.issue, "--result", "完成",
+                                     "--reason", "删除不能跳验", cwd_role=ROLE_PARTNER, expect_ok=False)
+                self.assertEqual(refused.returncode, 1)
+
+    def test_te2_latest_delivery_by_merge_order(self):
+        self.start()
+        without_four = [*EXTRA[:2], STAGES[-1]]
+        self.replan(without_four)
+        delivery = self.open()
+        self.submit(delivery, report(_receipt_done_md(), {
+            "impact": "TE-2|影响导出", "TE-1": "实跑|B|扫码通过", "TE-2": "实跑|B|导出通过"}))
+        self.h.drain_merge_auto_confirm(self.issue, "3.2")
+        self.assertEqual(self.h.next(self.issue)["actions"][0]["unit"], "5")
+        self.replan(EXTRA, ["3.1"], 3)
+        self.land(self.open(), "TE-1|扫码")
+        self.replan(without_four, version=4)
+        result = self.h.next(self.issue)
+        self.assertFalse(result["actions"], result)
+        self.assertIn("恢复阶段 4", result["waiting"][0]["why"])
 
     def test_te2_implicit_retest(self):
         for stages, initial in ((STAGES, ["3.1"]), (EXTRA, [])):

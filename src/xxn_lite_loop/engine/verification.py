@@ -6,21 +6,10 @@ from typing import Any, NamedTuple
 from ..design_validate import ValidationError, compute_design_hashes, validate_design_doc
 from ..schema import expected_done_when_ids, is_delivery_substage
 from ..verification_scope import impact_ids, scope_error
-from .policies import Landing, _latest_unit_ask_answer, baseline, baselines, verification_history
-from .state import FoldedIssue, UnitAttempt, _design_hash_of, _te_hash_of
+from .policies import Landing, baseline, baselines, verification_reported, verification_history
+from .state import FoldedIssue, _design_hash_of, _te_hash_of
 
 Record = dict[str, Any]
-
-
-def reported(folded: FoldedIssue, att: UnitAttempt) -> bool:
-    r = att.receipt
-    if not r or not att.brief or att.late_delivery or r.get("late") or r.get("result") not in ("通过", "有问题"):
-        return False
-    if r.get("status") == "完成":
-        return True
-    ask = folded.asks.get(f"ask:回执提问:4#{att.attempt}")
-    return bool(r.get("status") == "待确认" and r.get("after_confirm") == "完成"
-                and _latest_unit_ask_answer(folded, ask, "4", att.attempt))
 
 
 def _impact(event: Landing, ids: list[str]) -> tuple[set[str], str]:
@@ -48,7 +37,7 @@ def _runs(folded: FoldedIssue, ids: list[str], events: list[Landing], impacts: l
     reasons = {}
     design = folded.design or {}
     for att in sorted(folded.unit_attempts.get("4", {}).values(), key=lambda a: a.first_idx):
-        if not reported(folded, att):
+        if not verification_reported(folded, att):
             continue
         brief, receipt = att.brief, att.receipt
         if not design or (att.brief_design_hash, att.brief_te_hash) != (_design_hash_of(design), _te_hash_of(design)):

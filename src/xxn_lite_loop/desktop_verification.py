@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 
 from .config_layers import maybe_apply_plan_preferences
 from .design_validate import ValidationError, compute_design_hashes, validate_design_doc
 from .engine.fold import verification_prefix
-from .engine.policies import attempt_completion, is_unit_done, outdated_verification, verification_route_gap
+from .engine.policies import attempt_completion, is_unit_done, outdated_verification, verification_reported, verification_route_gap
 from .engine.state import _is_plan_effective, is_merge_unit
-from .engine.verification import reported, verification_scope
+from .engine.verification import verification_scope
 from .forge import now_iso
 from .record_validate import validate_record
 from .write_ops import check_plan_context
@@ -81,7 +82,7 @@ def _project(folded, plan, report, *, estimate=False):
             folded.design.get("design_hash"), folded.design.get("te_hash")):
         gaps.append("设计摘要不符，请重新核实设计和测试期望")
     checks = {}
-    if use_frozen and not gaps and reported(folded, att):
+    if use_frozen and not gaps and verification_reported(folded, att):
         checks = {c["id"]: c for c in att.receipt["checks"]}
     for item in scope.items:
         item["title"] = report.te_titles.get(item["id"], item["id"])
@@ -117,6 +118,9 @@ def _project(folded, plan, report, *, estimate=False):
 
 
 def preview_verification(folded, runtime, row, plan_stdin):
+    # Closure stops scheduling, but it must not restore stale evidence or releases.
+    if folded.close:
+        folded = replace(folded, close=None)
     report = validate_design_doc(folded.issue.get("body") or "")
     current = _project(folded, folded.plan or {}, report)
     result = dict(issue=folded.ref, state="unknown" if current["gaps"] else "ready",

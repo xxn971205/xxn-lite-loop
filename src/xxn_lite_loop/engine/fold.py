@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from typing import Any
 
 from ..schema import (
@@ -179,6 +179,14 @@ def fold_issue(
     write_log_entries: Collection[dict[str, Any]] | None = None,
 ) -> FoldedIssue:
     """Fold an issue's comments into structured state per 5.1 & 5.2 (R5)."""
+    return _fold_ledger(issue, owner, exclude_comment_ids, inflight_briefs, write_log_entries)
+
+
+def _fold_ledger(
+    issue: dict[str, Any], owner: str, exclude_comment_ids: Collection[int] | None,
+    inflight_briefs: Collection[str] | None, write_log_entries: Collection[dict[str, Any]] | None,
+    *, cutoff: int | None = None, late: frozenset[tuple[str, int]] | None = None,
+) -> FoldedIssue:
     ref = issue.get("ref") or f"{issue['repo']}#{issue['number']}"
     folded = FoldedIssue(issue=issue, ref=ref, owner=owner)
     folded.merged_prs = dict(issue.get("merged_prs") or {})
@@ -420,7 +428,19 @@ def fold_issue(
     clean_records = _filter_orphan_unit_records(folded)
     latest_root_keys = {ua_key: info[2] for ua_key, info in latest_root_claim_all.items()}
 
+    def before_void(cutoff, late, bundle_cids):
+        # A later void has already removed the original comment from clean_records.
+        # Reapply the same owner and exclusion filters to the actual earlier ledger.
+        if not any(v > cutoff >= target for v, target in void_pairs):
+            return None
+        earlier = [c for c in issue.get("comments", []) if c.get("id", -1) <= cutoff]
+        return _fold_ledger(dict(issue, comments=earlier), owner, exclude_ids | bundle_cids,
+                            None, write_log_entries, cutoff=cutoff, late=late)
+
     result = _fold_clean_records(
+        before_void=before_void if void_pairs and cutoff is None else None,
+        as_of_max_cid=cutoff,
+        precomputed_late=late,
         issue=issue,
         owner=owner,
         records=clean_records,
@@ -455,6 +475,7 @@ def _fold_clean_records(
     voided_corrupted: list[tuple[int, int, CorruptedRecord]] | None = None,
     precomputed_late: frozenset[tuple[str, int]] | None = None,
     as_of_max_cid: int | None = None,
+    before_void: Callable[[int, frozenset[tuple[str, int]], set[int]], FoldedIssue | None] | None = None,
     claim_high_water: dict[tuple[str, int], int] | None = None,
     claim_latest_root_key: dict[tuple[str, int], str] | None = None,
     attempts_with_any_claim: set[tuple[str, int]] | None = None,
@@ -589,7 +610,9 @@ def _fold_clean_records(
                 for bad_cid, v_cid, bad_obj in voided_corrupted:
                     if 0 < bad_cid < delivery_cid and v_cid > delivery_cid and bad_cid not in bundle_cids:
                         pre_corrupted.append(bad_obj)
-        pre_state = _fold_clean_records(
+        late = frozenset(late_delivery_attempts)
+        prior = before_void(prefix_max_cid, late, bundle_cids) if before_void and u_id in ("4", "5") else None
+        pre_state = prior or _fold_clean_records(
             issue=issue,
             owner=owner,
             records=prefix_recs,
@@ -599,7 +622,7 @@ def _fold_clean_records(
             voided_comment_ids=voided_comment_ids,
             ledger_comment_id=ledger_comment_id,
             corrupted=pre_corrupted,
-            precomputed_late=frozenset(late_delivery_attempts),
+            precomputed_late=late,
             as_of_max_cid=prefix_max_cid,
         )
         pre_ua = (pre_state.unit_attempts.get(u_id) or {}).get(att_n)
@@ -891,6 +914,7 @@ def _fold_clean_records(
                 corrupted=list(folded.corrupted),
                 voided_corrupted=voided_corrupted,
                 precomputed_late=precomputed_late,
+                before_void=before_void,
                 as_of_max_cid=as_of_max_cid,
                 claim_high_water=claim_high_water,
                 claim_latest_root_key=claim_latest_root_key,
@@ -957,7 +981,8 @@ def _fold_clean_records(
             if rec["kind"] != "brief" or "verification" not in rec:
                 continue
             cid = comment_id_by_key[rec["key"]]
-            prefix = verification_prefix(folded, idx)
+            prior = before_void(cid - 1, frozenset(late_delivery_attempts), set()) if before_void else None
+            prefix = prior or verification_prefix(folded, idx)
             if error := frozen_error(prefix, rec):
                 folded.corrupted.append(CorruptedRecord(comment_id=cid, url=comment_url_by_key.get(rec["key"], ""),
                                                          error=error))

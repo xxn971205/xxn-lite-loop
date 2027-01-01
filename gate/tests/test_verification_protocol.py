@@ -17,6 +17,30 @@ from xxn_lite_loop.yaml_frontmatter import parse_record_file_content
 
 
 class VerificationProtocol(VerificationFixture):
+    def test_te10_ended_history_retains_unchecked_changes(self):
+        for result, impact in (("暂停", FIXTURE), ("放弃", "TE-1|扫码")):
+            with self.subTest(result=result):
+                self.start()
+                if result == "暂停":
+                    self.replan(STAGES, ["4"])
+                    self.submit(self.open(), _receipt_stuck_md())
+                    ruling = self.open()
+                    self.h.submit_ruling(ruling["fq_key"], "---\noutcome: 放行\ninstructions: 本次放行\n---\n核对",
+                                         workdir=workdir(ruling))
+                    self.assertTrue(self.preview()["current"]["authorizations"])
+                self.replan(EXTRA, version=3)
+                self.land(self.open(), impact)
+                before = self.preview()["current"]
+                self.h.cli("close", "--issue", self.issue, "--result", result, "--reason", "保留现场",
+                           "--all-steps", cwd_role=ROLE_PARTNER)
+                self.assertEqual(self.preview()["state"], "denied")
+                after = self.preview(None, "--include-ended")["current"]
+                self.assertEqual([m["unit"] for m in after["merges"]], ["3.1#1", "3.2#1"])
+                self.assertEqual(after["authorizations"], [])
+                self.assertEqual(after["items"], before["items"])
+                self.assertEqual(after["change_checks"], before["change_checks"])
+                self.assertFalse(self.h.next(self.issue)["actions"])
+
     def test_te6_design_change(self):
         self.start()
         design = FULL_DESIGN_MD.replace("| TE-2 |", "| TE-3 | 下载 | 选择导出 | 文件可打开 | 单测 | AC-2 |\n| TE-2 |")
@@ -44,7 +68,7 @@ class VerificationProtocol(VerificationFixture):
         self.replan([*EXTRA[:2], ("3.3", "构建"), *STAGES[1:]], ["3.1"])
         delivery = self.open()
         self.h.ensure_pr(self.issue, "3.1#2")
-        for bad in ("无业务影响|测试|仅夹具|通过", "无业务影响|测试||跑单测", "无业务影响|文档|只改注释|", "无业务影响|路径|只改注释|核文档",
+        for bad in ("无业务影响|测试|仅夹具|fixture.py", "无业务影响|测试|仅夹具|通过", "无业务影响|测试||跑单测", "无业务影响|文档|只改注释|", "无业务影响|路径|只改注释|核文档",
                     "TE-9|不存在", "TE-1,TE-1|重复", "TE-1|"):
             self.reject(delivery, report(_receipt_done_md(), {"impact": bad}))
         self.land(delivery, FIXTURE)
@@ -81,6 +105,44 @@ class VerificationProtocol(VerificationFixture):
         self.replan(EXTRA, version=3)
         self.land(self.open(), "TE-2|导出")
         self.assertFalse(self.preview()["current"]["authorizations"])
+
+    def test_te9_void_original_run(self):
+        for mode in ("复用", "在途", "扩验"):
+            with self.subTest(mode=mode):
+                self.start()
+                self.replan(redo=["5"])
+                tip = self.land(self.open(), "TE-1|扫码")
+                verify = self.open()
+                self.assertEqual(verify["done_when"][2]["verify_from"], "receipt:4#1")
+                if mode == "复用":
+                    self.submit(verify, _receipt_done_md("通过"))
+                elif mode == "扩验":
+                    self.submit(verify, report(_receipt_done_md("通过"), {
+                        "TE-1": f"实跑|{tip}|扫码通过", "TE-2": f"扩验|核对依赖|{tip}|导出成功"}))
+                cid = fold_issue(self.data(), OWNER).comment_id_by_key["receipt:4#1"]
+                self.h.record("void", self.issue, f"---\ncomment: {cid}\nreason: 误测作废\n---\n误测作废",
+                              refs=["receipt:4#1"], cwd_role=ROLE_PARTNER)
+                folded = fold_issue(self.data(), OWNER)
+                self.assertNotIn("receipt:4#1", folded.by_key)
+                self.assertFalse(folded.corrupted)
+                self.assertFalse(folded.unit_attempts["4"][2].late_delivery)
+                self.assertEqual(is_unit_done(folded, "4"), mode == "扩验")
+                result = self.preview()
+                self.assertEqual(result["state"], "ready")
+                items = result["current"]["items"]
+                if mode == "扩验":
+                    self.assertEqual(items[1]["execution"], "扩验")
+                    self.assertEqual(self.h.next(self.issue)["actions"][0]["unit"], "5")
+                    continue
+                self.assertEqual(items[1]["decision"], "必验")
+                if mode == "在途":
+                    # The independent checker predates this stop condition. Exercise the product CLI directly.
+                    stop, = json.loads(self.h.cli("next", "--issue", self.issue, "--json").stdout)["actions"]
+                    self.assertEqual(stop["type"], "结束会话")
+                    self.h.execute_action(stop)
+                else:
+                    self.assertEqual(items[0]["source"], "receipt:4#2")
+                self.assertEqual(self.open()["key"], "brief:4#3")
 
     def test_te9_legacy_summary_and_missing_landing(self):
         self.start()
