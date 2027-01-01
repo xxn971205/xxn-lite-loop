@@ -3356,6 +3356,7 @@ def scenario_b2b(h: Harness) -> None:
     for a in h.next(iss)["actions"]:
         h.execute_action(a)  # auto-confirms stage 2#2
     out_4_2 = h.next(iss)
+    assert len(out_4_2["actions"]) == 1, out_4_2
     assert out_4_2["actions"][0]["type"] == "开会话" and out_4_2["actions"][0]["unit"] == "4" and out_4_2["actions"][0]["attempt"] == 2, out_4_2
 
     # Part 2: 改为修 -> opens 3.修-P4#1

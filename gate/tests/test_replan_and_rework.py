@@ -94,6 +94,39 @@ class ReplanAndRework(unittest.TestCase):
                 self.assertEqual(h.next(issue)["actions"][0]["unit"], "2")
                 h.record("plan", issue, _plan_md(3, stages), cwd_role=ROLE_PARTNER)
 
+    def test_back_to_planning_retests_instead_of_repeating_the_same_ruling(self):
+        for source, attempt in (("problem", 2), ("unfixed", 4)):
+            with self.subTest(source=source):
+                h = self.harness()
+                issue, ask = pending_ruling(h, source)
+                h.record("confirm", issue, _confirm_md(choice="回需求规划"), refs=[ask], cwd_role=ROLE_PARTNER)
+                plan = _plan_md(2, [("2", "规划"), ("4", "验证")], redo=["2", "4"],
+                                gates={"进入环境验证": "自动"}, confirm={"需求设计": "关"})
+                h.record("plan", issue, plan, refs=[ask], cwd_role=ROLE_PARTNER)
+                planning = h.drain_auto_open(issue)
+                h.submit_receipt(planning["fq_key"], _receipt_done_md(), workdir=planning["workdir"])
+                verify = h.drain_auto_open(issue)
+                self.assertEqual(verify["key"], f"brief:4#{attempt}")
+
+    def test_back_to_planning_keeps_other_repairs_pending(self):
+        h = self.harness()
+        issue, verify = _open_stage4(h, "改设计与待修并存")
+        problems = [dict(pid="P1", triage="改设计", state="待修", baseline="s1", body="改设计"),
+                    dict(pid="P2", triage="修", state="待修", baseline="s1", body="导出失败")]
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=problems), workdir=verify["workdir"])
+        ask = h.execute_action(h.next(issue)["actions"][0])["ask_key"]
+        h.record("confirm", issue, _confirm_md(choice="回需求规划"), refs=[ask], cwd_role=ROLE_PARTNER)
+        plan = _plan_md(2, [("2", "规划"), ("4", "验证")], redo=["2", "4"], confirm={"需求设计": "关"})
+        h.record("plan", issue, plan, refs=[ask], cwd_role=ROLE_PARTNER)
+        planning = h.drain_auto_open(issue)
+        h.submit_receipt(planning["fq_key"], _receipt_done_md(), workdir=planning["workdir"])
+        h.execute_action(h.next(issue)["actions"][0])
+        out = h.next(issue)
+        self.assertEqual(len(out["actions"]), 1, out)
+        fix = out["actions"][0]
+        self.assertEqual(fix["unit"], "3.修-B1")
+        self.assertEqual(fix["problems"], ["P2"])
+
     def test_unanswered_prewrite_then_activation_and_direct_plan(self):
         h = self.harness()
         issue, ask = pending_ruling(h, "unit")

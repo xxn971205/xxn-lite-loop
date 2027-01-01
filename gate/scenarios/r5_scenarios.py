@@ -427,10 +427,17 @@ def scenario_r5_r1_close_done_preconditions(h: Harness) -> None:
     h.record_design(iss, FULL_DESIGN_MD + "\n- AC-99 未确认设计变更\n")
     h.cli("close", "--issue", iss, "--result", "完成", "--reason", "设计未确认", cwd_role=ROLE_PARTNER, expect_ok=False)
 
-    # Confirm design change -> now result=完成 succeeds!
     for a in h.next(iss)["actions"]:
         ak = h.execute_action(a)["ask_key"]
         h.record("confirm", iss, _confirm_md(decision="同意"), refs=[ak], cwd_role=ROLE_PARTNER)
+    refused = h.cli("close", "--issue", iss, "--result", "完成", "--reason", "只确认了新版设计",
+                    cwd_role=ROLE_PARTNER, expect_ok=False)
+    assert refused.returncode == 1 and "阶段 4" in refused.stderr, refused
+    b4_3 = h.drain_auto_open(iss)
+    assert b4_3["key"] == "brief:4#3", b4_3
+    checks = {c["id"]: c["verify_from"] for c in b4_3["done_when"] if isinstance(c, dict) and "verify_from" in c}
+    assert checks == {"TE-1": "", "TE-2": ""}, checks
+    h.submit_receipt(b4_3["fq_key"], _receipt_done_md(result="通过"), workdir=b4_3["workdir"])
     res_cl = json.loads(h.cli("close", "--issue", iss, "--result", "完成", "--reason", "全部验收通过", cwd_role=ROLE_PARTNER).stdout)
     assert res_cl["status"] == "新记" and fold_issue(h.issue_data(iss), OWNER).close["result"] == "完成", res_cl
 
