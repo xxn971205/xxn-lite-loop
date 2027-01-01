@@ -851,7 +851,7 @@ class World:
         if event == "pr":
             pr = self.forge.get_pr(issue, target)
             if pr is None:
-                suffix = sha256(target.encode()).hexdigest()
+                suffix = sha256(target.encode()).hexdigest()[:40]
                 self.forge.set_pr(issue, target, pr_id=f"PR-{target}", head=suffix,
                                   required_ci={"test": "pass"})
         elif event == "head":
@@ -991,6 +991,15 @@ class Position:
         checks = [{"id": c["id"] if isinstance(c, dict) else f"C{i}",
                    "ok": status != "卡住", "evidence": "模拟验收"}
                   for i, c in enumerate(brief["done_when"], 1)]
+        for criterion, check in zip(brief["done_when"], checks):
+            if not isinstance(criterion, dict):
+                continue
+            if "impact_ids" in criterion:
+                check["evidence"] = "全量|模拟完整修复回归"
+            elif "verify_from" in criterion:
+                baseline = criterion.get("verify_at", "模拟环境")
+                source = criterion["verify_from"]
+                check["evidence"] = f"复用|{source}|模拟未变" if source else f"实跑|{baseline}|模拟验收"
         fields = {"status": status, "checks": checks, "outputs": []}
         name = f"会话/回执/{status}"
         if status == "卡住":
