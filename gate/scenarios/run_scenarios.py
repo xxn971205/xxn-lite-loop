@@ -2797,18 +2797,26 @@ def scenario_a9(h: Harness) -> None:
     b4 = h.execute_action(h.next(iss)["actions"][0])
 
     # 1) Receipt validation rejects result=有问题 when only 不修/关闭 problem exists (no pending problem)
-    h.submit_receipt(
+    rejected = h.submit_receipt(
         b4["fq_key"],
         _receipt_done_md(result="有问题", problems=[{"pid": "P1", "triage": "不修", "state": "关闭", "baseline": "same", "body": "不修"}]),
         workdir=b4["workdir"],
         expect_ok=False,
     )
 
+    assert "待处理的问题" in rejected.stderr, rejected.stderr
+
     # 2) Even if such a receipt exists in Git (e.g. injected directly with monotonic comment id), R5-H2 stops 4#1 first, then D7 asks 环境验证未过 instead of opening 4#2
     h.inject_external_comment(
         iss,
         OWNER,
-        '**【Loop】回执**\n\n<!-- loop:v1\n{"v":1,"kind":"receipt","key":"receipt:4#1","by":"阶段","stage":"4","attempt":1,"refs":["brief:4#1"],"status":"完成","result":"有问题","checks":[{"id":"C1","ok":true,"evidence":"ok"}],"at":"2026-12-05T00:00:00+08:00"}\n-->',
+        '**【Loop】回执**\n\n<!-- loop:v1\n'
+        '{"v":1,"kind":"receipt","key":"receipt:4#1","by":"阶段","stage":"4","attempt":1,'
+        '"refs":["brief:4#1"],"status":"完成","result":"有问题","checks":['
+        '{"id":"C1","ok":true,"evidence":"ok"},'
+        '{"id":"TE-1","ok":true,"evidence":"实跑|same|导出通过"},'
+        '{"id":"TE-2","ok":true,"evidence":"实跑|same|脱敏通过"}],'
+        '"at":"2026-12-05T00:00:00+08:00"}\n-->',
     )
     h.stop_delivered(b4["fq_key"])
     out = h.next(iss)
