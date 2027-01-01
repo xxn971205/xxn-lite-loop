@@ -112,18 +112,22 @@ def _prevalidate_pass2_record(
     return None
 
 
-def _filter_orphan_unit_records(folded: FoldedIssue) -> list[dict[str, Any]]:
+def _filter_orphan_unit_records(folded: FoldedIssue, pending_receipt: str | None = None) -> list[dict[str, Any]]:
     """Pass 2b (R5-S1): Reject unit design/review/problem records lacking a subsequent receipt for the same <u#a>."""
-    orphan_keys: set[str] = set()
+    excluded_keys: set[str] = set()
     for idx, rec in enumerate(folded.records):
         if rec.get("by") in {"阶段", "修复"} and rec.get("kind") in {"design", "review", "problem"}:
             st = rec.get("stage") or ""
             att_n = rec.get("attempt")
             rkey = f"receipt:{st}#{att_n}" if (st and att_n is not None) else ""
+            # Exclude the entire pending bundle, including attachments restored by historical replay.
+            if rkey == pending_receipt:
+                excluded_keys.add(rec["key"])
+                continue
             r_idx = folded.record_index.get(rkey, -1) if rkey else -1
             if r_idx <= idx:
                 k = rec["key"]
-                orphan_keys.add(k)
+                excluded_keys.add(k)
                 folded.corrupted.append(
                     CorruptedRecord(
                         comment_id=folded.comment_id_by_key.get(k, -1),
@@ -131,8 +135,8 @@ def _filter_orphan_unit_records(folded: FoldedIssue) -> list[dict[str, Any]]:
                         error=f"孤立工作会话记录 {k!r}（缺少排在其后的同次尝试回执 {rkey!r}，违反 R5-S1）",
                     )
                 )
-    if orphan_keys:
-        return [r for r in folded.records if r["key"] not in orphan_keys]
+    if excluded_keys:
+        return [r for r in folded.records if r["key"] not in excluded_keys]
     return list(folded.records)
 
 
