@@ -10,6 +10,7 @@ from xxn_lite_loop.schema import parse_comment_record, render_record_comment
 from gate.scenarios.run_scenarios import (
     FULL_DESIGN_MD, REPO, ROLE_PARTNER, Harness, InProcessCliRunner, _receipt_done_md, _receipt_stuck_md, _run_md,
 )
+from gate.tests.fs_fixtures import write_bytes_exact
 from gate.tests.verification_fixtures import EXTRA, FIXTURE, STAGES, VerificationFixture, plan, report, workdir
 
 
@@ -52,7 +53,7 @@ def run(root, electron, old_src=None):
         env.update(LOOP_CONFIG=str(h.config), LOOP_STORE=str(h.store))
         draft = plan()
         expected = case.preview(draft)
-        (root / "draft.md").write_text(draft, encoding="utf-8")
+        write_bytes_exact(root / "draft.md", draft.encode("utf-8"))
         original = h.store.read_bytes()
         for fault in ("auth", "network"):
             FakeForge(h.store).inject_fault("get_issue", match_issue=case.issue, error=fault)
