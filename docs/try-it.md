@@ -363,6 +363,8 @@ loop pr create --brief <简报key> --title <标题> --json
 
 交付合入后，即使没写 `redo` 也要按新基线核对，旧上线准备和合并确认不能沿用。只重开 4 可以核对原证据。只重开 5 且无新合入，无须复验。阶段 4 的计划项可填 `full_retest: true`，只影响新简报，已完成时须同时把 `"4"` 列入 `redo`。
 
+如果删除了阶段 4，且 3.2 实测交回后又合入了 3.1 的改动，即使最后才合入 3.2，预览仍会列出缺口。阶段 4 在 3.2 简报签发后重开或交回有效回执，也要重新核对。请恢复阶段 4，或等其余交付合入、修复和问题处理完毕后，重开 3.2，按新简报逐项实测并合入。
+
 ```sh
 loop desktop verification-preview --issue "team/app#12" --schema desktop.v1 --json
 loop desktop verification-preview --issue "team/app#12" --schema desktop.v1 --json --plan-stdin

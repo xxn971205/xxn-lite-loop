@@ -19,6 +19,7 @@ from ..schema import (
     is_valid_mainline_targets,
     pr_token,
 )
+from ..verification_scope import scope_error
 
 from .state import (
     delivery_pr_problem, effective_plan_tier, resolve_unit_target_repo,
@@ -1794,6 +1795,31 @@ def verification_history(folded: FoldedIssue) -> tuple[list[Landing], list[str]]
     return events, list(dict.fromkeys(gaps))
 
 
+def _standalone_delivery_covers_history(folded: FoldedIssue, events: list[Landing]) -> bool:
+    att = events[-1].attempt
+    brief = att.brief
+    if not brief or not att.receipt or not folded.design:
+        return False
+    frozen = brief.get("verification", {})
+    if (frozen.get("mode") != "delivery"
+            or frozen.get("design_hash") != _design_hash_of(folded.design)
+            or frozen.get("te_hash") != _te_hash_of(folded.design)):
+        return False
+
+    brief_order = folded.record_order(brief["key"])
+    if any(e.order >= brief_order for e in events[:-1]):
+        return False
+    if folded.record_index[brief["key"]] <= folded.cutoff_for("4"):
+        return False
+    for check in folded.unit_attempts["4"].values():
+        if not check.brief or folded.record_order(check.brief["key"]) >= brief_order:
+            return False
+        if check.receipt and not check.late_delivery and folded.record_order(check.receipt["key"]) >= brief_order:
+            return False
+    return (not has_release_override(folded, brief["stage"], att)
+            and scope_error(brief, att.receipt) is None)
+
+
 def verification_route_gap(folded: FoldedIssue, plan: dict[str, Any] | None) -> str:
     if not folded.unit_attempts.get("4") or not plan:
         return ""
@@ -1807,24 +1833,13 @@ def verification_route_gap(folded: FoldedIssue, plan: dict[str, Any] | None) -> 
         events, gaps = verification_history(folded)
         redo = (plan.get("redo") or []) if plan is not folded.plan else ()
         pending = any(is_merge_unit(uid) and (uid in redo or not is_unit_done(folded, uid)) for uid in ids)
-        if not gaps and not pending:
+        pending_fix = any(is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid)
+                          and not is_unit_done(folded, uid) for uid in folded.unit_attempts)
+        if not gaps and not pending and not pending_fix and not folded.pending_problems():
             if is_unit_done(folded, "4"):
                 return ""
-            # A complete standalone delivery can cover an earlier verification gap.
-            # Plan order is not landing order: an earlier stage may have been reopened.
-            if events:
-                latest = events[-1]
-                att = latest.attempt
-                frozen = (att.brief or {}).get("verification", {})
-                last_check = max(folded.unit_attempts["4"].values(), key=lambda a: a.first_idx)
-                if (frozen.get("mode") == "delivery" and folded.design and last_check.brief
-                        and latest.order > folded.record_order(last_check.brief["key"])
-                        and frozen.get("design_hash") == _design_hash_of(folded.design)
-                        and frozen.get("te_hash") == _te_hash_of(folded.design)
-                        and not att.late_delivery and _brief_checks_all_ok(att)
-                        and (att.receipt["status"] == "完成" or
-                             (att.receipt["status"] == "待确认" and att.receipt.get("after_confirm") == "完成"))):
-                    return ""
+            if events and _standalone_delivery_covers_history(folded, events):
+                return ""
     return "已有环境验证历史，请恢复阶段 4 或按无 4 路线重新交付并逐项实测"
 
 

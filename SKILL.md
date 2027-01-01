@@ -119,7 +119,9 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
    - 阶段 2 按测试期望列明环境、构建责任人、操作授权、费用上限与证据缺口。调度派发阶段 4 前按当前需求基线核对所需产物和审查记录，缺项通知搭档协调，补齐授权和证据后再派。
    - 阶段 4 首次全量，修复后默认增量复验原问题、受影响项和缺少有效通过证据的项。逐项注明实跑结果或复用依据。涉及核心链路、影响不清或明确要求全量时，重跑全部测试期望。新合入后，即使没重开阶段 4 也要重新核对。简报列出 `impact` 时，交付者或修复者在 `checks` 声明影响范围。验收者独立核对，按简报逐项提交 TE 证据，漏项、复用来源不符或扩验缺理由都会被拒收。即使无业务影响也须逐笔实跑 `CHANGE-1` 等改动检查。
 
-用 `loop desktop verification-preview --issue "team/app#12" --schema desktop.v1 --json` 查看复验依据。加 `--plan-stdin` 从标准输入试算候选计划，不落账。 阶段 4 设置 `full_retest: true` 可要求全量，已完成时须同时重开 4。
+用 `loop desktop verification-preview --issue "team/app#12" --schema desktop.v1 --json` 查看复验依据。加 `--plan-stdin` 从标准输入试算候选计划，不落账。阶段 4 设置 `full_retest: true` 可要求全量，已完成时须同时重开 4。
+
+删除阶段 4 后若预览提示缺口，请恢复阶段 4，或在其余交付合入、修复和问题处理完毕后重新签发独立交付简报，逐项实测并合入。旧简报不能覆盖签发后的合入、验收重开或有效回执。
    - 高成本评测保留 `problems[].repro` 全步骤。若另给 `smoke_repro`，修复只跑离线单测和最小冒烟。阶段 4 首验或需重跑该基准时统一跑全套。同一 HEAD 遇基础设施或网络瞬断可保留已过分片，仅补失败分片。
    - 先推送干活分支 `git push origin HEAD:refs/heads/loopwork/...`，再执行 `loop pr create --brief <简报key> --title <标题> --json`（可加 `--body <正文>` 或 `--body-file <工作目录内文件>`，二选一。文件用 UTF-8，`-` 读标准输入。正文非空、无 NUL，含 `Loop: <主仓>#<号>` 归属行最多 256 KiB。严禁直调平台建 PR 命令）；完成本地快检与非作者独立实证验收后即可交回，勿在交付/修复会话内同步等待远端 PR CI（远端 required CI 门禁由调度合进基线时校验）；
    - 无独立审稿写子命令：交付（`3.x`）与修复（`3.修-B<k>`）须把逐轮非作者独立实证验收（及高危按需深审）结论写入回执 frontmatter 的 `reviews` 列表（每轮必填 `round` 从 1 递增、`pass` 布尔、`blocking` 非负整数、`summary`）。有阻塞时附等长 `blocking_items`，逐项写 `anchor`、`trigger_surface`、`scope_origin`。随 `loop receipt --brief <简报key> --file <回执.md> --json` 一次原子落盘（worktree 单元认领后自动绑定，亦可显式传 `--claim '<认领ID>'`；非代码轻量认领单元须显式传 `--claim '<认领ID>'`）；
