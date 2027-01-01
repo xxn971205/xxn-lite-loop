@@ -535,9 +535,17 @@ class TestStatusJsonSchemaAndEngine(unittest.TestCase):
                     receipt.update(status="完成", result="通过", checks=[{"id": "C1", "ok": True, "evidence": "验证通过"}])
                 if explicit:
                     receipt["mainline_conflict"] = True
-                for rec in (_intake_rec(), _design_rec(1), plan, _run_rec(), _brief_rec(stage), receipt, _stopped_rec(stage)):
+                brief = _brief_rec(stage)
+                if stage == "4" and not stuck:
+                    from gate.scenarios.run_scenarios import FULL_DESIGN_MD
+                    for te in ("TE-1", "TE-2"):
+                        brief["done_when"].append({"id": te, "verify_from": ""})
+                        receipt["checks"].append({"id": te, "ok": True, "evidence": "实跑|A|验证通过"})
+                for rec in (_intake_rec(), _design_rec(1), plan, _run_rec(), brief, receipt, _stopped_rec(stage)):
                     _add_rec(self.forge, ref, rec)
                 issue = self.forge.get_issue(ref)
+                if stage == "4" and not stuck:
+                    issue["body"] = FULL_DESIGN_MD
                 issue["mainline_targets"] = {REPO: {"base_branch": "main", "head": "a" * 40}}
                 if probe:
                     issue["mainline_merge_probe"] = {REPO: {"merge_state": "conflict"}}

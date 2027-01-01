@@ -370,6 +370,8 @@ def validate_record(
                 m_sub = DELIVERY_SUBSTAGE_RE.match(sid)
                 if m_sub:
                     delivery_nums.append(int(m_sub.group(1)))
+            if "full_retest" in s and (sid != "4" or type(s["full_retest"]) is not bool):
+                raise ValidationError("full_retest 仅允许阶段 4 的布尔值")
             done_when = s["done_when"]
             if not isinstance(done_when, list):
                 raise ValidationError("plan.stages[].done_when 必须为列表")
@@ -397,6 +399,9 @@ def validate_record(
                     raise ValidationError(
                         f"plan.stages[{sid}].done_when[{idx}] 必须为非空字符串或有效判定对象，收到 {item!r}"
                     )
+            if any(isinstance(c, dict) and {"verify_from", "verify_at", "impact_ids", "change"} & c.keys()
+                   for c in done_when):
+                raise ValidationError("计划不可预填引擎生成的复验字段")
             if sid != "3" and not done_when:
                 raise ValidationError(
                     f"plan.stages[{sid}].done_when 不能为空，非占位阶段至少需 1 条完成判定"

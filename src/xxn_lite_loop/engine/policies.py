@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping, Reversible
 from dataclasses import replace
 from typing import Any, NamedTuple
 
+from ..design_validate import validate_design_doc
 from ..forge import HostSessionSnapshot, format_fq_key
 from ..record_validate import evaluate_reviews_against_limit
 from ..schema import (
@@ -18,9 +19,10 @@ from ..schema import (
     is_valid_mainline_targets,
     pr_token,
 )
+from ..verification_scope import scope_error
 
 from .state import (
-    delivery_pr_problem, effective_plan_tier,
+    delivery_pr_problem, effective_plan_tier, resolve_unit_target_repo,
     BRIEF_KEY_RE, FoldedIssue, MAINLINE_ASK_RE, MERGE_FAIL_KEY_RE,
     RULING_FOLLOW_OPTIONS, RULING_MERGE_FAIL_OPTIONS, RULING_PROBLEM_OPTIONS,
     RULING_UNIT_OPTIONS, RULING_UNRECOGNIZED_OPTIONS, UnitAttempt,
@@ -1027,6 +1029,10 @@ def mainline_confirm_context(folded: FoldedIssue) -> tuple[dict[str, Any], int, 
     if not has_stage5 and plan.get("mainline_merge") is not True:
         return None
 
+    if verification_route_gap(folded, plan) or any(
+        s["id"] == "4" and not is_unit_done(folded, "4") for s in plan["stages"]
+    ):
+        return None
     cutoff = folded.comment_id_by_key.get(plan["key"], -1)
     plan_stage_ids = {str(st.get("id")) for st in (plan.get("stages") or []) if isinstance(st, dict)}
     for uid in folded.unit_attempts:
@@ -1330,6 +1336,8 @@ def _completion_basis_info(
     Returns (basis_order, basis_ref_key, is_release_override) or None."""
     # P-1 (Opus Note 5): Unmerged delivery unit invalidated by confirmed design change has NO completion basis
     if is_attempt_invalidated_by_design(folded, unit_id, att):
+        return None
+    if outdated_verification(folded, unit_id, att):
         return None
     # Path 3 & 4a: Ruling 放行 (only when I3 allows) or user 放行 in 待您裁决
     ruling_info = _latest_ruling_for_parent(folded, unit_id, att.attempt)
@@ -1723,3 +1731,180 @@ def _handover_trigger(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tu
             return att.stopped["key"], "旧会话已结束，重开接手", [att.stopped["key"]]
 
     return None
+
+
+class Landing(NamedTuple):
+    order: tuple[int, int]
+    repo: str
+    unit: str
+    tip: str
+    attempt: UnitAttempt
+
+    def reference(self) -> dict[str, str]:
+        return {"repo": self.repo, "unit": self.unit, "sha": self.tip,
+                "receipt": (self.attempt.receipt or {}).get("key", "")}
+
+
+def baselines(events: list[Landing]) -> dict[str, str]:
+    return dict(sorted({e.repo: e.tip for e in events}.items()))
+
+
+def baseline(events: list[Landing]) -> str:
+    tips = baselines(events)
+    if len(tips) == 1:
+        return next(iter(tips.values()))
+    return ",".join(f"{repo}={tip}" for repo, tip in tips.items())
+
+
+def verification_history(folded: FoldedIssue) -> tuple[list[Landing], list[str]]:
+    """Actual merges outlive plan.redo. Never use a delivery head as a landing."""
+    events = []
+    gaps = []
+    prs = folded.issue.get("prs") or {}
+    for uid, attempts in folded.unit_attempts.items():
+        if not is_merge_unit(uid):
+            continue
+        for n, att in attempts.items():
+            key = f"{uid}#{n}"
+            pr = prs.get(key) or {}
+            info = folded.merged_prs.get(key) or {}
+            if not info and (not pr.get("merged") or pr.get("merged_by", key) != key):
+                if pr.get("error") and (att.receipt or {}).get("delivery_pr") and not att.merge_failure:
+                    gaps.append(f"{key} 无法确认合入状态，请补查平台记录")
+                continue
+            completion = attempt_completion(folded, uid, att)
+            order = completion.merged_order
+            repo = info.get("repo") or pr.get("repo") or folded.issue["repo"]
+            tip = info.get("baseline_tip_sha") or info.get("landed_sha")
+            if (not order or not completion.merge_confirm or completion.done_order != order
+                    or repo != resolve_unit_target_repo(folded, uid, att)
+                    or any(info.get(k) and pr.get(k) and info[k] != pr[k] for k in ("pr", "head", "repo", "base_branch"))
+                    or not re.fullmatch("[0-9a-fA-F]{40}", str(tip or ""))):
+                gaps.append(f"{key} 缺少已合入的基线提交、有效确认或可信顺序，请核对平台合入记录")
+                continue
+            events.append(Landing(order, repo, key, tip, att))
+    witnessed = {event.unit for event in events}
+    for att in folded.unit_attempts.get("4", {}).values():
+        for ref in (att.brief or {}).get("verification", {}).get("merges", []):
+            if ref["unit"] not in witnessed and ref["unit"] not in folded.merged_prs:
+                gaps.append(f"{ref['unit']} 缺少原验收基线的合入见证，请补查平台记录")
+    events.sort(key=lambda event: event.order)
+    for left, right in zip(events, events[1:]):
+        if left.order == right.order:
+            gaps.append(f"{left.unit} 与 {right.unit} 合入顺序不明，请补合入见证")
+    return events, list(dict.fromkeys(gaps))
+
+
+def _standalone_delivery_covers_history(folded: FoldedIssue, events: list[Landing]) -> bool:
+    att = events[-1].attempt
+    brief = att.brief
+    if not brief or not att.receipt or not folded.design:
+        return False
+    frozen = brief.get("verification", {})
+    if (frozen.get("mode") != "delivery"
+            or frozen.get("design_hash") != _design_hash_of(folded.design)
+            or frozen.get("te_hash") != _te_hash_of(folded.design)):
+        return False
+
+    brief_order = folded.record_order(brief["key"])
+    if any(e.order >= brief_order for e in events[:-1]):
+        return False
+    if folded.record_index[brief["key"]] <= folded.cutoff_for("4"):
+        return False
+    for check in folded.unit_attempts["4"].values():
+        if not check.brief or folded.record_order(check.brief["key"]) >= brief_order:
+            return False
+        if check.receipt and not check.late_delivery and folded.record_order(check.receipt["key"]) >= brief_order:
+            return False
+    return (not has_release_override(folded, brief["stage"], att)
+            and scope_error(brief, att.receipt) is None)
+
+
+def verification_route_gap(folded: FoldedIssue, plan: dict[str, Any] | None) -> str:
+    if not folded.unit_attempts.get("4") or not plan:
+        return ""
+    ids = [st["id"] for st in plan["stages"]]
+    if "4" in ids:
+        if any(is_merge_unit(uid) for uid in ids[ids.index("4") + 1:]):
+            return "阶段 4 后还有交付，请将环境验证排在交付之后"
+        if "5" not in ids or ids.index("4") < ids.index("5"):
+            return ""
+    else:
+        events, gaps = verification_history(folded)
+        redo = (plan.get("redo") or []) if plan is not folded.plan else ()
+        pending = any(is_merge_unit(uid) and (uid in redo or not is_unit_done(folded, uid)) for uid in ids)
+        pending_fix = any(is_fix_batch_unit(uid) and folded.effective_latest_attempt(uid)
+                          and not is_unit_done(folded, uid) for uid in folded.unit_attempts)
+        if not gaps and not pending and not pending_fix and not folded.pending_problems():
+            if is_unit_done(folded, "4"):
+                return ""
+            if events and _standalone_delivery_covers_history(folded, events):
+                return ""
+    return "已有环境验证历史，请恢复阶段 4 或按无 4 路线重新交付并逐项实测"
+
+
+def verification_reported(folded: FoldedIssue, att: UnitAttempt) -> bool:
+    r = att.receipt
+    if not r or not att.brief or att.late_delivery or r.get("late") or r.get("result") not in ("通过", "有问题"):
+        return False
+    if r.get("status") == "完成":
+        return True
+    ask = folded.asks.get(f"ask:回执提问:4#{att.attempt}")
+    return bool(r.get("status") == "待确认" and r.get("after_confirm") == "完成"
+                and _latest_unit_ask_answer(folded, ask, "4", att.attempt))
+
+
+def _lost_verification_source(folded: FoldedIssue, att: UnitAttempt) -> bool:
+    # A successful expansion supersedes the suggested source for that item only.
+    proofs = {c["id"]: c for c in (att.receipt or {}).get("checks") or []}
+    for item in att.brief.get("done_when", []):
+        if not isinstance(item, dict) or not (source := item.get("verify_from")):
+            continue
+        if not isinstance(source, str) or not isinstance(item.get("id"), str):
+            return True
+        check = proofs.get(item["id"])
+        if check and check.get("ok") and check["evidence"].partition("|")[0].strip() == "扩验":
+            continue
+        rec = folded.by_key.get(source)
+        if not rec or rec.get("stage") != "4" or rec.get("kind") != "receipt":
+            return True
+        original = folded.unit_attempts["4"].get(rec["attempt"])
+        if (not original or not verification_reported(folded, original) or original.first_idx >= att.first_idx
+                or (original.brief_design_hash, original.brief_te_hash) != (att.brief_design_hash, att.brief_te_hash)):
+            return True
+        if not any(c["id"] == item["id"] and c["ok"] and c["evidence"].partition("|")[0].strip() in ("实跑", "扩验")
+                   for c in rec["checks"]):
+            return True
+    return False
+
+
+def outdated_verification(folded: FoldedIssue, uid: str, att: UnitAttempt | None) -> bool:
+    if uid not in ("4", "5") or not att or not att.brief or folded.close:
+        return False
+    if uid == "5" and not folded.unit_attempts.get("4"):
+        return False
+    if folded.design and (att.brief_design_hash, att.brief_te_hash) != (
+        _design_hash_of(folded.design), _te_hash_of(folded.design)
+    ):
+        return True
+    events, gaps = verification_history(folded)
+    if "verification" not in att.brief and (folded.replaying_release or not folded.design or not att.receipt):
+        # Historical protocols had neither a coverage snapshot nor a mandatory landing SHA.
+        return any(e.order > folded.record_order(att.brief["key"]) for e in events)
+    if gaps or any(e.order > folded.record_order(att.brief["key"]) for e in events):
+        return True
+    if uid == "4":
+        if _lost_verification_source(folded, att):
+            return True
+        frozen = att.brief.get("verification")
+        if isinstance(frozen, dict):
+            return frozen.get("merges") != [e.reference() for e in events]
+        if att.receipt and att.receipt.get("result") == "通过" and folded.design:
+            ids = validate_design_doc(folded.issue.get("body") or "").te_ids
+            checks = {c["id"]: c for c in att.brief.get("done_when", [])
+                      if isinstance(c, dict) and "verify_from" in c}
+            if not ids or set(ids) != set(checks):
+                return True
+            target = baseline(events)
+            return any(c.get("verify_at", "") != target for c in checks.values())
+    return False

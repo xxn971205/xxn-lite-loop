@@ -11,6 +11,7 @@
   超界或拿不准立即转入标准 Loop 建单。
 - **阶段 1/2 切分**：立项定型/实证需求厘清目标边界后建单，深度可行性、波及面与风险交阶段 1 按 `models.intake`（兜底 `models.stage`）核验沉淀；
   已有清晰规格或调研时，`plan.md` 默认省略阶段 "1" 直入阶段 "2" 写 `design.md`。直行小需求轻触探后直接起草交付。
+- 阶段 4 可设 full_retest: true，已完成须同时重开 4。
 - **路线与防漏验**：零 `preferences.yaml` 时 `tier: 直行` 自动套直行预设（自动卡点、仅留主干确认、`mainline_merge: true`、`retro: false`）；
   `定型` 默认确认需求设计、验证与合主干，`retro: false`，`review_limit: 2`；`实证` 保持严格门禁并默认开复盘。
   省略阶段 `"4"` 时 `done_when` 逐条对应测试期望（TE）；收尾用 `loop close --issue <仓#号> --result <完成|暂停|放弃> --reason <原因> --all-steps --json` 单锁串联。

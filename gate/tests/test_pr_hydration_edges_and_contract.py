@@ -452,10 +452,10 @@ class TestUntrustedVoidAndHttpRoundTripParity(unittest.TestCase):
                 readonly_skip_merged_prs=True,
             )
             self.assertEqual([c for c in server.calls if "/pulls" in str(c.get("endpoint", ""))], [])
-            # Superseded 3.1#1 writes prs only (not merged_prs); active 3.1#2 writes both
+            # The superseded landing remains evidence for per-item verification.
             self.assertIn("3.1#1", fast_hyd["prs"])
             self.assertEqual(fast_hyd["prs"]["3.1#1"]["baseline_tip_sha"], landed1)
-            self.assertNotIn("3.1#1", fast_hyd["merged_prs"])
+            self.assertEqual(fast_hyd["merged_prs"]["3.1#1"]["baseline_tip_sha"], landed1)
             self.assertIn("3.1#2", fast_hyd["merged_prs"])
             self.assertEqual(fast_hyd["merged_prs"]["3.1#2"]["landed_sha"], landed2)
             self.assertEqual(fast_hyd["merged_prs"]["3.1#2"]["baseline_tip_sha"], landed2)

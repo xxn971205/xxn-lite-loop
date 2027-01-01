@@ -156,7 +156,7 @@ def scenario_r2_a6_a19_stop_wait(h: Harness) -> None:
 
 def scenario_r2_a7_a20_problem(h: Harness) -> None:
     """R2-A-7-a20-problem 争议问题触发的裁决交超出授权：B7 补记问题选项待您裁决，用户选收尾（暂停）正常收尾 # Covers N2a"""
-    iss = h.new_issue("R2-A7-问题裁决超出授权")
+    iss = h.new_issue("R2-A7-问题裁决超出授权", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -184,7 +184,7 @@ def scenario_r2_a7_a20_problem(h: Harness) -> None:
 
 def scenario_r2_a8_premerge_confirm(h: Harness) -> None:
     """R2-A-8-premerge-confirm 修复单元完成判定止于 PR 已建且完成本地快检与非作者独立实证，确认在合并前，确认后调度同 attempt loop merge 并自动折叠已修 # Covers A8, B1b"""
-    iss = h.new_issue("R2-A8-合并前确认与调度合并")
+    iss = h.new_issue("R2-A8-合并前确认与调度合并", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, confirm={"合并进基线": "开"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -456,7 +456,7 @@ def scenario_r2_a_nb3_follow_recipient(h: Harness) -> None:
 
 def scenario_n1(h: Harness) -> None:
     """N1 修复会话严格照 5.3 简报交回（不写 problem）：B8 自动确认 → B9 合并 → P1 自动折叠已修 → D7 开 4#2"""
-    iss = h.new_issue("N1-修复按简报交回闭环")
+    iss = h.new_issue("N1-修复按简报交回闭环", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -477,7 +477,7 @@ def scenario_n1(h: Harness) -> None:
 def scenario_n2b(h: Harness) -> None:
     """N2b 问题分诊裁决超出授权全出口：修→开3.修-P2，不修→开4#2，回需求规划→等搭档(redo>=2,4)，收尾→记收尾"""
     # Exit 1: 修
-    iss1 = h.new_issue("N2b-问题裁决选修")
+    iss1 = h.new_issue("N2b-问题裁决选修", with_design_record=True)
     h.record("plan", iss1, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss1, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss1)["actions"][0])
@@ -493,7 +493,7 @@ def scenario_n2b(h: Harness) -> None:
     assert h.next(iss1)["actions"][0]["unit"] == "3.修-B1"
 
     # Exit 2: 不修
-    iss2 = h.new_issue("N2b-问题裁决选不修")
+    iss2 = h.new_issue("N2b-问题裁决选不修", with_design_record=True)
     h.record("plan", iss2, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss2, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4_2 = h.execute_action(h.next(iss2)["actions"][0])
@@ -510,7 +510,7 @@ def scenario_n2b(h: Harness) -> None:
     assert out2["actions"][0]["unit"] == "4" and out2["actions"][0]["attempt"] == 2, out2
 
     # Exit 3: 回需求规划
-    iss3 = h.new_issue("N2b-问题裁决选回需求规划")
+    iss3 = h.new_issue("N2b-问题裁决选回需求规划", with_design_record=True)
     h.record("plan", iss3, _plan_md(1, [("2", "需求规划"), ("4", "环境验证")], gates={"进入需求规划": "自动", "进入环境验证": "自动"}, confirm={"需求设计": "关", "测试期望": "关"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss3, _run_md("on"), cwd_role=ROLE_PARTNER)
     b2 = h.execute_action(h.next(iss3)["actions"][0])
@@ -535,7 +535,7 @@ def scenario_n2b(h: Harness) -> None:
 
 def scenario_n2c(h: Harness) -> None:
     """N2c 问题分诊裁决填 triage={P2: 有争议} 或未覆盖 P2 均被 I3 拒收"""
-    iss = h.new_issue("N2c-分诊拒收有争议与缺覆盖")
+    iss = h.new_issue("N2c-分诊拒收有争议与缺覆盖", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -650,7 +650,7 @@ def scenario_n3c(h: Harness) -> None:
 
 def scenario_n4a(h: Harness) -> None:
     """N4a 4#1 在跑时 redo=['4']：A9 先由调度结束 4#1 记 stopped，卡点通过后开 4#2"""
-    iss = h.new_issue("N4a-执行中redo先停旧")
+    iss = h.new_issue("N4a-执行中redo先停旧", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "停"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     ak1 = h.execute_action(h.next(iss)["actions"][0])["ask_key"]
@@ -679,7 +679,7 @@ def scenario_n4a(h: Harness) -> None:
 
 def scenario_n4b(h: Harness) -> None:
     """N4b 阶段 4 跑裁决#1 时改设计 redo=['2','4']：A9 先由调度结束在跑裁决会话记 stopped，再发阶段 2 入口卡点"""
-    iss = h.new_issue("N4b-改设计redo停修复与裁决")
+    iss = h.new_issue("N4b-改设计redo停修复与裁决", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("2", "需求规划"), ("4", "环境验证")], gates={"进入需求规划": "停", "进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     ak2 = h.execute_action(h.next(iss)["actions"][0])["ask_key"]

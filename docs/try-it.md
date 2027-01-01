@@ -25,7 +25,7 @@ loop-install
 - **仅有本地 `.whl` 文件（免源码目录，无需构建依赖，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
 
 ```bash
-uv tool install --force --reinstall ./xxn_lite_loop-4.4.1-py3-none-any.whl
+uv tool install --force --reinstall ./xxn_lite_loop-4.5.0-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -33,13 +33,13 @@ loop-install
 - **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：进入已获取的源码目录后运行离线脚本。若处于完全离线且 `uv` 缓存不含构建依赖 `hatchling` 的环境，必须额外传入 `--wheel <本地.whl路径>`（Windows 为 `-Wheel <本地.whl路径>`），或提前预备包含 `hatchling` 的 `uv` 缓存：
 
 ```bash
-# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-4.4.1-py3-none-any.whl）
+# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-4.5.0-py3-none-any.whl）
 bash install.sh --dry-run
 bash install.sh
 ```
 
 ```powershell
-# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-4.4.1-py3-none-any.whl）
+# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-4.5.0-py3-none-any.whl）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -151,6 +151,7 @@ max_depth = 3
 
 - **零配置启用（推荐）**：无需创建个人偏好文件，直接进入 Day-1。
 - **按裁决改计划**。用户在“待您裁决”选改计划或回需求规划后，运行 `loop record plan --issue <仓#号> --file plan.md --refs <本地提问键>`。从等待提示复制完整的 `ask:待您裁决:…`，不要填 `confirm:…` 或混入未答提问。回需求规划还要在 `redo` 中包含 "2" 和 "4"，并在 `stages` 中把 "2" 排在 "4" 前。关联不符时返回 1，未写入，可修正再交。
+- **改设计后复验**。在“改设计”提问中选择回需求规划时，用 `--refs` 引用对应的 `ask:改设计:…`，同样重开 2 和 4。新路线生效后不再重复分诊该问题，其他待修问题仍要处理。设计或测试期望变更后，重新确认并逐项实跑通过才能正常完成关单。
 - **返工接手**。先读简报第 4 节的来源键和前次反例。遇到连续失败先核对共同前提。摘录中的 `loop_cmd` 是历史命令展示，重放简报仍返回原文。
 - **手动接力**。客户端不支持自动跨窗口编排时，让调度给出下一份简报。交付或修复时，从简报指定的需求基线创建对应干活分支和独立工作树，在该目录打开新窗口，原样粘贴简报，让新会话先认领再执行。轻量单元按简报在新会话认领，无需建工作树。回执落账后，把门铃消息转给调度，由调度核对台账并安排下一步。
 - **模型标识**。个人 `preferences.yaml` 的 `models.*` 留空（`null`）沿用默认。要指定模型，只填当前客户端支持的模型标识，不要跨客户端照搬。
@@ -361,7 +362,22 @@ loop pr create --brief <简报key> --title <标题> --json
 
 例如首次验收有三项，列表显示失败，详情通过，导出没跑。修复后默认增量复验。若只改列表展示，重跑列表和导出，在回执里引用详情通过时的基线和实跑记录，说明详情为何不受影响。若列表和详情共用的组件也改了，详情也要重跑。涉及核心链路、影响不清或明确要求全量时，全部重跑。
 
-按简报保留原有 C 项，在 `checks` 中追加简报列出的检查项。修复者用 `impact` 声明直接和间接受影响的编号，例如 `TE-1|只改列表排序`，多项用英文逗号分隔。需要全量时填 `核心|理由`、`不明|理由` 或 `全量|理由`。验收者对照变更独立核实，下面是复验回执的三个追加项。
+交付合入后，即使没写 `redo` 也要按新基线核对，旧上线准备和合并确认不能沿用。只重开 4 可以核对原证据。只重开 5 且无新合入，无须复验。阶段 4 的计划项可填 `full_retest: true`，只影响新简报，已完成时须同时把 `"4"` 列入 `redo`。
+
+如果删除了阶段 4，且 3.2 实测交回后又合入了 3.1 的改动，即使最后才合入 3.2，预览仍会列出缺口。阶段 4 在 3.2 简报签发后重开或交回有效回执，也要重新核对。请恢复阶段 4，或等其余交付合入、修复和问题处理完毕后，重开 3.2，按新简报逐项实测并合入。
+
+```sh
+loop desktop verification-preview --issue "team/app#12" --schema desktop.v1 --json
+loop desktop verification-preview --issue "team/app#12" --schema desktop.v1 --json --plan-stdin
+```
+
+用登记主仓及单号替换示例。可加 `--identity` 限定读取来源，已结束单加 `--include-ended`。候选用下一版计划原文（Markdown 前置字段或 JSON，引用写进 `refs`）。试算只读，不保存、不授权。实际修改仍由搭档提交。
+
+- `current` 显示本轮清单和 `execution`，`estimate` 显示候选版本、重开与待合入单元。`state` 为 `effective`、`waiting` 或 `invalid`，后两者查 `reasons`。身份变化、缺设计或合入见证不全时先刷新或补证。
+- `items` 逐项列明原因、相关合入、原实跑回执 `source`、原基线和当前基线。`counts.required` 为实际必验数，待合入时为 `null`，看 `minimum` 到 `maximum` 的范围。缺证与必验可重叠。单元放行看 `authorizations`，不能当作单项通过。
+- 仅测试、文档、构建可声明如 `无业务影响|测试|只修夹具路径，入口、断言和产物不变|运行夹具测试并核对输出`。即使业务必验为零，也须按 `change_checks` 逐笔填写如 `CHANGE-1` 的 `实跑|本轮基线|核实依据、命令和结果`。失败报有问题。若影响断言、依赖或产物则列受影响项，独立核对发现遗漏时扩验，范围不明全验。多仓基线按简报顺序照填。
+
+按简报保留原有 C 项，在 `checks` 中追加简报列出的检查项。已有验收历史的普通交付和标准修复按简报用 `impact` 声明直接和间接受影响的编号，例如 `TE-1|只改列表排序`，多项用英文逗号分隔。需要全量时填 `核心|理由`、`不明|理由` 或 `全量|理由`。验收者对照变更独立核实，下面是复验回执的三个追加项。
 
 ```yaml
   - {id: TE-1, ok: true, evidence: "实跑|rev2|打开列表，顺序正确"}
@@ -375,7 +391,7 @@ loop pr create --brief <简报key> --title <标题> --json
 
 运行 `loop desktop capabilities --schema desktop.v1 --json`，或用 `loop desktop capabilities --help` 查看用法。目录只读，独立于 `loop status --json` 的 `status.v1` 快照。
 
-- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`config-read`、`config-preview`、`config-apply`、`init-preview`、`retro-inventory`、`retro-reports` 和 `retro-report`。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
+- `engine_version` 和 `schema` 标识引擎与协议。`protocol` 列出子动词、后果和可用性。当前开放 `capabilities`、`repos`、`observe`、`issue-read`、`verification-preview`、`config-read`、`config-preview`、`config-apply`、`init-preview`、`retro-inventory`、`retro-reports` 和 `retro-report`。守门按子动词检查，非搭档工作会话尝试 `config-apply` 或使用未知动词会被拦截。
 - 在**工具与帮助**搜索“合并”。`tools` 中的 `example_effect` 描述复制后运行示例的结果。例如 `loop merge --help` 只显示帮助。真正合并前看 `operation_effects`、`authorization`、`directory` 和 `recovery`。主检出角色表 `main_checkout_roles` 不代替用户授权。工具页不会替你执行命令。
 - 打开**生效配置全文**，展开字段查看 `fields` 的内置默认值、可设置层和限制。实际生效值用 `loop config show` 核实。搜索 `loop ask` 或 `loop problem` 可查看 `retired` 中的替代方式。
 - 旧版或未知协议仍可显示已核实的状态，未核实的入口只提供参考用法。配置保存不可用。窗口草稿不落盘。

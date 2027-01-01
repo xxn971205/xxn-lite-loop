@@ -124,6 +124,7 @@ class DesignValidationReport:
     errors: list[str]
     ac_ids: list[str]
     te_ids: list[str]
+    te_titles: dict[str, str]
     uncovered_acs: list[str]
     unknown_ac_refs: list[str]
     stage_ids: list[str]
@@ -672,6 +673,7 @@ def validate_design_doc(
     # 4. 测试期望
     te_sec = sections.get("测试期望", "")
     te_ids_all: list[str] = []
+    te_titles = {}
     referenced_acs_all: list[str] = []
     te_ok = True
     if not te_sec.strip():
@@ -714,6 +716,7 @@ def validate_design_doc(
                     continue
                 te_id = f"TE-{m_te.group(1)}"
                 te_ids_all.append(te_id)
+                te_titles[te_id] = cells[te_col_map["场景"]]
                 if not allow_template_placeholders and (cells[te_col_map["场景"]], cells[te_col_map["输入或步骤"]], cells[te_col_map["期望结果"]]) == _TEMPLATE_TE_EXAMPLE:
                     te_ok = False
                     errors.append(f"测试期望 {te_id} 仍为模板示例占位内容，请替换为具体测试期望")
@@ -743,6 +746,7 @@ def validate_design_doc(
                 te_id = f"TE-{m_te.group(1)}"
                 te_ids_all.append(te_id)
                 rest = item_body[m_te.end() :].strip(" ：:-\t")
+                te_titles[te_id] = rest.split("输入", 1)[0].strip("场景 ：:，,；;")
                 if not rest or _is_placeholder(rest):
                     te_ok = False
                     errors.append(f"测试期望 {te_id} 缺少非空内容")
@@ -980,7 +984,7 @@ def validate_design_doc(
 
     return DesignValidationReport(
         ok=not missing and not errors, missing=missing, errors=errors,
-        ac_ids=unique_ac_ids, te_ids=list(dict.fromkeys(te_ids_all)),
+        ac_ids=unique_ac_ids, te_ids=list(dict.fromkeys(te_ids_all)), te_titles=te_titles,
         uncovered_acs=uncovered_acs, unknown_ac_refs=unknown_ac_refs,
         stage_ids=list(dict.fromkeys(stage_ids_all)), repos=extracted_repos, missing_repos=missing_repos,
     )

@@ -1,8 +1,12 @@
 import json
+import os
+import subprocess
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from gate.cli_worker import REPO_ROOT, scrub_hermetic_env
 from gate.tests import test_repo_scope_and_patrol_isolation as scope
 from gate.tests.test_desktop_repos import FLAGS
 from gate.tests.test_status_json import (
@@ -30,6 +34,29 @@ class DesktopObserve(unittest.TestCase):
         data = self.env.cli("desktop", "observe", *FLAGS, *args)
         assert_valid_status_v1(data["status"])
         return data["status"], data["observation"]
+
+    def test_unbound_observe_cold_start_skips_unused_backends_and_tools(self):
+        ref = self.env.seed(REPO)
+        self.env.forge.save()
+        config = self.env.root / "config.json"
+        config.write_text(json.dumps(self.env.config), encoding="utf-8")
+        env = scrub_hermetic_env(os.environ)
+        env.update(PYTHONPATH=str(REPO_ROOT / "src"), XXN_LOOP_HOME=str(self.env.home),
+                   LOOP_CONFIG=str(config), LOOP_STORE=str(self.env.forge.path))
+        probe = (
+            "import sys\n"
+            "from xxn_lite_loop.cli import main\n"
+            "rc = main()\n"
+            "print(*sys.modules, file=sys.stderr)\n"
+            "sys.exit(rc)"
+        )
+        result = subprocess.run([sys.executable, "-c", probe, "desktop", "observe", *FLAGS],
+                                cwd=self.env.root, env=env, capture_output=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([i["issue"] for i in json.loads(result.stdout)["status"]["issues"]], [ref])
+        unused = {"forge_github", "forge_gitlab", "init_wizard", "doctor", "desktop_verification",
+                  "desktop_preview", "desktop_yaml", "retro_preflight"}
+        self.assertEqual(set(result.stderr.split()) & {"xxn_lite_loop." + m for m in unused}, set())
 
     def test_follow_requires_current_host_identity(self):
         start = dict(kind="follow", key="follow:开始:1", by="搭档", action="开始", group="chat", mode="external")

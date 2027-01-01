@@ -227,7 +227,10 @@ def is_claim_logged_in_entries(
 
 
 def _brief_snapshot(brief: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: brief.get(k) for k in ("key", "stage", "attempt", "done_when", "problems")}
+    snapshot = {k: brief.get(k) for k in ("key", "stage", "attempt", "done_when", "problems")}
+    if "verification" in brief:
+        snapshot["verification"] = brief["verification"]
+    return snapshot
 
 
 def build_claim_marker_payload(

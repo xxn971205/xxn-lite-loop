@@ -246,7 +246,7 @@ def _receipt_context(args: argparse.Namespace) -> tuple[dict[str, Any] | None, A
     from .forge_factory import build_cli_runtime
     from .store import FakeForge
 
-    unavailable = (None, None, "无简报上下文，未验 done_when 和 fixes 清单")
+    unavailable = (None, None, "无简报上下文，未验 done_when 和 fixes 清单、影响范围、来源和基线")
     raw = (args.brief or "").strip()
     parsed = parse_brief_unit_and_attempt(raw)
     if not parsed or (args.unit and args.unit.strip() != parsed[0]) or raw.startswith("brief:"):

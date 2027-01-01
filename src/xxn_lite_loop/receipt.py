@@ -15,6 +15,7 @@ from .body_hash import issue_body_matches_hash, issue_body_matches_sha256
 from .claim_auth import UnitWriteAuth, resolve_unit_caller_context, verify_active_claim_for_attempt
 from .design_convert import write_companion_file
 from .engine import fold_issue
+from .engine.policies import verification_history
 from .forge import (
     ForgeAuthorMismatchError,
     ForgeError,
@@ -663,6 +664,16 @@ def cmd_receipt(
                 saved_delivery_fields = {"delivery_pr": p_entry["delivery_pr"]}
                 break
 
+        if brief_rec.get("verification") and not existing_partials:
+            if base_folded.corrupted:
+                raise ValidationError(base_folded.corrupted[0].error)
+            if unit_id == "4":
+                events, gaps = verification_history(base_folded)
+                if gaps:
+                    raise ValidationError(gaps[0])
+                frozen = brief_rec["verification"]
+                if any(m["unit"] not in base_folded.merged_prs for m in frozen["merges"]):
+                    raise ValidationError("原合入见证缺失，请补查平台记录")
         is_late = stop_triggered
         planned = _build_planned_bundle(
             args=args,
