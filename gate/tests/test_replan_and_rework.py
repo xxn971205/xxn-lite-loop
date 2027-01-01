@@ -163,6 +163,29 @@ class ReplanAndRework(unittest.TestCase):
                 self.assertEqual([e.unit for e in events], ["3.1#1", "3.1#2"])
                 self.assertEqual(h.drain_auto_open(issue)["key"], "brief:4#2")
 
+    def test_user_release_with_parent_stage_survives_merge(self):
+        for unit in ("3.1", "3.修-B1"):
+            with self.subTest(unit=unit):
+                if unit == "3.1":
+                    h = self.harness()
+                    issue, brief = _open_stage31(h, "按交付单元答复", stages=STAGES, retro=False)
+                    md = _receipt_stuck_md()
+                else:
+                    h, issue, brief, _, _ = self._open_repair()
+                    md = _receipt_fix_md({"P1": "修好"}, status="卡住", reason="争议")
+                h.submit_receipt(brief["fq_key"], md, workdir=workdir(brief))
+                ask = rule(h, issue)
+                h.record("confirm", issue, _confirm_md(choice="放行"), refs=[ask],
+                         stage=unit, attempt=1, cwd_role=ROLE_PARTNER)
+                h.drain_merge_auto_confirm(issue, unit)
+                folded = fold_issue(h.issue_data(issue), OWNER)
+                events, gaps = verification_history(folded)
+                self.assertEqual(gaps, [])
+                self.assertEqual([e.unit for e in events], [f"{unit}#1"])
+                if unit == "3.修-B1":
+                    self.assertEqual(folded.problem("P1").state, "已修")
+                self.assertEqual(h.drain_auto_open(issue)["key"], "brief:4#1" if unit == "3.1" else "brief:4#2")
+
     def test_release_after_merge_or_after_redo_cannot_complete_repair(self):
         for outcome in ("放行", "超出授权"):
             with self.subTest(outcome=outcome):
