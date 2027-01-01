@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .policies import verification_route_gap
 from ..config_schema import CONFIG_LOCATION_HINT
 from ..forge import format_fq_key
 from ..schema import is_fix_batch_unit, is_valid_mainline_targets
@@ -135,7 +136,10 @@ def _evaluate_mainline(
                             "why": "主干合并冲突，等待搭档更新路线"})
         return actions, waiting
 
-    if not has_stage4 or derived.conflicts.pending_repair:
+    # Reopening verification invalidates the verdict, not outstanding repairs.
+    if not has_stage4 or derived.conflicts.pending_repair or (
+        derived.current_stage and derived.current_stage["id"] == "4" and not derived.unit("4").latest_attempt
+    ):
         if derived.conflicts.active_fix_batches:
             return actions, waiting
         if derived.problems.pending:
@@ -144,6 +148,9 @@ def _evaluate_mainline(
                 return a_d6, w_d6
 
     st_obj = derived.current_stage
+    if (st_obj is None or st_obj["id"] in {"4", "5"}) and (gap := verification_route_gap(folded, folded.plan)):
+        waiting.append({"issue": ref, "on": "搭档", "ref": format_fq_key(ref, folded.plan["key"]), "why": gap})
+        return actions, waiting
     if (st_obj is None or st_obj["id"] == "5") and (conflict := derived.conflicts.mainline_conflict):
         stage, source, repo, key = conflict
         if key not in derived.confirmations.ask_keys:
@@ -315,8 +322,14 @@ def _evaluate_mainline(
     st_id = st_obj["id"]
     att = derived.unit(st_id).latest_attempt
 
+    if derived.unit(st_id).needs_new_brief and not derived.problems.pending and not (
+            st_id == "4" and derived.unit("4").stage4_needs_fix_or_retest):
+        if derived.conflicts.active_fix_batches:
+            return actions, waiting
+        att = None
+
     # D6 & D7: 当前阶段是 4，需要修复或复测 (R4-S2 批量修 & R4-S3 串行裁决再修 & R5-R9 用户验收问题)
-    if st_id == "4" and derived.unit("4").stage4_needs_fix_or_retest and not derived.unit("4").done:
+    if st_id == "4" and att and derived.unit("4").stage4_needs_fix_or_retest and not derived.unit("4").done:
         assert att is not None and att.receipt is not None
 
         if derived.conflicts.active_fix_batches:
@@ -349,7 +362,7 @@ def _evaluate_mainline(
 
         triage_changed_after = derived.problems.latest_triage_change_order > r4_order
 
-        if attempted_at or triage_changed_after:
+        if attempted_at or triage_changed_after or derived.unit("4").needs_new_brief:
             next_att = derived.unit("4").max_attempt + 1
             retest_refs = [att.receipt["key"], *(p.latest_record["key"] for p in derived.problems.ordered)]
             for uid, unit in derived.units.items():

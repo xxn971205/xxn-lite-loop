@@ -9,8 +9,6 @@ from .desktop_apply import linked_path
 from .desktop_config import _document
 from .engine.policies import is_unit_done
 from .retro_notes import _plan_transform, retro_state_dir
-from .retro_preflight import compute_plan_sha256
-from .retro_report import parse_retro_report_text, validate_retro_report
 from .retro_watermark import select_ended
 from .schema import ValidationError
 
@@ -153,6 +151,9 @@ def _idea(item, proofs):
 
 
 def report_library(home, repos, args):
+    from .retro_preflight import compute_plan_sha256
+    from .retro_report import parse_retro_report_text, validate_retro_report
+
     folder = home / "state"
     requested = getattr(args, "plan_sha256", None)
     full = requested is not None or args.include_content

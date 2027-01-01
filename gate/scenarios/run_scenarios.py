@@ -1152,6 +1152,8 @@ class Harness:
             for item in scope:
                 tip = item.get("verify_at", "fixture")
                 proof = "全量|夹具覆盖核心流程" if item["id"] == "impact" else f"实跑|{tip}|场景检查通过"
+                if item.get("verify_from"):
+                    proof = f"复用|{item['verify_from']}|核对差异未涉及本项"
                 rows.append(f'  - {{id: {item["id"]}, ok: true, evidence: "{proof}"}}')
             eff_md = eff_md.replace("checks:\n", "checks:\n" + "\n".join(rows) + "\n", 1)
         f = self.write_md("receipt", eff_md)
@@ -2511,7 +2513,7 @@ def scenario_a1(h: Harness) -> None:
 
 def scenario_a2(h: Harness) -> None:
     """A2 阶段 4 用 status=待确认, after_confirm=完成：5.3 校验 checks 全 ok 与 result 必填，5.2 做完条件 3 须满足第 1 条全部条件"""
-    iss = h.new_issue("A2-阶段4待确认严格校验与做完条件")
+    iss = h.new_issue("A2-阶段4待确认严格校验与做完条件", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证", ["one", "two"]), ("5", "上线准备")], gates={"进入环境验证": "自动"}), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -2605,7 +2607,7 @@ after_confirm: 完成
     assert out_d6["actions"][0]["type"] == "开会话" and out_d6["actions"][0]["unit"] == "3.修-B1", out_d6
 
     # (5) 5.2 做完条件第 3 条正向: checks 全 ok + result=通过 + 答复完成 -> 阶段 4 做完并进入阶段 5 卡点
-    iss2 = h.new_issue("A2-阶段4待确认通过进阶段5")
+    iss2 = h.new_issue("A2-阶段4待确认通过进阶段5", with_design_record=True)
     h.record("plan", iss2, _plan_md(1, [("4", "环境验证", ["one", "two"]), ("5", "上线准备")], gates={"进入环境验证": "自动"}), cwd_role=ROLE_PARTNER)
     h.record("run", iss2, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4_ok = h.execute_action(h.next(iss2)["actions"][0])
@@ -2632,7 +2634,7 @@ after_confirm: 完成
     assert out5["actions"][0]["type"] == "记待您确认并敲搭档" and out5["actions"][0]["topic"] == "进入上线准备", out5
 
     # (6) 5.2/5.3 兜底：即使 Git 里绕过脚本存在 ok=false 的待确认(完成)回执，折叠按坏记录(A1)先结束 4#1 再敲搭档，绝不进入阶段 5
-    iss3 = h.new_issue("A2-引擎层做完条件第3条兜底")
+    iss3 = h.new_issue("A2-引擎层做完条件第3条兜底", with_design_record=True)
     h.record("plan", iss3, _plan_md(1, [("4", "环境验证", ["one"]), ("5", "上线准备")], gates={"进入环境验证": "自动"}), cwd_role=ROLE_PARTNER)
     h.record("run", iss3, _run_md("on"), cwd_role=ROLE_PARTNER)
     h.execute_action(h.next(iss3)["actions"][0])  # brief:4#1
@@ -2791,7 +2793,7 @@ def scenario_a7(h: Harness) -> None:
 
 def scenario_a9(h: Harness) -> None:
     """A9 仅有不修问题交 result=有问题 被回执校验拒绝；D7 无修复/分诊变化时问环境验证未过，不无限复测"""
-    iss = h.new_issue("A9-防无限复测")
+    iss = h.new_issue("A9-防无限复测", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -2848,7 +2850,7 @@ def scenario_a10(h: Harness) -> None:
 
 def scenario_a10b(h: Harness) -> None:
     """A10b 第二次 redo=['4']（plan v3）入口 ask key 带 p3，与 p2/p0 不碰撞"""
-    iss = h.new_issue("A10b-多次redo入口key不碰撞")
+    iss = h.new_issue("A10b-多次redo入口key不碰撞", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "停"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
 
@@ -3165,7 +3167,7 @@ def scenario_a20(h: Harness) -> None:
 
 def scenario_a21(h: Harness) -> None:
     """A21 裁决按 5.3 只交 ruling(问题分诊, triage={P1: 不修}) 不另写 problem -> 折叠直接更新，D7 触发 4#2 复测 # Covers B2a"""
-    iss = h.new_issue("A21-裁决分诊折叠闭环")
+    iss = h.new_issue("A21-裁决分诊折叠闭环", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -3210,7 +3212,7 @@ def scenario_a22(h: Harness) -> None:
 
 def scenario_a23(h: Harness) -> None:
     """A23 P1 修完合基线（自动折叠已修）后复测 4#2 仍标回待修 -> 3.修-P1 变为待开，开 3.修-P1#2 # Covers B1d"""
-    iss = h.new_issue("A23-复测失败开修复第2轮")
+    iss = h.new_issue("A23-复测失败开修复第2轮", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4_1 = h.execute_action(h.next(iss)["actions"][0])
@@ -3266,7 +3268,7 @@ def scenario_a24(h: Harness) -> None:
 
 def scenario_b1a(h: Harness) -> None:
     """B1a 修复会话 3.修-B1#1 失联 -> 先由调度结束会话记 stopped，再开 3.修-B1#2"""
-    iss = h.new_issue("B1a-修复失联换新")
+    iss = h.new_issue("B1a-修复失联换新", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -3288,7 +3290,7 @@ def scenario_b1a(h: Harness) -> None:
 
 def scenario_b1c(h: Harness) -> None:
     """B1c 修复会话 3.修-P1#1 卡住 -> 开裁决 -> 裁决返工 -> B2 直接开 3.修-P1#2"""
-    iss = h.new_issue("B1c-修复卡住裁决返工")
+    iss = h.new_issue("B1c-修复卡住裁决返工", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])
@@ -3354,10 +3356,11 @@ def scenario_b2b(h: Harness) -> None:
     for a in h.next(iss)["actions"]:
         h.execute_action(a)  # auto-confirms stage 2#2
     out_4_2 = h.next(iss)
+    assert len(out_4_2["actions"]) == 1, out_4_2
     assert out_4_2["actions"][0]["type"] == "开会话" and out_4_2["actions"][0]["unit"] == "4" and out_4_2["actions"][0]["attempt"] == 2, out_4_2
 
     # Part 2: 改为修 -> opens 3.修-P4#1
-    iss2 = h.new_issue("B2b-改设计改为修")
+    iss2 = h.new_issue("B2b-改设计改为修", with_design_record=True)
     h.record("plan", iss2, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss2, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss2)["actions"][0])
@@ -3371,7 +3374,7 @@ def scenario_b2b(h: Harness) -> None:
     assert h.next(iss2)["actions"][0]["unit"] == "3.修-B1"
 
     # Part 3: 不修 -> P5 triage=不修, D7 sees triage changed -> opens 4#2
-    iss3 = h.new_issue("B2b-改设计不修")
+    iss3 = h.new_issue("B2b-改设计不修", with_design_record=True)
     h.record("plan", iss3, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss3, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4_3 = h.execute_action(h.next(iss3)["actions"][0])
@@ -3621,7 +3624,7 @@ def scenario_b6a_2(h: Harness) -> None:
 
 def scenario_b7a(h: Harness) -> None:
     """B7a 阶段 4 同时有修复/裁决在跑 + 改设计等用户 -> idle=False & patrol_needed=True"""
-    iss = h.new_issue("B7a-并行修复裁决加等用户不误删巡检")
+    iss = h.new_issue("B7a-并行修复裁决加等用户不误删巡检", with_design_record=True)
     h.record("plan", iss, _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"}, retro=False), cwd_role=ROLE_PARTNER)
     h.record("run", iss, _run_md("on"), cwd_role=ROLE_PARTNER)
     b4 = h.execute_action(h.next(iss)["actions"][0])

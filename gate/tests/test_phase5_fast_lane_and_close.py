@@ -617,12 +617,14 @@ class TestD42MainlineMergeSevenPaths(unittest.TestCase):
         retest_done_recs = fix_done_recs + [
             {
                 "kind": "brief", "key": "brief:4#2", "by": "调度", "stage": "4", "attempt": 2,
-                "title": "4 retest", "session": "阶段", "done_when": ["TE-1"], "repos": [REPO],
+                "title": "4 retest", "session": "阶段", "repos": [REPO],
+                "done_when": ["TE-1", *[dict(id=te, verify_at=SHA_FIX1, verify_from="") for te in ("TE-1", "TE-2")]],
             },
             {
                 "kind": "receipt", "key": "receipt:4#2", "by": "阶段", "stage": "4", "attempt": 2,
                 "refs": ["brief:4#2"], "status": "完成", "result": "通过",
-                "checks": [{"id": "C1", "ok": True, "evidence": "ok"}],
+                "checks": [{"id": "C1", "ok": True, "evidence": "ok"},
+                           *[dict(id=te, ok=True, evidence=f"实跑|{SHA_FIX1}|验证通过") for te in ("TE-1", "TE-2")]],
             },
             {
                 "kind": "stopped", "key": "stopped:brief:4#2", "by": "调度", "stage": "4", "attempt": 2,

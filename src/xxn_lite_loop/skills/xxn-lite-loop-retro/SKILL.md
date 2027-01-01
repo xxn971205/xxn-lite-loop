@@ -17,7 +17,7 @@ description: 独立复盘一批已结束需求，先只读汇报，等待用户�
 
 用 `loop desktop observe --schema desktop.v1 --json` 核对当前占用和巡检信号。历史需求可加 `--include-ended`。当前角色配置不能证明历史会话实际调用了哪个模型。
 
-回看已结束单时用 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json --include-ended`，在 `timeline` 查验收证据。可加 `--version 1` 核对设计版本，不用未匹配的正文推断历史设计。
+回看已结束单时用 `loop desktop issue-read --issue "team/app#12" --schema desktop.v1 --json --include-ended`，在 `timeline` 查验收证据。可加 `--version 1` 核对设计版本，不用未匹配的正文推断历史设计。用 `loop desktop verification-preview --issue "team/app#12" --schema desktop.v1 --json --include-ended` 追溯复用来源和改动检查，缺证单列。
 
 运行 `loop desktop retro-inventory --schema desktop.v1 --json` 对照候选和 `unobserved_pending`。缺口不可当零。运行 `loop desktop retro-reports --schema desktop.v1 --json` 查本机索引，再用 `loop desktop retro-report --plan-sha256 <摘要> --schema desktop.v1 --json` 核对建议。只认同一计划、摘要和条目的凭据。审批、转单、成包和交付均不证明验证通过。
 

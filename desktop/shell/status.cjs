@@ -198,7 +198,7 @@ async function readStatus(selected, history = false, signal) {
       const probe = await run(file, ['--version'], opts)
       const version = /^xxn-lite-loop (\d+\.\d+\.\d+[\w.+-]*)$/.exec(probe.stdout.trim())?.[1]
       if (!version) continue
-      let catalog = null, supported = null, canPreview = false, canRead = false, canRetro = false, canConfig = false, canTrial = false, canApply = false
+      let catalog = null, supported = null, canPreview = false, canRead = false, canVerify = false, canRetro = false, canConfig = false, canTrial = false, canApply = false
       try {
         const { directory } = await import('../workbench/directory.js')
         const reply = await run(file, ['desktop', 'capabilities', ...flags], opts)
@@ -212,6 +212,7 @@ async function readStatus(selected, history = false, signal) {
         canApply = canTrial && has('config-apply', 'write')
         canRetro = supported && has('retro-reports', 'read')
         canRead = supported && has('issue-read', 'read')
+        canVerify = canRead && has('verification-preview', 'preview')
         canPreview = has('init-preview', 'preview')
       } catch {
         if (signal?.aborted) return null
@@ -227,7 +228,7 @@ async function readStatus(selected, history = false, signal) {
         validate(status, history)
         if (supported === 'observe' && !raw.observation) throw Error('Missing observation')
         const data = toWorkbench(status, version, supported ? raw : null, history)
-        return { state: 'ready', data: { ...data, directory: catalog, canRetro, canPreview, canTrial, canApply }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: (canRead || canRetro) && file, canRead }
+        return { state: 'ready', data: { ...data, directory: catalog, canVerify, canRetro, canPreview, canTrial, canApply }, previewFile: canPreview && file, configFile: canConfig && data.registry && file, issueFile: (canRead || canRetro) && file, canRead }
       } catch (error) {
         if (signal?.aborted) return null
         if (canConfig && error.stderr?.includes('models.partner'))
@@ -266,9 +267,54 @@ async function readIssue(file, data, row, signal) {
   const repo = data.repos.find(p => p.id === row.repo)
   if (reply.issue !== row.issue || reply.host !== repo.host || reply.forge !== repo.forge ||
       !sameDocument(reply, row.design) ||
-      !Array.isArray(timeline) || !timeline.every(r => text(r.key) && typeof r.text === 'string'))
+      !Array.isArray(timeline) || !timeline.every(r => text(r.key) && typeof r.text === 'string' &&
+        (r.checks == null || Array.isArray(r.checks))))
     return { state: 'changed' }
   return { state: 'ready', design, request_text, timeline, source: reply.source, host: repo.host }
+}
+
+function validScope(scope) {
+  const list = data => Array.isArray(data) && data.every(text)
+  const merge = m => [m.repo, m.unit, m.sha, m.receipt].every(text)
+  const baselines = b => b && typeof b === 'object' && !Array.isArray(b) && Object.values(b).every(text)
+  return scope && (scope.plan_version === null || Number.isSafeInteger(scope.plan_version)) &&
+    (scope.brief === null || text(scope.brief)) && list(scope.notes) && list(scope.gaps) && list(scope.redo) && list(scope.pending) &&
+    baselines(scope.baselines) && Array.isArray(scope.merges) && scope.merges.every(merge) &&
+    ['required', 'minimum', 'maximum', 'missing', 'reusable', 'pending', 'change_checks'].every(k =>
+      scope.counts[k] === null || Number.isSafeInteger(scope.counts[k]) && scope.counts[k] >= 0) &&
+    Array.isArray(scope.items) && scope.items.every(r =>
+      [r.id, r.title, r.reason, r.execution].every(text) && ['必验', '可复用', '未知'].includes(r.decision) &&
+      [r.source, r.source_baseline, r.baseline].every(v => typeof v === 'string') && typeof r.missing === 'boolean' &&
+      Array.isArray(r.merges) && r.merges.every(m => merge(m) && text(m.impact) && typeof m.affected === 'boolean')) &&
+    Array.isArray(scope.change_checks) && scope.change_checks.every(c =>
+      [c.id, c.impact, c.execution].every(text) && typeof c.baseline === 'string' && merge(c.change)) &&
+    Array.isArray(scope.authorizations) && scope.authorizations.every(r =>
+      [r.source, r.unit, r.scope, r.reason].every(text) && baselines(r.baselines))
+}
+
+async function verification(file, data, row, plan, signal) {
+  const args = ['desktop', 'verification-preview', ...flags, '--identity', data.identity, '--issue', row.issue]
+  if (data.status.filter.include_ended) args.push('--include-ended')
+  if (plan !== null) args.push('--plan-stdin')
+  const task = run(file, args, { ...options(file, signal), timeout: 60000, maxBuffer: 32 * 1024 * 1024 })
+  if (plan !== null) {
+    task.child.stdin.on('error', () => {})
+    task.child.stdin.end(plan)
+  }
+  const result = JSON.parse((await task).stdout)
+  const { state, design, current, estimate } = result
+  if (result.schema !== 'desktop.v1' || result.engine_version !== data.version || result.identity !== data.identity)
+    return { state: 'changed' }
+  if (!['ready', 'unknown'].includes(state))
+    return { state: ['changed', 'denied', 'missing'].includes(state) ? state : 'unavailable' }
+  if (result.issue !== row.issue || current?.plan_version !== (row.plan?.version ?? null) ||
+      ['version', 'design_hash', 'te_hash'].some(k => design[k] !== (row.design?.[k] ?? null)))
+    return { state: 'changed' }
+  if (!validScope(current) || !(result.latest_receipt === null || text(result.latest_receipt))) return null
+  if (plan !== null && (!Array.isArray(estimate?.reasons) || !estimate.reasons.every(text) ||
+      (estimate.state !== 'invalid' && (!['waiting', 'effective'].includes(estimate.state) || !validScope(estimate)))))
+    return null
+  return { state, design, current, estimate, latest_receipt: result.latest_receipt }
 }
 
 async function applyConfig(file, data, request) {
@@ -289,4 +335,4 @@ async function applyConfig(file, data, request) {
   return { code, targets: reply.targets, actual: reply.actual, warning: reply.warning }
 }
 
-module.exports = { readRetro, applyConfig, readConfig, readIssue, readStatus, toWorkbench, filename, preview, previewConfig }
+module.exports = { verification, readRetro, applyConfig, readConfig, readIssue, readStatus, toWorkbench, filename, preview, previewConfig }

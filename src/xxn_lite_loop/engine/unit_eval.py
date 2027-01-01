@@ -617,6 +617,9 @@ def _evaluate_unit(
         spawned_ruling_units.append((ru_id, reason_lbl))
         return actions, waiting
 
+    if unit.needs_new_brief:
+        return actions, waiting
+
     # B13: Stage 4 需要修复或复测（result=有问题，或用户验收新增问题 / 修复批次待复测）-> 交给主线 D6/D7
     if unit_id == "4" and unit.stage4_needs_fix_or_retest and unit.completion_basis is None:
         return actions, waiting

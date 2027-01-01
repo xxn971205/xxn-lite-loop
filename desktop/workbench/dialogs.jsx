@@ -1,3 +1,4 @@
+import { useVerification, StageVerification, Verification, Replan } from './verification.jsx'
 import { followView } from './follow.js'
 import { BodySearch, searchable, useDocument } from './documents.jsx'
 import { Preview as InitPreview } from './preview.jsx'
@@ -96,7 +97,7 @@ function FollowDetail({ a, i }) {
   )
 }
 
-function Timeline({ i }) {
+function Timeline({ i, verification, jump }) {
   return (
     <div class="timeline">
       {i.stages?.map((s, j) => (
@@ -111,6 +112,7 @@ function Timeline({ i }) {
               {s.attempts > 1 ? ' · 第 ' + s.attempts + ' 次' : ''}
               {s.redo_cutoff ? ' · 已划定重做范围' : ''}
             </small>
+            {verification && <StageVerification stage={s} stages={i.stages} verification={verification} jump={jump} />}
           </span>
           {s.current && !s.done ? (
             <Pill tone="blue">{bucket(i) === 'paused' ? '挂起' : '当前阶段'}</Pill>
@@ -122,13 +124,14 @@ function Timeline({ i }) {
     </div>
   )
 }
-function Evidence({ i, a }) {
+function Evidence({ i, a, verification, unit, back }) {
   const message = useDocument(a, i)
   const h1 = i.history || {},
     merged = h1.merged_prs || []
   return (
     <div class="stack">
       <h3>审稿与复测</h3>
+      {!a.demo && <Verification {...{ verification, i, unit, back }} />}
       <div class="rows box">
         <Row name="独立审稿">
           {h1.review_rounds ?? '—'} 轮 · {h1.review_blocking_rounds ?? '—'} 轮有阻塞
@@ -153,6 +156,14 @@ function Evidence({ i, a }) {
             sub={(p.repo || i.repo) + (p.base_branch ? ' · ' + p.base_branch : '')}
           >
             <code>{p.head?.slice(0, 10) || p.unit || ''}</code>
+            {verification.current?.merges.some(m => m.unit === p.unit_attempt) && (
+              <button class="link" onClick={e => {
+                const records = e.currentTarget.closest('.dialog-body').querySelectorAll('[data-merge]')
+                const record = [...records].find(el => el.dataset.merge === p.unit_attempt)
+                record.open = true
+                record.querySelector('summary').focus()
+              }}>查看 {p.unit_attempt} 影响</button>
+            )}
           </Row>
         ))}
         <Row name="主分支落盘">需回读主干历史</Row>
@@ -165,11 +176,11 @@ function Evidence({ i, a }) {
           <h3>有效记录 · {i.issue}</h3>
           {i.conflict_repo && <Note tone="red">主干合并冲突 · {i.conflict_repo} {i.conflict_files.join('、')}</Note>}
           {message || i.detail.timeline.map(r => (
-            <details key={r.key}>
+            <details key={r.key} data-record={r.key}>
               <summary>{r.key} · {r.at} · 评论 #{r.comment_id}</summary>
               <p>{r.text}</p>
               {Array.isArray(r.checks) && r.checks.map(c => (
-                <p key={c.id}>{String(c.id)} · {c.ok ? '通过' : '未通过'} · {String(c.evidence)}</p>
+                <p key={c.id} tabIndex="-1" data-check={c.id}>{String(c.id)} · {c.ok ? '通过' : '未通过'} · {String(c.evidence)}</p>
               ))}
               {r.conflict_repo && <p>冲突仓库 · {r.conflict_repo} {r.conflict_files?.join('、')}</p>}
             </details>
@@ -220,6 +231,21 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
     a.values.drawerTab = tab
   }, [a.values, tab])
   const p = a.data.repos.find((r) => r.id === i.repo)
+  const verification = useVerification(a, i, p)
+  const body = useRef()
+  const origin = useRef()
+  function jump(unit) {
+    origin.current = { unit, top: body.current.scrollTop }
+    change('evidence')
+  }
+  useLayoutEffect(() => {
+    if (tab !== 'summary' || !origin.current) return
+    const { unit, top } = origin.current
+    const target = [...body.current.querySelectorAll('.timeline button')].find(b => b.dataset.unit === unit)
+    body.current.scrollTop = top
+    target?.focus({ preventScroll: true })
+    origin.current = null
+  }, [tab])
   const hostOnly = a.data.observation?.occupied.filter(s => s.issue === i.issue && s.host_only) || []
   const panes = [
     ['summary', '进展'],
@@ -276,7 +302,7 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
           </button>
         ))}
       </div>
-      <div class="dialog-body" key={tab}>
+      <div class="dialog-body" ref={body} key={tab}>
         {tab === 'design' && <DesignText a={a} i={i} readTerm={readTerm} />}
         {tab === 'summary' && (
           <div class="stack g20">
@@ -324,7 +350,7 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
                 )}
               </div>
               {stages.length ? (
-                <Timeline i={i} />
+                <Timeline i={i} verification={!a.demo && verification} jump={jump} />
               ) : (
                 <div class="mt8 sub f13">{i.plan ? '未提供阶段明细' : '尚未记录路线'}</div>
               )}
@@ -362,6 +388,7 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
                     </Button>
                   ))}
                 </div>
+                {request === '重新规划' && !a.demo && <Replan verification={verification} />}
                 {request && (
                   <Code
                     caption="协作草稿"
@@ -427,7 +454,8 @@ export function Issue({ a, i, tab: initial, close, readTerm }) {
             <Code text={'loop where --issue "' + i.issue + '"'} caption="查看工作目录、角色与未停简报" />
           </div>
         )}
-        {tab === 'evidence' && <Evidence i={i} a={a} />}
+        {tab === 'evidence' && <Evidence i={i} a={a} verification={verification}
+          unit={origin.current?.unit} back={origin.current && (() => change('summary'))} />}
       </div>
     </Dialog>
   )

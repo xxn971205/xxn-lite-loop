@@ -11,6 +11,7 @@ from ..forge import HostSessionSnapshot
 from ..paths import encode_repo_path
 from ..schema import MAINLINE_ASK_KEY_RE, is_fix_batch_unit
 from .policies import (
+    outdated_verification, verification_route_gap,
     _handover_trigger,
     _review_limit_trigger_key,
     _attempt_done_order,
@@ -107,6 +108,8 @@ def check_d1_completion_conditions(
     merge_errs = folded.merge_evidence_errors or collect_merge_evidence_errors(folded)
     if merge_errs:
         errors.append("存在未解决的合并证据异常：" + "；".join(f"{e['ua_key']}（{e['reason']}）" for e in merge_errs))
+    if gap := verification_route_gap(folded, folded.plan):
+        errors.append(gap)
     if folded.plan is None:
         errors.append("缺少有效路线 plan")
     else:
@@ -553,6 +556,8 @@ def _non_current_running_stop_reason(
         p_refs = [folded.plan["key"]] if folded.plan else []
         if unit_id not in plan_stage_ids:
             return f"dropped:{folded.plan['key'] if folded.plan else 'plan'}", "该阶段已从有效路线删掉，结束旧会话", p_refs
+        if outdated_verification(folded, unit_id, att):
+            return f"noncurrent-stage:{unit_id}", "验收依据已变化，结束旧会话", p_refs
         if unit_id != cur_st_id:
             return f"noncurrent-stage:{unit_id}", "该阶段不再是当前阶段，结束旧会话", p_refs
         if "4" not in plan_stage_ids and folded.pending_problems():

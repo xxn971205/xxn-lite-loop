@@ -11,7 +11,7 @@ from pathlib import Path
 from xxn_lite_loop import __version__, config_schema, guard, installer, loop, role_table
 
 ARGS = ["desktop", "capabilities", "--schema", "desktop.v1", "--json"]
-READ = "capabilities repos init-preview observe issue-read config-read config-preview retro-inventory retro-reports retro-report".split()
+READ = "capabilities repos init-preview observe issue-read verification-preview config-read config-preview retro-inventory retro-reports retro-report".split()
 
 
 def children(parser):

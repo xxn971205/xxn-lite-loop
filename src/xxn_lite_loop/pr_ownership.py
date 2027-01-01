@@ -14,6 +14,7 @@ from .engine import (
     default_baseline_branch,
     is_valid_issue_baseline_branch,
 )
+from .engine.state import resolve_unit_target_repo
 from .forge import extract_pr_repo, pr_identity
 
 __all__ = [
@@ -48,34 +49,6 @@ def body_has_provenance(body: Any, issue_ref: str) -> bool:
 
 def _eq_repo(left: str, right: str, *, case_insensitive: bool = False) -> bool:
     return left.lower() == right.lower() if case_insensitive else left == right
-
-
-def resolve_unit_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | None) -> str:
-    """Determine target repository for a merge unit attempt using brief metadata or the plan effective at `att`."""
-    if att is not None and isinstance(att.brief, dict):
-        brief_repo = att.brief.get("repo")
-        if isinstance(brief_repo, str) and brief_repo.strip():
-            return brief_repo.strip()
-        workdir = att.brief.get("workdir")
-        if isinstance(workdir, dict) and len(workdir) == 1:
-            only_repo = next(iter(workdir.keys()))
-            if isinstance(only_repo, str) and only_repo.strip():
-                return only_repo.strip()
-    eff_plan = folded.plan_effective_at(att.first_idx) if att is not None else folded.plan
-    if eff_plan and isinstance(eff_plan.get("stages"), list):
-        for st in eff_plan["stages"]:
-            if isinstance(st, dict) and st.get("id") == unit_id:
-                st_repo = st.get("repo")
-                if isinstance(st_repo, str) and st_repo.strip():
-                    return st_repo.strip()
-                return str(folded.issue["repo"])
-    if eff_plan is not folded.plan and folded.plan and isinstance(folded.plan.get("stages"), list):
-        for st in folded.plan["stages"]:
-            if isinstance(st, dict) and st.get("id") == unit_id:
-                st_repo = st.get("repo")
-                if isinstance(st_repo, str) and st_repo.strip():
-                    return st_repo.strip()
-    return str(folded.issue["repo"])
 
 
 def _iter_lineage_attempts(

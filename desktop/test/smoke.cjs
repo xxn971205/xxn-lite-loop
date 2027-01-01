@@ -37,7 +37,7 @@ app.once('browser-window-created', (_event, win) => {
       await require('./slices.cjs')(win, '01', '.toolbar', ['刷新本机状态'])
       await viewport(wc, 1440, 920)
       assert.ok(await run("document.querySelector('.snapshot time')?.getClientRects().length && document.querySelector('.snapshot time').textContent && document.querySelector('.snapshot').textContent.includes('本机 Loop')"))
-      assert.deepEqual(await run('Object.keys(window.loop).sort()'), ['cancelIssue', 'config', 'configApply', 'configPreview', 'finishScan', 'history', 'issue', 'preview', 'retro', 'select', 'status'])
+      assert.deepEqual(await run('Object.keys(window.loop).sort()'), ['cancelIssue', 'config', 'configApply', 'configPreview', 'finishScan', 'history', 'issue', 'preview', 'retro', 'select', 'status', 'verification'])
       assert.ok(await run("!window.require && !window.process && Object.isFrozen(window.loop)"))
       for (const title of ['工作台','待我处理','需求池','运行与巡检','复盘中心','配置中心','工程管理','工具与帮助']) {
         await run(`document.querySelector('.navrow[aria-label="${title}"]').click()`)
@@ -65,6 +65,7 @@ app.once('browser-window-created', (_event, win) => {
       await run("document.querySelector('.coverage-line .link').click()")
       await check("document.querySelector('.history-jump')?.textContent.includes('4')")
       assert.equal(await run("document.querySelector('.distribution-switch b').textContent"), '20')
+      assert.equal(await run("window.loop.verification(2, 'sample/project-0#5', null).then(r => r?.state)"), 'unknown')
       await run("document.querySelector('.history-jump').click()")
       await check("document.querySelectorAll('.issue-line').length === 4")
       await run("document.querySelector('.coverage-line .link').click()")

@@ -142,7 +142,7 @@ KIND_SCHEMAS: dict[str, dict[str, set[str]]] = {
     },
     "brief": {
         "required": {"title", "session", "done_when"},
-        "optional": {"workdir", "problems", "branch", "repos", "repo", "follow_mode"},
+        "optional": {"workdir", "problems", "branch", "repos", "repo", "follow_mode", "verification"},
     },
     "receipt": {
         "required": {"status"},
@@ -667,6 +667,8 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
             if sid in seen_sids:
                 return f"plan.stages 包含重复阶段 id={sid!r}"
             seen_sids.add(sid)
+            if "full_retest" in st and (st.get("id") != "4" or type(st["full_retest"]) is not bool):
+                return "full_retest 仅允许阶段 4 的布尔值"
             if "done_when" in st and st["done_when"] is not None and not isinstance(st["done_when"], list):
                 return f"plan.stages[{idx}].done_when 必须为列表"
             if "name" in st and st["name"] is not None and not isinstance(st["name"], str):
@@ -719,6 +721,16 @@ def validate_record_core_schema(record: Mapping[str, Any], *, strict: bool = Fal
             b_repos = record["repos"]
             if not _is_str_list(b_repos) or not b_repos or not all(r.strip() for r in b_repos):
                 return "brief.repos 必须为非空字符串列表"
+        if "verification" in record:
+            snapshot = record["verification"]
+            if (not isinstance(snapshot, dict) or not _is_str_list(snapshot.get("ids"))
+                    or not snapshot["ids"] or len(snapshot["ids"]) != len(set(snapshot["ids"]))
+                    or (record.get("stage") == "4") != ("merges" in snapshot)
+                    or not isinstance(snapshot.get("merges", []), list)
+                    or any(not isinstance(m, dict) or any(not isinstance(m.get(k), str)
+                                                         for k in ("unit", "repo", "sha", "receipt"))
+                           for m in snapshot.get("merges", []))):
+                return "brief.verification 必须包含有效的测试期望与合入清单"
         dw = record.get("done_when")
         if dw is not None and not isinstance(dw, (list, str)):
             return "brief.done_when 必须为列表或字符串"

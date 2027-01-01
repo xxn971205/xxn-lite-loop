@@ -1,14 +1,12 @@
 from __future__ import annotations
 
-import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
-from ..schema import ValidationError, is_fix_batch_unit
-from ..verification_scope import impact_ids
+from ..schema import is_fix_batch_unit
 from .lifecycle import (
     MainlineConflict,
     _is_obsolete_ruling_unit,
@@ -24,7 +22,7 @@ from .lifecycle import (
     unit_stuck,
 )
 from .policies import (
-    attempt_completion,
+    attempt_completion, outdated_verification,
     completion_is_visible,
     _valid_merge_confirm_for_attempt,
     design_reconfirm_needed,
@@ -36,7 +34,7 @@ from .policies import (
 )
 from .state import (
     ENTRY_ASK_RE, FoldedIssue, FoldedProblem, UnitAttempt, _entry_stage_group,
-    _design_hash_of, _pid_sort_key, _te_hash_of, all_unstopped_briefs, is_merge_unit,
+    _pid_sort_key, all_unstopped_briefs, is_merge_unit,
 )
 
 Record = dict[str, Any]
@@ -189,6 +187,7 @@ class UnitDerivedState:
     design_invalidated: bool = False
     is_obsolete_ruling: bool = False
     stop_reason: Trigger | None = None
+    needs_new_brief: bool = False
     stage4_needs_fix_or_retest: bool = False
     stuck: bool = False
     batch_pids: tuple[str, ...] = ()
@@ -220,6 +219,9 @@ def _unit(folded: FoldedIssue, uid: str, conflict: MainlineConflict | None,
         design_invalidated=is_attempt_invalidated_by_design(folded, uid, att),
         is_obsolete_ruling=uid.startswith("裁决:") and _is_obsolete_ruling_unit(folded, uid),
         stop_reason=_trigger(running_session_stop_reason(folded, uid, att)),
+        needs_new_brief=bool(att and att.stopped and outdated_verification(folded, uid, att)
+                             and (not att.receipt or att.receipt["status"] != "待确认"
+                                  or f"ask:回执提问:{uid}#{att.attempt}" in folded.confirms_by_ask)),
         stage4_needs_fix_or_retest=uid == "4" and _stage4_needs_fix_or_retest(folded, att),
         stuck=unit_stuck(folded, uid, att, conflict, pending_choice),
         batch_pids=next((tuple(a.brief["problems"]) for _, a in sorted(attempts.items())
@@ -243,88 +245,6 @@ class DerivedIssueState:
 
     def unit(self, uid: str) -> UnitDerivedState:
         return self.units.get(uid) or UnitDerivedState()
-
-
-def verification_baseline(folded: FoldedIssue, derived: DerivedIssueState) -> str | None:
-    """Freeze the latest landed baseline per repository, never the pre-merge PR head."""
-    tips: dict[str, tuple[Order, str]] = {}
-    for uid, unit in derived.units.items():
-        att = unit.latest_attempt
-        order = unit.merged_pr_order
-        if not att or not order:
-            continue
-        merged = folded.merged_prs[f"{uid}#{att.attempt}"]
-        repo = str(merged.get("repo") or folded.issue["repo"])
-        if repo in tips and tips[repo][0] >= order:
-            continue
-        tip = merged.get("baseline_tip_sha") or merged.get("landed_sha")
-        tips[repo] = (order, str(tip or ""))
-    # A missing merge witness blocks issuance, not read-only status or historical replay.
-    if any(not re.fullmatch(r"[0-9a-fA-F]{40}", tip) for _, tip in tips.values()):
-        return None
-    if len(tips) == 1:
-        return next(iter(tips.values()))[1]
-    return ",".join(f"{repo}={tips[repo][1]}" for repo in sorted(tips))
-
-
-def reusable_verification_sources(folded: FoldedIssue, derived: DerivedIssueState, ids: list[str]) -> dict[str, str]:
-    """Only carry successful checks through known, merged repairs of the same design."""
-    prior = derived.unit("4").latest_attempt
-    if not prior or not prior.receipt or not folded.design or prior.late_delivery:
-        return {}
-    if (prior.brief_design_hash, prior.brief_te_hash) != (_design_hash_of(folded.design), _te_hash_of(folded.design)):
-        return {}
-
-    def completed(run: Record) -> bool:
-        if run.get("stage") != "4" or run.get("late") or run.get("result") not in ("有问题", "通过"):
-            return False
-        return run.get("status") == "完成" or (
-            run.get("status") == "待确认" and run.get("after_confirm") == "完成"
-            and f"ask:回执提问:4#{run['attempt']}" in folded.confirms_by_ask
-        )
-
-    receipt = prior.receipt
-    if not completed(receipt):
-        return {}
-    original = {i["id"]: i["verify_from"] for i in (prior.brief or {}).get("done_when", [])
-                if isinstance(i, dict) and isinstance(i.get("id"), str) and isinstance(i.get("verify_from"), str)}
-    if receipt.get("result") == "有问题" and not any(
-        c["id"] in original and not c["ok"] for c in receipt.get("checks", [])
-    ):
-        return {}  # No per-TE failure to bound the recheck.
-    if set(original) != set(ids):
-        return {}
-    cutoff = folded.record_order(receipt["key"])
-    affected: set[str] = set()
-    for uid, unit in derived.units.items():
-        if not is_merge_unit(uid) or not unit.done_order or unit.done_order <= cutoff:
-            continue
-        repair = unit.latest_attempt
-        if not is_fix_batch_unit(uid) or not repair or not repair.receipt or not unit.merge_confirm:
-            return {}
-        if not any(isinstance(c, dict) and c.get("impact_ids") == ids for c in (repair.brief or {}).get("done_when", [])):
-            return {}
-        scope = next((c.get("evidence") for c in repair.receipt.get("checks", []) if c.get("id") == "impact"), None)
-        try:
-            affected.update(impact_ids(scope, ids))
-        except ValidationError:
-            return {}
-    if not affected:
-        return {}
-    sources = {}
-    for check in receipt.get("checks", []):
-        te = check["id"]
-        if not check["ok"] or te not in original or te in affected:
-            continue
-        # Follow a chain of reuses to the original run. An expanded test is fresh evidence.
-        source = original[te] if check["evidence"].partition("|")[0].strip() == "复用" else receipt["key"]
-        run = folded.by_key.get(source, {})
-        if completed(run) and any(
-            c["id"] == te and c["ok"] and c["evidence"].partition("|")[0].strip() in ("实跑", "扩验")
-            for c in run.get("checks", [])
-        ):
-            sources[te] = source
-    return sources
 
 
 def derive_issue_state(folded: FoldedIssue, *, host_sessions: Any = None) -> DerivedIssueState:

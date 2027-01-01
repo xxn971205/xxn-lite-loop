@@ -404,6 +404,7 @@ class FoldedIssue:
     unrecognized_ruling_units: list[str] = field(default_factory=list)
     inflight_briefs: set[str] = field(default_factory=set)
     takeover_pending: bool = False
+    replaying_release: bool = False
     claim_high_water: dict[tuple[str, int], int] = field(default_factory=dict)
     claim_latest_root_key: dict[tuple[str, int], str] = field(default_factory=dict)
     attempts_with_any_claim: set[tuple[str, int]] = field(default_factory=set)
@@ -822,6 +823,34 @@ def _pending_ruling_unit_for_parent(folded: FoldedIssue, unit_id: str, att_num: 
         if ru_att is None or ru_att.ruling is None or ru_att.late_delivery:
             return ru_id
     return None
+
+
+def resolve_unit_target_repo(folded: FoldedIssue, unit_id: str, att: UnitAttempt | None) -> str:
+    """Determine target repository for a merge unit attempt using brief metadata or the plan effective at `att`."""
+    if att is not None and isinstance(att.brief, dict):
+        brief_repo = att.brief.get("repo")
+        if isinstance(brief_repo, str) and brief_repo.strip():
+            return brief_repo.strip()
+        workdir = att.brief.get("workdir")
+        if isinstance(workdir, dict) and len(workdir) == 1:
+            only_repo = next(iter(workdir.keys()))
+            if isinstance(only_repo, str) and only_repo.strip():
+                return only_repo.strip()
+    eff_plan = folded.plan_effective_at(att.first_idx) if att is not None else folded.plan
+    if eff_plan and isinstance(eff_plan.get("stages"), list):
+        for st in eff_plan["stages"]:
+            if isinstance(st, dict) and st.get("id") == unit_id:
+                st_repo = st.get("repo")
+                if isinstance(st_repo, str) and st_repo.strip():
+                    return st_repo.strip()
+                return str(folded.issue["repo"])
+    if eff_plan is not folded.plan and folded.plan and isinstance(folded.plan.get("stages"), list):
+        for st in folded.plan["stages"]:
+            if isinstance(st, dict) and st.get("id") == unit_id:
+                st_repo = st.get("repo")
+                if isinstance(st_repo, str) and st_repo.strip():
+                    return st_repo.strip()
+    return str(folded.issue["repo"])
 
 
 def resolve_expected_base_branch(issue: dict[str, Any]) -> str:

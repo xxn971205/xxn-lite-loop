@@ -321,6 +321,9 @@ class TestConflictRepair(unittest.TestCase):
                 h.forge, wl, h.loop_home, anchor=_sha("anchor"), stage_landed=_sha("delivery"),
                 default_head=_sha("main"), route=route, owner=HARNESS_OWNER, participants=repos, plan_only=plan_only,
             )
+        from gate.scenarios.run_scenarios import FULL_DESIGN_MD, REPO as FIXTURE_REPO
+        h.record_design(self.ref, FULL_DESIGN_MD.replace(FIXTURE_REPO, REPO) +
+                        "".join(f"\n- 协作仓：{repo}" for repo in repos[1:]))
         self.h = h
         self.repos = repos
         return h
@@ -565,7 +568,7 @@ class TestConflictRepair(unittest.TestCase):
                 self.conflict()
                 md = _receipt_stuck_md("卡住")
                 if explicit:
-                    md = md.replace("checks:", "mainline_conflict: true\nchecks:")
+                    md = type(md)(md.replace("checks:", "mainline_conflict: true\nchecks:"))
                 h.submit_receipt(brief["fq_key"], md, workdir=brief["workdir"])
                 self.assertEqual(self.one("开会话")["unit"], "裁决:receipt:4#1")
                 status = json.loads(h.cli("status", "--issue", self.ref, "--json").stdout)["issues"][0]
@@ -649,20 +652,30 @@ class TestConflictRepair(unittest.TestCase):
         self.stage("5", 2)
         self.finish()
 
-    def drop_four(self, *, stuck=False):
+    def test_dropping_unfinished_four_blocks_release(self):
+        for stuck in (False, True):
+            with self.subTest(stuck=stuck):
+                h = self.prepare()
+                brief = h.execute_action(self.one("开会话"))
+                if stuck:
+                    h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+                self.change_route(stages=("5",))
+                if not stuck:
+                    h.stop_delivered(brief["fq_key"])
+                out = h.next(self.ref)
+                self.assertFalse(out["actions"], out)
+                self.assertIn("恢复阶段 4", out["waiting"][0]["why"])
+
+    def drop_verified_four(self):
         h = self.prepare()
-        brief = h.execute_action(self.one("开会话"))
-        if stuck:
-            h.submit_receipt(brief["fq_key"], _receipt_stuck_md("卡住"), workdir=brief["workdir"])
+        self.stage("4")
         self.change_route(stages=("5",))
-        if not stuck:
-            h.stop_delivered(brief["fq_key"])
         return h
 
     def test_te2_wait_before_restored_four(self):
-        for stuck, redo in ((False, []), (True, []), (False, ["5"])):
-            with self.subTest(stuck=stuck, redo=redo):
-                h = self.drop_four(stuck=stuck)
+        for redo in ([], ["4"], ["5"]):
+            with self.subTest(redo=redo):
+                h = self.drop_verified_four()
                 self.stage("5", stuck=True)
                 ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
                 h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)
@@ -671,7 +684,7 @@ class TestConflictRepair(unittest.TestCase):
                     out = h.next(scope)
                     self.assertFalse(out["actions"], out)
                     self.assertEqual([w["on"] for w in out["waiting"]], ["搭档"], out)
-                self.change_route(4, refs=[ask], redo=["4"] if stuck else [])
+                self.change_route(4, refs=[ask], redo=[] if "4" in redo else ["4"])
                 self.stage("4", 2)
                 self.stage("5", 2)
                 self.finish()
@@ -680,7 +693,7 @@ class TestConflictRepair(unittest.TestCase):
         for restored, redo in ((False, []), (False, ["5"]), (True, []), (True, ["5"])):
             for delivered in (False, True):
                 with self.subTest(restored=restored, redo=redo, delivered=delivered):
-                    h = self.drop_four() if restored else self.prepare("5")
+                    h = self.drop_verified_four() if restored else self.prepare("5")
                     self.stage("5", stuck=True)
 
                     def add_four():
@@ -764,7 +777,7 @@ class TestConflictRepair(unittest.TestCase):
                 problems = [dict(pid=p, triage="修", state="待修", baseline="s2") for p in (pid, "P2")]
                 md = _receipt_done_md("有问题", problems=problems)
                 if waiting:
-                    md = md.replace("status: 完成", "status: 待确认\nafter_confirm: 完成\nquestion: 范围？\noptions: [确认, 再看]")
+                    md = type(md)(md.replace("status: 完成", "status: 待确认\nafter_confirm: 完成\nquestion: 范围？\noptions: [确认, 再看]"))
                 h.submit_receipt(retest["fq_key"], md, workdir=retest["workdir"])
                 if waiting:
                     ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
@@ -884,7 +897,7 @@ class TestConflictRepair(unittest.TestCase):
                     h.forge.save()
                 brief = h.execute_action(self.one("开会话"))
                 md = _receipt_stuck_md("卡住") if source == "5" else _receipt_done_md("通过")
-                h.submit_receipt(brief["fq_key"], md.replace("checks:", "mainline_conflict: true\nchecks:"),
+                h.submit_receipt(brief["fq_key"], type(md)(md.replace("checks:", "mainline_conflict: true\nchecks:")),
                                  workdir=brief["workdir"])
                 ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
                 h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)

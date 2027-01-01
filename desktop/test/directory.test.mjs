@@ -17,7 +17,7 @@ test('every desktop.v1 entry matches the workbench by identity, effect and scope
   assert.equal(raw.fields.length, 46)
   assert.equal(raw.tools.length, 84)
   assert.equal(raw.retired.length, 2)
-  assert.equal(raw.protocol.length, 11)
+  assert.equal(raw.protocol.length, 12)
   for (const { key } of configItems) assert.ok(result.fields[key], key)
   for (const c of commands) {
     const t = result.tools[c.route]

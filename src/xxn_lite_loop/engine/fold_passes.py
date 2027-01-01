@@ -112,18 +112,22 @@ def _prevalidate_pass2_record(
     return None
 
 
-def _filter_orphan_unit_records(folded: FoldedIssue) -> list[dict[str, Any]]:
+def _filter_orphan_unit_records(folded: FoldedIssue, pending_receipt: str | None = None) -> list[dict[str, Any]]:
     """Pass 2b (R5-S1): Reject unit design/review/problem records lacking a subsequent receipt for the same <u#a>."""
-    orphan_keys: set[str] = set()
+    excluded_keys: set[str] = set()
     for idx, rec in enumerate(folded.records):
         if rec.get("by") in {"阶段", "修复"} and rec.get("kind") in {"design", "review", "problem"}:
             st = rec.get("stage") or ""
             att_n = rec.get("attempt")
             rkey = f"receipt:{st}#{att_n}" if (st and att_n is not None) else ""
+            # Exclude the entire pending bundle, including attachments restored by historical replay.
+            if rkey == pending_receipt:
+                excluded_keys.add(rec["key"])
+                continue
             r_idx = folded.record_index.get(rkey, -1) if rkey else -1
             if r_idx <= idx:
                 k = rec["key"]
-                orphan_keys.add(k)
+                excluded_keys.add(k)
                 folded.corrupted.append(
                     CorruptedRecord(
                         comment_id=folded.comment_id_by_key.get(k, -1),
@@ -131,8 +135,8 @@ def _filter_orphan_unit_records(folded: FoldedIssue) -> list[dict[str, Any]]:
                         error=f"孤立工作会话记录 {k!r}（缺少排在其后的同次尝试回执 {rkey!r}，违反 R5-S1）",
                     )
                 )
-    if orphan_keys:
-        return [r for r in folded.records if r["key"] not in orphan_keys]
+    if excluded_keys:
+        return [r for r in folded.records if r["key"] not in excluded_keys]
     return list(folded.records)
 
 
@@ -185,7 +189,7 @@ def _replay_pass4b_problems(
     for uid in sorted(folded.unit_attempts.keys()):
         if not is_fix_batch_unit(uid):
             continue
-        att = folded.effective_latest_attempt(uid)
+        att = max(folded.unit_attempts[uid].values(), key=lambda a: a.first_idx, default=None)
         if att is None:
             continue
         done_ord = _attempt_done_order(folded, uid, att)
@@ -197,12 +201,9 @@ def _replay_pass4b_problems(
             problem_events.append((done_ord, "batch_done", (uid, receipt_key, fixes)))
 
     problem_events.sort(key=lambda item: item[0])
-    stage4_cutoff = folded.redo_cutoff.get("4", -1)
     for ev_ord, ev_kind, payload in problem_events:
         if ev_kind == "problem":
             p_idx, rec = payload
-            if stage4_cutoff >= 0 and p_idx <= stage4_cutoff:
-                continue
             pid = rec["pid"]
             prev = folded.problems.get(pid)
             marked_todo_idx = (
@@ -246,8 +247,6 @@ def _replay_pass4b_problems(
             )
         elif ev_kind == "ruling_triage":
             r_idx, rec = payload
-            if stage4_cutoff >= 0 and r_idx <= stage4_cutoff:
-                continue
             for pid, new_triage in (rec.get("triage") or {}).items():
                 if pid in folded.problems and new_triage in VALID_RULING_TRIAGE_VALUES:
                     fp = folded.problems[pid]
@@ -264,12 +263,13 @@ def _replay_pass4b_problems(
                         fp.last_marked_todo_idx = r_idx
                         fp.last_marked_todo_order = ev_ord
         elif ev_kind == "confirm_triage":
-            c_idx, pid, choice, rec = payload
-            if stage4_cutoff >= 0 and c_idx <= stage4_cutoff:
-                continue
+            c_idx, pid, choice, ask_key = payload
             if pid in folded.problems:
                 fp = folded.problems[pid]
-                if choice in {"改为修", "修"}:
+                if (choice == "回需求规划" and folded.plan_referencing_ask(ask_key)
+                        and folded.record_index[fp.latest_record["key"]] < folded.record_index[ask_key]):
+                    del folded.problems[pid]
+                elif choice in {"改为修", "修"}:
                     fp.triage = "修"
                     fp.state = "待修"
                     fp.unfixed_streak = 0

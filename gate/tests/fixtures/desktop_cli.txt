@@ -20,6 +20,7 @@ loop desktop repos | --include-ended --json --schema --schema=desktop.v1
 loop desktop retro-inventory | --json --schema --schema=desktop.v1
 loop desktop retro-report | --identity --json --plan-sha256 --schema --schema=desktop.v1
 loop desktop retro-reports | --identity --include-content --json --schema --schema=desktop.v1
+loop desktop verification-preview | --identity --include-ended --issue --json --plan-stdin --schema --schema=desktop.v1
 loop doctor | --format --format=json --format=text --json
 loop follow check-reply | --file --group --issue --json --markdown --reply-in-thread --reply-to --scenario --scenario=defect-triage --scenario=need-confirm --scenario=normal --scenario=tech-sync
 loop follow cursor | --claim --expected-cursor --expected-git-cursor --group --issue --json --save-poll-cursor
