@@ -259,10 +259,13 @@ def _replay_pass4b_problems(
                         fp.last_marked_todo_idx = r_idx
                         fp.last_marked_todo_order = ev_ord
         elif ev_kind == "confirm_triage":
-            c_idx, pid, choice, rec = payload
+            c_idx, pid, choice, ask_key = payload
             if pid in folded.problems:
                 fp = folded.problems[pid]
-                if choice in {"改为修", "修"}:
+                if (choice == "回需求规划" and folded.plan_referencing_ask(ask_key)
+                        and folded.record_index[fp.latest_record["key"]] < folded.record_index[ask_key]):
+                    del folded.problems[pid]
+                elif choice in {"改为修", "修"}:
                     fp.triage = "修"
                     fp.state = "待修"
                     fp.unfixed_streak = 0

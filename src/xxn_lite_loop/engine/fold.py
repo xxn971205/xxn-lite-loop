@@ -873,7 +873,7 @@ def _fold_clean_records(
                         prob_key = rkey.split("ask:改设计:", 1)[1]
                         prob_rec = folded.by_key.get(prob_key)
                         if prob_rec and prob_rec.get("pid"):
-                            problem_events.append(((cid, 0), "confirm_triage", (idx, prob_rec["pid"], choice, rec)))
+                            problem_events.append(((cid, 0), "confirm_triage", (idx, prob_rec["pid"], choice, rkey)))
                     # 5.2 Table C: 待您裁决（问题触发，含连续两批没修好）答复直接更新分诊
                     elif rkey.startswith("ask:待您裁决:裁决:"):
                         ru_part = rkey.split("ask:待您裁决:", 1)[1]
@@ -881,7 +881,7 @@ def _fold_clean_records(
                         trig_key = ru_unit.split("裁决:", 1)[1] if ru_unit.startswith("裁决:") else ""
                         prob_pid = _problem_pid_from_ruling_trigger(folded, trig_key)
                         if prob_pid is not None:
-                            problem_events.append(((cid, 0), "confirm_triage", (idx, prob_pid, choice, rec)))
+                            problem_events.append(((cid, 0), "confirm_triage", (idx, prob_pid, choice, rkey)))
 
             if rec.get("by") == "偏好" and key.startswith("confirm:自动:"):
                 m_mac = MERGE_AUTO_CONFIRM_KEY_RE.match(key)
