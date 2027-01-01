@@ -169,6 +169,48 @@ class ReplanAndRework(unittest.TestCase):
                 self.assertEqual(bool(gaps), not landed)
                 self._assert_repair_targets(h, data, repos, landed=landed)
 
+    def test_rework_shared_pr_counts_only_confirmed_landing_without_platform_owner(self):
+        h = self.harness()
+        issue, first = _open_stage31(h, "同一 PR 返工", stages=STAGES, retro=False)
+        h.ensure_pr(issue, "3.1#1", pr=f"{REPO}#21", head="a" * 40)
+        h.submit_receipt(first["fq_key"], _receipt_stuck_md(), workdir=workdir(first))
+        rule(h, issue, "返工")
+        second = h.drain_auto_open(issue)
+        h.ensure_pr(issue, "3.1#2", head="b" * 40)
+        h.submit_receipt(second["fq_key"], _receipt_done_md(), workdir=workdir(second))
+        h.drain_merge_auto_confirm(issue, "3.1", attempt=2)
+        data = h.issue_data(issue)
+        # GitHub and GitLab return the same final PR snapshot for both lookups.
+        final = data["prs"]["3.1#2"]
+        final.pop("merged_by", None)
+        data["prs"]["3.1#1"] = dict(final)
+        folded = fold_issue(data, OWNER)
+        self.assertEqual(folded.unit_attempts["3.1"][1].receipt["delivery_pr"]["head"], "a" * 40)
+        events, gaps = verification_history(folded)
+        self.assertEqual(gaps, [])
+        self.assertEqual([e.unit for e in events], ["3.1#2"])
+        _, body, _ = render_brief_body(folded, "阶段", "4", 1, [])
+        self.assertIn(events[0].tip, body)
+        for change in ({"repo": "other/repo"}, {"base_branch": "other"}, {"pr": f"{REPO}#22"},
+                       {"head": "c" * 40}, {"landed_sha": "d" * 40}, {"error": "无法确认归属"},
+                       {"merged_by": None, "merge_order_unknown": True},
+                       {"merged_by": "", "pr": f"{REPO}#22"}):
+            with self.subTest(change=change):
+                data["prs"]["3.1#1"] = {**final, **change}
+                self.assertTrue(verification_history(fold_issue(data, OWNER))[1])
+        data["prs"]["3.1#1"] = dict(final)
+        folded = fold_issue(data, OWNER)
+        folded.unit_attempts["3.1"][1].brief["branch"] += "-reset"
+        self.assertTrue(verification_history(folded)[1])
+        folded = fold_issue(data, OWNER)
+        folded.confirms.clear()
+        self.assertTrue(verification_history(folded)[1])
+        data["merged_prs"]["3.1#2"].pop("after_comment_id")
+        self.assertTrue(verification_history(fold_issue(data, OWNER))[1])
+        data["merged_prs"].clear()
+        with self.assertRaisesRegex(ValidationError, "基线提交"):
+            render_brief_body(fold_issue(data, OWNER), "阶段", "4", 1, [])
+
     def test_redo_delivery_keeps_released_landing_in_verification_history(self):
         for outcome in ("放行", "超出授权"):
             with self.subTest(outcome=outcome):
