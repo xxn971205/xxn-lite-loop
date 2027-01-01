@@ -35,4 +35,5 @@ if __name__ == "__main__":
     for name in ("walks", "navigation", "interaction", "workspace"):
         run(runner, f"test/{name}.cjs")
     run(python, "test/smoke.py", runner)
+    run(python, "test/verification.py", runner)
     run(python, "test/smoke.py", runner, "--sample")
