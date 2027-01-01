@@ -1327,6 +1327,23 @@ def _has_pending_problem_after(folded: FoldedIssue, after_order: tuple[int, int]
     return False
 
 
+def _ruling_at_merge(
+    folded: FoldedIssue, unit_id: str, att: UnitAttempt, merged: tuple[int, int],
+) -> tuple[str, int, dict[str, Any]] | None:
+    latest = None
+    latest_idx = -1
+    for ru_id in folded.ruling_units_by_parent.get((unit_id, att.attempt), ()):
+        for session in folded.unit_attempts[ru_id].values():
+            rec = session.ruling
+            if not rec or session.late_delivery or folded.record_order(rec["key"]) > merged:
+                continue
+            idx = folded.record_index[rec["key"]]
+            if idx > latest_idx and att.first_idx > _prefix_cutoff(folded, unit_id, idx):
+                latest = ru_id, session.attempt, rec
+                latest_idx = idx
+    return latest
+
+
 def _completion_basis_info(
     folded: FoldedIssue,
     unit_id: str,
@@ -1340,7 +1357,9 @@ def _completion_basis_info(
     if outdated_verification(folded, unit_id, att):
         return None
     # Path 3 & 4a: Ruling 放行 (only when I3 allows) or user 放行 in 待您裁决
-    ruling_info = _latest_ruling_for_parent(folded, unit_id, att.attempt)
+    merged = _merged_pr_order(folded, unit_id, att) if is_merge_unit(unit_id) else None
+    ruling_info = (_ruling_at_merge(folded, unit_id, att, merged) if merged is not None
+                   else _latest_ruling_for_parent(folded, unit_id, att.attempt))
     if ruling_info is not None:
         ru_id, ru_att_n, r_rec = ruling_info
         r_idx = folded.record_index.get(r_rec["key"], -1)
@@ -1352,7 +1371,12 @@ def _completion_basis_info(
             return b_ord, r_rec["key"], True
         if r_rec["outcome"] == "超出授权":
             ask_key = f"ask:待您裁决:{ru_id}#{ru_att_n}"
-            conf = folded.confirms_by_ask.get(ask_key)
+            if merged is None:
+                conf = folded.confirms_by_ask.get(ask_key)
+            else:
+                conf = _latest_unit_ask_answer(folded, folded.asks.get(ask_key), ru_id, ru_att_n, until_cid=merged[0])
+                if conf and att.first_idx <= _prefix_cutoff(folded, unit_id, folded.record_index[conf["key"]]):
+                    conf = None
             if conf and conf.get("choice") == "放行":
                 b_ord = folded.record_order(conf["key"])
                 if unit_id == "4" and (_has_pending_problem_after(folded, b_ord) or _has_fix_batch_done_after(folded, b_ord)):
