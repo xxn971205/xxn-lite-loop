@@ -11134,7 +11134,7 @@ class MainlineConflictAndDerivedStateContract(unittest.TestCase):
         self.deliver(f_b5, "3.修-B1", head=self.FIX, landed=self.FIX, problems=["P1"], fixes={"P1": "修好"})
         f_b5.plan(["3.1", "4"], n=2, redo=["4"])
         st_b5 = checker._Issue(f_b5.ref, f_b5.issue, OWNER)
-        self.assertEqual([info.get("landed_sha") for _, info in checker._stage_merges(st_b5)], [self.STAGE])
+        self.assertEqual([info.get("landed_sha") for _, info in checker._stage_merges(st_b5)], [self.STAGE, self.FIX])
         f_b5b = self.seed(stages=("3.1", "4", "5"), pr_state="clean", with_pr=False)
         f_b5b.brief("4")
         f_b5b.receipt("4", result="通过", stop=True)
@@ -12028,10 +12028,14 @@ class ReopenedVerificationContract(unittest.TestCase):
         f.stopped(self.B1)
         self.report(f, "P3")
         self.open_fix(f, ["P1"], attempt=2)
+        with self.assertRaisesRegex(CheckerViolation, "I7"):
+            self.open_fix(f, ["P1", "P3"], attempt=2)
         self.transition(f, f.brief(self.B1, 2, problems=["P1"]))
         f.stopped(self.B1, 2)
         f.plan(["4"], n=2, redo=["4"])
         self.open_fix(f, ["P1", "P3"], self.B2)
+        with self.assertRaisesRegex(CheckerViolation, "I7"):
+            self.open_fix(f, ["P1", "P3"], attempt=3)
 
     def test_P1_2_retriage_resets_streak_and_attempt(self):
         for via in ("裁决", "修", "改为修"):
@@ -12044,6 +12048,8 @@ class ReopenedVerificationContract(unittest.TestCase):
                     f.receipt(unit, stop=True, fixes={"P1": "没修好", other: "修好"})
                     self.land(f, unit)
                 self.assertEqual(checker._repairable(self.state(f)), set())
+                with self.assertRaisesRegex(CheckerViolation, "I7"):
+                    self.open_fix(f, ["P1"], "3.修-B3")
                 ru = "裁决:problem:P1:1"
                 f.brief(ru)
                 f.add("ruling", f"ruling:{ru}#1", ru, 1, outcome="问题分诊" if via == "裁决" else "超出授权",
@@ -12167,6 +12173,30 @@ class ReopenedVerificationContract(unittest.TestCase):
                     with self.assertRaisesRegex(CheckerViolation, "I7"):
                         checker._check_i2({f.ref: self.state(f)}, advance, "test")
 
+    def test_P1_3_N1_7_legacy_baseline_bound_to_issue_time(self):
+        for observed in (self.SHA, None, "b" * 40):
+            with self.subTest(observed=observed):
+                f = Fixture(self)
+                f.issue["body"] = "## 测试期望\n| TE-1 | 操作 |\n"
+                f.plan(["3.1", "4"])
+                f.brief("3.1")
+                f.receipt("3.1", stop=True)
+                self.land(f, "3.1")
+                check = dict(id="TE-1", verify_from="", verify_at=self.SHA)
+                checks = [dict(id="TE-1", ok=True, evidence="实跑通过")]
+                f.brief("4", done=[check])
+                for pid in ("P1", "P2"):
+                    f.add("problem", f"problem:{pid}:1", "4", 1, pid=pid, triage="修", state="待修")
+                f.receipt("4", result="有问题", checks=checks, stop=True)
+                self.replan(f)
+                if observed is None:
+                    check.pop("verify_at")
+                else:
+                    check["verify_at"] = observed
+                f.brief("4", 2, done=[check])
+                f.receipt("4", 2, result="通过", checks=checks, stop=True)
+                self.assertEqual(checker._d1(self.state(f))[0], observed == self.SHA)
+
     def ruling_target(self, f, kind, unit=B1):
         if kind == "problem":
             return "裁决:problem:P1:1"
@@ -12223,6 +12253,9 @@ class ReopenedVerificationContract(unittest.TestCase):
                     f.stopped(ru)
                     state = self.state(f)
                     self.assertTrue(state.session_for(ru, 1).late_delivery)
+                    ask = f.action(ru, "记待您确认并敲搭档", dict(topic="待您裁决", attempt=1))
+                    with self.assertRaisesRegex(CheckerViolation, "I4"):
+                        checker._check_i2({f.ref: state}, f.out([ask]), "test")
                     self.assertFalse(checker._unit_done(state, self.B1)[0])
                     self.assertEqual(checker._repairable(state), {"P1"})
         for kind in ("merge", "review"):
@@ -12271,6 +12304,10 @@ class ReopenedVerificationContract(unittest.TestCase):
             f.receipt(unit, attempt, stop=True, fixes=fixes, late=mode == "迟到回执")
         elif mode in ("待确认", "自证"):
             f.receipt(unit, stop=True, fixes=fixes, status="待确认", after_confirm="完成")
+            if mode == "自证":
+                key = f"ask:合并进基线:{unit}#1"
+                f.add("ask", key, unit, 1, topic="合并进基线")
+                f.add("confirm", "confirm:" + key, unit, 1, decision="同意")
             if mode == "待确认":
                 key = f"ask:回执提问:{unit}#1"
                 f.add("ask", key, unit, 1, topic="回执提问")
@@ -12342,6 +12379,11 @@ class ReopenedVerificationContract(unittest.TestCase):
                 status = "已修" if mode in good and mode != "无回执" else "待修"
                 self.assertEqual(_problem_snapshot(state)[0].get("P1"), ("修", status))
                 if mode in ("普通", "裁决", "用户"):
+                    for field, value in (("base_branch", "wrong"), ("repo", "o/other"), ("same_repo", False)):
+                        info[field] = value
+                        with self.assertRaisesRegex(CheckerViolation, "I2"):
+                            self.required(f)
+                        info.pop(field)
                     f.issue["merged_prs"].clear()
                     self.assertEqual(checker._stage_merges(self.state(f)), [])
                     self.assertEqual(self.required(f), set())
@@ -12378,7 +12420,7 @@ class ReopenedVerificationContract(unittest.TestCase):
 
     def test_P3_2_delivery_changes_retest_basis_even_without_failed_check(self):
         f = self.seed()
-        f.add("void", "void:problem", comment=5)
+        f.add("void", "void:problem", comment=self.state(f).record("problem:P1:1")["_id"])
         f.plan(["3.1", "4"], n=2)
         f.brief("3.1")
         f.receipt("3.1", stop=True)
