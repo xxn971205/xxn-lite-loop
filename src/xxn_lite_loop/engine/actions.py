@@ -6,11 +6,11 @@ from collections.abc import Mapping
 from typing import Any
 
 from ..config_schema import ConcurrencyPreferences, resolve_runtime_model_slot
+from ..design_validate import validate_design_doc
 from ..forge import format_fq_key
 from ..messages import render_bell_message
 from ..schema import ValidationError, is_delivery_substage, is_fix_batch_unit, unit_to_session_role
-
-from .derived import DerivedIssueState, derive_issue_state
+from .derived import DerivedIssueState, derive_issue_state, reusable_verification_sources, verification_baseline
 from .state import (
     FoldedIssue,
     UnitAttempt,
@@ -56,15 +56,30 @@ def _unit_task_and_done_when(
     unit_id: str,
     problems_override: list[str] | None = None,
     *, derived: DerivedIssueState | None = None,
-) -> tuple[str, list[str], str]:
+) -> tuple[str, list[Any], str]:
     """Return (task, done_when, stage_name) for any of the 5 unit types (5.2 工作单元表, R4)."""
     if folded.plan:
         for st in folded.plan["stages"]:
             if st["id"] == unit_id:
-                dw = st.get("done_when")
+                dw = list(st.get("done_when") or [])
+                if unit_id == "4":
+                    ids = validate_design_doc(folded.issue.get("body") or "").te_ids
+                    snapshot = derived or derive_issue_state(folded)
+                    sources = reusable_verification_sources(folded, snapshot, ids)
+                    baseline = verification_baseline(folded, snapshot) if ids else ""
+                    by_id = {c.get("id"): i for i, c in enumerate(dw) if isinstance(c, dict)}
+                    for te in ids:
+                        check = {"id": te, "verify_from": sources.get(te, "")}
+                        if baseline != "":
+                            check["verify_at"] = baseline
+                        if te in by_id:
+                            index = by_id[te]
+                            dw[index] = {**dw[index], **check}
+                        else:
+                            dw.append(check)
                 return (
                     str(st.get("task") or ""),
-                    list(dw) if isinstance(dw, list) else [],
+                    dw,
                     str(st.get("name") or ""),
                 )
     if is_fix_batch_unit(unit_id):
@@ -79,9 +94,14 @@ def _unit_task_and_done_when(
                 repro_note = f"（复现：{prob.repro}）" if prob and prob.repro else ""
             parts.append(f"{pid}{repro_note}")
         list_str = "、".join(parts) if parts else "本批待修问题"
+        checks: list[Any] = ["PR 已建且完成本地快检与非作者独立实证", "相关测试期望通过"]
+        if any(st["id"] == "4" for st in (folded.plan or {}).get("stages", [])):
+            ids = validate_design_doc(folded.issue.get("body") or "").te_ids
+            if ids:
+                checks.append({"id": "impact", "impact_ids": ids})
         return (
             f"一次修完本批清单里的全部问题，一个 PR：{list_str}",
-            ["PR 已建且完成本地快检与非作者独立实证", "相关测试期望通过"],
+            checks,
             f"修复 {batch_tag}",
         )
     if unit_id.startswith("裁决:"):

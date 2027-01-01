@@ -1241,6 +1241,26 @@ class TestTweakBBriefTEAttachment(unittest.TestCase):
         }
         return fold_issue(issue, OWNER)
 
+    def test_stage4_summary_alone_cannot_cover_individual_expectations(self) -> None:
+        from xxn_lite_loop.record_validate import validate_receipt_against_context
+
+        folded = self._make_folded(stages=[
+            {"id": "4", "name": "环境验证", "task": "验收", "done_when": ["全部 TE 通过"]},
+        ], with_te=True)
+        _, body, criteria = render_brief_body(folded, "阶段", "4", 1, [])
+        brief = {"done_when": criteria}
+        checks = [{"id": "C1", "ok": True, "evidence": "列表检查通过"}]
+        report = {"stage": "4", "status": "完成", "result": "通过", "checks": checks}
+        with self.assertRaisesRegex(ValidationError, "TE-2"):
+            validate_receipt_against_context(report, brief, [])
+        self.assertIn("必跑", body)
+        checks.extend([{"id": "TE-1", "ok": True, "evidence": "实跑|v1|列表已通过"},
+                       {"id": "TE-2", "ok": True, "evidence": "复用|receipt:4#1|未改"}])
+        with self.assertRaisesRegex(ValidationError, "TE-2"):
+            validate_receipt_against_context(report, brief, [])
+        checks[2]["evidence"] = "实跑|v1|详情已通过"
+        validate_receipt_against_context(report, brief, [])
+
     def test_delivery_and_fix_briefs_attach_te_when_no_stage4_and_keep_contract_with_stage4(self) -> None:
         # 1) Route WITHOUT stage 4 -> 3.1 and 3.修-B1 briefs embed full TE
         folded_no4 = self._make_folded(

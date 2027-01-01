@@ -1142,7 +1142,7 @@ def scenario_v4_models_1(h: Harness) -> None:
     b4 = h.execute_action(act4)
     h.submit_receipt(
         b4["fq_key"],
-        "---\nstatus: 完成\nresult: 通过\nchecks:\n  - id: C1\n    ok: true\n    evidence: 环境验证通过\n---\n通过",
+        _receipt_done_md("通过"),
         workdir=b4["workdir"],
     )
 

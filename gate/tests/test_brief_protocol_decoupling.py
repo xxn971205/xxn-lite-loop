@@ -586,7 +586,7 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         _, body_fix_lim2, fix_dw = render_brief_body(
             folded_lim2, "修复", "3.修-B1", 1, [], problems=["P1"], branch="loopwork/org+app-2-fix-b1-r1"
         )
-        self.assertEqual(fix_dw, ["PR 已建且完成本地快检与非作者独立实证", "相关测试期望通过"])
+        self.assertEqual(fix_dw, ["PR 已建且完成本地快检与非作者独立实证", "相关测试期望通过", {"id": "impact", "impact_ids": ["TE-1"]}])
         self.assertIn("当前生效路线为 2 轮", body_fix_lim2)
         self.assertIn("勿在交付/修复会话内同步等待远端 PR CI", body_fix_lim2)
 
@@ -613,6 +613,7 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         f_r4.write_text(
             "---\nstatus: 完成\nresult: 有问题\n"
             "checks:\n  - id: C1\n    ok: true\n    evidence: 发现 P1\n"
+            "  - {id: TE-1, ok: false, evidence: 触发空指针}\n"
             "problems:\n  - pid: P1\n    triage: 修\n    state: 待修\n    baseline: rel-1\n    repro: 触发空指针\n"
             "---\n发现问题 P1\n",
             encoding="utf-8",
@@ -633,7 +634,7 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
         self.assertEqual(rc_nxf, 0, err_nxf)
         act_fix = json.loads(out_nxf)["actions"][0]
         self.assertEqual(act_fix["unit"], "3.修-B1")
-        self.assertEqual(act_fix["done_when"], ["PR 已建且完成本地快检与非作者独立实证", "相关测试期望通过"])
+        self.assertEqual(act_fix["done_when"], ["PR 已建且完成本地快检与非作者独立实证", "相关测试期望通过", {"id": "impact", "impact_ids": ["TE-1"]}])
         rc_bf, out_bf, err_bf = self._run_cli(["brief", "--action", act_fix["key"]], cwd=sched)
         self.assertEqual(rc_bf, 0, err_bf)
         bf = json.loads(out_bf)
@@ -681,6 +682,7 @@ class TestSchemeBBriefProtocolDecoupling(unittest.TestCase):
             "checks:\n"
             "  - id: C1\n    ok: true\n    evidence: PR #99 已建，本地快检与非作者实证全绿\n"
             "  - id: C2\n    ok: true\n    evidence: TE-1 实跑通过\n"
+            "  - {id: impact, ok: true, evidence: TE-1|修复空指针}\n"
             "fixes:\n  P1: 修好\n"
             "reviews:\n  - round: 1\n    pass: true\n    blocking: 0\n    summary: 非作者独立实证零阻塞通过\n"
             "---\n修复完成，不等远端 CI 即交回。\n",

@@ -25,7 +25,7 @@ loop-install
 - **仅有本地 `.whl` 文件（免源码目录，无需构建依赖，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
 
 ```bash
-uv tool install --force --reinstall ./xxn_lite_loop-4.4.0-py3-none-any.whl
+uv tool install --force --reinstall ./xxn_lite_loop-4.4.1-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -33,13 +33,13 @@ loop-install
 - **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：进入已获取的源码目录后运行离线脚本。若处于完全离线且 `uv` 缓存不含构建依赖 `hatchling` 的环境，必须额外传入 `--wheel <本地.whl路径>`（Windows 为 `-Wheel <本地.whl路径>`），或提前预备包含 `hatchling` 的 `uv` 缓存：
 
 ```bash
-# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-4.4.0-py3-none-any.whl）
+# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-4.4.1-py3-none-any.whl）
 bash install.sh --dry-run
 bash install.sh
 ```
 
 ```powershell
-# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-4.4.0-py3-none-any.whl）
+# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-4.4.1-py3-none-any.whl）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -358,6 +358,18 @@ loop pr create --brief <简报key> --title <标题> --json
 - **实证**：关键架构改动或高不确定性任务，强调实跑验证证据与独立审查。
 
 例如验收桌面安装包，在测试期望的「在哪测」列写清系统、谁负责构建、允许的实机操作和费用上限，注明已有证据和待补项。派发阶段 4 前，调度优先用项目脚本核对构建来源、版本、所需签名和检查记录。即使版本号相同，旧提交的安装包也要先换成当前需求基线的包，再复核独立审查证据。
+
+例如首次验收有三项，列表显示失败，详情通过，导出没跑。修复后默认增量复验。若只改列表展示，重跑列表和导出，在回执里引用详情通过时的基线和实跑记录，说明详情为何不受影响。若列表和详情共用的组件也改了，详情也要重跑。涉及核心链路、影响不清或明确要求全量时，全部重跑。
+
+按简报保留原有 C 项，在 `checks` 中追加简报列出的检查项。修复者用 `impact` 声明直接和间接受影响的编号，例如 `TE-1|只改列表排序`，多项用英文逗号分隔。需要全量时填 `核心|理由`、`不明|理由` 或 `全量|理由`。验收者对照变更独立核实，下面是复验回执的三个追加项。
+
+```yaml
+  - {id: TE-1, ok: true, evidence: "实跑|rev2|打开列表，顺序正确"}
+  - {id: TE-2, ok: true, evidence: "复用|receipt:4#1|详情读取路径未变，原基线 rev1"}
+  - {id: TE-3, ok: true, evidence: "实跑|rev2|导出后核对行数一致"}
+```
+
+上例用 `rev2` 代指简报指定的基线。实跑和扩验先核对实际测试版本，填写完整合入提交号，多仓时按简报填写全部仓库及提交号。平台和本地合并记录都缺少合入提交号时，先核实并补齐合并记录，再开验收简报。复用时照填简报给出的来源。若发现详情也用了改动的组件，将该项改填 `扩验|共用排序组件|rev2|打开详情，顺序正确`。失败或未跑的项填 `ok: false` 并说明原因，按“有问题”交回。旧简报沿用原判定，缺少逐项证据时下一轮全量。
 
 #### 桌面工具与帮助
 

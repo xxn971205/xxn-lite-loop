@@ -142,7 +142,7 @@ loop-install --upgrade
 #### 方式 A：仅有本地 `.whl` 文件（免源码目录，无需构建依赖，跨平台通用）
 
 ```bash
-uv tool install --force --reinstall ./xxn_lite_loop-4.4.0-py3-none-any.whl
+uv tool install --force --reinstall ./xxn_lite_loop-4.4.1-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -154,7 +154,7 @@ loop-install
 - **macOS / Linux**
 
 ```bash
-# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 --wheel ./xxn_lite_loop-4.4.0-py3-none-any.whl
+# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 --wheel ./xxn_lite_loop-4.4.1-py3-none-any.whl
 bash install.sh --dry-run
 bash install.sh
 ```
@@ -162,7 +162,7 @@ bash install.sh
 - **Windows（PowerShell）**
 
 ```powershell
-# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 -Wheel .\xxn_lite_loop-4.4.0-py3-none-any.whl
+# 在本地源码目录内执行；完全离线且 uv 缓存不含 hatchling 时追加 -Wheel .\xxn_lite_loop-4.4.1-py3-none-any.whl
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -290,6 +290,7 @@ flowchart LR
 ### 从联调到发布
 
 - **验收准备**。规划时按测试期望列出资源和授权。调度派发环境验证前，按项目要求核对当前基线的安装包、签名和独立审查记录。缺项先补，待授权的操作由搭档说明费用并确认。
+- **修复后复验**。第一次验收跑全部测试期望。修复后默认重跑原问题、受影响项和缺少有效通过证据的项。未受影响的已通过项须注明证据出处和复用理由。涉及核心链路、影响范围不清或明确要求全量时，全部重跑。 简报列出 `impact` 时，修复者在 `checks` 声明影响范围。验收者独立核对，按简报逐项提交 TE 证据，漏项、复用来源不符或扩验缺理由都会被拒收。
 - **单向合测试分支**：交付与修复合进需求基线后，搭档或调度用 `loop merge --to-test --issue <仓#号>` 单向合入路线绑定的测试分支，严禁将测试分支反向合回基线或工作分支。
 - **默认人工合主干与受控代合**：代合须同时满足仓库 `allow_mainline_merge: true`、本次确认 `delegate_merge: true`、`targets` 快照一致且门禁全绿。GitHub 仅落后时用 `loop merge --mainline --update-branch --issue <仓#号>` 正向同步，回读新提交、等 CI 通过后由搭档重确认；GitLab 落后走修复分支正向合并。
 - **主干纯冲突直修**：由搭档按「主干合并冲突」提问拒绝当前合入并选「转入3.修解冲突」，独立修复分支保留双亲合回基线，复测并重新确认；争议或评审触限仍走裁决。

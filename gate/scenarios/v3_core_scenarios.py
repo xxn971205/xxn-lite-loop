@@ -218,6 +218,8 @@ def scenario_v3_m7_models_no_stage_fallback(h: Harness) -> None:
 status: 完成
 result: 有问题
 checks:
+  - {id: TE-1, ok: false, evidence: "导出缺列"}
+  - {id: TE-2, ok: true, evidence: "实跑|b1|脱敏通过"}
   - id: C1
     ok: true
     evidence: 环境验证发现 1 处问题
@@ -230,7 +232,8 @@ problems:
 ---
 阶段 4 环境验证报出 P1 待修。
 """
-    h.submit_receipt(b4["fq_key"], stage4_problem_md, workdir=b4["workdir"])
+    tip = h.issue_data(iss)["merged_prs"]["3.1#2"]["baseline_tip_sha"]
+    h.submit_receipt(b4["fq_key"], stage4_problem_md.replace("|b1|", f"|{tip}|"), workdir=b4["workdir"])
 
     # 4) Role 修复 (fix)
     act_fix = _assert_role_model_matrix(
@@ -300,7 +303,7 @@ def scenario_v3_b2_close_completion_checks_mainline_and_h6(h: Harness) -> None:
     assert b4["key"] == "brief:4#1", b4
     h.submit_receipt(
         b4["fq_key"],
-        "---\nstatus: 完成\nresult: 通过\nchecks:\n  - id: C1\n    ok: true\n    evidence: 全部通过\n---\n阶段 4 通过",
+        _receipt_done_md("通过"),
         workdir=b4["workdir"],
         auto_stop=False,
     )

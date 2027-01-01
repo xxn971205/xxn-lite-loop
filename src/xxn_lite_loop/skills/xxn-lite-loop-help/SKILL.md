@@ -74,6 +74,7 @@ description: "Read-only guide for xxn-lite-loop: inspect current demand status, 
 - 从 `config_summary.effective_summary.concurrency` 读取并发上限。`max_mainline_sessions` 限制全机主线会话数，`max_group_mainline_sessions` 分别限制每个工程组或未分组单仓。共享仓须同时满足所属各组的上限。`max_follow_sessions` 单独限制全机跟进会话数。各项填正整数，默认 `null` 表示不限。两层主线上限都设置时，单组上限不能超过全机上限。
 - `patrol` 控制巡检间隔和提醒阈值，`follow` 控制跟进时段和频率。`prod_verify` 决定是否上线后验证，`retro` 决定是否收尾复盘。
 - 阶段 2 在「需求设计」节点一起确认设计和测试期望。验收资源写在「在哪测」列，调度派发阶段 4 前核对当前基线的产物、审查证据和授权。`config_summary.deprecation_notices` 非空时按实转述待清理项。用 `loop config check --json` 核对冲突。`optional_suggestions` 只列按需建议。
+- 阶段 4 首次全量，修复后默认增量复验。重跑原问题、受影响项和缺少有效通过证据的项。复用须注明原基线、实跑证据和未受影响的理由。涉及核心链路、影响不清或明确要求全量时全部重跑。 简报列出 `impact` 时，修复者在 `checks` 声明影响范围。验收者独立核对，按简报逐项提交 TE 证据，漏项、复用来源不符或扩验缺理由都会被拒收。
 
 可直接发给搭档的话术
 

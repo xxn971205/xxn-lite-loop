@@ -206,6 +206,23 @@ class TestB1HydrationAndMergeEvidence(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
+    def test_merged_source_head_is_not_a_verification_baseline(self):
+        from xxn_lite_loop.forge_gitlab import normalize_gitlab_mr
+        from xxn_lite_loop.pr_hydration import _resolve_stage_landed_and_tip
+
+        head, squashed, tip = ("b" * 40, "c" * 40, "d" * 40)
+        raw = dict(iid=1, state="merged", sha=head, squash=True,
+                   merge_commit_sha=None, squash_commit_sha=None)
+        mr = normalize_gitlab_mr("demo/repo", raw)
+        self.assertEqual(_resolve_stage_landed_and_tip(mr, None), (None, None))
+        self.assertEqual(_resolve_stage_landed_and_tip(mr, {"head": head}), (None, None))
+        witness = {"landed_sha": squashed, "baseline_tip_sha": tip}
+        self.assertEqual(_resolve_stage_landed_and_tip(mr, witness), (squashed, tip))
+        mr.update(squash_commit_sha=squashed, merge_commit_sha=tip)
+        self.assertEqual(_resolve_stage_landed_and_tip(mr, None), (squashed, tip))
+        ff = normalize_gitlab_mr("demo/repo", {**raw, "squash": False})
+        self.assertEqual(_resolve_stage_landed_and_tip(ff, {"landed_sha": head}), (head, head))
+
     def test_merged_pr_order_disallows_zero_one_fallback_and_halts_next_and_d1(self) -> None:
         issue_ref, _, _, _ = _seed_merge_ready_issue(self.forge, self.home)
         # Mutate PR to merged WITHOUT merged_prs[ua_key] evidence (old (0, 1) fallback trap)

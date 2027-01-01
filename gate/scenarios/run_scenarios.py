@@ -643,6 +643,7 @@ class Harness:
     ) -> None:
         self.dir = tmpdir
         self.scenario_id = scenario_id
+        self.scope_checks = {}
         self.cli_worker = cli_worker
         self.store = tmpdir / "forge.json"
         self.forge = FakeForge(self.store)
@@ -1144,6 +1145,15 @@ class Harness:
                 if len(parts) == 2:
                     default_rev = 'reviews: [{"round": 1, "pass": true, "blocking": 0, "summary": "默认独立实证验收通过"}]'
                     eff_md = f"{parts[0]}\n{default_rev}\n---\n{parts[1]}"
+        # Default fixtures for scenarios unrelated to scope. Never complete an explicit TE/impact report.
+        scope = self.scope_checks.get(fq_brief_key)
+        if scope and isinstance(md_content, _DefaultReceipt):
+            rows = []
+            for item in scope:
+                tip = item.get("verify_at", "fixture")
+                proof = "全量|夹具覆盖核心流程" if item["id"] == "impact" else f"实跑|{tip}|场景检查通过"
+                rows.append(f'  - {{id: {item["id"]}, ok: true, evidence: "{proof}"}}')
+            eff_md = eff_md.replace("checks:\n", "checks:\n" + "\n".join(rows) + "\n", 1)
         f = self.write_md("receipt", eff_md)
         args = ["receipt", "--brief", fq_brief_key, "--file", str(f)]
         if design_file is not None:
@@ -1406,6 +1416,8 @@ class Harness:
         if atype == "开会话":
             out = json.loads(self.cli("brief", "--action", akey, cwd_role=ROLE_SCHED).stdout)
             if out.get("status") in {"新记", "已存在"}:
+                self.scope_checks[out["fq_key"]] = [c for c in out["done_when"] if isinstance(c, dict)
+                                                     and ("impact_ids" in c or "verify_from" in c)]
                 brief_key = f"brief:{action['unit']}#{action['attempt']}"
                 rec = fold_issue(self.issue_data(action["issue"]), OWNER).by_key.get(brief_key)
                 if isinstance(rec, dict) and rec.get("workdir") is not None:
@@ -1607,6 +1619,10 @@ def _confirm_md(
     return "\n".join(lines)
 
 
+class _DefaultReceipt(str):
+    """Only synthetic reports opt into filling the brief's default test evidence."""
+
+
 def _receipt_done_md(
     result: str | None = None,
     num_checks: int = 1,
@@ -1632,7 +1648,7 @@ def _receipt_done_md(
     if design_file is not None:
         lines.append(f"design_file: {json.dumps(design_file, ensure_ascii=False)}")
     lines += ["---", "已完成本单元工作。"]
-    return "\n".join(lines)
+    return _DefaultReceipt("\n".join(lines))
 
 
 def _receipt_fix_md(
@@ -1653,7 +1669,7 @@ def _receipt_fix_md(
     if reviews is not None:
         lines.append(f"reviews: {json.dumps(reviews, ensure_ascii=False)}")
     lines += ["---", "修复批次交回。"]
-    return "\n".join(lines)
+    return _DefaultReceipt("\n".join(lines))
 
 
 def _receipt_stuck_md(
@@ -1670,7 +1686,7 @@ def _receipt_stuck_md(
     if problems is not None:
         lines.append(f"problems: {json.dumps(problems, ensure_ascii=False)}")
     lines += ["---", "已尝试多次仍受阻，请求裁决。"]
-    return "\n".join(lines)
+    return _DefaultReceipt("\n".join(lines))
 
 
 def _ruling_md(
@@ -1933,7 +1949,8 @@ def scenario_s4(h: Harness) -> None:
                 {"pid": "P2", "triage": "有争议", "state": "待修", "baseline": "sha111", "repro": "文案争议", "body": "旧机型提示文案争议"},
             ],
             failed_evidence="扫码超时，见 P1",
-        ),
+        ).replace("checks:\n", 'checks:\n  - {id: TE-1, ok: false, evidence: "扫码超时"}\n'
+                              '  - {id: TE-2, ok: true, evidence: "实跑|sha111|脱敏正确"}\n'),
         workdir=b4["workdir"],
     )
 
@@ -1956,19 +1973,24 @@ def scenario_s4(h: Harness) -> None:
     out3 = h.next(iss)
     assert len(out3["actions"]) == 1 and out3["actions"][0]["unit"] == "3.修-B1" and out3["actions"][0]["problems"] == ["P1"], out3
     fb = h.execute_action(out3["actions"][0])
-    h.submit_receipt(fb["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fb["workdir"])
+    fix = _receipt_fix_md({"P1": "修好"}).replace("checks:\n", 'checks:\n  - {id: impact, ok: true, evidence: "TE-1|只改重试"}\n')
+    h.submit_receipt(fb["fq_key"], fix, workdir=fb["workdir"])
     h.drain_merge_auto_confirm(iss, "3.修-B1", 1)
 
     # D7 -> opens 4#2 (复测)
     out4 = h.next(iss)
     assert len(out4["actions"]) == 1 and out4["actions"][0]["unit"] == "4" and out4["actions"][0]["attempt"] == 2, out4
     b4_2 = h.execute_action(out4["actions"][0])
+    tip = h.issue_data(iss)["merged_prs"]["3.修-B1#1"]["baseline_tip_sha"]
+    assert b4_2["done_when"] == out4["actions"][0]["done_when"]
+    assert "TE-1: 必跑" in b4_2["brief"] and "TE-2: 可复用" in b4_2["brief"], b4_2["done_when"]
     h.submit_receipt(
         b4_2["fq_key"],
         _receipt_done_md(
             result="通过",
-            problems=[{"pid": "P1", "triage": "修", "state": "已复测", "baseline": "sha222", "body": "复测通过"}],
-        ),
+            problems=[{"pid": "P1", "triage": "修", "state": "已复测", "baseline": tip, "body": "复测通过"}],
+        ).replace("checks:\n", 'checks:\n  - {id: TE-1, ok: true, evidence: "实跑|%s|扫码重试通过"}\n'
+                              '  - {id: TE-2, ok: true, evidence: "复用|receipt:4#1|脱敏链路未变"}\n' % tip),
         workdir=b4_2["workdir"],
     )
 
@@ -2500,6 +2522,8 @@ def scenario_a2(h: Harness) -> None:
         """---
 status: 待确认
 checks:
+  - {id: TE-1, ok: true, evidence: "实跑|b1|扫码通过"}
+  - {id: TE-2, ok: true, evidence: "实跑|b1|脱敏通过"}
   - {id: C1, ok: false, evidence: "仍失败"}
   - {id: C2, ok: true, evidence: "通过"}
 result: 通过
@@ -2519,6 +2543,8 @@ after_confirm: 完成
         """---
 status: 待确认
 checks:
+  - {id: TE-1, ok: true, evidence: "实跑|b1|扫码通过"}
+  - {id: TE-2, ok: true, evidence: "实跑|b1|脱敏通过"}
   - {id: C1, ok: true, evidence: "ok"}
   - {id: C2, ok: true, evidence: "ok"}
 question: "是否结束环境验证？"
@@ -2537,6 +2563,8 @@ after_confirm: 完成
         """---
 status: 待确认
 checks:
+  - {id: TE-1, ok: true, evidence: "实跑|b1|扫码通过"}
+  - {id: TE-2, ok: true, evidence: "实跑|b1|脱敏通过"}
   - {id: C1, ok: true, evidence: "ok"}
   - {id: C2, ok: true, evidence: "ok"}
 result: 有问题
@@ -2557,6 +2585,8 @@ after_confirm: 完成
         """---
 status: 待确认
 checks:
+  - {id: TE-1, ok: true, evidence: "实跑|b1|扫码通过"}
+  - {id: TE-2, ok: true, evidence: "实跑|b1|脱敏通过"}
   - {id: C1, ok: true, evidence: "ok"}
   - {id: C2, ok: false, evidence: "复现 P1 环境缺陷"}
 result: 有问题
@@ -2584,6 +2614,8 @@ after_confirm: 完成
         """---
 status: 待确认
 checks:
+  - {id: TE-1, ok: true, evidence: "实跑|b1|扫码通过"}
+  - {id: TE-2, ok: true, evidence: "实跑|b1|脱敏通过"}
   - {id: C1, ok: true, evidence: "ok"}
   - {id: C2, ok: true, evidence: "ok"}
 result: 通过
@@ -2765,18 +2797,26 @@ def scenario_a9(h: Harness) -> None:
     b4 = h.execute_action(h.next(iss)["actions"][0])
 
     # 1) Receipt validation rejects result=有问题 when only 不修/关闭 problem exists (no pending problem)
-    h.submit_receipt(
+    rejected = h.submit_receipt(
         b4["fq_key"],
         _receipt_done_md(result="有问题", problems=[{"pid": "P1", "triage": "不修", "state": "关闭", "baseline": "same", "body": "不修"}]),
         workdir=b4["workdir"],
         expect_ok=False,
     )
 
+    assert "待处理的问题" in rejected.stderr, rejected.stderr
+
     # 2) Even if such a receipt exists in Git (e.g. injected directly with monotonic comment id), R5-H2 stops 4#1 first, then D7 asks 环境验证未过 instead of opening 4#2
     h.inject_external_comment(
         iss,
         OWNER,
-        '**【Loop】回执**\n\n<!-- loop:v1\n{"v":1,"kind":"receipt","key":"receipt:4#1","by":"阶段","stage":"4","attempt":1,"refs":["brief:4#1"],"status":"完成","result":"有问题","checks":[{"id":"C1","ok":true,"evidence":"ok"}],"at":"2026-12-05T00:00:00+08:00"}\n-->',
+        '**【Loop】回执**\n\n<!-- loop:v1\n'
+        '{"v":1,"kind":"receipt","key":"receipt:4#1","by":"阶段","stage":"4","attempt":1,'
+        '"refs":["brief:4#1"],"status":"完成","result":"有问题","checks":['
+        '{"id":"C1","ok":true,"evidence":"ok"},'
+        '{"id":"TE-1","ok":true,"evidence":"实跑|same|导出通过"},'
+        '{"id":"TE-2","ok":true,"evidence":"实跑|same|脱敏通过"}],'
+        '"at":"2026-12-05T00:00:00+08:00"}\n-->',
     )
     h.stop_delivered(b4["fq_key"])
     out = h.next(iss)
@@ -3267,6 +3307,7 @@ reason: 失败
 checks:
   - {id: C1, ok: false, evidence: "仍报错"}
   - {id: C2, ok: false, evidence: "测试未过"}
+  - {id: impact, ok: false, evidence: "修复未完成"}
 fixes:
   P1: 没修好
 ---

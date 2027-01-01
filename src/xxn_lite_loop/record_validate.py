@@ -16,6 +16,7 @@ from .paths import (
     is_merge_unit,
     unit_to_session_role,
 )
+from .verification_scope import scope_error
 from .track_rules import matches_branch, parse_repo_tracks
 from .schema_core import (
     AUTO_CLOSE_RE,
@@ -775,6 +776,9 @@ def validate_receipt_coverage(record: dict[str, Any], brief: dict[str, Any] | No
             extra = sorted(present.difference(expected_ids), key=str)
             if missing or extra:
                 raise ValidationError(f"receipt.checks 缺少简报完成判定：{missing}，多余项：{extra}（简报要求 {expected_ids}）")
+
+        if error := scope_error(brief, record):
+            raise ValidationError(error)
 
         if is_fix_batch_unit(record.get("stage") or ""):
             batch_probs = brief.get("problems") or []

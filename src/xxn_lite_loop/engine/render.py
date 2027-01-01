@@ -348,7 +348,7 @@ def render_brief_body(
     repo_dir: str | Path | None = None,
     *,
     unverified_stop: UnitAttempt | None = None,
-) -> tuple[str, str, list[str]]:
+) -> tuple[str, str, list[Any]]:
     """Render 5.3 brief with R5-S1, R5-P1, R5-P3, R5-R5, R5-R8 rules. Returns (title, body, done_when_list)."""
     issue_title = folded.issue["title"]
     issue_ref = folded.ref
@@ -438,7 +438,28 @@ def render_brief_body(
         )
         return title, body, done_when
 
-    dw_lines = "\n".join(f"  - C{i + 1}: {c}" for i, c in enumerate(done_when))
+    criteria = []
+    verify_at = ""
+    for i, item in enumerate(done_when, 1):
+        cid = item.get("id", f"C{i}") if isinstance(item, dict) else f"C{i}"
+        text = str(item)
+        if is_fix_batch_unit(unit_id) and isinstance(item, dict) and "impact_ids" in item:
+            text = ("从 " + ",".join(item["impact_ids"]) + " 中列出全部直接和间接受影响编号。"
+                    "evidence 填 编号列表（英文逗号分隔）|依据 或 核心|理由、不明|理由、全量|理由。")
+        elif unit_id == "4" and isinstance(item, dict) and cid.startswith("TE-") and "verify_from" in item:
+            source = item["verify_from"]
+            verify_at = item.get("verify_at", "")
+            original = {k: v for k, v in item.items() if k not in ("id", "verify_from", "verify_at")}
+            text = (f"可复用，evidence 填 复用|{source}|未受影响依据 或 扩验|原因|基线|命令和结果"
+                    if source else "必跑，evidence 填 实跑|基线|命令和结果")
+            if original:
+                text += f" {original}"
+        criteria.append(f"  - {cid}: {text}")
+    if verify_at is None:
+        raise ValidationError("缺少已合入的基线提交，须核实合并记录后再开验收简报")
+    if verify_at:
+        criteria.append(f"  实跑和扩验须核实所测版本，基线栏完整填写 {verify_at}")
+    dw_lines = "\n".join(criteria)
     plan_stage_ids = (
         {
             str(st.get("id", ""))
