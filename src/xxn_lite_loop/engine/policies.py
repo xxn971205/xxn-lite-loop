@@ -1489,6 +1489,16 @@ def _merged_pr_order(folded: FoldedIssue, unit_id: str, att: UnitAttempt) -> tup
     after_cid = info.get("after_comment_id")
     if not isinstance(after_cid, int) or isinstance(after_cid, bool):
         return None
+    if is_fix_batch_unit(unit_id):
+        if not att.brief or after_cid <= folded.comment_id_by_key[att.brief["key"]]:
+            return None
+        brief_idx = folded.record_index[att.brief["key"]]
+        for effective_idx, plan in folded.plans:
+            redo = plan.get("redo") or []
+            if brief_idx < effective_idx < len(folded.records) and ("4" in redo or unit_id in redo):
+                if after_cid >= folded.comment_id_by_key[folded.records[effective_idx]["key"]]:
+                    return None
+                break
     return (after_cid, 1)
 
 
