@@ -1,7 +1,7 @@
 ---
 name: xxn-lite-loop
   # 安装器通过下行识别技能版本，发布时与包版本同步。
-  # xxn-lite-loop (v4.4.0)
+  # xxn-lite-loop (v4.4.1)
 description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单、结构化评论记录、角色隔离会话与独立审稿推进到交付。支持单仓与多仓，以及直行、定型、实证三档，零个人配置即可运行。
 ---
 
@@ -117,7 +117,8 @@ description: 用一句话启动一个需求，通过 GitHub 或 GitLab 需求单
 6. **单元认领（单元会话）**：交付/修复在基于远端 `loop/*` 基线创建的独立 Git linked worktree 内执行 `loop claim --brief <简报key> --json`（多仓附加仓加 `--join <根claim_id>`）；非代码单元轻量认领执行 `loop claim --brief <简报key> --mode light --json`；已停简报释放用 `loop claim --release --brief <简报key> --json`。
 7. **交付推送、受控开 PR、非作者独立实证与交回执（单元会话）**：
    - 阶段 2 按测试期望列明环境、构建责任人、操作授权、费用上限与证据缺口。调度派发阶段 4 前按当前需求基线核对所需产物和审查记录，缺项通知搭档协调，补齐授权和证据后再派。
-   - 高成本评测保留 `problems[].repro` 全步骤。若另给 `smoke_repro`，修复只跑离线单测和最小冒烟，阶段 4 统一跑全套。同一 HEAD 遇基础设施或网络瞬断可保留已过分片，仅补失败分片。
+   - 阶段 4 首次全量，修复后默认增量复验原问题、受影响项和缺少有效通过证据的项。逐项注明实跑结果或复用依据。涉及核心链路、影响不清或明确要求全量时，重跑全部测试期望。
+   - 高成本评测保留 `problems[].repro` 全步骤。若另给 `smoke_repro`，修复只跑离线单测和最小冒烟。阶段 4 首验或需重跑该基准时统一跑全套。同一 HEAD 遇基础设施或网络瞬断可保留已过分片，仅补失败分片。
    - 先推送干活分支 `git push origin HEAD:refs/heads/loopwork/...`，再执行 `loop pr create --brief <简报key> --title <标题> --json`（可加 `--body <正文>` 或 `--body-file <工作目录内文件>`，二选一。文件用 UTF-8，`-` 读标准输入。正文非空、无 NUL，含 `Loop: <主仓>#<号>` 归属行最多 256 KiB。严禁直调平台建 PR 命令）；完成本地快检与非作者独立实证验收后即可交回，勿在交付/修复会话内同步等待远端 PR CI（远端 required CI 门禁由调度合进基线时校验）；
    - 无独立审稿写子命令：交付（`3.x`）与修复（`3.修-B<k>`）须把逐轮非作者独立实证验收（及高危按需深审）结论写入回执 frontmatter 的 `reviews` 列表（每轮必填 `round` 从 1 递增、`pass` 布尔、`blocking` 非负整数、`summary`）。有阻塞时附等长 `blocking_items`，逐项写 `anchor`、`trigger_surface`、`scope_origin`。随 `loop receipt --brief <简报key> --file <回执.md> --json` 一次原子落盘（worktree 单元认领后自动绑定，亦可显式传 `--claim '<认领ID>'`；非代码轻量认领单元须显式传 `--claim '<认领ID>'`）；
    - 回执其余核心字段：`status`（`完成`/`卡住`/`待确认`）、`checks`（交完成必填且全部 `ok: true` 覆盖简报 `done_when`）、修复批次必填 `fixes`、阶段 4 必填 `result`（有问题时附 `problems`）；**交付/修复回执记录的 `delivery_pr`（`{pr, head}`）由回执提交命令自动读取平台 PR 填充，严禁在回执文件中手写 `delivery_pr` 或 `by`**（交回前离线校验 `loop template receipt --validate --brief <简报key> --file <回执.md>`）；裁决单元用 `loop ruling --brief <简报key> --claim '<认领ID>' --file <裁决.md> --json`（必填 `outcome`、`instructions`）。

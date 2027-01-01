@@ -111,13 +111,22 @@ class TestBundledMethodsAndSkillsCatalog(unittest.TestCase):
                 for item in required:
                     self.assertIn(item, hard)
 
+    def test_stage4_recheck_scope_and_evidence_in_hard_protocol(self) -> None:
+        hard = (METHODS_REPO_DIR / "verification.md").read_text(encoding="utf-8").partition("## 默认内环实践")[0]
+        self.assertRegex(hard, r"首次.*全量.*修复后默认增量复验")
+        self.assertRegex(hard, r"原问题.*直接或间接受影响.*未通过.*未跑.*失效.*缺证")
+        self.assertRegex(hard, r"核心链路.*影响不清.*全量")
+        self.assertRegex(hard, r"复用.*未受影响.*实跑通过")
+        self.assertRegex(hard, r"逐项.*实跑.*复用.*原基线.*证据.*理由")
+        self.assertRegex(hard, r"全部 TE.*通过.*问题.*清零")
+
     def test_smoke_and_full_verification_are_separate_hard_requirements(self) -> None:
         for name in ("fix.md", "verification.md"):
             with self.subTest(method=name):
                 text = (METHODS_REPO_DIR / name).read_text(encoding="utf-8")
                 hard = text.partition("## 默认内环实践")[0]
                 self.assertRegex(hard, r"`3\.修`.*仅跑离线单测.*单场景小样本.*`smoke_repro`")
-                self.assertRegex(hard, r"阶段 4.*统一跑一次全套高成本基准")
+                self.assertRegex(hard, r"阶段 4.*首验或需重跑.*统一跑一次全套高成本基准")
                 self.assertRegex(
                     hard,
                     r"同一 `HEAD`.*上游基础设施或网络瞬时错误.*保留已通过分片.*仅补跑失败分片",

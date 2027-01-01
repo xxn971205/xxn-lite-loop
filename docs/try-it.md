@@ -25,7 +25,7 @@ loop-install
 - **仅有本地 `.whl` 文件（免源码目录，无需构建依赖，macOS / Linux / Windows 通用）**：直接安装 wheel 后运行 `loop-install` 注册随包技能：
 
 ```bash
-uv tool install --force --reinstall ./xxn_lite_loop-4.4.0-py3-none-any.whl
+uv tool install --force --reinstall ./xxn_lite_loop-4.4.1-py3-none-any.whl
 loop-install --dry-run
 loop-install
 ```
@@ -33,13 +33,13 @@ loop-install
 - **完整本地源码目录（含 `SKILL.md` 与 `src/xxn_lite_loop/skills/`）**：进入已获取的源码目录后运行离线脚本。若处于完全离线且 `uv` 缓存不含构建依赖 `hatchling` 的环境，必须额外传入 `--wheel <本地.whl路径>`（Windows 为 `-Wheel <本地.whl路径>`），或提前预备包含 `hatchling` 的 `uv` 缓存：
 
 ```bash
-# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-4.4.0-py3-none-any.whl）
+# macOS / Linux（在本地源码目录内执行；离线且无 hatchling 缓存时追加 --wheel ./xxn_lite_loop-4.4.1-py3-none-any.whl）
 bash install.sh --dry-run
 bash install.sh
 ```
 
 ```powershell
-# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-4.4.0-py3-none-any.whl）
+# Windows（PowerShell，在本地源码目录内执行；离线且无 hatchling 缓存时追加 -Wheel .\xxn_lite_loop-4.4.1-py3-none-any.whl）
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -DryRun
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
@@ -358,6 +358,8 @@ loop pr create --brief <简报key> --title <标题> --json
 - **实证**：关键架构改动或高不确定性任务，强调实跑验证证据与独立审查。
 
 例如验收桌面安装包，在测试期望的「在哪测」列写清系统、谁负责构建、允许的实机操作和费用上限，注明已有证据和待补项。派发阶段 4 前，调度优先用项目脚本核对构建来源、版本、所需签名和检查记录。即使版本号相同，旧提交的安装包也要先换成当前需求基线的包，再复核独立审查证据。
+
+例如首次验收有三项，列表显示失败，详情通过，导出没跑。修复后默认增量复验。若只改列表展示，重跑列表和导出，在回执里引用详情通过时的基线和实跑记录，说明详情为何不受影响。若列表和详情共用的组件也改了，详情也要重跑。涉及核心链路、影响不清或明确要求全量时，全部重跑。
 
 #### 桌面工具与帮助
 
