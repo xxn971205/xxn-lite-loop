@@ -3,7 +3,7 @@
 SCHEMA = "desktop.v1"
 READ_VERBS = ("capabilities", "repos", "observe", "issue-read", "config-read",
               "retro-inventory", "retro-reports", "retro-report")
-PREVIEW_VERBS = ("init-preview", "config-preview")
+PREVIEW_VERBS = ("init-preview", "config-preview", "verification-preview")
 WRITE_VERB = "config-apply"
 VERBS = (*READ_VERBS, *PREVIEW_VERBS, WRITE_VERB)
 
@@ -12,6 +12,7 @@ AVAILABLE = {
     "capabilities": "只读列出引擎版本、字段、工具示例、实际后果与角色限制。目录不授予执行权限。",
     "repos": "一次查询全部登记工程的绑定、就绪、覆盖与需求状态。默认不含已结束。",
     "observe": "同轮查询工程、台账未停、宿主观测、名额、排队和巡检信号。不刷新宿主，不执行巡检。",
+    "verification-preview": "只读核对逐项实测来源、当前基线和改动检查。加 --plan-stdin 试算候选计划，不提交或授权。",
     "issue-read": "按主仓和单号只读正文、有效提问与证据。仅返回摘要匹配的设计。",
     "retro-inventory": "只读查询各仓历史、水位、低号补结与未观测保留项。缺口不建议推进。",
     "retro-reports": "列出本机 state 内与登记仓关联的复盘报告。加 --include-content 读取报告、改进凭据和摩擦原文，仅供本人查阅。",
@@ -28,18 +29,21 @@ AVAILABLE = {
 
 def register_commands(sub):
     desktop = sub.add_parser("desktop", help="桌面能力目录与协议诊断", allow_abbrev=False,
-                             description="开放 capabilities、repos、observe、issue-read、config-read、config-preview、config-apply、init-preview、retro-inventory、retro-reports 和 retro-report。")
+                             description="开放 capabilities、repos、observe、issue-read、verification-preview、config-read、config-preview、config-apply、init-preview、retro-inventory、retro-reports 和 retro-report。")
     verbs = desktop.add_subparsers(dest="verb", required=True)
     for verb in VERBS:
         summary = AVAILABLE.get(verb, "保留协议，当前不可用。")
         parser = verbs.add_parser(verb, help=summary, description=summary, allow_abbrev=False)
         parser.add_argument("--schema", required=True, choices=[SCHEMA], help="指定桌面协议版本")
         parser.add_argument("--json", required=True, action="store_true", help="输出结构化结果")
-        if verb in {"repos", "observe", "issue-read"}:
+        if verb in {"repos", "observe", "issue-read", "verification-preview"}:
             parser.add_argument("--include-ended", action="store_true", help="同时查询已结束需求")
-        if verb == "issue-read":
+        if verb in {"issue-read", "verification-preview"}:
             parser.add_argument("--issue", required=True, help="登记的主仓#单号")
-            parser.add_argument("--version", type=int, help="指定设计版本号，默认当前版")
+            if verb == "issue-read":
+                parser.add_argument("--version", type=int, help="指定设计版本号，默认当前版")
+            else:
+                parser.add_argument("--plan-stdin", action="store_true", help="从标准输入读取计划 Markdown 前置字段或 JSON，引用放 refs")
             parser.add_argument("--identity", help="限定为先前工程查询返回的身份摘要")
         if verb == "retro-inventory":
             parser.set_defaults(include_ended=True)

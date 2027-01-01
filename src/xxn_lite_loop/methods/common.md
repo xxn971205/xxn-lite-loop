@@ -15,6 +15,7 @@ Loop 规范 > 工程规范 > 随包方法论 > 提示词。个人规则冲突时
 - 真跑实证，逐条留存命令和用例输出。同一 `HEAD` 全量本地基础门禁有通过实录且代码未变，非作者只跑改动域探针与真实入口黑盒，分别报告基线抖动和新增缺陷。
 - `loop desktop capabilities --schema desktop.v1 --json` 查示例和后果，不替代角色、认领或授权。旧版保留状态与草稿。
   - 沿用参数。repos 查覆盖，缺口不计零，历史加 --include-ended。observe 分看台账未停、宿主在跑、排队与候选，空闲仍查待答。
+  - verification-preview 同单只读核算复验，加 --plan-stdin 试算候选。
   - issue-read 加 --issue "team/app#12" 核摘要与记录，提问或目标变更重核，草稿未发。init-preview 加 --repo-dir . 只预览主检出，不登记。
   - retro-inventory 查低号，retro-reports 查索引，retro-report 按 --plan-sha256 本机读。
   - config-read 查来源，原文与用途不外发。config-preview 从标准输入试算各仓与新路线，未知单列。

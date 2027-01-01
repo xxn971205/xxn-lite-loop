@@ -25,6 +25,7 @@ from .claim_store import (
     release_claim_local,
 )
 from .config_schema import discover_mapped_repo_dirs
+from .engine.verification import freeze_verification
 from .engine import (
     _batch_problems_for_unit, _is_retro_ended, check_d1_completion_conditions, is_retro_on,
     compute_branch_lineage, current_stage_obj, default_work_branch,
@@ -338,6 +339,8 @@ def cmd_brief(
             "repos": brief_repos,
             "done_when": done_when,
         }
+        if verification := freeze_verification(folded, unit_id):
+            fields["verification"] = verification
         if unit_id == "跟进":
             fields["follow_mode"] = toggle.get("mode", "native")
         if workdir:

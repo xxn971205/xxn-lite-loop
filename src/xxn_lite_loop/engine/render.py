@@ -443,15 +443,22 @@ def render_brief_body(
     for i, item in enumerate(done_when, 1):
         cid = item.get("id", f"C{i}") if isinstance(item, dict) else f"C{i}"
         text = str(item)
-        if is_fix_batch_unit(unit_id) and isinstance(item, dict) and "impact_ids" in item:
+        if isinstance(item, dict) and "impact_ids" in item:
             text = ("从 " + ",".join(item["impact_ids"]) + " 中列出全部直接和间接受影响编号。"
-                    "evidence 填 编号列表（英文逗号分隔）|依据 或 核心|理由、不明|理由、全量|理由。")
-        elif unit_id == "4" and isinstance(item, dict) and cid.startswith("TE-") and "verify_from" in item:
+                    "evidence 填 编号列表（英文逗号分隔）|依据 或 核心|理由、不明|理由、全量|理由。"
+                    "仅测试、文档、构建可填 无业务影响|类别|排除依据|可重复检查。")
+        elif isinstance(item, dict) and "change" in item:
+            change = item["change"]
+            text = (f"核对 {change['repo']} {change['unit']} {change['receipt']} {change['sha']}，"
+                    f"{item['impact']}。须填 实跑|本轮基线|核实依据、命令和结果")
+        elif isinstance(item, dict) and cid.startswith("TE-") and "verify_from" in item:
             source = item["verify_from"]
             verify_at = item.get("verify_at", "")
-            original = {k: v for k, v in item.items() if k not in ("id", "verify_from", "verify_at")}
+            original = {k: v for k, v in item.items() if k not in ("id", "verify_from", "verify_at", "reason")}
             text = (f"可复用，evidence 填 复用|{source}|未受影响依据 或 扩验|原因|基线|命令和结果"
                     if source else "必跑，evidence 填 实跑|基线|命令和结果")
+            if item.get("reason"):
+                text += "。" + item["reason"]
             if original:
                 text += f" {original}"
         criteria.append(f"  - {cid}: {text}")

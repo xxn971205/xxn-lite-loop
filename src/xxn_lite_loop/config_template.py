@@ -103,6 +103,7 @@ def render_config_template(scope: str = "personal") -> str:
         "# 用 loop desktop capabilities --schema desktop.v1 --json 查看字段允许层、默认值和空值含义。",
         "# 用 loop desktop repos --schema desktop.v1 --json 核对登记和覆盖，按需加 --include-ended。",
         "# 用 loop desktop observe --schema desktop.v1 --json 核对当前角色候选、名额和巡检信号。",
+        "# 用 loop desktop verification-preview --issue team/app#12 --schema desktop.v1 --json 查看复验，--plan-stdin 只读试算。",
         "# 用 loop desktop issue-read --issue team/app#12 --schema desktop.v1 --json 按登记主仓和单号核对正文与提问。",
         "# 用 loop desktop retro-inventory --schema desktop.v1 --json 对账。同协议 retro-reports 查本机索引，retro-report --plan-sha256 <摘要> 查详情。",
         "# 用 loop desktop config-read --schema desktop.v1 --json 在本机核对逐项来源与提示原文，输出含个人内容。",

@@ -5,14 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 from .design_validate import ValidationError, _is_placeholder
-from .paths import is_fix_batch_unit
+from .schema_core import expected_done_when_ids
 
 
 def _parts(value: Any, count: int) -> list[str]:
     if not isinstance(value, str):
         return []
     fields = [s.strip() for s in value.split("|", count - 1)]
-    if len(fields) != count or any(not s or _is_placeholder(s) for s in fields):
+    if len(fields) != count or any(not s.strip("| ") or _is_placeholder(s) for s in fields):
         return []
     return fields
 
@@ -22,6 +22,12 @@ def impact_ids(value: Any, ids: list[str]) -> set[str]:
     if fields and isinstance(ids, list) and ids and all(isinstance(te, str) for te in ids):
         if fields[0] in ("核心", "不明", "全量"):
             return set(ids)
+        if fields[0] == "无业务影响":
+            change = _parts(value, 4)
+            if (change and change[1] in ("测试", "文档", "构建")
+                    and all(part not in {"通过", "已通过", "无", "无影响", "ok", "OK"} for part in change[2:])):
+                return set()
+            raise ValidationError("impact 无业务影响须填 无业务影响|测试、文档或构建|排除依据|可重复检查")
         affected = [s.strip() for s in fields[0].split(",")]
         if set(affected) <= set(ids) and len(set(affected)) == len(affected):
             return set(affected)
@@ -30,13 +36,20 @@ def impact_ids(value: Any, ids: list[str]) -> set[str]:
 
 def scope_error(brief: dict[str, Any], record: dict[str, Any]) -> str | None:
     stage = record.get("stage") or ""
-    if record.get("late") or (stage != "4" and not is_fix_batch_unit(stage)):
+    if record.get("late"):
         return None
     if record.get("status") != "完成" and not (
         record.get("status") == "待确认" and record.get("after_confirm") == "完成"
     ):
         return None
     checks = {c.get("id"): c for c in record.get("checks") or [] if isinstance(c, dict)}
+    if "verification" in brief or any(isinstance(i, dict) and "impact_ids" in i for i in brief.get("done_when") or []):
+        expected = expected_done_when_ids(brief)
+        if len(checks) != len(record.get("checks") or []) or set(checks) != set(expected) or len(expected) != len(checks):
+            return "checks 必须逐项对应简报，不能漏填、重复或多填"
+        if any(set(c) != {"id", "ok", "evidence"} or not isinstance(c["evidence"], str)
+               or not c["evidence"].strip() for c in checks.values()):
+            return "checks 仅含 id、ok 和非空 evidence"
     for item in brief.get("done_when") or []:
         if not isinstance(item, dict):
             continue
@@ -45,12 +58,13 @@ def scope_error(brief: dict[str, Any], record: dict[str, Any]) -> str | None:
             continue
         check = checks.get(cid, {})
         value = check.get("evidence")
-        if is_fix_batch_unit(stage) and cid == "impact" and "impact_ids" in item:
+        if cid == "impact" and "impact_ids" in item:
             try:
                 impact_ids(value, item["impact_ids"])
             except ValidationError as exc:
                 return str(exc)
-        if stage != "4" or not cid.startswith("TE-") or "verify_from" not in item or not check.get("ok"):
+        if (stage != "4" and (brief.get("verification") or {}).get("mode") != "delivery"
+                or "verify_from" not in item or not check.get("ok")):
             continue
         source = item["verify_from"]
         parts = _parts(value, 3)

@@ -321,6 +321,9 @@ class TestConflictRepair(unittest.TestCase):
                 h.forge, wl, h.loop_home, anchor=_sha("anchor"), stage_landed=_sha("delivery"),
                 default_head=_sha("main"), route=route, owner=HARNESS_OWNER, participants=repos, plan_only=plan_only,
             )
+        from gate.scenarios.run_scenarios import FULL_DESIGN_MD, REPO as FIXTURE_REPO
+        h.record_design(self.ref, FULL_DESIGN_MD.replace(FIXTURE_REPO, REPO) +
+                        "".join(f"\n- 协作仓：{repo}" for repo in repos[1:]))
         self.h = h
         self.repos = repos
         return h
@@ -565,7 +568,7 @@ class TestConflictRepair(unittest.TestCase):
                 self.conflict()
                 md = _receipt_stuck_md("卡住")
                 if explicit:
-                    md = md.replace("checks:", "mainline_conflict: true\nchecks:")
+                    md = type(md)(md.replace("checks:", "mainline_conflict: true\nchecks:"))
                 h.submit_receipt(brief["fq_key"], md, workdir=brief["workdir"])
                 self.assertEqual(self.one("开会话")["unit"], "裁决:receipt:4#1")
                 status = json.loads(h.cli("status", "--issue", self.ref, "--json").stdout)["issues"][0]
@@ -764,7 +767,7 @@ class TestConflictRepair(unittest.TestCase):
                 problems = [dict(pid=p, triage="修", state="待修", baseline="s2") for p in (pid, "P2")]
                 md = _receipt_done_md("有问题", problems=problems)
                 if waiting:
-                    md = md.replace("status: 完成", "status: 待确认\nafter_confirm: 完成\nquestion: 范围？\noptions: [确认, 再看]")
+                    md = type(md)(md.replace("status: 完成", "status: 待确认\nafter_confirm: 完成\nquestion: 范围？\noptions: [确认, 再看]"))
                 h.submit_receipt(retest["fq_key"], md, workdir=retest["workdir"])
                 if waiting:
                     ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
@@ -884,7 +887,7 @@ class TestConflictRepair(unittest.TestCase):
                     h.forge.save()
                 brief = h.execute_action(self.one("开会话"))
                 md = _receipt_stuck_md("卡住") if source == "5" else _receipt_done_md("通过")
-                h.submit_receipt(brief["fq_key"], md.replace("checks:", "mainline_conflict: true\nchecks:"),
+                h.submit_receipt(brief["fq_key"], type(md)(md.replace("checks:", "mainline_conflict: true\nchecks:")),
                                  workdir=brief["workdir"])
                 ask = h.execute_action(self.one("记待您确认并敲搭档"))["ask_key"]
                 h.record("confirm", self.ref, _confirm_md(choice="改计划"), refs=[ask], cwd_role=ROLE_PARTNER)

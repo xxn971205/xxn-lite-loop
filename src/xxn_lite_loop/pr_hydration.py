@@ -1417,7 +1417,7 @@ class _AttemptHydrationSpec:
     unit_id: str
     attempt: int
     ua_key: str
-    is_active_latest: bool
+    include_witness: bool
     target_repo: str
     work_branch: str
     bound_cid: int
@@ -1616,7 +1616,7 @@ def _try_readonly_merged_pr_shortcut(
     candidate_pr["baseline_tip_sha"] = resolved_tip
 
     merged_entry: dict[str, Any] | None = None
-    if spec.is_active_latest:
+    if spec.include_witness:
         merged_entry = {
             "pr": bound_pr_id,
             "repo": target_repo,
@@ -1716,7 +1716,7 @@ def hydrate_issue_prs(
                 unit_id=unit_id,
                 attempt=attempt,
                 ua_key=ua_key,
-                is_active_latest=is_active_latest,
+                include_witness=is_active_latest or bool(bound_pr_id and bound_head and not att.merge_failure),
                 target_repo=target_repo,
                 work_branch=work_branch,
                 bound_cid=bound_cid,
@@ -1780,7 +1780,7 @@ def hydrate_issue_prs(
         if ua_key in shortcut_hits:
             shortcut_pr, shortcut_merged = shortcut_hits[ua_key]
             prs[ua_key] = shortcut_pr
-            if spec.is_active_latest and shortcut_merged is not None:
+            if spec.include_witness and shortcut_merged is not None:
                 merged_prs[ua_key] = shortcut_merged
             continue
 
@@ -1821,7 +1821,7 @@ def hydrate_issue_prs(
             and entry_copy.get("state") == "merged"
             and bool(entry_copy.get("merged"))
             and not merged_by_other
-            and spec.is_active_latest
+            and spec.include_witness
         ):
             if spec.bound_pr_id and spec.bound_head and str(entry_copy.get("pr") or "") == spec.bound_pr_id:
                 if str(entry_copy.get("head") or "") != spec.bound_head:

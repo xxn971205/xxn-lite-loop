@@ -4,6 +4,8 @@
 # 回需求规划须在 redo 中至少列出 "2"、"4"，且 stages 中 "2" 在 "4" 前。
 # 也支持传入纯 JSON 对象文件（以 `{` 开头）。
 # 注意：`stages` 每项必须是包含 id / name / task / done_when 的完整对象。
+# 用 loop desktop verification-preview --issue team/app#12 --schema desktop.v1 --json --plan-stdin 只读试算，引用放 refs。
+# 阶段 "4" 可加 full_retest: true 要求新简报全验，已完成时须同时重开 "4"。
 # 说明：
 # - 零 preferences.yaml 时，填好 `tier` 后引擎按档位预设自动补齐未声明的 gates/confirm/retro/prod_verify/mainline_merge/review_limit；
 # - 叠加优先级：档位预设 < 个人 YAML 显式键 < 工程 YAML 显式键 < plan 显式键；

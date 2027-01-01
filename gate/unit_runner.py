@@ -66,6 +66,8 @@ MODULE_WEIGHT_SECONDS: dict[str, float] = {
     "test_cold_machine_takeover": 8.323,
     "test_replan_and_rework": 2.447,
     "test_delivery_handoff": 8.452,
+    "test_verification_history": 7.6,
+    "test_verification_protocol": 5.5,
     "test_claim_and_unit_auth": 7.206,
     "test_status_json": 0.761,
     "test_self_host_upgrade": 10.338,

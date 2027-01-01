@@ -18,6 +18,7 @@ from ..schema import (
 )
 
 from ..schema_core import _clone_json, parse_comment_record_readonly
+from .verification import frozen_error
 from .fold_passes import (
     _filter_orphan_unit_records,
     _prevalidate_pass2_record,
@@ -466,7 +467,7 @@ def _fold_clean_records(
         filtered_merged = {
             k: v
             for k, v in orig_merged.items()
-            if int(v.get("after_comment_id", 0)) <= as_of_max_cid
+            if type(v.get("after_comment_id")) is not int or v["after_comment_id"] <= as_of_max_cid
         }
         filtered_prs: dict[str, Any] = {}
         for k, v in orig_prs.items():
@@ -602,6 +603,9 @@ def _fold_clean_records(
             as_of_max_cid=prefix_max_cid,
         )
         pre_ua = (pre_state.unit_attempts.get(u_id) or {}).get(att_n)
+        # Legacy releases predate mandatory per-item evidence. Their delivery time
+        # is historical even when their coverage no longer permits a new release.
+        pre_state.replaying_release = u_id == "5"
         return has_stop_trigger_before_delivery(pre_state, u_id, pre_ua)
 
     invalid_claim_keys: set[str] = set()
@@ -644,9 +648,6 @@ def _fold_clean_records(
             for r_stage in rec.get("redo") or []:
                 folded.redo_cutoff[r_stage] = max(folded.redo_cutoff.get(r_stage, -1), eff_idx)
                 folded.redo_plan_version[r_stage] = int(rec["version"])
-                if r_stage == "4":
-                    folded.problems.clear()
-                    problem_events.clear()
         elif kind == "run":
             folded.run = rec
         elif kind == "close":
@@ -951,5 +952,26 @@ def _fold_clean_records(
                             if p_local == latest_root_key:
                                 ua_obj.active_claims[str(c_rec["key"])] = c_rec
 
+    if precomputed_late is None:
+        for idx, rec in enumerate(records):
+            if rec["kind"] != "brief" or "verification" not in rec:
+                continue
+            cid = comment_id_by_key[rec["key"]]
+            prefix = verification_prefix(folded, idx)
+            if error := frozen_error(prefix, rec):
+                folded.corrupted.append(CorruptedRecord(comment_id=cid, url=comment_url_by_key.get(rec["key"], ""),
+                                                         error=error))
     folded.merge_evidence_errors = collect_merge_evidence_errors(folded)
     return folded
+
+
+def verification_prefix(folded: FoldedIssue, idx: int) -> FoldedIssue:
+    cid = folded.comment_id_by_key[folded.records[idx]["key"]]
+    late = frozenset((uid, n) for uid, attempts in folded.unit_attempts.items()
+                     for n, att in attempts.items() if att.late_delivery)
+    return _fold_clean_records(
+        issue=folded.issue, owner=folded.owner, records=folded.records[:idx],
+        comment_url_by_key=folded.comment_url_by_key, comment_id_by_key=folded.comment_id_by_key,
+        comment_body_by_key=folded.comment_body_by_key, voided_comment_ids=folded.voided_comment_ids,
+        ledger_comment_id=folded.ledger_comment_id, corrupted=[], precomputed_late=late, as_of_max_cid=cid - 1,
+    )

@@ -185,7 +185,7 @@ def _replay_pass4b_problems(
     for uid in sorted(folded.unit_attempts.keys()):
         if not is_fix_batch_unit(uid):
             continue
-        att = folded.effective_latest_attempt(uid)
+        att = max(folded.unit_attempts[uid].values(), key=lambda a: a.first_idx, default=None)
         if att is None:
             continue
         done_ord = _attempt_done_order(folded, uid, att)
@@ -197,12 +197,9 @@ def _replay_pass4b_problems(
             problem_events.append((done_ord, "batch_done", (uid, receipt_key, fixes)))
 
     problem_events.sort(key=lambda item: item[0])
-    stage4_cutoff = folded.redo_cutoff.get("4", -1)
     for ev_ord, ev_kind, payload in problem_events:
         if ev_kind == "problem":
             p_idx, rec = payload
-            if stage4_cutoff >= 0 and p_idx <= stage4_cutoff:
-                continue
             pid = rec["pid"]
             prev = folded.problems.get(pid)
             marked_todo_idx = (
@@ -246,8 +243,6 @@ def _replay_pass4b_problems(
             )
         elif ev_kind == "ruling_triage":
             r_idx, rec = payload
-            if stage4_cutoff >= 0 and r_idx <= stage4_cutoff:
-                continue
             for pid, new_triage in (rec.get("triage") or {}).items():
                 if pid in folded.problems and new_triage in VALID_RULING_TRIAGE_VALUES:
                     fp = folded.problems[pid]
@@ -265,8 +260,6 @@ def _replay_pass4b_problems(
                         fp.last_marked_todo_order = ev_ord
         elif ev_kind == "confirm_triage":
             c_idx, pid, choice, rec = payload
-            if stage4_cutoff >= 0 and c_idx <= stage4_cutoff:
-                continue
             if pid in folded.problems:
                 fp = folded.problems[pid]
                 if choice in {"改为修", "修"}:

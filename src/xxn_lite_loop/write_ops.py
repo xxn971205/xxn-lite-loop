@@ -577,6 +577,45 @@ def _check_plan_starts(
             raise ValidationError(f"plan.repo_tracks[{repo!r}] 已切基线或发出交付、修复简报，不能修改 base_branch")
 
 
+def check_plan_context(owner_folded, rec, config, forge, wl_store, wl_entries_pre):
+    if rec["key"] not in owner_folded.by_key:
+        _check_ruling_replan(owner_folded, rec, forge, wl_store, wl_entries_pre)
+        tracks = resolve_plan_tracks(rec, owner_folded.plan_repos(rec), config.get("repos_config", {}))
+        if tracks:
+            rec["repo_tracks"] = tracks
+        _check_plan_starts(forge, owner_folded, rec, wl_store)
+    approved_downgrade_tiers: set[str] = set()
+    for rkey in rec.get("refs") or []:
+        m_dg = DOWNGRADE_ASK_KEY_RE.match(rkey)
+        if m_dg:
+            conf = owner_folded.confirms_by_ask.get(rkey)
+            if conf and (conf.get("choice") == "同意降档" or conf.get("decision") == "同意"):
+                approved_downgrade_tiers.add(m_dg.group(1))
+            continue
+        needs_2_4 = False
+        if rkey.startswith("ask:改设计:"):
+            conf = owner_folded.confirms_by_ask.get(rkey)
+            if conf is None or conf.get("choice") == "回需求规划":
+                needs_2_4 = True
+        elif rkey.startswith("ask:待您裁决:"):
+            conf = owner_folded.confirms_by_ask.get(rkey)
+            if conf and conf.get("choice") == "回需求规划":
+                needs_2_4 = True
+        if needs_2_4:
+            ok_bp, bp_err = plan_supports_back_to_planning(rec)
+            if not ok_bp:
+                raise ValidationError(bp_err)
+
+    if owner_folded.plan is not None:
+        old_tier = owner_folded.effective_plan_tier
+        new_tier = rec.get("tier")
+        if old_tier in TIER_ORDER and new_tier in TIER_ORDER and TIER_ORDER[new_tier] < TIER_ORDER[old_tier]:
+            if new_tier not in approved_downgrade_tiers:
+                raise ValidationError(
+                    f"路线档位自动只升不降（当前 {old_tier!r} -> {new_tier!r}），降档必须先由用户同意 ask:降档:{new_tier}:*（R5-P3）"
+                )
+
+
 def record_entry(
     forge: Any,
     config: dict[str, Any],
@@ -1015,42 +1054,7 @@ def record_entry(
                 )
 
     elif kind == "plan":
-        if rec["key"] not in owner_folded.by_key:
-            _check_ruling_replan(owner_folded, rec, forge, wl_store, wl_entries_pre)
-            tracks = resolve_plan_tracks(rec, owner_folded.plan_repos(rec), config.get("repos_config", {}))
-            if tracks:
-                rec["repo_tracks"] = tracks
-            _check_plan_starts(forge, owner_folded, rec, wl_store)
-        approved_downgrade_tiers: set[str] = set()
-        for rkey in rec.get("refs") or []:
-            m_dg = DOWNGRADE_ASK_KEY_RE.match(rkey)
-            if m_dg:
-                conf = owner_folded.confirms_by_ask.get(rkey)
-                if conf and (conf.get("choice") == "同意降档" or conf.get("decision") == "同意"):
-                    approved_downgrade_tiers.add(m_dg.group(1))
-                continue
-            needs_2_4 = False
-            if rkey.startswith("ask:改设计:"):
-                conf = owner_folded.confirms_by_ask.get(rkey)
-                if conf is None or conf.get("choice") == "回需求规划":
-                    needs_2_4 = True
-            elif rkey.startswith("ask:待您裁决:"):
-                conf = owner_folded.confirms_by_ask.get(rkey)
-                if conf and conf.get("choice") == "回需求规划":
-                    needs_2_4 = True
-            if needs_2_4:
-                ok_bp, bp_err = plan_supports_back_to_planning(rec)
-                if not ok_bp:
-                    raise ValidationError(bp_err)
-
-        if owner_folded.plan is not None:
-            old_tier = owner_folded.effective_plan_tier
-            new_tier = rec.get("tier")
-            if old_tier in TIER_ORDER and new_tier in TIER_ORDER and TIER_ORDER[new_tier] < TIER_ORDER[old_tier]:
-                if new_tier not in approved_downgrade_tiers:
-                    raise ValidationError(
-                        f"路线档位自动只升不降（当前 {old_tier!r} -> {new_tier!r}），降档必须先由用户同意 ask:降档:{new_tier}:*（R5-P3）"
-                    )
+        check_plan_context(owner_folded, rec, config, forge, wl_store, wl_entries_pre)
 
     # Stage A outbound local-path preflight (runs BEFORE dry_run return & BEFORE any remote write).
     canonical_issue_ref = str(issue.get("ref") or issue_ref)

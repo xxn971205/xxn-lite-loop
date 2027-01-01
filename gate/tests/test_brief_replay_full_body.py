@@ -37,7 +37,7 @@ class TestBriefReplayFullBody(unittest.TestCase):
     def test_fix_brief_splits_smoke_from_full_retest_and_keeps_legacy_repro(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             h = Harness(Path(td), "fix-brief-smoke")
-            issue = h.new_issue("修复冒烟")
+            issue = h.new_issue("修复冒烟", with_design_record=True)
             plan = _plan_md(1, [("4", "环境验证")], gates={"进入环境验证": "自动"})
             h.record("plan", issue, plan, cwd_role=ROLE_PARTNER)
             h.record("run", issue, _run_md("on"), cwd_role=ROLE_PARTNER)

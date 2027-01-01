@@ -2,6 +2,7 @@
 from .action_recheck import hydrate_and_fold_issue
 from .body_hash import issue_body_matches_hash
 from .design_validate import compute_design_hashes
+from .desktop_verification import preview_verification
 from .engine.lifecycle import mainline_conflict
 from .engine.policies import mainline_targets_drifted
 from .schema_core import is_valid_mainline_targets
@@ -80,6 +81,8 @@ def issue_read(args, runtime, rows, identity):
                     or raw["number"] != number or not visible(raw, row["owner"])):
                 return {"state": "denied"}
             _, folded = hydrate_and_fold_issue(runtime.forge, raw, row["owner"], write_log=runtime.write_log)
+            if args.verb == "verification-preview" and folded.intake:
+                return preview_verification(folded, runtime, row, args.plan_stdin)
         except ForgeAuthError:
             return {"state": "denied"}
         except ForgeNotFoundError:

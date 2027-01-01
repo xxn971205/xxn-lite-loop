@@ -197,7 +197,7 @@ def _registry(args, write_repos=()):
         binding = "unknown"
         if repo.casefold() in collisions:
             binding = "slug_collision"
-        elif args.verb != "issue-read" or repo.casefold() == args.issue.rsplit("#", 1)[0].casefold():
+        elif args.verb not in {"issue-read", "verification-preview"} or repo.casefold() == args.issue.rsplit("#", 1)[0].casefold():
             binding = _binding(path, target)
         if binding == "bound":
             git = path / ".git"
@@ -259,7 +259,7 @@ def _registry(args, write_repos=()):
         if any(path.read_bytes() != before for path, before in loaded.items()):
             return {"state": "changed"}
         return {"identity": stamp, **library}
-    if args.verb == "issue-read":
+    if args.verb in {"issue-read", "verification-preview"}:
         detail = issue_read(args, runtime, rows, stamp)
         if any(path.read_bytes() != before for path, before in loaded.items()):
             return {"state": "changed"}

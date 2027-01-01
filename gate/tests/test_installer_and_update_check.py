@@ -194,7 +194,7 @@ class TestSemVerChangelogAndUpdateCheck(unittest.TestCase):
         self.assertIn("3.2.0", versions)
         self.assertIn("3.1.0", versions)
         self.assertIn("3.0.0", versions)
-        self.assertEqual(versions[0], "4.4.1")
+        self.assertEqual(versions[0], "4.5.0")
         self.assertEqual(entries[0].source, "bundled_changelog")
         ranged_441 = update_check.filter_releases_range(entries, from_version="4.4.0", to_version="4.4.1")
         self.assertEqual([e.version for e in ranged_441], ["4.4.1"])

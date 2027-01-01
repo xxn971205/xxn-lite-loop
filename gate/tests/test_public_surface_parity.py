@@ -45,6 +45,12 @@ class PublicSurfaceParity(unittest.TestCase):
         self.assertIn(command, render_config_template("personal"))
         check_public_cli_tokens(loop.build_parser(), command.split()[1:])
 
+    def test_verification_preview_is_discoverable(self):
+        for path in (README_PATH, TRY_IT_PATH, SKILL_PATH, HELP_SKILL_PATH, RETRO_SKILL_PATH):
+            self.assert_anchors(path, "loop desktop verification-preview")
+        self.assertIn("verification-preview", render_config_template("personal"))
+        self.assert_anchors(TRY_IT_PATH, "--plan-stdin", "full_retest: true", "CHANGE-1", "无业务影响")
+
     def assert_anchors(self, path: Path, *anchors: str) -> None:
         text = path.read_text(encoding="utf-8")
         missing = [a for a in anchors if a not in text]
