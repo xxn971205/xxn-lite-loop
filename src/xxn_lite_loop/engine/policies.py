@@ -140,9 +140,8 @@ def _latest_user_answer_for_ask(
     folded: FoldedIssue,
     ask_idx: int,
     ask: Mapping[str, Any],
-    unit_id: str,
-    attempt: int,
     *,
+    unit_attempt: tuple[str, int] | None = None,
     until_cid: int | None = None,
 ) -> dict[str, Any] | None:
     local_ask = _local_key(str(ask.get("key") or ""), folded.ref)
@@ -153,7 +152,7 @@ def _latest_user_answer_for_ask(
                 continue
         if rec.get("by") not in {"用户", "模拟用户"}:
             continue
-        if not _ua_compatible(_record_unit_attempt(rec), unit_id, attempt):
+        if unit_attempt is not None and not _ua_compatible(_record_unit_attempt(rec), *unit_attempt):
             continue
         if rec.get("key") == f"confirm:{local_ask}" or any(
             isinstance(r, str) and _local_key(r, folded.ref) == local_ask
@@ -190,7 +189,7 @@ def _latest_unit_ask_answer(
     ask_idx = folded.record_index.get(str(ask.get("key") or ""), -1)
     if ask_idx < 0:
         return None
-    return _latest_user_answer_for_ask(folded, ask_idx, ask, unit_id, attempt, until_cid=until_cid)
+    return _latest_user_answer_for_ask(folded, ask_idx, ask, unit_attempt=(unit_id, attempt), until_cid=until_cid)
 
 
 def _formal_node_rejection(
@@ -210,7 +209,7 @@ def _formal_node_rejection(
                 continue
         if not _ask_matches_confirm_node(rec, node, unit_id, attempt):
             continue
-        answer = _latest_user_answer_for_ask(folded, a_idx, rec, unit_id, attempt, until_cid=until_cid)
+        answer = _latest_user_answer_for_ask(folded, a_idx, rec, unit_attempt=(unit_id, attempt), until_cid=until_cid)
         if answer is not None and _is_formal_rejection(answer):
             return answer
     return None
@@ -1371,10 +1370,10 @@ def _completion_basis_info(
             return b_ord, r_rec["key"], True
         if r_rec["outcome"] == "超出授权":
             ask_key = f"ask:待您裁决:{ru_id}#{ru_att_n}"
-            if merged is None:
-                conf = folded.confirms_by_ask.get(ask_key)
-            else:
-                conf = _latest_unit_ask_answer(folded, folded.asks.get(ask_key), ru_id, ru_att_n, until_cid=merged[0])
+            conf = folded.confirms_by_ask.get(ask_key)
+            if merged is not None and ask_key in folded.asks:
+                conf = _latest_user_answer_for_ask(
+                    folded, folded.record_index[ask_key], folded.asks[ask_key], until_cid=merged[0])
                 if conf and att.first_idx <= _prefix_cutoff(folded, unit_id, folded.record_index[conf["key"]]):
                     conf = None
             if conf and conf.get("choice") == "放行":
