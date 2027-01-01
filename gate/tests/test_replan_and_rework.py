@@ -100,10 +100,9 @@ class ReplanAndRework(unittest.TestCase):
         h.ensure_pr(issue, "3.修-B1#1", head="b" * 40)
         return h, issue, fix, stages, repos
 
-    def _assert_repair_targets(self, h, issue, repos, landed):
+    def _assert_repair_targets(self, h, data, repos, landed):
         h.forge.reload()
         h.forge.data["repos"][REPO]["mainline_enforced"] = True
-        data = h.issue_data(issue)
         with h._with_loop_home(h.real_home):
             hydrated = hydrate_issue_prs(h.forge, data, OWNER, force_mainline_check=True)
         evidence = hydrated["mainline_evidence"][REPO]
@@ -141,7 +140,34 @@ class ReplanAndRework(unittest.TestCase):
                 fresh = h.drain_auto_open(issue)
                 self.assertEqual(fresh["key"], "brief:4#3")
                 h.submit_receipt(fresh["fq_key"], _receipt_done_md("通过"), workdir=fresh["workdir"])
-                self._assert_repair_targets(h, issue, repos, landed=True)
+                self._assert_repair_targets(h, h.issue_data(issue), repos, landed=True)
+
+    def test_repair_must_land_before_first_verification_redo(self):
+        h, issue, fix, stages, repos = self._open_repair()
+        h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=workdir(fix))
+        h.drain_merge_auto_confirm(issue, "3.修-B1")
+        for version in (2, 3):
+            h.record("plan", issue, verification_plan(stages, ["4"], version), cwd_role=ROLE_PARTNER)
+        data = h.issue_data(issue)
+        data["comments"][-1]["id"] += 2
+        ids = fold_issue(data, OWNER).comment_id_by_key
+        first, second = ids["plan:v2"], ids["plan:v3"]
+        merged = data["merged_prs"]["3.修-B1#1"]
+        valid = merged["after_comment_id"]
+        for witness in (valid, ids[fix["key"]], first, first + 1, second, second + 1, None):
+            with self.subTest(witness=witness):
+                if witness is None:
+                    merged.pop("after_comment_id")
+                else:
+                    merged["after_comment_id"] = witness
+                folded = fold_issue(data, OWNER)
+                self.assertFalse(folded.corrupted)
+                landed = witness == valid
+                self.assertEqual(folded.problem("P1").state, "已修" if landed else "待修")
+                events, gaps = verification_history(folded)
+                self.assertEqual([e.unit for e in events], ["3.修-B1#1"] if landed else [])
+                self.assertEqual(bool(gaps), not landed)
+                self._assert_repair_targets(h, data, repos, landed=landed)
 
     def test_redo_delivery_keeps_released_landing_in_verification_history(self):
         for outcome in ("放行", "超出授权"):
@@ -225,7 +251,7 @@ class ReplanAndRework(unittest.TestCase):
         self.assertIsNone(attempt_completion(folded, unit, folded.unit_attempts[unit][1]).basis)
         self.assertEqual(verification_history(folded), ([], []))
         self.assertEqual(folded.problem("P1").state, "待修")
-        self._assert_repair_targets(h, issue, repos, landed=False)
+        self._assert_repair_targets(h, h.issue_data(issue), repos, landed=False)
         fresh, = h.next(issue)["actions"]
         self.assertEqual((fresh["unit"], fresh["problems"]), ("3.修-B2", ["P1"]))
 
