@@ -9,11 +9,14 @@ from unittest.mock import patch
 from gate.scenarios.r4_scenarios import _open_stage4
 from gate.scenarios.r5_scenarios import _open_stage31
 from gate.scenarios.run_scenarios import (
-    FULL_DESIGN_MD, OWNER, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, InProcessCliRunner,
+    FULL_DESIGN_MD, OWNER, REPO, ROLE_PARTNER, ROLE_PATROL, ROLE_SCHED, Harness, InProcessCliRunner,
     _confirm_md, _plan_md, _receipt_done_md, _receipt_fix_md, _receipt_stuck_md,
 )
 from gate.tests.fs_fixtures import assert_bytes_unchanged, snapshot_bytes, write_bytes_exact
+from gate.tests.verification_fixtures import STAGES, plan as verification_plan, report, workdir
+from xxn_lite_loop.commands_merge_test import _targets
 from xxn_lite_loop.engine import fold_issue, render_brief_body
+from xxn_lite_loop.pr_hydration import hydrate_issue_prs
 from xxn_lite_loop.remote_path_guard import assert_no_remote_local_path_leaks
 from xxn_lite_loop.schema import ValidationError
 
@@ -94,6 +97,56 @@ class ReplanAndRework(unittest.TestCase):
         self.assertEqual(folded.problem("P1").state, "待修")
         fresh, = h.next(issue)["actions"]
         self.assertEqual((fresh["unit"], fresh["problems"]), ("3.修-B2", ["P1"]))
+
+    def test_redo_verification_keeps_landed_repair_in_release_and_test_targets(self):
+        h = self.harness()
+        repos = {REPO: {"tracks": {"stable": {"base": "main", "test": "qa", "default_test": "qa"}}}}
+        h.update_config(repos_config=repos)
+        stages = [("4", "验证"), ("5", "上线")]
+        issue, verify = _open_stage4(h, "仅修复批次合入后重开验收", stages=stages)
+        h.forge.reload()
+        h.forge.data["repos"][REPO].update(default_branch="main", branch_heads={"main": "a" * 40, "qa": "a" * 40},
+                                          ancestry={"b" * 40: ["a" * 40]})
+        h.forge.save()
+        problem = dict(pid="P1", triage="修", state="待修", baseline="s1", body="导出失败")
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]), workdir=verify["workdir"])
+        fix = h.drain_auto_open(issue)
+        h.ensure_pr(issue, "3.修-B1#1", head="b" * 40)
+        h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=workdir(fix))
+        h.drain_merge_auto_confirm(issue, "3.修-B1")
+        retest = h.drain_auto_open(issue)
+        h.submit_receipt(retest["fq_key"], _receipt_done_md("通过"), workdir=retest["workdir"])
+        h.record("plan", issue, verification_plan(stages, ["4"]), cwd_role=ROLE_PARTNER)
+        fresh = h.drain_auto_open(issue)
+        h.submit_receipt(fresh["fq_key"], _receipt_done_md("通过"), workdir=fresh["workdir"])
+        h.forge.reload()
+        h.forge.data["repos"][REPO]["mainline_enforced"] = True
+        data = h.issue_data(issue)
+        merged = data["merged_prs"]["3.修-B1#1"]
+        with h._with_loop_home(h.real_home):
+            hydrated = hydrate_issue_prs(h.forge, data, OWNER, force_mainline_check=True)
+        evidence = hydrated["mainline_evidence"][REPO]
+        with self.subTest(target="main"):
+            self.assertEqual(evidence["required_stage_commits"], [merged["landed_sha"]])
+            self.assertEqual(evidence["expected_baseline_tip"], merged["baseline_tip_sha"])
+        with self.subTest(target="qa"):
+            self.assertEqual(_targets(fold_issue(hydrated, OWNER), {"repos_config": repos}, None), [(REPO, "qa", True)])
+
+    def test_new_landing_after_voiding_only_problem_triggers_verification(self):
+        h = self.harness()
+        issue, verify = _open_stage4(h, "撤销误报后有新交付", retro=False)
+        problem = dict(pid="P1", triage="修", state="待修", baseline="s1", body="导出失败")
+        h.submit_receipt(verify["fq_key"], _receipt_done_md("有问题", problems=[problem]), workdir=verify["workdir"])
+        cid = fold_issue(h.issue_data(issue), OWNER).comment_id_by_key["problem:P1:1"]
+        h.cli("void", "--issue", issue, "--comment", str(cid), "--reason", "误报", cwd_role=ROLE_PARTNER)
+        self.assertEqual(h.next(issue)["actions"][0]["topic"], "环境验证未过")
+        h.record("plan", issue, verification_plan(STAGES), cwd_role=ROLE_PARTNER)
+        delivery = h.drain_auto_open(issue)
+        h.submit_receipt(delivery["fq_key"], report(_receipt_done_md(), {"impact": "TE-1|扫码重试"}),
+                         workdir=workdir(delivery))
+        h.drain_merge_auto_confirm(issue, "3.1")
+        action, = json.loads(h.cli("next", "--issue", issue, "--json").stdout)["actions"]
+        self.assertEqual(action["key"], f"open:{issue}:4#2")
 
     def test_active_ruling_requires_immediately_effective_plan(self):
         stages = [("2", "规划"), ("4", "验证")]
