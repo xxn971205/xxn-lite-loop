@@ -133,7 +133,9 @@ class ExternalFirstOrder(unittest.TestCase):
         entry = self.ask("ask:入口:4:p0:r1")
         self.record("confirm", refs=[entry["key"]], decision="同意")
         problem = dict(pid="P1", triage="修", state="待修", baseline=delivery, body="导出超时")
-        self.deliver("4#1", _receipt_done_md("有问题", problems=[problem], failed_evidence="导出超时"))
+        self.deliver("4#1", _receipt_done_md("有问题", problems=[problem], failed_evidence="导出超时").replace(
+            "checks:\n", 'checks:\n  - {id: TE-1, ok: false, evidence: "导出超时"}\n'
+                         '  - {id: TE-2, ok: true, evidence: "实跑|v1|脱敏通过"}\n'))
 
         forge.reload()
         project = forge.data["repos"][PROJECT]
@@ -141,13 +143,16 @@ class ExternalFirstOrder(unittest.TestCase):
         project["branch_heads"]["main"] = main
         project["ancestry"].update({main: [anchor], repair: [delivery, main]})
         forge.save()
-        self.deliver("3.修-B1#1", _receipt_fix_md({"P1": "修好"}, reviews=[PASS]), head=repair)
+        self.deliver("3.修-B1#1", _receipt_fix_md({"P1": "修好"}, reviews=[PASS]).replace(
+            "checks:\n", 'checks:\n  - {id: impact, ok: true, evidence: "核心|涉及导出主链路"}\n'), head=repair)
         forge.reload()
         project = forge.data["repos"][PROJECT]
         tip = project["branch_heads"][self.branch]
         self.assertEqual(project["ancestry"][tip], [delivery, repair])
         self.assertEqual(forge.get_pr(self.ref, "3.修-B1#1")["merge_method"], "merge")
-        self.deliver("4#2", _receipt_done_md("通过", problems=[dict(problem, state="已复测", baseline=tip)]))
+        self.deliver("4#2", _receipt_done_md("通过", problems=[dict(problem, state="已复测", baseline=tip)]).replace(
+            "checks:\n", 'checks:\n  - {id: TE-1, ok: true, evidence: "实跑|v2|导出通过"}\n'
+                         '  - {id: TE-2, ok: true, evidence: "实跑|v2|脱敏通过"}\n'))
         self.deliver("5#1", _receipt_done_md())
         ask = self.ask("ask:合并主分支:5#1")
         targets = {PROJECT: {"head": tip, "base_branch": "main"}}

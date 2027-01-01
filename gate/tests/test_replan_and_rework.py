@@ -185,6 +185,7 @@ class ReplanAndRework(unittest.TestCase):
         fix = h.drain_auto_open(issue)
         md = _receipt_fix_md({"P1": "修好", "P2": "没修好"}, status="卡住", reason="失败")
         md = md.replace('C1, ok: false', 'C1, ok: true').replace("检查项 C1", "P1 通过").replace("检查项 C2", "P2 空值失败")
+        md = md.replace("checks:\n", 'checks:\n  - {id: impact, ok: false, evidence: "修复未完成"}\n')
         h.submit_receipt(fix["fq_key"], md, workdir=fix["workdir"])
         ask = rule(h, issue)
         h.record("confirm", issue, _confirm_md(choice="返工"), refs=[ask], cwd_role=ROLE_PARTNER)

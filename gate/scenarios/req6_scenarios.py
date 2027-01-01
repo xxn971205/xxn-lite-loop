@@ -213,6 +213,7 @@ def scenario_req6_s1_message_templates_and_briefs(h: Harness) -> None:
     # Validate receipt markdown validation for fix batch
     fix_checks = "\n".join(
         f'  - id: C{idx}\n    ok: true\n    evidence: "已核验：{item}"'
+        if isinstance(item, str) else '  - id: impact\n    ok: true\n    evidence: "TE-1|仅修导出表头"'
         for idx, item in enumerate(b_fix["done_when"], start=1)
     )
     fix_tpl = (

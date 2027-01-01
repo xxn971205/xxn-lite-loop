@@ -209,6 +209,8 @@ def scenario_v3_status_1_full_lifecycle(h: Harness) -> None:
 status: 完成
 result: 有问题
 checks:
+  - {id: TE-1, ok: false, evidence: "导出缺列"}
+  - {id: TE-2, ok: true, evidence: "实跑|b1|脱敏通过"}
   - id: C1
     ok: true
     evidence: 环境验证发现 P1
@@ -241,6 +243,7 @@ checks:
   - id: C2
     ok: true
     evidence: 相关测试期望通过
+  - {id: impact, ok: true, evidence: "核心|涉及核心导出链路"}
 fixes:
   P1: 修好
 ---
@@ -254,6 +257,8 @@ P1 已修好。
 status: 完成
 result: 通过
 checks:
+  - {id: TE-1, ok: true, evidence: "实跑|b2|扫码通过"}
+  - {id: TE-2, ok: true, evidence: "实跑|b2|脱敏通过"}
   - id: C1
     ok: true
     evidence: P1 复测通过

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from ..verification_scope import scope_error
 from ..schema import (
     CorruptedRecord,
     VALID_RULING_TRIAGE_VALUES,
@@ -99,6 +100,8 @@ def _prevalidate_pass2_record(
                         present_ids = {c.get("id") for c in r_checks if isinstance(c, dict)}
                         if not expected_ids.issubset(present_ids):
                             bad_receipt_err = f"回执 checks 漏覆盖简报完成判定 {sorted(expected_ids - present_ids)}"
+                    if b_rec and not bad_receipt_err:
+                        bad_receipt_err = scope_error(b_rec, parsed)
             if bad_receipt_err:
                 return CorruptedRecord(
                     comment_id=cid,

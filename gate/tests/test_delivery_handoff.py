@@ -311,7 +311,9 @@ class TestDeliveryHandoff(unittest.TestCase):
                 before = h.issue_data(issue)["comments"]
 
                 def report(evidence: str | None) -> str:
-                    checks = [{"id": "C1", "ok": False, "evidence": evidence}]
+                    checks = [{"id": "C1", "ok": False, "evidence": evidence},
+                              {"id": "TE-1", "ok": False, "evidence": "扫码超时"},
+                              {"id": "TE-2", "ok": True, "evidence": "实跑|v1|脱敏通过"}]
                     fields = {**status, "result": "有问题", "problems": [problem], "checks": checks}
                     return "---\n" + json.dumps(fields, ensure_ascii=False) + "\n---\n扫码失败"
 
@@ -452,6 +454,45 @@ class TestDeliveryHandoff(unittest.TestCase):
                     self.assertEqual(h.forge.get_pr(issue, unit).get("merge_method"), "merge", result)
                 self.assertEqual(result.returncode, 0, result)
                 self.assertTrue(json.loads(result.stdout)["merged"])
+
+    def test_retest_requires_item_evidence_before_writing(self) -> None:
+        h = Harness(Path(self.enterContext(tempfile.TemporaryDirectory())), "scope", cli_worker=InProcessCliRunner())
+        issue, first = _open_stage4(h, "逐项验收", retro=False)
+
+        def report(md, *rows):
+            checks = "".join(f'  - {{id: {cid}, ok: {ok}, evidence: "{proof}"}}\n' for cid, ok, proof in rows)
+            return md.replace("checks:\n", "checks:\n" + checks)
+
+        def reject(brief, md, reason):
+            before = list(h.issue_data(issue)["comments"])
+            result = h.submit_receipt(brief["fq_key"], md, workdir=brief["workdir"], expect_ok=False)
+            self.assertEqual(result.returncode, 1, result)
+            self.assertIn(reason, result.stderr)
+            self.assertEqual(h.issue_data(issue)["comments"], before)
+
+        problem = {"pid": "P1", "triage": "修", "state": "待修", "baseline": "s1", "body": "超时"}
+        failed = _receipt_done_md("有问题", problems=[problem], failed_evidence="扫码超时")
+        h.submit_receipt(first["fq_key"], report(failed, ("TE-1", "false", "扫码超时"),
+                         ("TE-2", "true", "实跑|s1|脱敏已通过")), workdir=first["workdir"])
+        fix = h.drain_auto_open(issue)
+        h.ensure_pr(issue, "3.修-B1#1")
+        repair = _receipt_fix_md({"P1": "修好"})
+        for bad in ("TE-9|只改重试", "不明|", "TE-1,TE-1|重复"):
+            reject(fix, report(repair, ("impact", "true", bad)), "impact")
+        h.submit_receipt(fix["fq_key"], report(repair, ("impact", "true", "TE-1|只改重试")),
+                         workdir=fix["workdir"], prepare_pr=False)
+        h.drain_merge_auto_confirm(issue, "3.修-B1")
+        retest = h.drain_auto_open(issue)
+        passed = _receipt_done_md("通过", problems=[{**problem, "state": "已复测", "body": "扫码成功"}])
+        ran = ("TE-1", "true", "实跑|s2|扫码成功")
+        reused = ("TE-2", "true", "复用|receipt:4#1|未改脱敏")
+        reject(retest, report(passed, ran), "TE-2")
+        reject(retest, report(passed, ("TE-1", "true", reused[2]), reused), "TE-1")
+        for bad in ("复用|receipt:4#9|未改脱敏", "复用|receipt:4#1|", "实跑|s2|脱敏通过", "扩验||s2|脱敏通过"):
+            reject(retest, report(passed, ran, ("TE-2", "true", bad)), "TE-2")
+        h.submit_receipt(retest["fq_key"], report(passed, ran, ("TE-2", "true", "扩验|共用输入|s2|脱敏通过")),
+                         workdir=retest["workdir"])
+        self.assertFalse(fold_issue(h.issue_data(issue), OWNER).corrupted)
 
     def test_stage4_failed_check_pauses_release_until_retest(self) -> None:
         for with_release in (True, False):

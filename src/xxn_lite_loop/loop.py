@@ -218,6 +218,8 @@ def _build_parser(store: str, config: str) -> argparse.ArgumentParser:
             "必填字段速查（完整模板见 `loop template receipt`）：\n"
             "  - status: 完成 | 卡住 | 待确认\n"
             "  - checks: status=完成 时必填列表，覆盖简报 done_when 全部条目（每项含 id / ok / evidence）\n"
+            "    简报列出 impact 时填 TE-1,TE-2|影响依据 或 核心|理由、不明|理由、全量|理由。\n"
+            "    阶段 4 按简报逐项填 实跑|基线|命令和结果，可复用项填 复用|指定来源|理由 或 扩验|原因|基线|命令和结果。\n"
             "  - reviews: 交付（3.x）与修复（3.修-B<k>）交完成时必填列表（每项含 round / pass / blocking / summary）\n"
             "  - fixes: 修复批次必填映射 {<pid>: 修好|没修好}；result: 阶段 4 必填 通过|有问题\n\n"
             "交回前离线校验：loop template receipt --validate --brief <简报key> --file <回执.md>"
