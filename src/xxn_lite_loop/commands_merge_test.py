@@ -9,6 +9,7 @@ from typing import Any
 from .baseline_integrity import collect_issue_anchors
 from .config_schema import validate_repos_config_flags
 from .engine import _unresolved_reconcile_bell, design_reconfirm_needed, is_merge_unit, is_unit_done
+from .engine.policies import prior_landed_repairs
 from .engine.state import FoldedIssue
 from .forge import Forge, ForgeError
 from .forge_test_merge import PushUnverified, TestMergeConflict
@@ -41,6 +42,8 @@ def _targets(folded: FoldedIssue, config: dict[str, Any], selected: str | None) 
             raise ValidationError(f"交付或修复单元 {uid} 尚未完成并合进基线")
         repo = resolve_target_repo(folded, uid, folded.effective_latest_attempt(uid))
         deliveries[repo.casefold()] = None
+    for uid, att in prior_landed_repairs(folded):
+        deliveries[resolve_target_repo(folded, uid, att).casefold()] = None
 
     keys = [selected.casefold()] if selected is not None else dict.fromkeys([*deliveries, *repos])
     targets = []

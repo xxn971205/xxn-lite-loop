@@ -1518,6 +1518,19 @@ def is_unit_done(folded: FoldedIssue, unit_id: str) -> bool:
     return completion_is_visible(folded, att, attempt_completion(folded, unit_id, att).done_order)
 
 
+def prior_landed_repairs(folded: FoldedIssue) -> Iterator[tuple[str, UnitAttempt]]:
+    """Reopening verification retires repair sessions, but their landed changes still ship."""
+    cutoff = folded.cutoff_for("4")
+    if cutoff < 0:
+        return
+    for uid, attempts in folded.unit_attempts.items():
+        if not is_fix_batch_unit(uid):
+            continue
+        for att in attempts.values():
+            if att.first_idx <= cutoff and _attempt_done_order(folded, uid, att) is not None:
+                yield uid, att
+
+
 def is_merge_ask_superseded(folded: FoldedIssue, ask_key: str) -> bool:
     """R5-R6 & P-1 (Opus Note 5): Superseded if platform PR id or head SHA differs from ask,
     OR if the unmerged delivery attempt is blocked/invalidated by a newer design change."""
