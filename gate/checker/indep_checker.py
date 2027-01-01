@@ -846,20 +846,26 @@ def _session_landed_detail(state, session, until=None):
     return info, (cid, 1) if cid is not None else (confirm["_id"], 0)
 
 
-def _stage_merges(state, until=None):
-    upper = until[0] if isinstance(until, tuple) else until
+def _delivery_sessions(state, upper=None):
     plan = state.effective_plan(upper) or {}
     stages = {str(stage.get("id")) for stage in plan.get("stages", []) if isinstance(stage, dict)}
-    merges = []
     for session in state.sessions:
-        if not _is_delivery_pr_unit(session.unit):
+        if not _is_delivery_pr_unit(session.unit) or (upper is not None and session.brief["_id"] > upper):
             continue
+        if session.role == "修复" or (session.unit in stages
+                                   and session is _latest_unit_session(state, session.unit, upper)):
+            yield session
+
+
+def _stage_merges(state, until=None):
+    upper = until[0] if isinstance(until, tuple) else until
+    merges = []
+    for session in _delivery_sessions(state, upper):
         repo = _claim_target_repo(state, session.brief, session.unit)
         landed = _session_landed_detail(state, session, until)
         if landed:
             merges.append((repo, landed[0]))
-        elif (session is _latest_unit_session(state, session.unit, upper)
-              and (session.unit in stages or session.role == "修复" and not session.stop)):
+        elif session.role != "修复" or (not session.stop and session is _latest_unit_session(state, session.unit, upper)):
             merges.append((repo, {}))
     return merges
 
@@ -6083,9 +6089,9 @@ def _test_targets(state, selected, step):
         done, why = _unit_done(state, unit)
         if not done:
             _fail("I2", step, f"{unit} 尚不能合入测试分支: {why}")
-    for session in state.sessions:
+    for session in _delivery_sessions(state):
         unit = session.unit
-        if not _is_delivery_pr_unit(unit) or not _session_landed_detail(state, session):
+        if not _session_landed_detail(state, session):
             continue
         repo = _claim_target_repo(state, session.brief, unit).casefold()
         required.add(repo)
