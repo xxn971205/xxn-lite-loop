@@ -455,6 +455,35 @@ class TestDeliveryHandoff(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result)
                 self.assertTrue(json.loads(result.stdout)["merged"])
 
+    def test_retest_waits_for_landing_evidence_when_only_source_head_is_known(self):
+        from xxn_lite_loop.pr_hydration import MergeWitnessStore
+
+        h = Harness(Path(self.enterContext(tempfile.TemporaryDirectory())), "missing-tip", cli_worker=InProcessCliRunner())
+        issue, first = _open_stage4(h, "复验缺少合入提交", retro=False)
+        problem = dict(pid="P1", triage="修", state="待修", baseline="s1", body="导出超时")
+        h.submit_receipt(first["fq_key"], _receipt_done_md("有问题", problems=[problem]), workdir=first["workdir"])
+        fix = h.drain_auto_open(issue)
+        h.submit_receipt(fix["fq_key"], _receipt_fix_md({"P1": "修好"}), workdir=fix["workdir"])
+        h.drain_merge_auto_confirm(issue, "3.修-B1")
+        tip = h.issue_data(issue)["merged_prs"]["3.修-B1#1"]["baseline_tip_sha"]
+
+        def omit_landing(data):
+            for section in ("prs", "merged_prs"):
+                row = data[section]["3.修-B1#1"]
+                row["squash"] = True
+                for field in ("landed_sha", "baseline_tip_sha", "merge_commit_sha", "squash_commit_sha"):
+                    row.pop(field, None)
+
+        h.mutate_issue(issue, omit_landing)
+        with mock.patch.object(MergeWitnessStore, "load", return_value=None):
+            action, = h.next(issue)["actions"]
+            before = list(h.issue_data(issue)["comments"])
+            result = h.cli("brief", "--action", action["key"], cwd_role=ROLE_SCHED, expect_ok=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("缺少已合入的基线提交", result.stderr)
+            self.assertEqual(h.issue_data(issue)["comments"], before)
+        self.assertIn(tip, h.drain_auto_open(issue)["brief"])
+
     def test_retest_requires_item_evidence_before_writing(self) -> None:
         h = Harness(Path(self.enterContext(tempfile.TemporaryDirectory())), "scope", cli_worker=InProcessCliRunner())
         issue, first = _open_stage4(h, "逐项验收", retro=False)

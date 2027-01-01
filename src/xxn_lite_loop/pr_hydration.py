@@ -602,10 +602,8 @@ def _resolve_stage_landed_and_tip(
             landed = _clean_sha(witness.get("landed_sha"))
         if not tip:
             tip = _clean_sha(witness.get("baseline_tip_sha"))
-    if not landed and isinstance(entry, Mapping):
-        # Plain FF or FakeForge legacy PR without explicit squash/merge commit SHA.
-        if not _clean_sha(entry.get("merge_commit_sha")) and not _clean_sha(entry.get("squash_commit_sha")):
-            landed = _clean_sha(entry.get("head"))
+    # A source head alone cannot distinguish fast-forward from squash, rebase or merge.
+    # Only the platform or a merge witness can establish the revision to verify.
     if not tip and isinstance(entry, Mapping):
         tip = _clean_sha(entry.get("merge_commit_sha") or entry.get("squash_commit_sha")) or landed
     return (landed or None), (tip or None)
