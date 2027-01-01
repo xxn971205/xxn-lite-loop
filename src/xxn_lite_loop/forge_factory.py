@@ -7,7 +7,7 @@ import os
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Literal, Mapping, Sequence
 
 from .config_schema import (
     CONFIG_LOCATION_HINT, _normalize_host_key, _unique_config_repos, resolve_issue_owner, validate_repos_config_flags,
@@ -22,8 +22,6 @@ from .forge import (
     extract_pr_repo,
     parse_issue_ref,
 )
-from .forge_github import GitHubForge
-from .forge_gitlab import GitLabForge
 from .forge_http import (
     DEFAULT_HTTP_TIMEOUT_SECONDS,
     SubprocessRunner,
@@ -37,6 +35,10 @@ from .schema import ValidationError
 from .store import FakeForge
 from .write_log import JsonlWriteLogStore, WriteLogStore, resolve_loop_storage_dir
 from .write_ops import load_config
+
+if TYPE_CHECKING:
+    from .forge_github import GitHubForge
+    from .forge_gitlab import GitLabForge
 
 ForgeMode = Literal["fake", "github", "gitlab"]
 _VALID_FORGE_FLAGS = frozenset({"auto", "fake", "github", "gitlab"})
@@ -652,6 +654,8 @@ def _build_single_adapter(
         multi_gitlab_hosts=multi_gitlab_hosts,
     )
     if kind == "github":
+        from .forge_github import GitHubForge
+
         return GitHubForge(
             host=host,
             owner=owner,
@@ -665,6 +669,8 @@ def _build_single_adapter(
             issue_owner=issue_owner,
             issue_owner_resolver=issue_owner_resolver,
         )
+    from .forge_gitlab import GitLabForge
+
     return GitLabForge(
         host=host,
         scheme=scheme,

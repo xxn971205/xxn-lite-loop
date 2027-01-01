@@ -7,17 +7,16 @@ import os
 import sys
 from pathlib import Path
 
-from . import __version__, init_wizard
+from . import __version__
 from .action_recheck import RepoReadFaults
 from .commands_query import status_payload
 from .config_schema import _normalize_host_key, normalize_repo_groups
-from .desktop_apply import apply_preferences, attach_recovery, preview_preferences, linked_path
+from .desktop_apply import attach_recovery, linked_path
 from .desktop_config import configuration, role_candidates
 from .desktop_follow import follow_status
 from .desktop_issue import decision_context, issue_read
 from .desktop_protocol import SCHEMA
-from .desktop_retro import inventory, report_library, single_review
-from .doctor import run_doctor
+from .desktop_retro import inventory, single_review
 from .engine.evaluate import SessionUsage
 from .forge import ForgeAuthError, readonly_forge_guard
 from .forge_factory import (
@@ -63,11 +62,19 @@ class WorkspaceFaults(RepoReadFaults):
         return "incomplete" if repo in self.incomplete else "complete"
 
 
+def run_doctor(*, config_path, machine_only):
+    from . import doctor
+
+    return doctor.run_doctor(config_path=config_path, machine_only=machine_only)
+
+
 def _binding(path, target):
     if not path:
         return "unbound"
     if not path.is_absolute() or not path.is_dir():
         return "unknown"
+    from . import init_wizard
+
     try:
         if resolve_main_checkout_dir(path) is not None:
             return "mismatch"
@@ -204,6 +211,8 @@ def _registry(args, write_repos=()):
             info = git.stat()
             checkouts[repo] = [info.st_dev, info.st_ino]
             if repo in write_repos:
+                from . import init_wizard
+
                 branch = init_wizard._run_git(path, ["symbolic-ref", "--short", "HEAD"])
                 if (not git.is_dir() or git.is_symlink() or linked_path(path)
                         or not branch or branch.startswith("loopwork/")):
@@ -245,6 +254,8 @@ def _registry(args, write_repos=()):
             if any(path.read_bytes() != before for path, before in loaded.items()):
                 raise ValueError("读取期间工程登记发生变化，请刷新")
             if args.verb == "config-preview":
+                from .desktop_apply import preview_preferences
+
                 if sys.stdin.isatty():
                     raise ValueError("请从标准输入传入草稿 JSON，示例见 config-preview --help")
                 return preview_preferences(settings, json.load(sys.stdin, object_pairs_hook=_unique_fields))
@@ -253,6 +264,8 @@ def _registry(args, write_repos=()):
                 config["owner"], groups, [[r[k] for k in ("id", "forge", "host", "owner", "path")] for r in rows]]
     stamp = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
     if args.verb in {"retro-reports", "retro-report"}:
+        from .desktop_retro import report_library
+
         if args.identity and args.identity != stamp:
             return {"state": "changed"}
         library = report_library(home, rows, args)
@@ -314,6 +327,8 @@ def _registry(args, write_repos=()):
 
 
 def _preview(args, explicit):
+    from . import init_wizard
+
     root = Path(args.repo_dir).resolve(strict=True)
     if not root.is_dir() or resolve_main_checkout_dir(root) is not None:
         raise ValueError("请选择本地主检出目录")
@@ -332,6 +347,8 @@ def cmd_workspace(args):
     rc = 0
     with readonly_etag_cache_scope(persist_writes=False):
         if args.verb == "config-apply":
+            from .desktop_apply import apply_preferences
+
             rc, payload = apply_preferences(lambda repos: _registry(args, repos),
                                             lambda: json.load(sys.stdin, object_pairs_hook=_unique_fields))
         else:

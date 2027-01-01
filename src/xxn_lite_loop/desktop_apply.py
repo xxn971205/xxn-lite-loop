@@ -10,9 +10,6 @@ from pathlib import Path
 from . import __version__
 from .config_layers import _flatten_patch
 from .desktop_config import _document
-from .desktop_preview import _drafts, preview_configuration
-from .desktop_registration import registration_change
-from .desktop_yaml import edit_preferences
 from .file_locks import atomic_write_json, atomic_write_text, file_lock
 from .paths import active_loop_home
 from .repo_dot_loop import resolve_repo_dot_loop_files
@@ -73,6 +70,8 @@ def attach_recovery(home, settings):
 
 
 def preview_preferences(settings, request):
+    from .desktop_preview import preview_configuration
+
     plan = preview_configuration(settings, request)
     if request["edits"] and "plan" not in request:
         payload = json.dumps([__version__, settings, request], sort_keys=True)
@@ -86,6 +85,10 @@ def write_order(drafts):
 
 
 def _prepare(home, settings, plan, request):
+    from .desktop_preview import _drafts
+    from .desktop_registration import registration_change
+    from .desktop_yaml import edit_preferences
+
     repos = {r["id"]: r for r in settings["repos"]}
     drafts = _drafts(request, repos)
     if "registration_repo" in plan:

@@ -712,6 +712,8 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
 
     def test_sub_issue_owner_guards_local_and_cross_repo_merges(self) -> None:
         from xxn_lite_loop.forge import ForgeNetworkError
+        from xxn_lite_loop.forge_github import GitHubForge
+        from xxn_lite_loop.forge_gitlab import GitLabForge
 
         gh = MockGitHubServer(active_token="ghp_alice_b1", active_login="alice")
         gl = _OfflineGitLabServer(host="gitlab.example.test", scheme="https", auth_user="bob")
@@ -737,7 +739,7 @@ class TestPR3BR1SecurityAndContractRegressions(unittest.TestCase):
                 note["created_at"] = "invalid"
                 with self.assertRaisesRegex(ForgeNetworkError, "关键评论"):
                     router.merge_pr(ref, "3.1#1", **kwargs)
-                legacy = (ff_mod.GitHubForge if repo == "org/main" else ff_mod.GitLabForge)(
+                legacy = (GitHubForge if repo == "org/main" else GitLabForge)(
                     host=router.adapter_for_repo(repo).host, runner=runner, base_env={},
                     issue_fetcher=router.get_issue, issue_owner="bob",
                 )
