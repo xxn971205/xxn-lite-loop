@@ -169,6 +169,48 @@ class ReplanAndRework(unittest.TestCase):
                 self.assertEqual(bool(gaps), not landed)
                 self._assert_repair_targets(h, data, repos, landed=landed)
 
+    def test_rework_before_pr_creation_requires_proof_of_later_creation(self):
+        h = self.harness()
+        issue, first = _open_stage31(h, "返工后才建 PR", stages=STAGES, retro=False)
+        h.submit_receipt(first["fq_key"], _receipt_stuck_md(), workdir=workdir(first), prepare_pr=False)
+        rule(h, issue, "返工")
+        second = h.drain_auto_open(issue)
+        h.ensure_pr(issue, "3.1#2", pr=f"{REPO}#28", head="b" * 40)
+        h.submit_receipt(second["fq_key"], _receipt_done_md(), workdir=workdir(second))
+        h.drain_merge_auto_confirm(issue, "3.1", attempt=2)
+        data = h.issue_data(issue)
+        final = data["prs"]["3.1#2"]
+        final.pop("merged_by", None)
+        # The branch lookup for attempt 1 returns the PR created during attempt 2.
+        final["created_at"] = "2026-01-01T20:21:10Z"
+        data["prs"]["3.1#1"] = dict(final)
+        folded = fold_issue(data, OWNER)
+        first_attempt = folded.unit_attempts["3.1"][1]
+        self.assertIsNone(first_attempt.receipt["delivery_pr"])
+        stop_id = folded.comment_id_by_key[first_attempt.stopped["key"]]
+        stop = next(c for c in data["comments"] if c["id"] == stop_id)
+        stop["created_at"] = "2026-01-02T04:00:18+08:00"
+        folded = fold_issue(data, OWNER)
+        events, gaps = verification_history(folded)
+        self.assertEqual(gaps, [])
+        self.assertEqual([e.unit for e in events], ["3.1#2"])
+        _, _, checks = render_brief_body(folded, "阶段", "4", 1, [])
+        tests = [c for c in checks if isinstance(c, dict) and c["id"].startswith("TE-")]
+        self.assertTrue(tests)
+        self.assertTrue(all(c["verify_at"] == events[0].tip and not c["verify_from"] for c in tests))
+        for created in (None, "invalid", "2026-01-01T19:59:59Z", "2026-01-01T20:00:18Z"):
+            with self.subTest(created=created):
+                data["prs"]["3.1#1"] = {**final, "created_at": created}
+                self.assertTrue(verification_history(fold_issue(data, OWNER))[1])
+        data["prs"]["3.1#1"] = dict(final)
+        for attempt in (1, 2):
+            folded = fold_issue(data, OWNER)
+            folded.unit_attempts["3.1"][attempt].receipt.pop("delivery_pr")
+            self.assertTrue(verification_history(folded)[1])
+        data["merged_prs"].clear()
+        with self.assertRaisesRegex(ValidationError, "基线提交"):
+            render_brief_body(fold_issue(data, OWNER), "阶段", "4", 1, [])
+
     def test_rework_shared_pr_counts_only_confirmed_landing_without_platform_owner(self):
         h = self.harness()
         issue, first = _open_stage31(h, "同一 PR 返工", stages=STAGES, retro=False)
