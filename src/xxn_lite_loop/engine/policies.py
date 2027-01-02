@@ -19,6 +19,7 @@ from ..schema import (
     is_valid_mainline_targets,
     pr_token,
 )
+from ..telemetry_metrics import parse_iso_dt_tz
 from ..verification_scope import scope_error
 
 from .state import (
@@ -1802,6 +1803,23 @@ def baseline(events: list[Landing]) -> str:
     return ",".join(f"{repo}={tip}" for repo, tip in tips.items())
 
 
+def _stopped_before_pr_creation(folded: FoldedIssue, att: UnitAttempt, pr: Mapping[str, Any], owner: Landing) -> bool:
+    """A later branch lookup cannot assign a newly created PR to a stopped attempt."""
+    receipt = att.receipt or {}
+    if (receipt.get("status") != "卡住" or "delivery_pr" not in receipt or receipt["delivery_pr"] is not None
+            or not att.stopped or att.stop_unverified or att.late_delivery or att.merge_failure):
+        return False
+    bound = (owner.attempt.receipt or {}).get("delivery_pr") or {}
+    if bound.get("pr") != pr["pr"] or bound.get("head") != pr["head"]:
+        return False
+    # Compare platform times, not workstation clocks. Same-second order is ambiguous.
+    created = parse_iso_dt_tz(pr.get("created_at"))
+    stop_id = folded.comment_id_by_key.get(att.stopped["key"])
+    stopped = next((parse_iso_dt_tz(c.get("created_at")) for c in folded.issue.get("comments", [])
+                    if c.get("id") == stop_id), None)
+    return bool(created and stopped and created.replace(microsecond=0) > stopped)
+
+
 def _same_rework_landing(folded: FoldedIssue, uid: str, att: UnitAttempt, pr: Mapping[str, Any], owner: Landing) -> bool:
     """Branch lookups for earlier attempts can return the final PR after rework."""
     if (pr.get("error") or pr.get("merge_order_unknown") or pr.get("merged_by")
@@ -1812,7 +1830,7 @@ def _same_rework_landing(folded: FoldedIssue, uid: str, att: UnitAttempt, pr: Ma
             or any(not pr.get(k) or pr[k] != info.get(k) for k in ("repo", "base_branch", "pr", "head"))):
         return False
     delivery = (att.receipt or {}).get("delivery_pr") or att.merge_failure or {}
-    if delivery.get("pr") != pr["pr"]:
+    if delivery.get("pr") != pr["pr"] and not _stopped_before_pr_creation(folded, att, pr, owner):
         return False
     landed = pr.get("landed_sha") or pr.get("squash_commit_sha") or pr.get("merge_commit_sha")
     if not landed or landed != info.get("landed_sha"):
